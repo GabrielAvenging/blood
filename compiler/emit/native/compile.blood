@@ -27,6 +27,14 @@ priv fn native_with_external_no_asm(flags: Vec<str>, external: bool) -> Vec<str>
     out
 }
 
+/// Append Clang's `-Xclang -header-include-file` textual log flags when `inc` is non-empty.
+priv fn native_push_inc_log_flags(mut argv: Vec<str>, inc: str) {
+    if inc == "" { return }
+    argv.push("-Xclang"); argv.push("-header-include-file"); argv.push("-Xclang"); argv.push(inc.clone())
+    argv.push("-Xclang"); argv.push("-header-include-filtering=none")
+    argv.push("-Xclang"); argv.push("-header-include-format=textual")
+}
+
 /// Output file paths written by one `clang` invocation: Makefile depfile (`dep`), optional
 /// `-Xclang -header-include-file` log (`inc`), and primary output (`out`).
 priv struct NativeCcOutputs {
@@ -52,14 +60,75 @@ priv fn native_cc_argv(
     if target_flag != "" { argv.push(target_flag.clone()) }
     for f in flags { argv.push(f.clone()) }
     for d in include_dirs { if d != "" { argv.push("-I$d") } }
-    if outs.inc != "" {
-        argv.push("-Xclang"); argv.push("-header-include-file"); argv.push("-Xclang"); argv.push(outs.inc.clone())
-        argv.push("-Xclang"); argv.push("-header-include-filtering=none")
-        argv.push("-Xclang"); argv.push("-header-include-format=textual")
-    }
+    native_push_inc_log_flags(mut argv, outs.inc)
     for f in tail { argv.push(f.clone()) }
     argv.push("-o"); argv.push(outs.out.clone()); argv.push("--"); argv.push(src.clone())
     argv
+}
+
+/// Language-aware `clang` argv builder: `C` delegates to `native_cc_argv`, `AsmCpp` passes
+/// `-x assembler-with-cpp` with `-MD -MF` (and `-Xclang -header-include-file` when `outs.inc`
+/// is non-empty), and `AsmRaw` passes `-c -x assembler` with no `-MD` depfile, no include log,
+/// and no `-I` include directories.
+priv fn native_cc_argv_lang(cc_path: str, mode: str, lang: NativeLang, target_flag: str, flags: Vec<str>, include_dirs: Vec<str>, tail: [str], src: str, outs: NativeCcOutputs) -> Vec<str> {
+    match lang {
+        NativeLang.C => native_cc_argv(cc_path, mode, target_flag, flags, include_dirs, tail, src, outs)
+        NativeLang.AsmCpp => {
+            let argv: Vec<str> = [cc_path.clone(), mode.clone(), "-x", "assembler-with-cpp", "-MD", "-MF", outs.dep.clone()]
+            if target_flag != "" { argv.push(target_flag.clone()) }
+            for f in flags { argv.push(f.clone()) }
+            for d in include_dirs { if d != "" { argv.push("-I$d") } }
+            native_push_inc_log_flags(mut argv, outs.inc)
+            for f in tail { argv.push(f.clone()) }
+            argv.push("-o"); argv.push(outs.out.clone()); argv.push("--"); argv.push(src.clone())
+            argv
+        }
+        NativeLang.AsmRaw => {
+            let argv: Vec<str> = [cc_path.clone(), "-c", "-x", "assembler"]
+            if target_flag != "" { argv.push(target_flag.clone()) }
+            for f in flags { argv.push(f.clone()) }
+            for f in tail { argv.push(f.clone()) }
+            argv.push("-o"); argv.push(outs.out.clone()); argv.push("--"); argv.push(src.clone())
+            argv
+        }
+    }
+}
+
+/// Strip preprocessor-only flags (`-D`, `-U`, `-I`, `-nostdinc`, etc.) for raw `.s` compiles so
+/// Clang emits no unused-argument warnings when a package shares `asm_flags` across `.S` and `.s`.
+priv fn native_asm_strip_pp_flags(flags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(flags.len())
+    let drop_next_xclang = false
+    let drop_next_xpp = false
+    let i: u64 = 0u64
+    while i < flags.len() {
+        let f = flags[i]
+        if f == "-nostdinc" || f == "-nostdinc++" {
+            i += 1u64
+            continue
+        }
+        if native_is_pp_only_flag(f) {
+            i += if i + 1u64 < flags.len() { 2u64 } else { 1u64 }
+            continue
+        }
+        let fwd_skip = native_pp_fwd_skip(flags, i, mut drop_next_xclang, mut drop_next_xpp)
+        if fwd_skip > 0u64 {
+            i += fwd_skip
+            continue
+        }
+        if np_flag_takes_next_arg(f) {
+            out.push(f.clone())
+            if i + 1u64 < flags.len() { out.push(flags[i + 1u64].clone()); i += 2u64 } else { i += 1u64 }
+            continue
+        }
+        if native_is_joined_pp_only_flag(f) {
+            i += 1u64
+            continue
+        }
+        out.push(f.clone())
+        i += 1u64
+    }
+    out
 }
 
 /// The `clang` argument list for one native source: `-c`, `-MD -MF <obj>.d`, target, flags, `-I`,
@@ -407,7 +476,8 @@ priv fn emit_native_objs_from_jobs(
             fail NativeFault.Cc { at: j.src.clone(), exit: 2, stderr: "refused source path `${j.src}` before starting clang" }
         }
         if native_flags_hazard(j.flags) is .Some(bad) {
-            fail NativeFault.Cc { at: j.src.clone(), exit: 2, stderr: "refused c_flags entry `$bad` before starting clang" }
+            let field = if j.lang is NativeLang.C { "c_flags" } else { "asm_flags" }
+            fail NativeFault.Cc { at: j.src.clone(), exit: 2, stderr: "refused $field entry `$bad` before starting clang" }
         }
     }
     let receipt = NativeReceipt {}
@@ -448,33 +518,68 @@ priv fn emit_native_objs_from_jobs(
     let memo = NativeProbeMemo.new()
     let msvc_x86 = np_is_msvc_x86_target(plan)
     for k in 0..jobs.len() {
+        if jobs[k].external && !(jobs[k].lang is NativeLang.C) {
+            native_unlink_all(tmps)
+            fail NativeFault.Cc { at: jobs[k].src.clone(), exit: 2, stderr: "refused external assembly source `${jobs[k].src}`: asm_sources is allowed only in local workspace packages" }
+        }
         if disk.is_system() && jobs[k].external {
             if np_check_external_source_fields(plan, jobs[k].pkg, jobs[k].confine_root, jobs[k].src, jobs[k].flags, mut memo) is .Some(msg) {
                 fail NativeFault.Cc { at: jobs[k].src.clone(), exit: 2, stderr: msg }
             }
         }
         let tmp = "${jobs[k].obj}.tmp.${pid.to_i64()}.${nonce}.$k"
-        let tmp_dep = "${tmp}.d"
-        let tmp_inc = "${tmp}.inc"
         tmps.push(tmp.clone())
-        tmps.push(tmp_dep.clone())
-        tmps.push(tmp_inc.clone())
         tmp_objs.push(tmp.clone())
-        tmp_deps.push(tmp_dep.clone())
-        tmp_incs.push(tmp_inc.clone())
-        let cflags = native_with_external_no_asm(jobs[k].flags, jobs[k].external)
-        if disk.is_system() && jobs[k].external && msvc_x86 {
-            let tmp_pp = "${tmp}.i"
-            tmps.push(tmp_pp.clone())
-            tmp_pps.push(tmp_pp.clone())
-            let pp_outs = NativeCcOutputs { dep: tmp_dep, inc: tmp_inc, out: tmp_pp }
-            let pp_argv = native_pp_argv(
-                plan.cc_path, plan.target_flag, cflags, plan.include_dirs, jobs[k].src, pp_outs,
-            )
-            cmds.push(native_cc_command(pp_argv, env))
-        } else {
-            tmp_pps.push("")
-            cmds.push(native_cc_command(native_obj_argv(plan.cc_path, plan.target_flag, cflags, plan.include_dirs, jobs[k].src, tmp, tmp_inc), env))
+        match jobs[k].lang {
+            NativeLang.AsmRaw => {
+                tmp_deps.push("")
+                tmp_incs.push("")
+                tmp_pps.push("")
+                let cwd = jobs[k].cwd
+                let cc_p = native_cc_path_for_cwd(plan.cc_path, cwd)
+                let src_p = native_abs_for_cwd(jobs[k].src, cwd)
+                let tmp_p = native_abs_for_cwd(tmp, cwd)
+                cmds.push(native_cc_command_in(native_cc_argv_lang(cc_p, "-c", NativeLang.AsmRaw, plan.target_flag, jobs[k].flags, [], [], src_p, NativeCcOutputs { dep: "", out: tmp_p }), env, cwd))
+            }
+            NativeLang.AsmCpp => {
+                let tmp_dep = "${tmp}.d"
+                let tmp_inc = "${tmp}.inc"
+                tmps.push(tmp_dep.clone())
+                tmps.push(tmp_inc.clone())
+                tmp_deps.push(tmp_dep.clone())
+                tmp_incs.push(tmp_inc.clone())
+                tmp_pps.push("")
+                let cwd = jobs[k].cwd
+                let cc_p = native_cc_path_for_cwd(plan.cc_path, cwd)
+                let src_p = native_abs_for_cwd(jobs[k].src, cwd)
+                let tmp_p = native_abs_for_cwd(tmp, cwd)
+                let dep_p = native_abs_for_cwd(tmp_dep, cwd)
+                let inc_log_p = native_abs_for_cwd(tmp_inc, cwd)
+                let inc_p = native_dirs_for_cwd(plan.include_dirs, cwd)
+                cmds.push(native_cc_command_in(native_cc_argv_lang(cc_p, "-c", NativeLang.AsmCpp, plan.target_flag, jobs[k].flags, inc_p, [], src_p, NativeCcOutputs { dep: dep_p, inc: inc_log_p, out: tmp_p }), env, cwd))
+            }
+            NativeLang.C => {
+                let tmp_dep = "${tmp}.d"
+                let tmp_inc = "${tmp}.inc"
+                tmps.push(tmp_dep.clone())
+                tmps.push(tmp_inc.clone())
+                tmp_deps.push(tmp_dep.clone())
+                tmp_incs.push(tmp_inc.clone())
+                let cflags = native_with_external_no_asm(jobs[k].flags, jobs[k].external)
+                if disk.is_system() && jobs[k].external && msvc_x86 {
+                    let tmp_pp = "${tmp}.i"
+                    tmps.push(tmp_pp.clone())
+                    tmp_pps.push(tmp_pp.clone())
+                    let pp_outs = NativeCcOutputs { dep: tmp_dep, inc: tmp_inc, out: tmp_pp }
+                    let pp_argv = native_pp_argv(
+                        plan.cc_path, plan.target_flag, cflags, plan.include_dirs, jobs[k].src, pp_outs,
+                    )
+                    cmds.push(native_cc_command(pp_argv, env))
+                } else {
+                    tmp_pps.push("")
+                    cmds.push(native_cc_command(native_obj_argv(plan.cc_path, plan.target_flag, cflags, plan.include_dirs, jobs[k].src, tmp, tmp_inc), env))
+                }
+            }
         }
     }
     let width: u64 = native_width()
@@ -553,7 +658,7 @@ priv fn emit_native_objs_from_jobs(
             native_unlink_all(tmps)
             fail NativeFault.Io { op: .Verify, code: std.os.EAGAIN, path: jobs[k].src.clone() }
         }
-        std.os.unlink_quiet(tmp_inc)
+        if tmp_inc != "" { std.os.unlink_quiet(tmp_inc) }
         let compiled_bytes: Option<Vec<u8>> = if disk.is_system() {
             let .Some(tmp_len) = native_lstat_regular_len(tmp_obj) else {
                 native_unlink_all(tmps)
@@ -582,7 +687,7 @@ priv fn emit_native_objs_from_jobs(
                 .None => std.os.unlink_quiet("${jobs[k].obj}.rcpt")
             }
         }
-        if !jobs[k].force {
+        if !jobs[k].force && tmp_dep != "" {
             match verified_dep {
                 .Modified(dep_text) => {
                     let dep_bytes = std.bytes.of_str(dep_text)
@@ -602,7 +707,7 @@ priv fn emit_native_objs_from_jobs(
                     }
                 }
             }
-        } else {
+        } else if tmp_dep != "" {
             std.os.unlink_quiet(tmp_dep)
         }
     }

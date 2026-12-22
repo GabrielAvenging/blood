@@ -1,5 +1,6 @@
-/// C and Objective-C preprocessor scanning for `native/probe.blood`: phase-2 line splices,
-/// literal `__has_include`/`__has_embed` operands, `..` includes, and `-Wdate-time` pragmas.
+/// C/Objective-C preprocessor scanning and fail-closed static assembler `.include`/`.incbin`
+/// scanning for `native/probe.blood`: phase-2 line splices, literal `__has_include`/`__has_embed`
+/// operands, `..` includes, `-Wdate-time` pragmas, and LLVM `AsmLexer`-aligned directive scanning.
 namespace blood.emit;
 
 priv fn np_next_line(bytes: [u8], n: u64, mut pos: u64, mut in_block: bool) -> Option<(u64, u64)> {
@@ -1639,4 +1640,488 @@ priv fn np_dotdot_includes_scan(raw_bytes: [u8], bytes: [u8]) -> NpDotdotScan {
         has_bs_embed: has_emb && has_bs_emb,
         has_bs_include: has_bs_inc,
     }
+}
+
+/// Kind of file-reading assembler directive found by `np_scan_asm_file_refs`.
+@derive(Copy, Eq)
+priv enum AsmRefKind {
+    Include
+    Incbin
+}
+
+/// Target-specific assembler lexical syntax for line comments and statement separators.
+@derive(Copy, Eq)
+priv struct AsmSyntax {
+    /// Whether `#` outside statement start begins a line comment (`true` on x86/Wasm,
+    /// `false` on AArch64 where `#` introduces immediates; `#` at statement start before any
+    /// label or block comment is always a line comment or preprocessor linemarker).
+    priv hash_comment: bool
+    /// Whether `;` starts a line comment instead of separating statements (`true` on Apple
+    /// AArch64, where `%%` separates statements).
+    priv semi_comment: bool
+    /// Whether `%%` separates statements (`true` on Apple AArch64).
+    priv double_percent_sep: bool
+    /// Whether the target uses Apple/Darwin Mach-O assembler syntax (where `$0`..`$n` name
+    /// positional macro arguments inside directives and quoted labels).
+    priv is_apple: bool
+}
+
+/// Derive `AsmSyntax` for a target triple string (or alias).
+priv fn np_asm_syntax_for_triple(raw_triple: str) -> AsmSyntax {
+    let trimmed = raw_triple.trim()
+    if cc_target_resolved(trimmed) is Option.Some(pt) {
+        let is_arm64 = pt.arch() is compiler.TargetArch.Aarch64
+        let is_apple = pt.is_apple()
+        let is_apple_arm64 = is_arm64 && is_apple
+        return AsmSyntax {
+            hash_comment: !is_arm64,
+            semi_comment: is_apple_arm64,
+            double_percent_sep: is_apple_arm64,
+            is_apple,
+        }
+    }
+    let low = blood.drive_core.ascii_lower(trimmed)
+    let is_arm64 = low.starts_with("aarch64") || low.starts_with("arm64")
+    let is_apple = low.contains("apple") || low.contains("darwin") || low.contains("macosx") || low.contains("ios") || low.contains("tvos") || low.contains("watchos") || low.contains("visionos")
+    AsmSyntax {
+        hash_comment: !is_arm64,
+        semi_comment: is_arm64 && is_apple,
+        double_percent_sep: is_arm64 && is_apple,
+        is_apple,
+    }
+}
+
+/// Literal `.include` / `.incbin` operands extracted from one assembly file, plus whether any
+/// construct prevents static verification (with a bounded printable snippet of the first such
+/// token in `computed_tok`). Normal builds compile `has_computed` files uncached; `--emit=ir`
+/// refuses them.
+priv struct AsmRefScan {
+    priv refs: Vec<(AsmRefKind, str)> = []
+    priv has_computed: bool = false
+    priv computed_tok: str = ""
+}
+
+priv fn np_asm_note_computed(mut out: AsmRefScan, tok: str) {
+    out.has_computed = true
+    if out.computed_tok == "" && tok != "" {
+        out.computed_tok = tok.clone()
+    }
+}
+
+/// Horizontal whitespace recognized by LLVM `AsmLexer` (plus NUL, which still fails closed via
+/// the trailing NUL check in `np_scan_asm_file_refs` so `.incbin\0"..."` is still extracted).
+priv fn np_asm_is_hws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 0u8
+}
+
+priv fn np_asm_is_tok(b: u8) -> bool {
+    np_is_c_ident_cont(b) || b == '.' || b == '@' || b == '?'
+}
+
+priv fn np_asm_is_tok_start(b: u8) -> bool {
+    np_is_c_ident_cont(b) || b == '.' || b == '@'
+}
+
+priv fn np_asm_is_word_ch(b: u8) -> bool {
+    blood.drive_core.ascii_is_alpha(b) || np_is_c_digit(b) || b == '_'
+}
+
+priv fn np_asm_file_ref_kind(word: str) -> Option<AsmRefKind> {
+    if word == ".include" { return .Some(AsmRefKind.Include) }
+    if word == ".incbin" { return .Some(AsmRefKind.Incbin) }
+    .None
+}
+
+/// Directives that invoke LLVM `AsmParser`'s macro expander (`.macro`, `.irp`, `.irpc`, `.rept`,
+/// `.rep` — repeat blocks also rewrite `\()`, `\+`, and Darwin `$0`/`$n`) or switch syntax
+/// mode (`.altmacro`, `.intel_syntax`). Any occurrence outside comments forces fail-closed
+/// handling so the scanner never has to reason about dynamic token synthesis.
+priv fn np_asm_is_dynamic_dir(word: str) -> bool {
+    word == ".macro"
+        || word == ".irp"
+        || word == ".irpc"
+        || word == ".rept"
+        || word == ".rep"
+        || word == ".altmacro"
+        || word == ".intel_syntax"
+}
+
+priv fn np_asm_hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
+}
+
+/// Format `bytes[lo..hi]` as a bounded, single-line printable ASCII token for diagnostics.
+priv fn np_asm_tok_snippet(bytes: [u8], lo: u64, hi: u64) -> str {
+    let end = if hi > lo + 48u64 { lo + 48u64 } else { hi }
+    let buf: Vec<u8> = Vec.with_capacity(end - lo + 3u64)
+    let p = lo
+    while p < end {
+        let b = bytes[p]
+        if b >= 32u8 && b < 127u8 {
+            buf.push(b)
+        } else {
+            buf.push('\\')
+            buf.push('x')
+            buf.push(np_asm_hex_digit(b / 16u8))
+            buf.push(np_asm_hex_digit(b % 16u8))
+        }
+        p += 1u64
+    }
+    if end < hi { buf.push('.'); buf.push('.'); buf.push('.') }
+    (np_ascii_str(buf.view_of()) ?? "<token>").clone()
+}
+
+/// Return the ASCII-lowercased directive slice `bytes[lo..hi]` when it starts with `.` and fits
+/// the length range of tracked directives (`.irp`/`.rep` through `.intel_syntax`).
+priv fn np_asm_directive_word(bytes: [u8], lo: u64, hi: u64) -> str {
+    let wlen = hi - lo
+    if wlen < 4u64 || wlen > 13u64 || bytes[lo] != '.' { return "" }
+    match np_ascii_str(bytes[lo..hi]) {
+        .Some(raw) => blood.drive_core.ascii_lower(raw)
+        .None => ""
+    }
+}
+
+/// Consume a single-quoted LLVM character literal starting at `bytes[start]` (`'`) strictly before
+/// `nl` (first LF or CR). Matches LLVM `AsmLexer::LexSingleQuote`, accepting only `'c'` and `'\c'`
+/// without NUL so malformed literals (which inside `.if 0` can swallow `/*`) return `None`.
+priv fn np_scan_asm_char_lit(bytes: [u8], start: u64, nl: u64) -> Option<u64> {
+    if start + 2u64 < nl && bytes[start + 1u64] != '\\' && bytes[start + 1u64] != '\'' && bytes[start + 1u64] != 0u8 && bytes[start + 2u64] == '\'' {
+        return .Some(start + 3u64)
+    }
+    if start + 3u64 < nl && bytes[start + 1u64] == '\\' && bytes[start + 2u64] != 0u8 && bytes[start + 3u64] == '\'' {
+        return .Some(start + 4u64)
+    }
+    .None
+}
+
+priv fn np_asm_skip_block_comment(bytes: [u8], n: u64, start: u64) -> Option<u64> {
+    let close = std.bytes.find(bytes, start + 2u64, n, b"*/")
+    if close >= n { .None } else { .Some(close + 2u64) }
+}
+
+priv fn np_asm_skip_trivia(bytes: [u8], n: u64, from: u64) -> Option<u64> {
+    let i = from
+    while i < n {
+        if np_asm_is_hws(bytes[i]) {
+            i += 1u64
+            continue
+        }
+        if bytes[i] == '/' && i + 1u64 < n && bytes[i + 1u64] == '*' {
+            let .Some(next_i) = np_asm_skip_block_comment(bytes, n, i) else { return .None }
+            i = next_i
+            continue
+        }
+        break
+    }
+    .Some(i)
+}
+
+priv struct AsmQuoted {
+    priv content_end: u64
+    priv next: u64
+    priv closed: bool
+    priv saw_bs: bool
+    priv saw_dollar: bool
+    priv saw_nul: bool
+}
+
+/// Scan a double-quoted assembly string starting at `bytes[start]` (`"`), stopping before `\n`,
+/// `\r`, or `n` without swallowing a newline after a trailing `\`.
+priv fn np_asm_scan_quoted(bytes: [u8], n: u64, start: u64) -> AsmQuoted {
+    let q = start + 1u64
+    let saw_bs = false
+    let saw_dollar = false
+    let saw_nul = false
+    while q < n {
+        let cb = bytes[q]
+        if cb == '\n' || cb == '\r' { break }
+        if cb == '\\' {
+            saw_bs = true
+            if q + 1u64 >= n || bytes[q + 1u64] == '\n' || bytes[q + 1u64] == '\r' {
+                q += 1u64
+                break
+            }
+            if bytes[q + 1u64] == 0u8 { saw_nul = true }
+            q += 2u64
+            continue
+        }
+        if cb == '"' {
+            return AsmQuoted { content_end: q, next: q + 1u64, closed: true, saw_bs, saw_dollar, saw_nul }
+        }
+        if cb == '$' { saw_dollar = true }
+        if cb == 0u8 { saw_nul = true }
+        q += 1u64
+    }
+    AsmQuoted { content_end: q, next: q, closed: false, saw_bs, saw_dollar, saw_nul }
+}
+
+priv fn np_asm_skip_colons(bytes: [u8], n: u64, after: u64) -> Option<u64> {
+    if after < n && bytes[after] == ':' {
+        let i = after + 1u64
+        while i < n && bytes[i] == ':' { i += 1u64 }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn np_asm_scan_file_ref_arg(bytes: [u8], n: u64, after_dir: u64, kind: AsmRefKind, syntax: AsmSyntax, mut out: AsmRefScan) -> u64 {
+    if after_dir >= n || bytes[after_dir] != '"' {
+        let te = after_dir
+        while te < n && !np_asm_is_hws(bytes[te]) && bytes[te] != '\n' && bytes[te] != '\r' && bytes[te] != ';' {
+            te += 1u64
+        }
+        let tok = if te > after_dir { np_asm_tok_snippet(bytes, after_dir, te) } else { "<eol>" }
+        np_asm_note_computed(mut out, tok)
+        return after_dir
+    }
+    let qs = np_asm_scan_quoted(bytes, n, after_dir)
+    if qs.saw_nul {
+        // LLVM truncates `.include`/`.incbin` paths at the first NUL byte; extract the prefix so
+        // escaping or undeclared targets are still refused while failing closed.
+        let nul_at = std.bytes.find_byte(bytes, after_dir + 1u64, qs.content_end, 0u8)
+        if !qs.saw_bs && !(syntax.is_apple && qs.saw_dollar) {
+            if np_ascii_str(bytes[(after_dir + 1u64)..nul_at]) is .Some(ref_p) {
+                out.refs.push((kind, ref_p.clone()))
+            }
+        }
+        np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, after_dir, qs.next))
+        return qs.next
+    }
+    if !qs.closed || qs.saw_bs || (syntax.is_apple && qs.saw_dollar) {
+        np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, after_dir, qs.next))
+        return qs.next
+    }
+    match np_ascii_str(bytes[(after_dir + 1u64)..qs.content_end]) {
+        .Some(ref_p) => out.refs.push((kind, ref_p.clone()))
+        .None => np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, after_dir, qs.next))
+    }
+    qs.next
+}
+
+/// Fail-closed static scanner for literal `.include "path"` and `.incbin "path"` directives under
+/// LLVM `AsmLexer` rules (no C backslash-newline splicing; both LF and CR end statements and line
+/// comments). Respects `/* ... */`, `//`, `#` (anywhere when `syntax.hash_comment`, or only at
+/// statement start before any label or block comment otherwise), Apple AArch64 `;` comments and
+/// `%%` separators, double-quoted strings, and strict `'c'` / `'\c'` character literals.
+///
+/// Sets `has_computed` (leaving any extracted literal refs intact so escaping or undeclared paths
+/// are still refused) on any dynamic/alternate-syntax directive (`.macro`, `.irp`, `.irpc`,
+/// `.rept`, `.rep`, `.altmacro`, `.intel_syntax`) — bare, prefixed, glued, or quoted — any quoted
+/// or mid-statement `.include`/`.incbin`, any non-literal `.include`/`.incbin` operand (including
+/// escapes, NUL, or Apple `$`), any bare `\` outside comments/strings/char literals, `#` at
+/// statement start after a label or block comment on non-`hash_comment` targets, unclosed block
+/// comments or strings, malformed character literals, or any NUL byte in the buffer. Without any
+/// of those directives, LLVM performs no macro expansion, so AT&T `$42` immediates and ordinary
+/// x86 prefix sequences (such as `data16 data16 rex64 call`) stay cached.
+priv fn np_scan_asm_file_refs(bytes: [u8], syntax: AsmSyntax) -> AsmRefScan {
+    let n = bytes.len()
+    let out = AsmRefScan {}
+    let i: u64 = 0u64
+    let at_stmt_start = true
+    let at_hash_start = true
+    while i < n {
+        let b = bytes[i]
+        if np_asm_is_hws(b) {
+            i += 1u64
+            continue
+        }
+        if b == '\n' || b == '\r' {
+            i += 1u64
+            at_stmt_start = true
+            at_hash_start = true
+            continue
+        }
+        if b == ';' {
+            if syntax.semi_comment {
+                i = std.bytes.find_byte2(bytes, i + 1u64, n, 10u8, 13u8)
+            } else {
+                i += 1u64
+                at_stmt_start = true
+                at_hash_start = true
+            }
+            continue
+        }
+        if b == '%' && syntax.double_percent_sep && i + 1u64 < n && bytes[i + 1u64] == '%' {
+            i += 2u64
+            at_stmt_start = true
+            at_hash_start = true
+            continue
+        }
+        if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '*' {
+            let .Some(next_i) = np_asm_skip_block_comment(bytes, n, i) else {
+                np_asm_note_computed(mut out, "/*")
+                break
+            }
+            i = next_i
+            at_hash_start = false
+            continue
+        }
+        let is_hash_cmt = b == '#' && (syntax.hash_comment || at_hash_start)
+        let is_slash_cmt = b == '/' && i + 1u64 < n && bytes[i + 1u64] == '/'
+        if is_hash_cmt || is_slash_cmt {
+            i = std.bytes.find_byte2(bytes, i + (if is_slash_cmt { 2u64 } else { 1u64 }), n, 10u8, 13u8)
+            continue
+        }
+        if b == '#' && at_stmt_start {
+            // On non-hash-comment targets (e.g. AArch64), `#` after a label or block comment is
+            // not a guaranteed line comment (`foo: # 1; .incbin ...`); fail closed and continue.
+            np_asm_note_computed(mut out, "#")
+            i += 1u64
+            at_stmt_start = false
+            at_hash_start = false
+            continue
+        }
+        if b == '\'' {
+            let nl = std.bytes.find_byte2(bytes, i + 1u64, n, 10u8, 13u8)
+            match np_scan_asm_char_lit(bytes, i, nl) {
+                .Some(next_i) => { i = next_i }
+                .None => {
+                    np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, i, nl))
+                    i = nl
+                }
+            }
+            at_stmt_start = false
+            at_hash_start = false
+            continue
+        }
+        if b == '"' {
+            let qs = np_asm_scan_quoted(bytes, n, i)
+            if !qs.closed {
+                np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, i, qs.next))
+                i = qs.next
+                at_stmt_start = false
+                at_hash_start = false
+                continue
+            }
+            let word = if !qs.saw_bs && !qs.saw_nul { np_asm_directive_word(bytes, i + 1u64, qs.content_end) } else { "" }
+            let ref_kind = np_asm_file_ref_kind(word)
+            let is_dir = ref_kind is .Some(_) || np_asm_is_dynamic_dir(word)
+            if at_stmt_start {
+                if qs.saw_bs || qs.saw_nul || (syntax.is_apple && qs.saw_dollar) || is_dir {
+                    np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, i, qs.next))
+                }
+                let .Some(after) = np_asm_skip_trivia(bytes, n, qs.next) else {
+                    np_asm_note_computed(mut out, "/*")
+                    break
+                }
+                if np_asm_skip_colons(bytes, n, after) is .Some(next_i) {
+                    i = next_i
+                    at_hash_start = false
+                    continue
+                }
+                i = match ref_kind {
+                    .Some(kind) => np_asm_scan_file_ref_arg(bytes, n, after, kind, syntax, mut out)
+                    .None => after
+                }
+            } else if ref_kind is .Some(kind) {
+                np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, i, qs.next))
+                let .Some(after) = np_asm_skip_trivia(bytes, n, qs.next) else {
+                    np_asm_note_computed(mut out, "/*")
+                    break
+                }
+                i = if after < n && bytes[after] == '"' {
+                    np_asm_scan_file_ref_arg(bytes, n, after, kind, syntax, mut out)
+                } else {
+                    after
+                }
+            } else {
+                if is_dir {
+                    np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, i, qs.next))
+                }
+                i = qs.next
+            }
+            at_stmt_start = false
+            at_hash_start = false
+            continue
+        }
+        if at_stmt_start && (np_asm_is_tok_start(b) || b == '\\') {
+            let tok_s = i
+            let tok_e = i
+            let has_bs = false
+            while tok_e < n && (np_asm_is_tok(bytes[tok_e]) || bytes[tok_e] == '\\') {
+                if bytes[tok_e] == '\\' { has_bs = true }
+                tok_e += 1u64
+            }
+            if has_bs {
+                np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, tok_s, tok_e))
+            }
+            let .Some(after) = np_asm_skip_trivia(bytes, n, tok_e) else {
+                np_asm_note_computed(mut out, "/*")
+                break
+            }
+            if np_asm_skip_colons(bytes, n, after) is .Some(next_i) {
+                i = next_i
+                at_hash_start = false
+                continue
+            }
+            if bytes[tok_s] == '.' {
+                let word_e = tok_s + 1u64
+                while word_e < tok_e && np_asm_is_word_ch(bytes[word_e]) {
+                    word_e += 1u64
+                }
+                let word = np_asm_directive_word(bytes, tok_s, word_e)
+                if np_asm_file_ref_kind(word) is .Some(kind) {
+                    if word_e < tok_e {
+                        np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, tok_s, word_e))
+                        i = word_e
+                    } else {
+                        i = np_asm_scan_file_ref_arg(bytes, n, after, kind, syntax, mut out)
+                    }
+                    at_stmt_start = false
+                    at_hash_start = false
+                    continue
+                }
+                if np_asm_is_dynamic_dir(word) {
+                    np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, tok_s, word_e))
+                    i = if word_e < tok_e { word_e } else { after }
+                    at_stmt_start = false
+                    at_hash_start = false
+                    continue
+                }
+            }
+            let next_dot = std.bytes.find_byte(bytes, tok_s + 1u64, tok_e, '.')
+            i = if next_dot < tok_e { next_dot } else { after }
+            at_stmt_start = false
+            at_hash_start = false
+            continue
+        }
+        if b == '.' {
+            let word_e = i + 1u64
+            while word_e < n && np_asm_is_word_ch(bytes[word_e]) {
+                word_e += 1u64
+            }
+            let word = np_asm_directive_word(bytes, i, word_e)
+            if np_asm_file_ref_kind(word) is .Some(kind) {
+                np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, i, word_e))
+                let .Some(after) = np_asm_skip_trivia(bytes, n, word_e) else {
+                    np_asm_note_computed(mut out, "/*")
+                    break
+                }
+                i = if after < n && bytes[after] == '"' {
+                    np_asm_scan_file_ref_arg(bytes, n, after, kind, syntax, mut out)
+                } else {
+                    after
+                }
+            } else {
+                if np_asm_is_dynamic_dir(word) {
+                    np_asm_note_computed(mut out, np_asm_tok_snippet(bytes, i, word_e))
+                }
+                i = word_e
+            }
+            at_stmt_start = false
+            at_hash_start = false
+            continue
+        }
+        if b == '\\' {
+            np_asm_note_computed(mut out, "\\")
+        }
+        i += 1u64
+        at_stmt_start = false
+        at_hash_start = false
+    }
+    if !out.has_computed && std.bytes.find_byte(bytes, 0u64, n, 0u8) < n {
+        np_asm_note_computed(mut out, "\\x00")
+    }
+    out
 }

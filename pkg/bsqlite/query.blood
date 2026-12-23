@@ -71,9 +71,8 @@ priv struct Run {
     /// expansion, projection aliases, and `ORDER BY` ordinals validate against the
     /// original projection width first.
     priv key_proj: KeyProj = .None,
-    /// For decorrelated `SelfIn`, the lifted equi-correlation `ExprId` (replaced
-    /// with `1` by `decorrelate`) so `run_bound` splits `WHERE` into eager leading
-    /// conjuncts and deferred trailing conjuncts without losing predicate order.
+    /// For decorrelated `SelfIn`, see [[LiftedSelfIn]] for seek detection,
+    /// pivot splitting, and `ScanStop` probe-ordering metadata.
     priv lifted_self_in: Option<LiftedSelfIn> = .None,
     /// Caller-vouched secondary-index consistency (only from trusted writer sessions).
     priv trusted_indexes: bool = false,
@@ -113,6 +112,27 @@ priv fn split_and_at_pivot(mut q: Query, t: TableRef, e: ExprId, pivot: ExprId, 
             .Miss => .Miss,
         },
     }
+}
+
+/// Controls whether `run_bound` keeps the plan chosen by `choose_index` on the
+/// unsplit `access_filter` or drops a competing index displaced by `LiftedSeek`.
+@derive(Copy, Eq)
+priv enum BaseIndexPolicy { Any, Discard, KeepRoot(u32) }
+
+/// Partition `e` into `(kept, rest)` over top-level `AND` nodes so conjuncts in
+/// `strip` stay eager in `q.filter` while remaining conjuncts move to
+/// `q.defer_filter`, keeping non-straddling subtrees intact to preserve depth.
+priv fn split_stripped_and(mut q: Query, t: TableRef, e: ExprId, strip: ExprStripSet, depth: u32) -> (Option<ExprId>, Option<ExprId>) fails { Error } {
+    if expr_strip_set_contains(strip, e) { return (.Some(e), .None) }
+    if depth >= MAX_EXPR_DEPTH { return (.None, .Some(e)) }
+    let .And(a, b) = q.exprs[e.raw].kind else { return (.None, .Some(e)) }
+    let (ka, ra) = split_stripped_and(mut q, t, a, strip, depth + 1)?
+    let (kb, rb) = split_stripped_and(mut q, t, b, strip, depth + 1)?
+    if ka is .None && kb is .None { return (.None, .Some(e)) }
+    if ra is .None && rb is .None { return (.Some(e), .None) }
+    let kept: Option<ExprId> = match kb { .Some(be) => .Some(append_and(mut q, t, ka, be)?), .None => ka }
+    let rest: Option<ExprId> = match rb { .Some(re) => .Some(append_and(mut q, t, ra, re)?), .None => ra }
+    (kept, rest)
 }
 
 /// Drop non-error buffered rows after a decorrelated `SelfIn` scan stops on a
@@ -424,45 +444,68 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     }
     reject_indexed_between(t, q)?
     let access_filter: Option<ExprId> = q.filter
+    let index_policy: BaseIndexPolicy = .Any
     if q.defer_key_err && q.filter is .Some(fe) {
         match mode.lifted_self_in {
             .Some(lifted) => {
-                let key_may_fail: bool = match mode.key_proj {
-                    .Replace(ke) | .Append(ke) => expr_may_fail_mode(q, ke, t.cols, 0, false),
-                    .None => false,
+                let key_expr: Option<ExprId> = match mode.key_proj {
+                    .Replace(ke) | .Append(ke) => .Some(ke),
+                    .None => .None,
                 }
-                let seeks_key: bool = match mode.key_proj {
-                    .Replace(ke) | .Append(ke) => can_seek_lifted_key(s, mut q, t, access_filter, ke, lifted),
-                    .None => false,
+                let seek: LiftedSeek = match key_expr {
+                    .Some(ke) => plan_lifted_seek(s, mut q, t, access_filter, ke, lifted),
+                    .None => .None,
                 }
-                if seeks_key {
-                    if key_may_fail || expr_may_fail_mode(q, fe, t.cols, 0, false) {
-                        q.defer_filter = .Some(fe)
-                        q.filter = .None
-                    }
-                } else {
-                    let saved: u64 = q.exprs.len()
-                    let split = split_and_at_pivot(mut q, t, fe, lifted.comparison, 0)?
-                    let kept_split: bool = match split {
-                        .Hit { before, after: .Some(ae) } => {
-                            let before_may_fail: bool = match before {
-                                .Some(be) => expr_may_fail_mode(q, be, t.cols, 0, false),
-                                .None => false,
-                            }
-                            // Also keep the split when `before` may fail so a false infallible
-                            // trailing conjunct on an earlier row still advances `acc.key_done`
-                            // before a later row's leading error sets `ScanStop`.
-                            if before_may_fail || key_may_fail || expr_may_fail_mode(q, ae, t.cols, 0, false) {
-                                q.filter = before
-                                q.defer_filter = .Some(ae)
-                                true
-                            } else { false }
+                match seek {
+                    .Rowid => {
+                        if expr_may_fail_mode(q, fe, t.cols, 0, false) {
+                            index_policy = .Discard
+                            q.defer_filter = .Some(fe)
+                            q.filter = .None
                         }
-                        _ => false,
                     }
-                    if !kept_split {
-                        q.exprs.truncate(saved)
-                        q.facts.truncate(saved)
+                    .Index { root, strip } => {
+                        if expr_may_fail_mode(q, fe, t.cols, 0, false) {
+                            index_policy = .KeepRoot(root)
+                            let saved: u64 = q.exprs.len()
+                            let (kept, rest) = split_stripped_and(mut q, t, fe, strip, 0)?
+                            if rest is .Some(_) {
+                                q.filter = kept
+                                q.defer_filter = rest
+                            } else {
+                                q.exprs.truncate(saved)
+                                q.facts.truncate(saved)
+                            }
+                        }
+                    }
+                    .None => {
+                        let key_may_fail: bool = match key_expr {
+                            .Some(ke) => expr_may_fail_mode(q, ke, t.cols, 0, false),
+                            .None => false,
+                        }
+                        let saved: u64 = q.exprs.len()
+                        let split = split_and_at_pivot(mut q, t, fe, lifted.comparison, 0)?
+                        let kept_split: bool = match split {
+                            .Hit { before, after: .Some(ae) } => {
+                                let before_may_fail: bool = match before {
+                                    .Some(be) => expr_may_fail_mode(q, be, t.cols, 0, false),
+                                    .None => false,
+                                }
+                                // Also keep the split when `before` may fail so a false infallible
+                                // trailing conjunct on an earlier row still advances `Results.key_done`
+                                // before a later row's leading error sets `ScanStop`.
+                                if before_may_fail || key_may_fail || expr_may_fail_mode(q, ae, t.cols, 0, false) {
+                                    q.filter = before
+                                    q.defer_filter = .Some(ae)
+                                    true
+                                } else { false }
+                            }
+                            _ => false,
+                        }
+                        if !kept_split {
+                            q.exprs.truncate(saved)
+                            q.facts.truncate(saved)
+                        }
                     }
                 }
             }
@@ -474,7 +517,14 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             }
         }
     }
-    let index: Option<IndexPlan> = choose_index(s, q, t, access_filter)?
+    let index: Option<IndexPlan> = match index_policy {
+        .Any => choose_index(s, q, t, access_filter)?,
+        .Discard => .None,
+        .KeepRoot(root) => match choose_index(s, q, t, access_filter)? {
+            .Some(ix) if ix.root == root => .Some(ix),
+            _ => .None,
+        },
+    }
     let last_vr: u64 = q.value_rows.len()
     let tail_row: u64 = 0
     if mode.destination is .Typed {
@@ -675,7 +725,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
             } else {
                 scan_physical(mut p, q, t, s, index, mut acc, mut out)?
             }
-        } else if ids.len > 0 {
+        } else if ids.len() > 0 {
             fts_guard_missing(mut q, env.tables.view_of(), ids)?
             scan_relations(mut p, mut q, t, s, mut env, ids, mut acc, mut out)?
         } else {
@@ -701,7 +751,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         .Ok(done) => done,
         .Err(err) if q.defer_key_err && is_deferrable_sub_err(err) => {
             let .Some(lifted) = mode.lifted_self_in else { fail err }
-            let before_probe: bool = acc.seen == 0 || (!acc.key_done && lifted.inner_first)
+            let before_probe: bool = acc.seen == 0 || (!acc.results.key_done && lifted.inner_first)
             rel.stop_err = if before_probe { .BeforeProbe(err) } else { .AfterProbe(err) }
             compact_err_rows(mut acc.results)
             .TableScan

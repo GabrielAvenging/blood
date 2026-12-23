@@ -1,0 +1,461 @@
+/// Read-only text selection model, scope membership, logical line-break extraction,
+/// frame reconciliation, and highlight-rectangle generation across `View.selectable()` scopes.
+namespace ui
+
+/// A logical caret endpoint inside a selectable read-only text node: the node's stable `ui.Id`
+/// and a UTF-8 byte offset snapped to a UAX #29 grapheme cluster boundary within its text.
+@derive(Copy, Eq, Hash, Show)
+pub struct TextAnchor {
+    pub node: ui.Id
+    pub byte: u32
+}
+
+/// Active read-only text selection inside a `View.selectable()` scope (`scope` is the `ui.Id`
+/// of the scope root). `anchor` stays where selection began and `head` tracks the moving edge.
+@derive(Copy, Eq, Hash, Show)
+pub struct TextSelection {
+    pub scope: ui.Id
+    pub anchor: ui.TextAnchor
+    pub head: ui.TextAnchor
+}
+
+/// Returns the active non-empty read-only text selection, or `.None` when empty or cleared.
+@budget(max_heap_allocs: 0)
+pub fn Scene.text_selection<Msg>(w: ui.Scene<Msg>) -> Option<ui.TextSelection> {
+    let .Some(sel) = w.eph.text_sel else { return .None }
+    if sel.anchor == sel.head { return .None }
+    let ok = if w.staged {
+        ui.engine.resolve_text_selection(w.draft.decl, sel) is .Some(_)
+    } else {
+        ui.engine.resolve_text_selection(w.slab.v.decl, sel) is .Some(_)
+    }
+    if ok { .Some(sel) } else { .None }
+}
+
+/// Extracts the currently selected UTF-8 text joined with logical line breaks, or `.None` when
+/// no non-empty read-only text selection is active.
+pub fn Scene.selected_text<Msg>(w: ui.Scene<Msg>) -> Option<str> {
+    let .Some(sel) = w.eph.text_sel else { return .None }
+    if sel.anchor == sel.head { return .None }
+    if w.staged {
+        ui.engine.extract_text_selection_from_decl(w.draft.decl, sel)
+    } else {
+        ui.engine.extract_text_selection_from_decl(w.slab.v.decl, sel)
+    }
+}
+
+/// Clears any active read-only text selection and returns `true` when one was cleared.
+@budget(max_heap_allocs: 0)
+pub fn Scene.clear_text_selection<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    let had = w.eph.text_sel is .Some(_) || w.eph.text_sel_drag is .Some(_)
+    w.eph.text_sel = .None
+    w.eph.text_sel_drag = .None
+    w.eph.text_clicks.reset()
+    if had {
+        w.hover_only_paint = false
+        w.pending = w.pending.join(ui.engine.FrameKind.Paint)
+    }
+    had
+}
+
+namespace ui.engine
+
+/// Selection highlight color shared with single-line `View.field`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn text_selection_fill() -> ui.Color {
+    ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
+}
+
+@derive(Copy, Eq)
+pub struct ResolvedSel {
+    pub scope_node: u32
+    pub start_node: u32
+    pub start_byte: u32
+    pub end_node: u32
+    pub end_byte: u32
+}
+
+/// Inserts `node` into `decl.select_scopes` keeping it sorted and deduplicated.
+pub fn insert_select_scope(mut decl: ui.engine.Decl, node: u32) {
+    let n = decl.select_scopes.len()
+    if n == 0u64 || decl.select_scopes[n - 1u64] < node {
+        decl.select_scopes.push(node)
+        return
+    }
+    for i in 0..n {
+        let cur = decl.select_scopes[i]
+        if cur == node { return }
+        if cur > node {
+            decl.select_scopes.push(node)
+            let j = n
+            while j > i {
+                decl.select_scopes[j] = decl.select_scopes[j - 1u64]
+                j -= 1u64
+            }
+            decl.select_scopes[i] = node
+            return
+        }
+    }
+}
+
+/// Binary searches `decl.select_scopes` for `node`.
+@budget(max_heap_allocs: 0)
+priv fn is_select_scope(decl: ui.engine.Decl, node: u32) -> bool {
+    let n = decl.select_scopes.len()
+    if n == 0u64 { return false }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = decl.select_scopes[mid]
+        if v == node { return true }
+        if v < node { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+/// Innermost `View.selectable()` ancestor (or `node` itself) owning `node`.
+@budget(max_heap_allocs: 0)
+pub fn select_scope_of(decl: ui.engine.Decl, node: u32) -> Option<u32> {
+    let n = decl.len()
+    if decl.select_scopes.len() == 0u64 || node.to_u64() >= n { return .None }
+    let cur = node
+    let steps: u64 = 0u64
+    while cur != ui.NO_NODE && steps < n {
+        let ci = cur.to_u64()
+        if ci >= n { return .None }
+        if is_select_scope(decl, cur) { return .Some(cur) }
+        cur = decl.parent[ci]
+        steps += 1u64
+    }
+    .None
+}
+
+/// Finds the `Decl` node index of `scope_id` if it is declared as a `View.selectable()` scope.
+@budget(max_heap_allocs: 0)
+pub fn find_scope_node(decl: ui.engine.Decl, scope_id: ui.Id) -> Option<u32> {
+    if scope_id.is_none() { return .None }
+    for sc in decl.select_scopes {
+        let si = sc.to_u64()
+        if si < decl.len() && decl.id[si] == scope_id { return .Some(sc) }
+    }
+    .None
+}
+
+/// True when `node` is a non-empty read-only `Kind.Text` node owned directly by `scope_node`.
+@budget(max_heap_allocs: 0)
+pub fn is_selectable_text_in(decl: ui.engine.Decl, scope_node: u32, node: u32) -> bool {
+    let ni = node.to_u64()
+    if ni >= decl.len() { return false }
+    if !(decl.kind[ni] is ui.engine.Kind.Text) { return false }
+    if decl.text_len[ni] == 0u32 { return false }
+    select_scope_of(decl, node) == .Some(scope_node)
+}
+
+/// Lowest common ancestor of `a` and `b` (`a <= b`) in pre-order `Decl`.
+@budget(max_heap_allocs: 0)
+priv fn decl_lca(decl: ui.engine.Decl, a: u32, b: u32) -> Option<u32> {
+    let n = decl.len()
+    if a.to_u64() >= n || b.to_u64() >= n { return .None }
+    let cur = a
+    let steps: u64 = 0u64
+    while cur != ui.NO_NODE && steps < n {
+        let ci = cur.to_u64()
+        if ci >= n { return .None }
+        if ci <= b.to_u64() && b.to_u64() < decl.end[ci].to_u64() {
+            return .Some(cur)
+        }
+        cur = decl.parent[ci]
+        steps += 1u64
+    }
+    .None
+}
+
+/// Direct child ordinal of `descendant` under `ancestor`, if `descendant` is strictly inside `ancestor`.
+@budget(max_heap_allocs: 0)
+priv fn direct_child_ord(decl: ui.engine.Decl, ancestor: u32, descendant: u32) -> Option<u64> {
+    let ai = ancestor.to_u64()
+    let di = descendant.to_u64()
+    let n = decl.len()
+    if ai >= n || di <= ai || di >= decl.end[ai].to_u64() { return .None }
+    let end = decl.end[ai].to_u64()
+    let j = ai + 1u64
+    let ord: u64 = 0u64
+    while j < end && j < n {
+        let jend = decl.end[j].to_u64()
+        if di >= j && di < jend { return .Some(ord) }
+        j = jend
+        ord += 1u64
+    }
+    .None
+}
+
+/// True when two consecutive selectable text nodes `prev_node < next_node` belong to different
+/// logical rows (block break `"\n"`), false when inline on the same `Row` or same `Grid` row.
+@budget(max_heap_allocs: 0)
+pub fn needs_line_break_between(decl: ui.engine.Decl, prev_node: u32, next_node: u32) -> bool {
+    let .Some(lca) = decl_lca(decl, prev_node, next_node) else { return true }
+    let li = lca.to_u64()
+    if li >= decl.len() { return true }
+    match decl.kind[li] {
+        ui.engine.Kind.Row { .. } => false
+        ui.engine.Kind.Grid { cols, .. } => {
+            if cols == 0u32 { return true }
+            let .Some(o1) = direct_child_ord(decl, lca, prev_node) else { return true }
+            let .Some(o2) = direct_child_ord(decl, lca, next_node) else { return true }
+            (o1 / cols.to_u64()) != (o2 / cols.to_u64())
+        }
+        _ => true
+    }
+}
+
+/// Clamps and snaps `byte` to a UAX #29 grapheme cluster boundary within `node`'s UTF-8 text.
+@budget(max_heap_allocs: 0)
+pub fn snap_node_byte(decl: ui.engine.Decl, node: u32, byte: u32) -> u32 {
+    let ni = node.to_u64()
+    if ni >= decl.len() { return 0u32 }
+    let base = decl.text_at[ni].to_u64()
+    let len = decl.text_len[ni].to_u64()
+    ui.edit_snap(decl.bytes.view_of(), base, len, byte.to_u64()).to_u32()
+}
+
+/// Finds `id` among selectable text nodes inside `scope_node`.
+@budget(max_heap_allocs: 0)
+pub fn find_selectable_node_in(decl: ui.engine.Decl, scope_node: u32, id: ui.Id) -> Option<u32> {
+    if id.is_none() { return .None }
+    let si = scope_node.to_u64()
+    if si >= decl.len() { return .None }
+    let end = std.num.min<u64>(decl.end[si].to_u64(), decl.len())
+    for i in si..end {
+        if decl.id[i] == id && is_selectable_text_in(decl, scope_node, i.to_u32()) {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Resolves and orders `sel` against `decl`, returning `.None` if the scope or either endpoint vanished.
+@budget(max_heap_allocs: 0)
+pub fn resolve_text_selection(decl: ui.engine.Decl, sel: ui.TextSelection) -> Option<ui.engine.ResolvedSel> {
+    let scope_node = find_scope_node(decl, sel.scope)?
+    let an = find_selectable_node_in(decl, scope_node, sel.anchor.node)?
+    let hn = find_selectable_node_in(decl, scope_node, sel.head.node)?
+    let ab = snap_node_byte(decl, an, sel.anchor.byte)
+    let hb = snap_node_byte(decl, hn, sel.head.byte)
+    if an < hn || (an == hn && ab <= hb) {
+        .Some(ui.engine.ResolvedSel { scope_node, start_node: an, start_byte: ab, end_node: hn, end_byte: hb })
+    } else {
+        .Some(ui.engine.ResolvedSel { scope_node, start_node: hn, start_byte: hb, end_node: an, end_byte: ab })
+    }
+}
+
+/// Extracts the joined UTF-8 string for `sel` in `decl` with logical line breaks preserved.
+pub fn extract_text_selection_from_decl(decl: ui.engine.Decl, sel: ui.TextSelection) -> Option<str> {
+    let res = resolve_text_selection(decl, sel)?
+    if res.start_node == res.end_node && res.start_byte == res.end_byte { return .None }
+    let out: Vec<u8> = Vec.new<u8>()
+    let prev_node: u32 = ui.NO_NODE
+    let bytes: [u8] = decl.bytes.view_of()
+    let end = std.num.min<u64>(res.end_node.to_u64() + 1u64, decl.len())
+    for i in res.start_node.to_u64()..end {
+        let ni = i.to_u32()
+        if !is_selectable_text_in(decl, res.scope_node, ni) { continue }
+        let base = decl.text_at[i].to_u64()
+        let len = decl.text_len[i].to_u64()
+        if base > bytes.len() || len > bytes.len() - base { continue }
+        let lo: u64 = if ni == res.start_node { res.start_byte.to_u64() } else { 0u64 }
+        let hi: u64 = if ni == res.end_node { res.end_byte.to_u64() } else { len }
+        let lo_c = ui.edit_snap(bytes, base, len, lo)
+        let hi_c = ui.edit_snap(bytes, base, len, hi)
+        if prev_node != ui.NO_NODE && needs_line_break_between(decl, prev_node, ni) {
+            out.push('\n')
+        }
+        if hi_c > lo_c {
+            out.push_bytes(bytes[base + lo_c..base + hi_c])
+        }
+        prev_node = ni
+    }
+    if out.len() == 0u64 { return .None }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Reconciles active read-only selection against the live `Decl`, snapping offsets to valid
+/// grapheme boundaries and clearing if the scope or an endpoint node disappeared.
+@budget(max_heap_allocs: 0)
+pub fn reconcile_text_selection<Msg>(mut w: ui.Scene<Msg>) {
+    let .Some(sel) = w.eph.text_sel else { return }
+    let decl = w.slab.v.decl
+    let .Some(scope_node) = find_scope_node(decl, sel.scope) else {
+        w.eph.text_sel = .None
+        w.eph.text_sel_drag = .None
+        return
+    }
+    let .Some(an) = find_selectable_node_in(decl, scope_node, sel.anchor.node) else {
+        w.eph.text_sel = .None
+        w.eph.text_sel_drag = .None
+        return
+    }
+    let .Some(hn) = find_selectable_node_in(decl, scope_node, sel.head.node) else {
+        w.eph.text_sel = .None
+        w.eph.text_sel_drag = .None
+        return
+    }
+    let ab = snap_node_byte(decl, an, sel.anchor.byte)
+    let hb = snap_node_byte(decl, hn, sel.head.byte)
+    w.eph.text_sel = .Some(ui.TextSelection {
+        scope: sel.scope
+        anchor: ui.TextAnchor { node: sel.anchor.node, byte: ab }
+        head: ui.TextAnchor { node: sel.head.node, byte: hb }
+    })
+}
+
+/// Copies laid-out rich-text runs into `shown.rich_runs`, allocating nothing when empty.
+pub fn sync_rich_runs_into(laid: ui.engine.Laid, mut shown: ui.engine.Shown) {
+    shown.rich_runs.clear()
+    let n = laid.rich_runs.len()
+    if n == 0u64 { return }
+    shown.rich_runs.reserve(n)
+    for r in laid.rich_runs {
+        shown.rich_runs.push(r)
+    }
+}
+
+/// Rebuilds `shown.select_lines` and `shown.selection_paints` for selectable text nodes.
+/// Allocates nothing and returns immediately when `decl.select_scopes` is empty.
+pub fn refresh_text_selection_chrome_with<T: ui.engine.TextSystem>(
+    decl: ui.engine.Decl,
+    text: T,
+    mut shown: ui.engine.Shown,
+    eph: ui.engine.Ephemera,
+) needs { HostTextOps } {
+    shown.selection_paints.clear()
+    shown.select_lines.clear()
+    if decl.select_scopes.len() == 0u64 { return }
+
+    let n = std.num.min<u64>(decl.len(), std.num.min<u64>(shown.presented.len(), shown.style.len()))
+    let rr_ix: u64 = 0u64
+    let rr_n = shown.rich_runs.len()
+    for i in 0..n {
+        if !(decl.kind[i] is ui.engine.Kind.Text) || decl.text_len[i] == 0u32 { continue }
+        if select_scope_of(decl, i.to_u32()) is .None { continue }
+        let at = shown.presented[i]
+        let st = shown.style[i]
+        let tr = inset_rect(at, st.pad)
+        let pad_x = tr.x - at.x
+        let pad_y = tr.y - at.y
+        while rr_ix < rr_n && shown.rich_runs[rr_ix].node.to_u64() < i { rr_ix += 1u64 }
+        if rr_ix < rr_n && shown.rich_runs[rr_ix].node.to_u64() == i {
+            while rr_ix < rr_n && shown.rich_runs[rr_ix].node.to_u64() == i {
+                let r = shown.rich_runs[rr_ix]
+                shown.select_lines.push(ui.engine.SelectLine {
+                    node: r.node
+                    byte_off: r.byte_off
+                    byte_len: r.byte_len
+                    style_slot: r.style_slot
+                    x: pad_x + r.x
+                    y: pad_y + r.line_y
+                    w: r.w
+                    h: r.line_h
+                })
+                rr_ix += 1u64
+            }
+        } else {
+            emit_plain_select_lines_with(decl, i, at, tr, st.text_trim, text, mut shown.select_lines)
+        }
+    }
+
+    let .Some(sel) = eph.text_sel else { return }
+    if sel.anchor == sel.head { return }
+    let .Some(res) = resolve_text_selection(decl, sel) else { return }
+    if res.start_node == res.end_node && res.start_byte == res.end_byte { return }
+
+    let fill = text_selection_fill()
+    let bytes: [u8] = decl.bytes.view_of()
+    for ln in shown.select_lines {
+        let ni = ln.node
+        if ni < res.start_node || ni > res.end_node { continue }
+        if !is_selectable_text_in(decl, res.scope_node, ni) { continue }
+        let i = ni.to_u64()
+        let base = decl.text_at[i].to_u64()
+        let tlen = decl.text_len[i].to_u64()
+        if base > bytes.len() || tlen > bytes.len() - base { continue }
+        let n_lo = if ni == res.start_node { res.start_byte } else { 0u32 }
+        let n_hi = if ni == res.end_node { res.end_byte } else { decl.text_len[i] }
+        let ln_lo = ln.byte_off
+        let ln_hi = ln.byte_off + ln.byte_len
+        let c_lo = if n_lo > ln_lo { n_lo } else { ln_lo }
+        let c_hi = if n_hi < ln_hi { n_hi } else { ln_hi }
+        if c_hi <= c_lo { continue }
+        let slot = ln.style_slot.to_u64()
+        let font = if slot < decl.styles.len() && find_rich_text(decl, ni) is .Some(_) {
+            decl.styles[slot].font
+        } else {
+            decl.font[i]
+        }
+        let x0: f32 = if c_lo == ln_lo {
+            0.0
+        } else {
+            ui.nonneg_f32(text_line(text, font, decl.bytes, (base + ln_lo.to_u64()).to_u32(), c_lo - ln_lo).w)
+        }
+        let x1: f32 = if c_hi == ln_hi {
+            ln.w
+        } else {
+            ui.nonneg_f32(text_line(text, font, decl.bytes, (base + ln_lo.to_u64()).to_u32(), c_hi - ln_lo).w)
+        }
+        let rw = ui.nonneg_f32(x1 - x0)
+        if rw > 0.0 && ln.h > 0.0 {
+            shown.selection_paints.push(ui.engine.PaintAt {
+                node: ni
+                mark: ui.PaintRect { at: ui.Rect.new(ln.x + x0, ln.y, rw, ln.h), fill }
+            })
+        }
+    }
+}
+
+/// Host-text entry point for synchronous live resize.
+pub fn refresh_text_selection_chrome_host_text(
+    decl: ui.engine.Decl,
+    text: ui.engine.HostText,
+    mut shown: ui.engine.Shown,
+    eph: ui.engine.Ephemera,
+) needs { ui.WindowHost } {
+    provide { LiveHostText(text) } {
+        refresh_text_selection_chrome_with(decl, NoText {}, mut shown, eph)
+    }
+}
+
+/// Copies the active read-only text selection into `w.clipboard` and marks it for host flush.
+pub fn copy_text_selection<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    let gate = w.host_clip
+    w.host_clip = .Local
+    if gate is .Wrote { return true }
+    if gate is .Rejected { return false }
+    let .Some(sel) = w.eph.text_sel else { return false }
+    if sel.anchor == sel.head { return false }
+    let extracted = if w.staged {
+        extract_text_selection_from_decl(w.draft.decl, sel)
+    } else {
+        extract_text_selection_from_decl(w.slab.v.decl, sel)
+    }
+    let .Some(text) = extracted else { return false }
+    w.clipboard = move text
+    w.clipboard_dirty = true
+    true
+}
+
+/// Writes the active read-only text selection directly to the native host clipboard on `Cmd/Ctrl+C`.
+pub fn host_write_text_selection<Msg>(mut w: ui.Scene<Msg>, host: u64) -> ui.HostClip needs { ui.WindowHost } {
+    let .Some(sel) = w.eph.text_sel else { return .Local }
+    if sel.anchor == sel.head { return .Local }
+    let extracted = if w.staged {
+        extract_text_selection_from_decl(w.draft.decl, sel)
+    } else {
+        extract_text_selection_from_decl(w.slab.v.decl, sel)
+    }
+    let .Some(text) = extracted else { return .Local }
+    if !host_clipboard_write(host, text) { return .Rejected }
+    w.clipboard = move text
+    w.clipboard_dirty = false
+    .Wrote
+}

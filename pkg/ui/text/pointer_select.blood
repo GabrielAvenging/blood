@@ -1,0 +1,774 @@
+/// Pointer hit-testing, multi-click/drag selection gestures, keyboard extension, and clipboard
+/// copy for read-only `View.selectable()` text scopes.
+namespace ui.engine
+
+priv const TEXT_CLICK_WINDOW_NS: u64 = 400_000_000u64
+priv const TEXT_CLICK_RADIUS_SQ: f32 = 16.0
+priv const TEXT_DRAG_THRESHOLD_SQ: f32 = 9.0
+
+@derive(Copy, Eq)
+pub enum TextSelectMode {
+    Char
+    Word
+    Line
+}
+
+@derive(Copy, Eq)
+pub enum StepDir {
+    Prev
+    Next
+}
+
+@derive(Copy, Eq)
+pub enum VerticalDir {
+    Up
+    Down
+}
+
+@derive(Copy, Eq)
+pub enum SelectExtend {
+    Collapse
+    Extend
+}
+
+@derive(Copy, Eq)
+pub enum ControlUnderPointer {
+    NoneOrText
+    InteractiveControl
+}
+
+@derive(Copy, Eq)
+pub enum DownHitOutcome {
+    Ignored
+    Cleared
+    Started { suppress_click: bool }
+}
+
+@derive(Copy, Eq)
+pub enum UpOutcome {
+    Inactive
+    ClickAllowed
+    DragConsumed
+}
+
+/// Active pointer-drag gesture for read-only text selection.
+@derive(Copy, Eq)
+pub struct TextSelectDrag {
+    pub scope: ui.Id
+    pub start_x: f32
+    pub start_y: f32
+    pub serial: u64
+    pub mode: ui.engine.TextSelectMode
+    pub moved: bool
+    pub base_lo: ui.TextAnchor
+    pub base_hi: ui.TextAnchor
+}
+
+/// Multi-click tracker for double-click word and triple-click line selection.
+@derive(Copy, Eq)
+pub struct TextClickTracker {
+    pub has_last: bool = false
+    pub last_node: ui.Id = ui.Id.none()
+    pub last_x: f32 = 0.0
+    pub last_y: f32 = 0.0
+    pub last_ns: u64 = 0u64
+    pub count: u32 = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn TextClickTracker.record(mut t: ui.engine.TextClickTracker, node: ui.Id, x: f32, y: f32, now_ns: u64) -> u32 {
+    let finite = std.f32.is_finite(x) && std.f32.is_finite(y)
+    let same = t.has_last && t.last_node == node
+    let in_time = now_ns >= t.last_ns && (now_ns - t.last_ns) <= TEXT_CLICK_WINDOW_NS
+    let in_radius = if same && finite && std.f32.is_finite(t.last_x) && std.f32.is_finite(t.last_y) {
+        let dx = x - t.last_x
+        let dy = y - t.last_y
+        dx * dx + dy * dy <= TEXT_CLICK_RADIUS_SQ
+    } else {
+        false
+    }
+    let next: u32 = if same && in_time && in_radius {
+        if t.count >= 3u32 { 3u32 } else { t.count + 1u32 }
+    } else {
+        1u32
+    }
+    t.has_last = finite
+    t.last_node = node
+    t.last_x = x
+    t.last_y = y
+    t.last_ns = now_ns
+    t.count = next
+    next
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TextClickTracker.reset(mut t: ui.engine.TextClickTracker) {
+    t.has_last = false
+    t.count = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sel_line_hit_byte(decl: ui.engine.Decl, ln: ui.engine.SelectLine, local_x: f32) -> u32 {
+    if ln.byte_len == 0u32 || !(local_x > 0.0) { return ln.byte_off }
+    if !(ln.w > 0.0) || local_x >= ln.w { return ln.byte_off + ln.byte_len }
+    let i = ln.node.to_u64()
+    if i >= decl.len() { return ln.byte_off }
+    let bytes: [u8] = decl.bytes.view_of()
+    let base = decl.text_at[i].to_u64() + ln.byte_off.to_u64()
+    let len = ln.byte_len.to_u64()
+    if base > bytes.len() || len > bytes.len() - base { return ln.byte_off }
+    let limit = base + len
+    let total: u64 = 0u64
+    let p = base
+    while p < limit {
+        total += 1u64
+        let nx = ui.next_utf8_cluster(bytes, p, limit)
+        p = if nx > p { nx } else { p + 1u64 }
+    }
+    if total == 0u64 { return ln.byte_off }
+    let best_off: u64 = 0u64
+    let best_d = local_x
+    let ix: u64 = 0u64
+    p = base
+    while p < limit {
+        let x = (ix.to_f64() / total.to_f64()).to_f32() * ln.w
+        let d = std.f32.abs(local_x - x)
+        if d < best_d {
+            best_d = d
+            best_off = p - base
+        }
+        let nx = ui.next_utf8_cluster(bytes, p, limit)
+        p = if nx > p { nx } else { p + 1u64 }
+        ix += 1u64
+    }
+    if std.f32.abs(local_x - ln.w) < best_d {
+        best_off = len
+    }
+    ln.byte_off + best_off.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn point_in_node_clip(shown: ui.engine.Shown, i: u64, x: f32, y: f32) -> bool {
+    if i >= shown.clip.len() { return false }
+    let cl = shown.clip[i]
+    if is_no_clip(cl) { true } else { cl.contains(x, y) }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn is_shown_overlay(shown: ui.engine.Shown, i: u64) -> bool {
+    i < shown.style.len() && shown.style[i].overlay
+}
+
+@budget(max_heap_allocs: 0)
+priv fn node_occluded_by_modal(decl: ui.engine.Decl, shown: ui.engine.Shown, top_modal: Option<u32>, i: u64) -> bool {
+    match top_modal {
+        .None => false
+        .Some(m) => {
+            if i >= decl.len() { return true }
+            !is_shown_overlay(shown, i) || i < m.to_u64()
+        }
+    }
+}
+
+/// Direct hit test for `Input.Down`: returns `(scope_id, hit_anchor)` if `(x, y)` lands inside a
+/// visible, non-occluded selectable text node.
+@budget(max_heap_allocs: 0)
+priv fn hit_selectable_direct<Msg>(w: ui.Scene<Msg>, x: f32, y: f32) -> Option<(ui.Id, ui.TextAnchor)> {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return .None }
+    let decl = w.slab.v.decl
+    let shown = w.slab.shown
+    let ln_n = shown.select_lines.len()
+    if decl.select_scopes.len() == 0u64 || ln_n == 0u64 { return .None }
+    let top_modal = w.routing.displayed.top_modal
+
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        let want_overlay = pass == 0u64
+        let k = ln_n
+        while k > 0u64 {
+            k -= 1u64
+            let ln = shown.select_lines[k]
+            let i = ln.node.to_u64()
+            if i >= decl.len() || i >= shown.presented.len() { continue }
+            if is_shown_overlay(shown, i) != want_overlay { continue }
+            if node_occluded_by_modal(decl, shown, top_modal, i) { continue }
+            if !point_in_node_clip(shown, i, x, y) { continue }
+            let box = shown.presented[i]
+            let lr = ui.Rect.new(box.x + ln.x, box.y + ln.y, ln.w, ln.h)
+            if lr.contains(x, y) {
+                let .Some(sc) = select_scope_of(decl, ln.node) else { continue }
+                let byte = sel_line_hit_byte(decl, ln, x - lr.x)
+                return .Some((decl.id[sc.to_u64()], ui.TextAnchor { node: decl.id[i], byte }))
+            }
+        }
+        let j = decl.len()
+        while j > 0u64 {
+            j -= 1u64
+            if !(decl.kind[j] is ui.engine.Kind.Text) || decl.text_len[j] == 0u32 { continue }
+            if j >= shown.presented.len() || is_shown_overlay(shown, j) != want_overlay { continue }
+            if node_occluded_by_modal(decl, shown, top_modal, j) { continue }
+            if !point_in_node_clip(shown, j, x, y) { continue }
+            if !shown.presented[j].contains(x, y) { continue }
+            let .Some(sc) = select_scope_of(decl, j.to_u32()) else { continue }
+            if hit_within_scope(w, decl.id[sc.to_u64()], x, y) is .Some(anc) {
+                return .Some((decl.id[sc.to_u64()], anc))
+            }
+        }
+        let s_ix = decl.select_scopes.len()
+        while s_ix > 0u64 {
+            s_ix -= 1u64
+            let sc = decl.select_scopes[s_ix].to_u64()
+            if sc >= decl.len() || sc >= shown.presented.len() { continue }
+            if is_shown_overlay(shown, sc) != want_overlay { continue }
+            if node_occluded_by_modal(decl, shown, top_modal, sc) { continue }
+            if !point_in_node_clip(shown, sc, x, y) { continue }
+            if !shown.presented[sc].contains(x, y) { continue }
+            let sc_id = decl.id[sc]
+            if hit_within_scope(w, sc_id, x, y) is .Some(anc) {
+                return .Some((sc_id, anc))
+            }
+        }
+        pass += 1u64
+    }
+    .None
+}
+
+/// Smooth gap-tolerant hit test inside `scope_id` for active drags (handles margins, inter-row
+/// gaps, and dragging above/below the scope).
+@budget(max_heap_allocs: 0)
+priv fn hit_within_scope<Msg>(w: ui.Scene<Msg>, scope_id: ui.Id, x: f32, y: f32) -> Option<ui.TextAnchor> {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return .None }
+    let decl = w.slab.v.decl
+    let shown = w.slab.shown
+    let .Some(scope_node) = find_scope_node(decl, scope_id) else { return .None }
+    let ln_n = shown.select_lines.len()
+    if ln_n == 0u64 { return .None }
+
+    let first_ix = std.u64.MAX
+    let last_ix = std.u64.MAX
+    let min_y: f32 = 1.0e30
+    let max_bot: f32 = -1.0e30
+    let best_ix = std.u64.MAX
+    let best_dy: f32 = 1.0e30
+    let best_dx: f32 = 1.0e30
+
+    for k in 0..ln_n {
+        let ln = shown.select_lines[k]
+        let i = ln.node.to_u64()
+        if i >= decl.len() || i >= shown.presented.len() { continue }
+        if !is_selectable_text_in(decl, scope_node, ln.node) { continue }
+        if first_ix == std.u64.MAX { first_ix = k }
+        last_ix = k
+        let box = shown.presented[i]
+        let rx = box.x + ln.x
+        let ry = box.y + ln.y
+        let rbot = ry + ln.h
+        let rright = rx + ln.w
+        if ry < min_y { min_y = ry }
+        if rbot > max_bot { max_bot = rbot }
+
+        let dy: f32 = if y < ry { ry - y } else if y >= rbot { y - rbot } else { 0.0 }
+        let dx: f32 = if x < rx { rx - x } else if x > rright { x - rright } else { 0.0 }
+        if dy < best_dy || (dy == best_dy && dx < best_dx) {
+            best_dy = dy
+            best_dx = dx
+            best_ix = k
+        }
+    }
+    if first_ix == std.u64.MAX { return .None }
+    if y < min_y {
+        let fl = shown.select_lines[first_ix]
+        return .Some(ui.TextAnchor { node: decl.id[fl.node.to_u64()], byte: 0u32 })
+    }
+    if y >= max_bot {
+        let ll = shown.select_lines[last_ix]
+        let li = ll.node.to_u64()
+        return .Some(ui.TextAnchor { node: decl.id[li], byte: decl.text_len[li] })
+    }
+    if best_ix == std.u64.MAX { return .None }
+    let ln = shown.select_lines[best_ix]
+    let i = ln.node.to_u64()
+    let rx = shown.presented[i].x + ln.x
+    let byte = sel_line_hit_byte(decl, ln, x - rx)
+    .Some(ui.TextAnchor { node: decl.id[i], byte })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_word_bounds(decl: ui.engine.Decl, scope_node: u32, anc: ui.TextAnchor) -> (ui.TextAnchor, ui.TextAnchor) {
+    let .Some(ni) = find_selectable_node_in(decl, scope_node, anc.node) else { return (anc, anc) }
+    let i = ni.to_u64()
+    let (lo, hi) = ui.edit_run(decl.bytes.view_of(), decl.text_at[i].to_u64(), decl.text_len[i].to_u64(), anc.byte.to_u64())
+    (ui.TextAnchor { node: anc.node, byte: lo.to_u32() }, ui.TextAnchor { node: anc.node, byte: hi.to_u32() })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_line_bounds(decl: ui.engine.Decl, scope_node: u32, anc: ui.TextAnchor) -> (ui.TextAnchor, ui.TextAnchor) {
+    let .Some(ni) = find_selectable_node_in(decl, scope_node, anc.node) else { return (anc, anc) }
+    let lo_node = ni
+    let hi_node = ni
+    let si = scope_node.to_u64()
+    let end = std.num.min<u64>(decl.end[si].to_u64(), decl.len())
+    let prev = ni.to_u64()
+    while prev > si {
+        prev -= 1u64
+        if !is_selectable_text_in(decl, scope_node, prev.to_u32()) { continue }
+        if needs_line_break_between(decl, prev.to_u32(), lo_node) { break }
+        lo_node = prev.to_u32()
+    }
+    let next = ni.to_u64() + 1u64
+    while next < end {
+        if is_selectable_text_in(decl, scope_node, next.to_u32()) {
+            if needs_line_break_between(decl, hi_node, next.to_u32()) { break }
+            hi_node = next.to_u32()
+        }
+        next += 1u64
+    }
+    let lo_anc = ui.TextAnchor { node: decl.id[lo_node.to_u64()], byte: 0u32 }
+    let hi_anc = ui.TextAnchor { node: decl.id[hi_node.to_u64()], byte: decl.text_len[hi_node.to_u64()] }
+    (lo_anc, hi_anc)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_before(decl: ui.engine.Decl, scope_node: u32, a: ui.TextAnchor, b: ui.TextAnchor) -> bool {
+    let .Some(an) = find_selectable_node_in(decl, scope_node, a.node) else { return false }
+    let .Some(bn) = find_selectable_node_in(decl, scope_node, b.node) else { return false }
+    an < bn || (an == bn && a.byte < b.byte)
+}
+
+/// Handles `Input.Down` for read-only text selection scopes.
+@budget(max_heap_allocs: 0)
+pub fn text_selection_pointer_down<Msg>(
+    mut w: ui.Scene<Msg>,
+    x: f32,
+    y: f32,
+    serial: u64,
+    under: ui.engine.ControlUnderPointer,
+) -> ui.engine.DownHitOutcome {
+    if under is .InteractiveControl {
+        w.eph.text_clicks.reset()
+        let had = w.eph.text_sel is .Some(_) || w.eph.text_sel_drag is .Some(_)
+        w.eph.text_sel = .None
+        w.eph.text_sel_drag = .None
+        return if had { .Cleared } else { .Ignored }
+    }
+    let .Some((scope_id, hit)) = hit_selectable_direct(w, x, y) else {
+        w.eph.text_clicks.reset()
+        let had = w.eph.text_sel is .Some(_) || w.eph.text_sel_drag is .Some(_)
+        w.eph.text_sel = .None
+        w.eph.text_sel_drag = .None
+        return if had { .Cleared } else { .Ignored }
+    }
+    let decl = w.slab.v.decl
+    let .Some(scope_node) = find_scope_node(decl, scope_id) else { return .Ignored }
+    let clicks = w.eph.text_clicks.record(hit.node, x, y, w.eph.last_input_ns)
+
+    if w.eph.last_mods.shift && w.eph.text_sel is .Some(prev) && prev.scope == scope_id {
+        w.eph.text_sel = .Some(ui.TextSelection { scope: scope_id, anchor: prev.anchor, head: hit })
+        w.eph.text_sel_drag = .Some(ui.engine.TextSelectDrag {
+            scope: scope_id, start_x: x, start_y: y, serial, mode: .Char, moved: true,
+            base_lo: prev.anchor, base_hi: prev.anchor,
+        })
+        return .Started { suppress_click: true }
+    }
+    if clicks >= 3u32 {
+        let (lo, hi) = anchor_line_bounds(decl, scope_node, hit)
+        w.eph.text_sel = .Some(ui.TextSelection { scope: scope_id, anchor: lo, head: hi })
+        w.eph.text_sel_drag = .Some(ui.engine.TextSelectDrag {
+            scope: scope_id, start_x: x, start_y: y, serial, mode: .Line, moved: true,
+            base_lo: lo, base_hi: hi,
+        })
+        return .Started { suppress_click: true }
+    }
+    if clicks == 2u32 {
+        let (lo, hi) = anchor_word_bounds(decl, scope_node, hit)
+        w.eph.text_sel = .Some(ui.TextSelection { scope: scope_id, anchor: lo, head: hi })
+        w.eph.text_sel_drag = .Some(ui.engine.TextSelectDrag {
+            scope: scope_id, start_x: x, start_y: y, serial, mode: .Word, moved: true,
+            base_lo: lo, base_hi: hi,
+        })
+        return .Started { suppress_click: true }
+    }
+    w.eph.text_sel = .Some(ui.TextSelection { scope: scope_id, anchor: hit, head: hit })
+    w.eph.text_sel_drag = .Some(ui.engine.TextSelectDrag {
+        scope: scope_id, start_x: x, start_y: y, serial, mode: .Char, moved: false,
+        base_lo: hit, base_hi: hit,
+    })
+    .Started { suppress_click: false }
+}
+
+/// Handles `Input.Move` while dragging a read-only text selection; returns `true` when visuals changed.
+@budget(max_heap_allocs: 0)
+pub fn text_selection_pointer_move<Msg>(mut w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    let .Some(dg) = w.eph.text_sel_drag else { return false }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return false }
+    let .Some(hit) = hit_within_scope(w, dg.scope, x, y) else { return false }
+    let decl = w.slab.v.decl
+    let .Some(scope_node) = find_scope_node(decl, dg.scope) else { return false }
+
+    let dx = x - dg.start_x
+    let dy = y - dg.start_y
+    let crossed = (dx * dx + dy * dy) >= TEXT_DRAG_THRESHOLD_SQ
+    if dg.mode is .Char && !dg.moved && !crossed { return false }
+    let moved = dg.moved || crossed
+    let (next_anchor, next_head): (ui.TextAnchor, ui.TextAnchor) = match dg.mode {
+        .Char => (dg.base_lo, hit)
+        .Word => {
+            let (wlo, whi) = anchor_word_bounds(decl, scope_node, hit)
+            if anchor_before(decl, scope_node, wlo, dg.base_lo) { (dg.base_hi, wlo) } else { (dg.base_lo, whi) }
+        }
+        .Line => {
+            let (llo, lhi) = anchor_line_bounds(decl, scope_node, hit)
+            if anchor_before(decl, scope_node, llo, dg.base_lo) { (dg.base_hi, llo) } else { (dg.base_lo, lhi) }
+        }
+    }
+    if moved && !dg.moved {
+        w.eph.grip = .None
+        w.eph.text_clicks.reset()
+        let _ = w.eph.press_to(ui.Id.none())
+    }
+    w.eph.text_sel_drag = .Some(ui.engine.TextSelectDrag { moved, ..dg })
+    let next_sel = ui.TextSelection { scope: dg.scope, anchor: next_anchor, head: next_head }
+    let changed = w.eph.text_sel != .Some(next_sel)
+    w.eph.text_sel = .Some(next_sel)
+    changed || moved
+}
+
+/// Ends any active read-only text selection drag on `Input.Up`.
+@budget(max_heap_allocs: 0)
+pub fn text_selection_pointer_up<Msg>(mut w: ui.Scene<Msg>, serial: u64) -> ui.engine.UpOutcome {
+    let .Some(dg) = w.eph.text_sel_drag else { return .Inactive }
+    if dg.serial != serial { return .Inactive }
+    w.eph.text_sel_drag = .None
+    let non_empty = match w.eph.text_sel {
+        .Some(s) => s.anchor != s.head
+        .None => false
+    }
+    if dg.moved || non_empty { .DragConsumed } else { .ClickAllowed }
+}
+
+// --- Keyboard navigation, Select All, Escape, and Copy ---
+
+@budget(max_heap_allocs: 0)
+priv fn first_selectable_in(decl: ui.engine.Decl, scope_node: u32) -> Option<u32> {
+    let si = scope_node.to_u64()
+    if si >= decl.len() { return .None }
+    let end = std.num.min<u64>(decl.end[si].to_u64(), decl.len())
+    for i in si..end {
+        if is_selectable_text_in(decl, scope_node, i.to_u32()) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn last_selectable_in(decl: ui.engine.Decl, scope_node: u32) -> Option<u32> {
+    let si = scope_node.to_u64()
+    if si >= decl.len() { return .None }
+    let end = std.num.min<u64>(decl.end[si].to_u64(), decl.len())
+    let i = end
+    while i > si {
+        i -= 1u64
+        if is_selectable_text_in(decl, scope_node, i.to_u32()) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn neighbor_selectable_in(decl: ui.engine.Decl, scope_node: u32, cur: u32, dir: ui.engine.StepDir) -> Option<u32> {
+    let si = scope_node.to_u64()
+    let end = std.num.min<u64>(decl.end[si].to_u64(), decl.len())
+    match dir {
+        .Next => {
+            let i = cur.to_u64() + 1u64
+            while i < end {
+                if is_selectable_text_in(decl, scope_node, i.to_u32()) { return .Some(i.to_u32()) }
+                i += 1u64
+            }
+            .None
+        }
+        .Prev => {
+            let i = cur.to_u64()
+            while i > si {
+                i -= 1u64
+                if is_selectable_text_in(decl, scope_node, i.to_u32()) { return .Some(i.to_u32()) }
+            }
+            .None
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_text_anchor(
+    decl: ui.engine.Decl,
+    scope_node: u32,
+    head: ui.TextAnchor,
+    unit: ui.CaretUnit,
+    dir: ui.engine.StepDir,
+) -> ui.TextAnchor {
+    let .Some(ni) = find_selectable_node_in(decl, scope_node, head.node) else { return head }
+    let i = ni.to_u64()
+    let base = decl.text_at[i].to_u64()
+    let len = decl.text_len[i].to_u64()
+    let bytes: [u8] = decl.bytes.view_of()
+    let cur = snap_node_byte(decl, ni, head.byte)
+    if unit is .Line {
+        let (lo, hi) = anchor_line_bounds(decl, scope_node, head)
+        return match dir { .Next => hi, .Prev => lo }
+    }
+    match dir {
+        .Next => {
+            if cur.to_u64() < len {
+                let next_b = ui.edit_step(bytes, base, len, cur.to_u64(), true, unit).to_u32()
+                return ui.TextAnchor { node: head.node, byte: next_b }
+            }
+            let .Some(nx) = neighbor_selectable_in(decl, scope_node, ni, .Next) else { return head }
+            let nxi = nx.to_u64()
+            if needs_line_break_between(decl, ni, nx) {
+                return ui.TextAnchor { node: decl.id[nxi], byte: 0u32 }
+            }
+            let step_b = ui.edit_step(bytes, decl.text_at[nxi].to_u64(), decl.text_len[nxi].to_u64(), 0u64, true, unit).to_u32()
+            ui.TextAnchor { node: decl.id[nxi], byte: step_b }
+        }
+        .Prev => {
+            if cur > 0u32 {
+                let prev_b = ui.edit_step(bytes, base, len, cur.to_u64(), false, unit).to_u32()
+                return ui.TextAnchor { node: head.node, byte: prev_b }
+            }
+            let .Some(pv) = neighbor_selectable_in(decl, scope_node, ni, .Prev) else { return head }
+            let pvi = pv.to_u64()
+            let pv_len = decl.text_len[pvi]
+            if needs_line_break_between(decl, pv, ni) {
+                return ui.TextAnchor { node: decl.id[pvi], byte: pv_len }
+            }
+            let step_b = ui.edit_step(bytes, decl.text_at[pvi].to_u64(), pv_len.to_u64(), pv_len.to_u64(), false, unit).to_u32()
+            ui.TextAnchor { node: decl.id[pvi], byte: step_b }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn edit_selection_in_decl(
+    decl: ui.engine.Decl,
+    sel: ui.TextSelection,
+    edit: ui.EditKey,
+) -> Option<ui.TextSelection> {
+    let .Some(scope_node) = find_scope_node(decl, sel.scope) else { return .None }
+    match edit {
+        ui.EditKey.SelectAll => {
+            let .Some(first_n) = first_selectable_in(decl, scope_node) else { return .None }
+            let .Some(last_n) = last_selectable_in(decl, scope_node) else { return .None }
+            .Some(ui.TextSelection {
+                scope: sel.scope
+                anchor: ui.TextAnchor { node: decl.id[first_n.to_u64()], byte: 0u32 }
+                head: ui.TextAnchor { node: decl.id[last_n.to_u64()], byte: decl.text_len[last_n.to_u64()] }
+            })
+        }
+        ui.EditKey.Move { unit, right, extend } => {
+            let dir: ui.engine.StepDir = if right { .Next } else { .Prev }
+            if extend {
+                let next_head = step_text_anchor(decl, scope_node, sel.head, unit, dir)
+                .Some(ui.TextSelection { scope: sel.scope, anchor: sel.anchor, head: next_head })
+            } else if sel.anchor != sel.head {
+                let .Some(res) = resolve_text_selection(decl, sel) else { return .None }
+                let edge = if right {
+                    ui.TextAnchor { node: decl.id[res.end_node.to_u64()], byte: res.end_byte }
+                } else {
+                    ui.TextAnchor { node: decl.id[res.start_node.to_u64()], byte: res.start_byte }
+                }
+                .Some(ui.TextSelection { scope: sel.scope, anchor: edge, head: edge })
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_select_all_scope<Msg>(w: ui.Scene<Msg>) -> Option<ui.Id> {
+    if w.eph.text_sel is .Some(s) { return .Some(s.scope) }
+    let decl = w.slab.v.decl
+    let shown = w.slab.shown
+    if decl.select_scopes.len() == 0u64 { return .None }
+    let top_modal = w.routing.displayed.top_modal
+    if !w.eph.focus.is_none() {
+        if decl.find(w.eph.focus) is .Some(fn_) {
+            if select_scope_of(decl, fn_) is .Some(sc) {
+                let sci = sc.to_u64()
+                if sci < decl.len() && !node_occluded_by_modal(decl, shown, top_modal, sci)
+                    && first_selectable_in(decl, sc) is .Some(_) {
+                    return .Some(decl.id[sci])
+                }
+            }
+        }
+    }
+    if hit_selectable_direct(w, w.eph.pointer_x, w.eph.pointer_y) is .Some((sc_id, _)) {
+        return .Some(sc_id)
+    }
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        let want_overlay = pass == 0u64
+        let k = decl.select_scopes.len()
+        while k > 0u64 {
+            k -= 1u64
+            let sc = decl.select_scopes[k]
+            let sci = sc.to_u64()
+            if sci >= decl.len() { continue }
+            if is_shown_overlay(shown, sci) != want_overlay { continue }
+            if node_occluded_by_modal(decl, shown, top_modal, sci) { continue }
+            if first_selectable_in(decl, sc) is .Some(_) { return .Some(decl.id[sci]) }
+        }
+        pass += 1u64
+    }
+    .None
+}
+
+/// Handles `EditKey` chords (`Copy`, `SelectAll`, `Move`) for read-only text selection scopes.
+/// Sets `w.key_handled = true` when consumed.
+pub fn handle_text_selection_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> ui.engine.FrameKind {
+    if edit is ui.EditKey.Copy {
+        if copy_text_selection(mut w) { w.key_handled = true }
+        return .Idle
+    }
+    if edit is ui.EditKey.SelectAll {
+        let .Some(scope_id) = resolve_select_all_scope(w) else { return .Idle }
+        let seed = ui.TextSelection {
+            scope: scope_id
+            anchor: ui.TextAnchor { node: ui.Id.none(), byte: 0u32 }
+            head: ui.TextAnchor { node: ui.Id.none(), byte: 0u32 }
+        }
+        let next_opt = if w.staged {
+            edit_selection_in_decl(w.draft.decl, seed, edit)
+        } else {
+            edit_selection_in_decl(w.slab.v.decl, seed, edit)
+        }
+        let .Some(next) = next_opt else { return .Idle }
+        w.key_handled = true
+        if w.eph.text_sel != .Some(next) {
+            w.eph.text_sel = .Some(next)
+            return .Paint
+        }
+        return .Idle
+    }
+    let .Some(sel) = w.eph.text_sel else { return .Idle }
+    let next_opt = if w.staged {
+        edit_selection_in_decl(w.draft.decl, sel, edit)
+    } else {
+        edit_selection_in_decl(w.slab.v.decl, sel, edit)
+    }
+    let .Some(next) = next_opt else { return .Idle }
+    w.key_handled = true
+    if w.eph.text_sel != .Some(next) {
+        w.eph.text_sel = .Some(next)
+        .Paint
+    } else {
+        .Idle
+    }
+}
+
+/// Handles `Shift+Up` / `Shift+Down` vertical selection extension across visual lines and rows.
+@budget(max_heap_allocs: 0)
+pub fn handle_text_selection_vertical<Msg>(
+    mut w: ui.Scene<Msg>,
+    dir: ui.engine.VerticalDir,
+    extend: ui.engine.SelectExtend,
+) -> ui.engine.FrameKind {
+    if !(extend is .Extend) { return .Idle }
+    let .Some(sel) = w.eph.text_sel else { return .Idle }
+    let decl = w.slab.v.decl
+    let shown = w.slab.shown
+    let .Some(scope_node) = find_scope_node(decl, sel.scope) else { return .Idle }
+    let .Some(head_node) = find_selectable_node_in(decl, scope_node, sel.head.node) else { return .Idle }
+    let ln_n = shown.select_lines.len()
+    if ln_n == 0u64 { return .Idle }
+
+    let cur_ix = std.u64.MAX
+    let head_x: f32 = 0.0
+    let head_y: f32 = 0.0
+    for k in 0..ln_n {
+        let ln = shown.select_lines[k]
+        if ln.node != head_node { continue }
+        let lo = ln.byte_off
+        let hi = ln.byte_off + ln.byte_len
+        if sel.head.byte >= lo && sel.head.byte <= hi {
+            cur_ix = k
+            let i = ln.node.to_u64()
+            let box = shown.presented[i]
+            let ratio: f32 = if ln.byte_len > 0u32 { (sel.head.byte - lo).to_f32() / ln.byte_len.to_f32() } else { 0.0 }
+            head_x = box.x + ln.x + ratio * ln.w
+            head_y = box.y + ln.y
+            break
+        }
+    }
+    if cur_ix == std.u64.MAX { return .Idle }
+
+    let target_y: f32 = if dir is .Up { -1.0e30 } else { 1.0e30 }
+    let found_row = false
+    for k in 0..ln_n {
+        let ln = shown.select_lines[k]
+        let i = ln.node.to_u64()
+        if i >= shown.presented.len() || !is_selectable_text_in(decl, scope_node, ln.node) { continue }
+        let ry = shown.presented[i].y + ln.y
+        if dir is .Up {
+            if ry < head_y - 0.5 && (!found_row || ry > target_y) {
+                target_y = ry
+                found_row = true
+            }
+        } else {
+            if ry > head_y + 0.5 && (!found_row || ry < target_y) {
+                target_y = ry
+                found_row = true
+            }
+        }
+    }
+    let next_head: ui.TextAnchor = if !found_row {
+        if dir is .Up {
+            let .Some(fn_) = first_selectable_in(decl, scope_node) else { return .Idle }
+            ui.TextAnchor { node: decl.id[fn_.to_u64()], byte: 0u32 }
+        } else {
+            let .Some(ln_) = last_selectable_in(decl, scope_node) else { return .Idle }
+            ui.TextAnchor { node: decl.id[ln_.to_u64()], byte: decl.text_len[ln_.to_u64()] }
+        }
+    } else {
+        let best_k = std.u64.MAX
+        let best_dx: f32 = 1.0e30
+        for k in 0..ln_n {
+            let ln = shown.select_lines[k]
+            let i = ln.node.to_u64()
+            if i >= shown.presented.len() || !is_selectable_text_in(decl, scope_node, ln.node) { continue }
+            let ry = shown.presented[i].y + ln.y
+            if std.f32.abs(ry - target_y) > 2.0 { continue }
+            let rx = shown.presented[i].x + ln.x
+            let rright = rx + ln.w
+            let dx: f32 = if head_x < rx { rx - head_x } else if head_x > rright { head_x - rright } else { 0.0 }
+            if dx < best_dx {
+                best_dx = dx
+                best_k = k
+            }
+        }
+        if best_k == std.u64.MAX { return .Idle }
+        let tln = shown.select_lines[best_k]
+        let ti = tln.node.to_u64()
+        let byte = sel_line_hit_byte(decl, tln, head_x - (shown.presented[ti].x + tln.x))
+        ui.TextAnchor { node: decl.id[ti], byte }
+    }
+    w.key_handled = true
+    let next = ui.TextSelection { scope: sel.scope, anchor: sel.anchor, head: next_head }
+    if w.eph.text_sel != .Some(next) {
+        w.eph.text_sel = .Some(next)
+        .Paint
+    } else {
+        .Idle
+    }
+}
+
+/// Clears any active read-only text selection on `Escape`.
+@budget(max_heap_allocs: 0)
+pub fn handle_text_selection_escape<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind {
+    let .Some(_) = w.eph.text_sel else { return .Idle }
+    w.eph.text_sel = .None
+    w.eph.text_sel_drag = .None
+    w.eph.text_clicks.reset()
+    w.key_handled = true
+    .Paint
+}

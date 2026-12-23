@@ -1,0 +1,510 @@
+/// Pure-Blood multi-span rich-text layout and wrapped visual-line extraction for read-only
+/// `View.rich_text`, `View.rich_doc`, and selectable `View.text` nodes.
+namespace ui
+
+/// One styled UTF-8 span inside `View.rich_text` or `View.rich_text_box`.
+/// `style` is a frame-scoped `ui.StyleId` (`StyleId.none()` inherits the plain body style);
+/// `tag` carries optional caller metadata (`0` for none).
+pub struct RichSpan {
+    pub text: str
+    pub style: ui.StyleId = ui.StyleId.none()
+    pub tag: u32 = 0u32
+}
+
+namespace ui.engine
+
+/// Rich-text descriptor attached to a `Kind.Text` node in `Decl`.
+/// Concatenated UTF-8 bytes live in `Decl.bytes[text_at[node]..text_at[node]+text_len[node]]`.
+@derive(Copy, Eq)
+pub struct RichTextAt {
+    pub node: u32
+    pub first_span: u32
+    pub span_count: u32
+}
+
+/// One styled UTF-8 sub-range of a `RichTextAt` node; `byte_off` is relative to `text_at[node]`.
+@derive(Copy, Eq)
+pub struct RichSpanAt {
+    pub byte_off: u32
+    pub byte_len: u32
+    pub style_slot: u32
+    pub tag: u32
+}
+
+/// One laid-out visual fragment of a `RichText` node in node-local text-rect points.
+@derive(Copy, Eq)
+pub struct LaidRichRun {
+    pub node: u32
+    pub line: u32
+    pub byte_off: u32
+    pub byte_len: u32
+    pub style_slot: u32
+    pub tag: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub line_y: f32
+    pub line_h: f32
+}
+
+/// One selectable visual line or rich-text run in node-local presented points.
+@derive(Copy, Eq)
+pub struct SelectLine {
+    pub node: u32
+    pub byte_off: u32
+    pub byte_len: u32
+    pub style_slot: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Whether rich-text layout only measures bounds (`fit_w`) or emits positioned runs (`grow_w`).
+@derive(Copy, Eq)
+pub enum RichLayoutMode {
+    MeasureOnly
+    EmitRuns
+}
+
+/// Pre-reserves `laid.rich_runs` before zero-alloc layout passes. Because every emitted run
+/// covers at least one UTF-8 byte, summing `decl.text_len` over `decl.rich_texts` is an exact
+/// upper bound on run count; returns immediately with zero allocations when `rich_texts` is empty.
+pub fn ensure_rich_runs_cap(decl: ui.engine.Decl, mut laid: ui.engine.Laid) {
+    if decl.rich_texts.len() == 0u64 { return }
+    let need: u64 = 0u64
+    let n = decl.len()
+    for rt in decl.rich_texts {
+        let i = rt.node.to_u64()
+        if i < n { need = ui.sat_add_u64(need, decl.text_len[i].to_u64()) }
+    }
+    let have = laid.rich_runs.len()
+    if need > have { laid.rich_runs.reserve(need - have) }
+}
+
+/// Binary searches `decl.rich_texts` (stored in ascending `node` order) for `node`.
+@budget(max_heap_allocs: 0)
+pub fn find_rich_text(decl: ui.engine.Decl, node: u32) -> Option<ui.engine.RichTextAt> {
+    let n = decl.rich_texts.len()
+    if n == 0u64 { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rt = decl.rich_texts[mid]
+        if rt.node == node { return .Some(rt) }
+        if rt.node < node { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn sel_is_newline(bytes: [u8], pos: u64, next: u64) -> bool {
+    if next == pos + 1u64 {
+        let b = bytes[pos]
+        b == '\n' || b == '\r'
+    } else {
+        next == pos + 2u64 && bytes[pos] == '\r' && bytes[pos + 1u64] == '\n'
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn sel_is_space(bytes: [u8], pos: u64, next: u64) -> bool {
+    next == pos + 1u64 && bytes[pos] == ' '
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sel_align_dx(align: ui.TextAlign, box_w: f32, line_w: f32) -> f32 {
+    let room = ui.nonneg_f32(box_w - line_w)
+    match align {
+        .Left => 0.0
+        .Center => room * 0.5
+        .Right => room
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sel_node_align(decl: ui.engine.Decl, i: u64) -> ui.TextAlign {
+    let st = decl.styles[decl.style[i].to_u64()]
+    match st.text_align {
+        .Some(a) => a
+        .None => decl.font[i].align
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sel_safe_line_h(m: ui.engine.GlyphMetrics, font: ui.Font) -> f32 {
+    let h = ui.nonneg_f32(m.h)
+    if h > 0.0 { h } else { 16.0 * font.effective_scale() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sel_safe_base(m: ui.engine.GlyphMetrics, line_h: f32) -> f32 {
+    let b = ui.nonneg_f32(m.base)
+    if b > 0.0 { b } else { line_h * 0.75 }
+}
+
+@derive(Copy)
+priv struct RichLineState {
+    priv line_ix: u32 = 0u32
+    priv cur_x: f32 = 0.0
+    priv cur_y: f32 = 0.0
+    priv widest: f32 = 0.0
+    priv first_base: f32 = 0.0
+    priv first_cap: f32 = 0.0
+    priv line_ascent: f32 = 0.0
+    priv line_descent: f32 = 0.0
+    priv line_max_h: f32 = 0.0
+    priv line_run_start: u64 = 0u64
+    priv has_first_base: bool = false
+}
+
+priv fn finalize_rich_line(
+    mut st: RichLineState,
+    align: ui.TextAlign,
+    max_w: f32,
+    fallback_h: f32,
+    fallback_base: f32,
+    mut runs: Vec<ui.engine.LaidRichRun>,
+    mode: ui.engine.RichLayoutMode,
+) {
+    let asc = if st.line_ascent > 0.0 { st.line_ascent } else { fallback_base }
+    let desc = if st.line_ascent > 0.0 { st.line_descent } else { ui.nonneg_f32(fallback_h - fallback_base) }
+    let lh = std.num.max<f32>(asc + desc, if st.line_max_h > 0.0 { st.line_max_h } else { fallback_h })
+    if !st.has_first_base {
+        st.first_base = asc
+        st.has_first_base = true
+    }
+    if st.cur_x > st.widest { st.widest = st.cur_x }
+    if mode is .EmitRuns {
+        let dx = if max_w < 1.0e8 { sel_align_dx(align, max_w, st.cur_x) } else { 0.0 }
+        let n = runs.len()
+        for rix in st.line_run_start..n {
+            let r = runs[rix]
+            let r_base = r.y
+            runs[rix] = ui.engine.LaidRichRun {
+                x: r.x + dx
+                y: st.cur_y + ui.nonneg_f32(asc - r_base)
+                line_y: st.cur_y
+                line_h: lh
+                ..r
+            }
+        }
+        st.line_run_start = n
+    }
+    st.cur_y = st.cur_y + lh
+    st.cur_x = 0.0
+    st.line_ascent = 0.0
+    st.line_descent = 0.0
+    st.line_max_h = 0.0
+    st.line_ix = st.line_ix + 1u32
+}
+
+priv fn push_rich_run(
+    mut st: RichLineState,
+    node: u32,
+    byte_off: u32,
+    byte_len: u32,
+    style_slot: u32,
+    tag: u32,
+    w: f32,
+    m: ui.engine.GlyphMetrics,
+    font: ui.Font,
+    mut runs: Vec<ui.engine.LaidRichRun>,
+    mode: ui.engine.RichLayoutMode,
+) {
+    let lh = sel_safe_line_h(m, font)
+    let asc = sel_safe_base(m, lh)
+    let desc = ui.nonneg_f32(lh - asc)
+    if asc > st.line_ascent { st.line_ascent = asc }
+    if desc > st.line_descent { st.line_descent = desc }
+    if lh > st.line_max_h { st.line_max_h = lh }
+    if !st.has_first_base && m.cap > st.first_cap { st.first_cap = m.cap }
+    if mode is .EmitRuns && byte_len > 0u32 {
+        let n = runs.len()
+        if n > st.line_run_start {
+            let last = runs[n - 1u64]
+            if last.node == node && last.line == st.line_ix && last.style_slot == style_slot
+                && last.tag == tag && last.byte_off + last.byte_len == byte_off {
+                runs[n - 1u64] = ui.engine.LaidRichRun {
+                    byte_len: last.byte_len + byte_len
+                    w: last.w + w
+                    ..last
+                }
+                st.cur_x = st.cur_x + w
+                return
+            }
+        }
+        // Temporarily store `asc` in `y`; `finalize_rich_line` converts it to baseline-aligned `y`.
+        runs.push(ui.engine.LaidRichRun {
+            node
+            line: st.line_ix
+            byte_off
+            byte_len
+            style_slot
+            tag
+            x: st.cur_x
+            y: asc
+            w
+            h: lh
+            line_y: st.cur_y
+            line_h: lh
+        })
+    }
+    st.cur_x = st.cur_x + w
+}
+
+/// Lays out one `RichText` node `node` within `max_w` using `t` (`TextSystem` / `HostTextOps`).
+/// When `mode is .EmitRuns`, appends `LaidRichRun` entries into `laid.rich_runs`.
+pub fn layout_rich_text_node_with<T: ui.engine.TextSystem>(
+    decl: ui.engine.Decl,
+    node: u64,
+    max_w: f32,
+    t: T,
+    mut laid: ui.engine.Laid,
+    mode: ui.engine.RichLayoutMode,
+) -> ui.engine.GlyphMetrics needs { HostTextOps } {
+    let base_font = decl.font[node]
+    let base_m = text_empty(t, base_font)
+    let fb_h = sel_safe_line_h(base_m, base_font)
+    let fb_base = sel_safe_base(base_m, fb_h)
+    let .Some(rt) = find_rich_text(decl, node.to_u32()) else {
+        return ui.engine.GlyphMetrics { w: 0.0, h: fb_h, base: fb_base, cap: base_m.cap }
+    }
+    let lim = ui.nonneg_f32(max_w)
+    let align = sel_node_align(decl, node)
+    let base_byte = decl.text_at[node].to_u64()
+    let total_len = decl.text_len[node].to_u64()
+    let bytes: [u8] = decl.bytes.view_of()
+    let st = RichLineState { line_run_start: laid.rich_runs.len(), first_cap: base_m.cap }
+    let first_sp = rt.first_span.to_u64()
+    let sp_end = std.num.min<u64>(first_sp + rt.span_count.to_u64(), decl.rich_spans.len())
+    let emitted_any_line = false
+
+    for sidx in first_sp..sp_end {
+        let sp = decl.rich_spans[sidx]
+        let slot = if sp.style_slot.to_u64() < decl.styles.len() { sp.style_slot } else { 0u32 }
+        let font = decl.styles[slot.to_u64()].font
+        let empty_m = text_empty(t, font)
+        let sp_lo = base_byte + sp.byte_off.to_u64()
+        let sp_max = base_byte + total_len
+        let sp_hi = std.num.min<u64>(sp_lo + sp.byte_len.to_u64(), std.num.min<u64>(sp_max, bytes.len()))
+        let pos = sp_lo
+        while pos < sp_hi {
+            let next = ui.next_utf8_cluster(bytes, pos, sp_hi)
+            if next <= pos { break }
+            if sel_is_newline(bytes, pos, next) {
+                finalize_rich_line(mut st, align, lim, fb_h, fb_base, mut laid.rich_runs, mode)
+                emitted_any_line = true
+                pos = next
+                continue
+            }
+            if sel_is_space(bytes, pos, next) {
+                let sp_w = ui.nonneg_f32(text_line(t, font, decl.bytes, pos.to_u32(), (next - pos).to_u32()).w)
+                if st.cur_x > 0.0 && lim > 0.0 && st.cur_x + sp_w > lim {
+                    finalize_rich_line(mut st, align, lim, fb_h, fb_base, mut laid.rich_runs, mode)
+                    emitted_any_line = true
+                    pos = next
+                    continue
+                }
+                push_rich_run(mut st, node.to_u32(), (pos - base_byte).to_u32(), (next - pos).to_u32(),
+                    slot, sp.tag, sp_w, empty_m, font, mut laid.rich_runs, mode)
+                pos = next
+                continue
+            }
+            let w0 = pos
+            let wp = next
+            while wp < sp_hi {
+                let nx = ui.next_utf8_cluster(bytes, wp, sp_hi)
+                if nx <= wp || sel_is_space(bytes, wp, nx) || sel_is_newline(bytes, wp, nx) { break }
+                wp = nx
+            }
+            let word_m = text_line(t, font, decl.bytes, w0.to_u32(), (wp - w0).to_u32())
+            let word_w = ui.nonneg_f32(word_m.w)
+            if st.cur_x > 0.0 && lim > 0.0 && st.cur_x + word_w > lim {
+                finalize_rich_line(mut st, align, lim, fb_h, fb_base, mut laid.rich_runs, mode)
+                emitted_any_line = true
+            }
+            if !(lim > 0.0) || st.cur_x + word_w <= lim {
+                push_rich_run(mut st, node.to_u32(), (w0 - base_byte).to_u32(), (wp - w0).to_u32(),
+                    slot, sp.tag, word_w, word_m, font, mut laid.rich_runs, mode)
+            } else {
+                let cp = w0
+                while cp < wp {
+                    let seg_lo = cp
+                    let seg_hi = ui.next_utf8_cluster(bytes, cp, wp)
+                    if seg_hi <= seg_lo { break }
+                    let seg_w = ui.nonneg_f32(text_line(t, font, decl.bytes, seg_lo.to_u32(), (seg_hi - seg_lo).to_u32()).w)
+                    while seg_hi < wp {
+                        let cand = ui.next_utf8_cluster(bytes, seg_hi, wp)
+                        if cand <= seg_hi { break }
+                        let cw = ui.nonneg_f32(text_line(t, font, decl.bytes, seg_lo.to_u32(), (cand - seg_lo).to_u32()).w)
+                        if cw > lim { break }
+                        seg_hi = cand
+                        seg_w = cw
+                    }
+                    push_rich_run(mut st, node.to_u32(), (seg_lo - base_byte).to_u32(), (seg_hi - seg_lo).to_u32(),
+                        slot, sp.tag, seg_w, empty_m, font, mut laid.rich_runs, mode)
+                    cp = seg_hi
+                    if cp < wp {
+                        finalize_rich_line(mut st, align, lim, fb_h, fb_base, mut laid.rich_runs, mode)
+                        emitted_any_line = true
+                    }
+                }
+            }
+            pos = wp
+        }
+    }
+    if !emitted_any_line || st.cur_x > 0.0 || st.line_ascent > 0.0 {
+        finalize_rich_line(mut st, align, lim, fb_h, fb_base, mut laid.rich_runs, mode)
+    }
+    ui.engine.GlyphMetrics { w: st.widest, h: st.cur_y, base: st.first_base, cap: st.first_cap }
+}
+
+/// Breaks a plain `Kind.Text` node into visual `SelectLine`s at `tr.w`, matching layout wrapping.
+pub fn emit_plain_select_lines_with<T: ui.engine.TextSystem>(
+    decl: ui.engine.Decl,
+    node: u64,
+    at: ui.Rect,
+    tr: ui.Rect,
+    text_trim: ui.TextTrim,
+    t: T,
+    mut out: Vec<ui.engine.SelectLine>,
+) needs { HostTextOps } {
+    let base = decl.text_at[node].to_u64()
+    let len = decl.text_len[node].to_u64()
+    let bytes: [u8] = decl.bytes.view_of()
+    if len == 0u64 || base > bytes.len() || len > bytes.len() - base { return }
+    let font = decl.font[node]
+    let slot = decl.style[node]
+    let align = sel_node_align(decl, node)
+    let empty_m = text_empty(t, font)
+    let lh = sel_safe_line_h(empty_m, font)
+    let pad_x = tr.x - at.x
+    let pad_y = tr.y - at.y
+    let lim = ui.nonneg_f32(tr.w)
+    let limit = base + len
+
+    if text_trim is ui.TextTrim.Cap || !(lim > 0.0) {
+        let lw = ui.nonneg_f32(text_line(t, font, decl.bytes, base.to_u32(), len.to_u32()).w)
+        let dx = sel_align_dx(align, lim, lw)
+        out.push(ui.engine.SelectLine {
+            node: node.to_u32(), byte_off: 0u32, byte_len: len.to_u32(), style_slot: slot,
+            x: pad_x + dx, y: pad_y, w: lw, h: lh,
+        })
+        return
+    }
+
+    let pos = base
+    let line_lo = base
+    let line_hi = base
+    let cur_w: f32 = 0.0
+    let cur_y: f32 = 0.0
+    let pending_sp: u64 = 0u64
+
+    while pos < limit {
+        let next = ui.next_utf8_cluster(bytes, pos, limit)
+        if next <= pos { break }
+        if sel_is_newline(bytes, pos, next) {
+            if pending_sp > 0u64 {
+                line_hi = line_hi + pending_sp
+                cur_w = ui.nonneg_f32(text_line(t, font, decl.bytes, line_lo.to_u32(), (line_hi - line_lo).to_u32()).w)
+                pending_sp = 0u64
+            }
+            let dx = sel_align_dx(align, lim, cur_w)
+            out.push(ui.engine.SelectLine {
+                node: node.to_u32(), byte_off: (line_lo - base).to_u32(), byte_len: (line_hi - line_lo).to_u32(),
+                style_slot: slot, x: pad_x + dx, y: pad_y + cur_y, w: cur_w, h: lh,
+            })
+            cur_y = cur_y + lh
+            pos = next
+            line_lo = pos
+            line_hi = pos
+            cur_w = 0.0
+            continue
+        }
+        if sel_is_space(bytes, pos, next) {
+            pending_sp += 1u64
+            pos = next
+            continue
+        }
+        let w0 = pos
+        let wp = next
+        while wp < limit {
+            let nx = ui.next_utf8_cluster(bytes, wp, limit)
+            if nx <= wp || sel_is_space(bytes, wp, nx) || sel_is_newline(bytes, wp, nx) { break }
+            wp = nx
+        }
+        let cand_w = ui.nonneg_f32(text_line(t, font, decl.bytes, line_lo.to_u32(), (wp - line_lo).to_u32()).w)
+        if (line_hi > line_lo || pending_sp > 0u64) && cand_w > lim {
+            if pending_sp > 1u64 {
+                line_hi = line_hi + (pending_sp - 1u64)
+                cur_w = ui.nonneg_f32(text_line(t, font, decl.bytes, line_lo.to_u32(), (line_hi - line_lo).to_u32()).w)
+            }
+            let dx = sel_align_dx(align, lim, cur_w)
+            out.push(ui.engine.SelectLine {
+                node: node.to_u32(), byte_off: (line_lo - base).to_u32(), byte_len: (line_hi - line_lo).to_u32(),
+                style_slot: slot, x: pad_x + dx, y: pad_y + cur_y, w: cur_w, h: lh,
+            })
+            cur_y = cur_y + lh
+            pending_sp = 0u64
+            line_lo = w0
+            line_hi = w0
+            cur_w = 0.0
+        }
+        let word_w = ui.nonneg_f32(text_line(t, font, decl.bytes, line_lo.to_u32(), (wp - line_lo).to_u32()).w)
+        if word_w <= lim {
+            line_hi = wp
+            cur_w = word_w
+            pending_sp = 0u64
+        } else {
+            let cp = w0
+            while cp < wp {
+                let seg_lo = cp
+                let seg_hi = ui.next_utf8_cluster(bytes, cp, wp)
+                if seg_hi <= seg_lo { break }
+                let seg_w = ui.nonneg_f32(text_line(t, font, decl.bytes, seg_lo.to_u32(), (seg_hi - seg_lo).to_u32()).w)
+                while seg_hi < wp {
+                    let cand = ui.next_utf8_cluster(bytes, seg_hi, wp)
+                    if cand <= seg_hi { break }
+                    let cw = ui.nonneg_f32(text_line(t, font, decl.bytes, seg_lo.to_u32(), (cand - seg_lo).to_u32()).w)
+                    if cw > lim { break }
+                    seg_hi = cand
+                    seg_w = cw
+                }
+                if seg_hi < wp {
+                    let dx = sel_align_dx(align, lim, seg_w)
+                    out.push(ui.engine.SelectLine {
+                        node: node.to_u32(), byte_off: (seg_lo - base).to_u32(), byte_len: (seg_hi - seg_lo).to_u32(),
+                        style_slot: slot, x: pad_x + dx, y: pad_y + cur_y, w: seg_w, h: lh,
+                    })
+                    cur_y = cur_y + lh
+                    line_lo = seg_hi
+                    line_hi = seg_hi
+                    cur_w = 0.0
+                } else {
+                    line_lo = seg_lo
+                    line_hi = seg_hi
+                    cur_w = seg_w
+                }
+                cp = seg_hi
+            }
+            pending_sp = 0u64
+        }
+        pos = wp
+    }
+    if pending_sp > 0u64 {
+        line_hi = line_hi + pending_sp
+        cur_w = ui.nonneg_f32(text_line(t, font, decl.bytes, line_lo.to_u32(), (line_hi - line_lo).to_u32()).w)
+    }
+    if line_hi > line_lo || out.len() == 0u64 {
+        let dx = sel_align_dx(align, lim, cur_w)
+        out.push(ui.engine.SelectLine {
+            node: node.to_u32(), byte_off: (line_lo - base).to_u32(), byte_len: (line_hi - line_lo).to_u32(),
+            style_slot: slot, x: pad_x + dx, y: pad_y + cur_y, w: cur_w, h: lh,
+        })
+    }
+}

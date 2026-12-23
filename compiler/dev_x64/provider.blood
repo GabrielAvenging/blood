@@ -53,6 +53,7 @@ pub struct ProviderPlan {
 
 priv const MAX_DIGEST_BYTES: u64 = 1024u64
 priv const STAGED_OBJECT_MODE: u32 = 420u32 // 0644
+priv const PRIVATE_FILE_MODE: u32 = 384u32 // 0600
 priv const PROVIDER_LOCK_WAIT_MS: u64 = 120_000u64
 
 fn default_compile_flags() -> Vec<str> {
@@ -304,22 +305,168 @@ priv fn build_missing_modules(src: ProviderInput, plan: ProviderPlan, dir: str, 
     tools
 }
 
-/// Acquire the exclusive writer lock (`$root/provider.lock`) for a verified `0700` provider cache.
-/// Opens `provider.lock` through the pinned `DirFd` with `O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK`
-/// and mode `0600`, then verifies via `fstat` that it is a regular file owned by the current UID
-/// with no group/world write bits. Never called on a cache hit or against a read-only cache.
-pub fn lock_provider(root: str) -> std.os.Fd needs { std.os.Libc } fails { blood.dev.Fallback } {
-    let dir: std.os.DirFd = blood.dev.open_private_dir(root)?
-    defer std.os.DirFd.close_quiet(move dir)
-    let uid = blood.dev.checked_worker_uid()?
-    let name_bytes = std.bytes.of_str("provider.lock")
-    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_NONBLOCK
-    let lock: std.os.Fd = dir.open_at_bytes(name_bytes.view_of(), flags, 384u32) ?? fail decline("open provider lock")
-    try {
-        let st = lock.fstat() ?? fail decline("stat provider lock")
-        if !blood.dev.is_private_regular_mode_uid(std.sys.stat_mode(st), std.sys.stat_uid(st), uid) {
-            fail decline("not a private provider lock file")
+priv fn stat_same_inode(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+/// Create an exclusive temporary file (requested mode `0600`, masked by `umask`) named
+/// `.<prefix>-<pid>-<nonce>.tmp` beneath `dir` via
+/// `openat(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`, making up to 64 attempts
+/// (including the first) on `EEXIST`.
+priv fn create_temp_at(
+    dir: std.os.BorrowedDirFd,
+    prefix: str,
+    label: str,
+) -> (str, std.os.Fd) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let pid = std.os.current_pid().to_i32()
+    let seed = std.rt.temp_nonce(pid, prefix)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    for attempt in 0u64..64u64 {
+        let cand = ".$prefix-${pid.to_i64()}-${std.u64.wrapping_add(seed, attempt)}.tmp"
+        let cand_bytes = std.bytes.of_str(cand)
+        let opened: Result<std.os.Fd, i32> = try {
+            .Ok(dir.open_at_bytes(cand_bytes.view_of(), flags, PRIVATE_FILE_MODE)?)
+        } catch {
+            std.os.Errno { code } => .Err(code)
         }
+        match move opened {
+            .Ok(fd) => return (cand, move fd)
+            .Err(code) => {
+                if code != std.os.EEXIST {
+                    fail decline("$label (errno $code)")
+                }
+            }
+        }
+    }
+    fail decline(label.clone())
+}
+
+priv fn is_single_leaf(name: str) -> bool {
+    (try std.os.validate_single_leaf_bytes_in(false, name)).is_ok()
+}
+
+/// Atomically publish `bytes` at single-entry leaf `name` beneath `dir` via an exclusive temp
+/// file (requested mode `0600`, masked by `umask`; `openat` with
+/// `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`), `write_raw_all`, `close`, and `renameat`
+/// (without `fsync`, matching `std.sys.Fs.write_atomic`). Any failure before `renameat` succeeds
+/// leaves any existing entry at `name` untouched and unlinks the temp file on a best-effort basis.
+priv fn write_atomic_at(
+    dir: std.os.DirFd,
+    name: str,
+    bytes: [u8],
+    label: str,
+) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !is_single_leaf(name) {
+        fail decline(label.clone())
+    }
+    let bdir = dir.borrow_dir()
+    let (tmp_name, tmp_fd) = create_temp_at(bdir, "b2-stage", label)?
+    let wrote = try {
+        std.os.write_raw_all(tmp_fd.borrow().raw_fd(), bytes)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    let closed = try { std.os.close(move tmp_fd)?; true } catch { std.os.Errno { .. } => false }
+    if !wrote || !closed {
+        bdir.unlink_at(tmp_name, 0i32) ?? ()
+        fail decline(label.clone())
+    }
+    let tmp_bytes = std.bytes.of_str(tmp_name)
+    let name_bytes = std.bytes.of_str(name)
+    if (try bdir.rename_at_bytes(tmp_bytes.view_of(), bdir, name_bytes.view_of())) is .Err(_) {
+        bdir.unlink_at(tmp_name, 0i32) ?? ()
+        fail decline(label.clone())
+    }
+}
+
+/// How `open_private_rw_at` handles a missing lock or `.busy` file.
+@derive(Copy, Eq)
+priv enum PrivateLockOpen { Existing, Create }
+
+/// Split POSIX `path` into `(parent, leaf)`, require a non-empty parent and single-entry `leaf`
+/// (rejecting empty paths, trailing slashes, and embedded NUL), and open `parent` as a verified
+/// private `0700` directory via `blood.dev.open_private_dir`.
+priv fn open_private_parent(
+    path: str,
+    label: str,
+) -> (std.os.DirFd, str) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if path.is_empty() || path.ends_with("/") || path.contains("\0") {
+        fail decline("invalid $label path")
+    }
+    let parent = std.path.parent_in(.Posix, path) ?? ""
+    let leaf = std.path.file_name_in(.Posix, path) ?? ""
+    if parent.is_empty() || !is_single_leaf(leaf) {
+        fail decline("invalid $label path")
+    }
+    let dir = blood.dev.open_private_dir(parent)?
+    (move dir, leaf)
+}
+
+/// Open single-entry `name` beneath already-verified `dir` with
+/// `O_RDWR | O_NOFOLLOW | O_NONBLOCK` (adding `O_CREAT` and requested mode `0600`, masked by
+/// `umask`, for `.Create`), then verify via `fstat` that it is a regular file owned by the
+/// current effective UID with no group/world write bits (`0o022`). Returns `.None` only when
+/// `how` is `.Existing` and `openat` fails with `ENOENT`.
+priv fn open_private_rw_at(
+    dir: std.os.DirFd,
+    name: str,
+    how: PrivateLockOpen,
+    label: str,
+) -> Option<std.os.Fd> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !is_single_leaf(name) { fail decline("invalid $label name") }
+    let uid = blood.dev.checked_worker_uid()?
+    let base = std.os.O_RDWR | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let (flags, mode) = match how {
+        .Existing => (base, 0u32)
+        .Create => (base | std.os.O_CREAT, PRIVATE_FILE_MODE)
+    }
+    let name_bytes = std.bytes.of_str(name)
+    let fd: std.os.Fd = match (try dir.open_at_bytes(name_bytes.view_of(), flags, mode)) {
+        .Ok(fd) => move fd
+        .Err(std.os.Errno { code }) => {
+            if how is .Existing && code == std.os.ENOENT { return .None }
+            fail decline("open $label")
+        }
+    }
+    errdefer std.os.close_quiet(move fd)
+    let st = fd.fstat() ?? fail decline("stat $label")
+    if !blood.dev.is_private_regular_mode_uid(
+        std.sys.stat_mode(st),
+        std.sys.stat_uid(st),
+        uid,
+    ) {
+        fail decline("not a private $label file")
+    }
+    .Some(move fd)
+}
+
+/// Open or create a verified private lock or `.busy` file `name` beneath already-verified `dir`
+/// via `open_private_rw_at(..., .Create, ...)`.
+priv fn open_private_lock_at(
+    dir: std.os.DirFd,
+    name: str,
+    label: str,
+) -> std.os.Fd needs { std.os.Libc } fails { blood.dev.Fallback } {
+    open_private_rw_at(dir, name, .Create, label)? ?? fail decline("open $label")
+}
+
+/// Open or create a verified private lock or `.busy` file at `path` by opening its parent via
+/// `open_private_parent` and delegating to `open_private_lock_at`.
+priv fn open_private_lock(
+    path: str,
+    label: str,
+) -> std.os.Fd needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let (dir, leaf) = open_private_parent(path, label)?
+    defer std.os.DirFd.close_quiet(move dir)
+    open_private_lock_at(dir, leaf, label)?
+}
+
+/// Acquire `provider.lock` beneath already-verified `dir` via `open_private_lock_at`, then take
+/// an exclusive bounded lock.
+priv fn lock_provider_at(
+    dir: std.os.DirFd,
+) -> std.os.Fd needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let lock = open_private_lock_at(dir, "provider.lock", "provider lock")?
+    try {
         provide { std.sys.SystemFs } {
             match blood.dev.lock_exclusive_bounded(lock, PROVIDER_LOCK_WAIT_MS) {
                 .Acquired => ()
@@ -331,7 +478,35 @@ pub fn lock_provider(root: str) -> std.os.Fd needs { std.os.Libc } fails { blood
     move lock
 }
 
-/// Release and close the provider lock returned by `lock_provider`.
+/// Acquire the exclusive writer lock (`$root/provider.lock`) for a verified `0700` provider cache.
+/// Opens `root` as a private `0700` directory (without following a trailing symlink) and delegates
+/// to `lock_provider_at`. Never called on a cache hit or against a read-only cache.
+pub fn lock_provider(root: str) -> std.os.Fd needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let dir: std.os.DirFd = blood.dev.open_private_dir(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    lock_provider_at(dir)?
+}
+
+/// Acquire `provider.lock` beneath the already-verified `dir`, then re-open `root` under the lock
+/// without following a trailing symlink and verify it is still a private `0700` directory with the
+/// same `(dev, ino)` as `dir`. Because the lock is opened through `dir` itself and `root` is
+/// re-verified while holding it, `dir`, the lock directory, and `root` all pin one directory
+/// inode.
+priv fn lock_provider_pinned(root: str, dir: std.os.DirFd) -> std.os.Fd needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let dir_st = dir.borrow().fstat() ?? fail decline("stat provider directory")
+    let lock = lock_provider_at(dir)?
+    try {
+        let probe: std.os.DirFd = blood.dev.open_private_dir(root)?
+        defer std.os.DirFd.close_quiet(move probe)
+        let probe_st = probe.borrow().fstat() ?? fail decline("stat provider directory")
+        if !stat_same_inode(dir_st, probe_st) {
+            fail decline("provider directory changed")
+        }
+    } catch { e => { let _ = close_provider_lock(move lock); fail e } }
+    move lock
+}
+
+/// Release and close a provider lock returned by `lock_provider` or `lock_provider_pinned`.
 pub fn close_provider_lock(move lock: std.os.Fd) -> bool needs { std.os.Libc } {
     provide { std.sys.SystemFs } {
         try { std.sys.Fs.close(move lock)?; true } catch { std.sys.IoError { .. } => false }

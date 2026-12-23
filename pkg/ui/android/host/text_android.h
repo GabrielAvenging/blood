@@ -49,6 +49,13 @@ typedef struct BloodAndroidTextBitmap {
     uint8_t *alpha;      // Tightly packed `width * height` R8 coverage (0..255).
 } BloodAndroidTextBitmap;
 
+// Bind before rendering. Resolve fonts on the host UI thread. A native editor
+// may borrow the same global Typeface until fonts_close; NULL means use its
+// ordinary system face. Never delete the returned reference.
+struct BloodAndroidFonts;
+void blood_android_text_set_fonts(BloodAndroidText *t, struct BloodAndroidFonts *fonts);
+jobject blood_android_typeface(JNIEnv *env, struct BloodAndroidFonts *fonts, uint32_t face);
+
 // Create a text backend bound to `vm` (API 28+). Caches class, method, field, and
 // default typeface references. Returns `NULL` on failure or pending JNI exception.
 BLOOD_ANDROID_EXPORT BloodAndroidText *blood_android_text_create(JavaVM *vm);

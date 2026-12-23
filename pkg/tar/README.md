@@ -73,6 +73,12 @@ For a seekable plain stream, after `NeedMore`, `skip_data()` returns the unread
 payload length and advances the reader by that amount. Seek the source forward by
 exactly that many bytes before feeding it again. The reader still consumes alignment.
 
+For explicit directories (type `5`), only the fixed header's `size` field can
+describe an allocation limit. The reader validates that field, then ignores it
+for payload length and `max_entry_bytes`. A nonzero per-entry (`x`) or global
+(`g`) PAX `size` fails with `UnsupportedType`. Accepted directories have zero
+payload bytes, so the next block is a header or end marker.
+
 `End` means the reader has seen two complete 512-byte zero blocks. Keep reading the
 source through physical EOF. Finalize any outer decoder, drain its remaining output,
 then call `expect_end`. Extra zero padding is fine. Nonzero trailing bytes, including

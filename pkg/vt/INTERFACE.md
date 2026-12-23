@@ -276,6 +276,9 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
      `DECLRMM`, and existing alt scroll margins (`scroll_left..scroll_right`).
   2. Additional DEC private modes & `DECRQM` (`query_dec_mode -> DecrqmStatus`):
      `?5` (`reverse_video`), `?9`/`?1000`/`?1002`/`?1003` (`mouse_tracking`),
+     `?80` (`sixel_display`; `DECSDM`, VT382 / xterm >= 369 polarity: default `false` scrolls
+     sixel images from the cursor, `true` anchors at top-left `(0, 0)` of the active screen
+     without scrolling or moving the cursor; reset on `RIS`, preserved by `DECSTR`),
      `?1005`/`?1006`/`?1015`/`?1016` (`mouse_encoding`), `?1007` (`alt_scroll`),
      `?2031` (`color_scheme_reports`), `?2048` (`in_band_resize`; enabling immediately queues
      `CSI 48 ; rows ; cols ; h_px ; w_px t`, using `0` when `pixel_size` is unset), `?9001` (`win32_input`).

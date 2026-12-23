@@ -109,6 +109,8 @@ BLOOD_VK_INTERNAL bool blood_vk_text_rebuild_pipeline(
 
 // Update the display scale (px/dp). Triggers an atlas clear and dirty-range reset when
 // the scale changes.
+struct BloodAndroidFonts;
+BLOOD_VK_INTERNAL void blood_vk_text_set_fonts(BloodVkText *vt, struct BloodAndroidFonts *fonts);
 BLOOD_VK_INTERNAL void blood_vk_text_set_scale(BloodVkText *vt, float scale);
 
 // Shape `runs` into `frame_idx`'s vertex buffer and stage any pending dirty atlas rows.

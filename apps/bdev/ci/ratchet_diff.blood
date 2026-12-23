@@ -1,0 +1,813 @@
+/// Governance G1 prototype: Git merge-base diff ratchet replacing static shrinking `.tsv`
+/// baselines (shadow-tested on `std-silent-clone` first).
+///
+/// Findings are compared as multisets keyed by `(rule, bucket_file, definition)` with deterministic
+/// 1-based `occurrence` ordinals, matching `tools/lint-ratchet.sh`:
+///   - Deleting an old finding passes without masking a new finding elsewhere (even when the net
+///     count is unchanged).
+///   - Adding another occurrence inside the same definition fails, reporting the new occurrence.
+///   - Line shifts leave baseline findings matched.
+///   - File renames (`R*`) and 1-to-N subfolder splits (`dir/foo.blood` -> `dir/foo/*.blood`
+///     when `dir/foo.blood` was deleted or lost lines) preserve baseline credit without letting
+///     unrelated cross-file additions borrow credit.
+///   - Baseline and commit-mode blobs are read via `git cat-file blob`, never mutating the tree.
+namespace bdev;
+
+priv const CI_RATCHET_DIFF_USAGE: str = """
+usage: blood-dev ci ratchet-diff --base REF [--head REF] [--root DIR]
+       [--ratchet NAME] [--shadow] [--json]
+
+Compares debt-ratchet findings against the Git merge base using read-only git reads.
+Exits 0 when no new findings were added (or under --shadow), 1 when enforce mode sees
+at least one new finding, and 2 on usage, git, or I/O errors.
+  --base REF       Base ref to compute the merge base against (required)
+  --head REF       Compare against commit REF instead of the live working tree
+  --root DIR       Repository root (default: git top-level of current directory)
+  --ratchet NAME   Ratchet to evaluate (default: std-silent-clone)
+  --shadow         Report regressions without failing (exit 0 on added findings)
+  --json           Emit a machine-readable JSON report
+  -h, --help       Show this help
+
+"""
+
+/// Whether added findings fail the command (`Enforce`, exit 1) or only report (`Shadow`, exit 0).
+@derive(std.Eq, Copy)
+pub enum RatchetDiffMode {
+    Enforce,
+    Shadow,
+}
+
+/// Candidate side of a merge-base comparison: the live working tree or a committed Git revision.
+@derive(std.Eq)
+pub enum RatchetHead {
+    Worktree,
+    Commit { rev: str },
+}
+
+/// One raw ratchet finding emitted before merge-base comparison.
+@derive(std.Eq, std.Json)
+pub struct RatchetFinding {
+    pub rule: str,
+    pub file: str,
+    pub definition: str,
+    pub line: u64,
+    pub message: str,
+}
+
+/// One newly introduced finding, carrying its 1-based ordinal in `(rule, bucket_file, definition)`.
+@derive(std.Eq, std.Json)
+pub struct RatchetRegression {
+    pub rule: str,
+    pub file: str,
+    pub definition: str,
+    pub occurrence: u64,
+    pub line: u64,
+    pub message: str,
+}
+
+/// Path rewrite used to preserve baseline credit across a file rename or subfolder split.
+@derive(std.Eq)
+pub struct PathRewrite {
+    pub from: str,
+    pub to: str,
+}
+
+/// Deterministic comparison result between a base snapshot and a candidate snapshot.
+@derive(std.Json)
+pub struct RatchetDiffReport {
+    pub rule: str,
+    pub base_sha: str,
+    pub head_label: str,
+    pub changed_files: u64,
+    pub base_total: u64,
+    pub head_total: u64,
+    pub added: u64,
+    pub resolved: u64,
+    pub regressions: Vec<RatchetRegression>,
+}
+
+/// Inputs for running the merge-base `std-silent-clone` diff against a Git repository.
+pub struct RatchetDiffRequest {
+    pub root: str,
+    pub base_ref: str,
+    pub head: RatchetHead,
+}
+
+@derive(std.Json)
+priv struct JsonEnvelope {
+    priv mode: str,
+    priv status: str,
+    priv report: RatchetDiffReport,
+}
+
+priv struct HeadItem {
+    priv bucket_file: str,
+    priv is_split: bool,
+    priv raw_file: str,
+    priv rule: str,
+    priv definition: str,
+    priv line: u64,
+    priv message: str,
+    priv key: str,
+}
+
+priv struct CliOpts {
+    priv base_ref: str,
+    priv head_rev: Option<str>,
+    priv root_dir: Option<str>,
+    priv mode: RatchetDiffMode,
+    priv format: OutputFormat,
+}
+
+priv enum ParseResult {
+    Run { opts: CliOpts },
+    Help,
+    Err { msg: str },
+}
+
+priv struct DiffPlan {
+    priv head_files: Vec<str>,
+    priv base_files: Vec<str>,
+    priv added_files: Vec<str>,
+    priv mod_files: Set<str>,
+    priv del_files: Set<str>,
+    priv renames: Vec<PathRewrite>,
+    priv rename_from: Map<str, str>,
+    priv rename_to: Map<str, str>,
+}
+
+// Strips leading `./` solely so external `ratchet_diff_findings` callers match relative paths.
+priv fn HeadItem.norm_path(path: str) -> str {
+    let cur: str = path.clone()
+    while cur.starts_with("./") {
+        cur = cur[2u64..cur.len()].clone()
+    }
+    cur
+}
+
+priv fn HeadItem.bucket_key(rule: str, bucket_file: str, definition: str) -> str {
+    "${rule.len()}:${rule}|${bucket_file.len()}:${bucket_file}|${definition}"
+}
+
+priv fn HeadItem.msg_key(bucket_key: str, message: str) -> str {
+    "${bucket_key.len()}:${bucket_key}|${message}"
+}
+
+priv fn HeadItem.inc_count(mut counts: Map<str, u64>, key: str) {
+    let prev: u64 = counts.get_cloned(key) ?? 0u64
+    counts.insert_str_view(key, prev + 1u64)
+}
+
+priv fn HeadItem.cmp(a: HeadItem, b: HeadItem) -> std.Ordering {
+    let c1: std.Ordering = std.text.cmp(a.bucket_file, b.bucket_file)
+    if c1 != .Equal { return c1 }
+    let as_rank: u64 = if a.is_split { 1u64 } else { 0u64 }
+    let bs_rank: u64 = if b.is_split { 1u64 } else { 0u64 }
+    let c2: std.Ordering = std.Ord.cmp(as_rank, bs_rank)
+    if c2 != .Equal { return c2 }
+    let c3: std.Ordering = std.text.cmp(a.raw_file, b.raw_file)
+    if c3 != .Equal { return c3 }
+    let c4: std.Ordering = std.Ord.cmp(a.line, b.line)
+    if c4 != .Equal { return c4 }
+    let c5: std.Ordering = std.text.cmp(a.rule, b.rule)
+    if c5 != .Equal { return c5 }
+    let c6: std.Ordering = std.text.cmp(a.definition, b.definition)
+    if c6 != .Equal { return c6 }
+    std.text.cmp(a.message, b.message)
+}
+
+/// Compares `base` and `head` findings as per-`(rule, bucket_file, definition)` multisets.
+/// `renames` maps base paths to head paths; `splits` maps added child paths to their ancestor
+/// bucket when `definition` is non-empty, while keeping real head paths on reported regressions.
+/// Each finding carries its own `rule`; `report.rule` is left empty here and filled by callers
+/// running a single named ratchet.
+pub fn ratchet_diff_findings(
+    base: [RatchetFinding],
+    head: [RatchetFinding],
+    renames: [PathRewrite],
+    splits: [PathRewrite],
+) -> RatchetDiffReport {
+    let rename_map: Map<str, str> = Map.new<str, str>()
+    for r in renames {
+        rename_map.insert_str_view(HeadItem.norm_path(r.from), HeadItem.norm_path(r.to))
+    }
+    let split_map: Map<str, str> = Map.new<str, str>()
+    for s in splits {
+        split_map.insert_str_view(HeadItem.norm_path(s.from), HeadItem.norm_path(s.to))
+    }
+
+    let base_counts: Map<str, u64> = Map.new<str, u64>()
+    let base_keys: Vec<str> = Vec.with_capacity(base.len())
+    for bf in base {
+        let raw: str = HeadItem.norm_path(bf.file)
+        let bucket: str = rename_map.get_cloned(raw) ?? raw
+        let k: str = HeadItem.bucket_key(bf.rule, bucket, bf.definition)
+        HeadItem.inc_count(mut base_counts, k)
+        base_keys.push(k)
+    }
+
+    let head_counts: Map<str, u64> = Map.new<str, u64>()
+    let head_items: Vec<HeadItem> = Vec.with_capacity(head.len())
+    let head_keys: Vec<str> = Vec.with_capacity(head.len())
+    for hf in head {
+        let raw: str = HeadItem.norm_path(hf.file)
+        let bucket: str = if hf.definition.len() > 0u64 {
+            split_map.get_cloned(raw) ?? raw.clone()
+        } else {
+            raw.clone()
+        }
+        let is_split: bool = bucket != raw
+        let k: str = HeadItem.bucket_key(hf.rule, bucket, hf.definition)
+        HeadItem.inc_count(mut head_counts, k)
+        head_keys.push(k.clone())
+        head_items.push(HeadItem {
+            bucket_file: bucket,
+            is_split,
+            raw_file: raw,
+            rule: hf.rule.clone(),
+            definition: hf.definition.clone(),
+            line: hf.line,
+            message: hf.message.clone(),
+            key: k,
+        })
+    }
+
+    let unique_head: Vec<str> = head_keys
+    ci_sort_dedup(mut unique_head)
+    let excess: Map<str, u64> = Map.new<str, u64>()
+    let added: u64 = 0u64
+    for k in unique_head {
+        let hc: u64 = head_counts.get_cloned(k) ?? 0u64
+        let bc: u64 = base_counts.get_cloned(k) ?? 0u64
+        if hc > bc {
+            let delta: u64 = hc - bc
+            excess.insert_str_view(k, delta)
+            added += delta
+        }
+    }
+
+    let unique_base: Vec<str> = base_keys.clone()
+    ci_sort_dedup(mut unique_base)
+    let resolved: u64 = 0u64
+    for k in unique_base {
+        let bc: u64 = base_counts.get_cloned(k) ?? 0u64
+        let hc: u64 = head_counts.get_cloned(k) ?? 0u64
+        if bc > hc {
+            resolved += bc - hc
+        }
+    }
+
+    let base_msgs: Map<str, u64> = Map.new<str, u64>()
+    if added > 0u64 {
+        let i: u64 = 0u64
+        while i < base.len() {
+            let k: str = base_keys[i]
+            if (excess.get_cloned(k) ?? 0u64) > 0u64 {
+                HeadItem.inc_count(mut base_msgs, HeadItem.msg_key(k, base[i].message))
+            }
+            i += 1u64
+        }
+    }
+
+    head_items.sort_by() { a, b => HeadItem.cmp(a, b) }
+    let seen_occ: Map<str, u64> = Map.new<str, u64>()
+    let regressions: Vec<RatchetRegression> = Vec.with_capacity(added)
+    for item in head_items {
+        let occ: u64 = (seen_occ.get_cloned(item.key) ?? 0u64) + 1u64
+        seen_occ.insert_str_view(item.key, occ)
+        let rem: u64 = excess.get_cloned(item.key) ?? 0u64
+        if rem == 0u64 { continue }
+        let mk: str = HeadItem.msg_key(item.key, item.message)
+        let matched: u64 = base_msgs.get_cloned(mk) ?? 0u64
+        if matched > 0u64 {
+            base_msgs.insert_str_view(mk, matched - 1u64)
+        } else {
+            excess.insert_str_view(item.key, rem - 1u64)
+            regressions.push(RatchetRegression {
+                rule: item.rule.clone(),
+                file: item.raw_file.clone(),
+                definition: item.definition.clone(),
+                occurrence: occ,
+                line: item.line,
+                message: item.message.clone(),
+            })
+        }
+    }
+
+    RatchetDiffReport {
+        rule: "",
+        base_sha: "",
+        head_label: "",
+        changed_files: 0u64,
+        base_total: base.len(),
+        head_total: head.len(),
+        added,
+        resolved,
+        regressions,
+    }
+}
+
+priv fn RatchetHead.decode_source(bytes: [u8], label: str) -> Result<str, str> {
+    for b in bytes {
+        if b == 0u8 { return .Err("${label}: contains NUL byte") }
+    }
+    .Ok(std.text.from_utf8_lossy(bytes))
+}
+
+// Per-file git calls keep small diffs simple; batch via `ls-tree -r -z` and `cat-file --batch`
+// if larger diffs ever warrant it.
+priv fn RatchetHead.read_regular_blob(
+    root: str,
+    oid: str,
+    path: str,
+) -> Result<Option<str>, str> needs { std.sys.Process } {
+    let ls: CiBytesRun = ci_exec_bytes(
+        "git",
+        ["-c", "core.quotepath=false", "ls-tree", "-z", oid.clone(), "--", path.clone()],
+        root,
+        .None,
+    )
+    if !ls.spawned || ls.truncated || ls.code != 0u64 {
+        let detail: str = ci_first_output(ls.stderr, "")
+        return .Err("git ls-tree failed for ${oid}:${path}: ${detail}")
+    }
+    let entries: Vec<str> = match ci_split_nul_strings(ls.stdout.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("git ls-tree parse error for ${path}: ${e}"),
+    }
+    if entries.len() != 1u64 { return .Ok(.None) }
+    let line: str = entries[0u64]
+    if !line.starts_with("100644 ") && !line.starts_with("100755 ") { return .Ok(.None) }
+    let spec: str = "${oid}:${path}"
+    let blob: CiBytesRun = ci_exec_bytes("git", ["cat-file", "blob", spec.clone()], root, .None)
+    if !blob.spawned || blob.truncated || blob.code != 0u64 {
+        let detail: str = ci_first_output(blob.stderr, "")
+        return .Err("git cat-file blob ${spec} failed: ${detail}")
+    }
+    match RatchetHead.decode_source(blob.stdout.view_of(), spec) {
+        .Ok(text) => .Ok(.Some(text)),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn RatchetHead.read_worktree(
+    root: str,
+    path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let full: str = "${root}/${path}"
+    if !kz_is_regular_file(full) {
+        return .Err("${path}: expected a regular file (refusing symlink or special file)")
+    }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(full)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("${path}: read failed (${kind})"),
+    }
+    RatchetHead.decode_source(bytes.view_of(), path)
+}
+
+priv fn RatchetHead.short_sha(sha: str) -> str {
+    if sha.len() > 8u64 { sha[0u64..8u64].clone() } else { sha.clone() }
+}
+
+priv fn DiffPlan.numstat_deleted(raw: [u8], label: str) -> Result<bool, str> {
+    let tokens: Vec<str> = match ci_split_nul_strings(raw) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("git diff --numstat parse error (${label}): ${e}"),
+    }
+    if tokens.len() == 0u64 { return .Ok(false) }
+    let cols: Vec<str> = tokens[0u64].split("\t")
+    if cols.len() < 2u64 {
+        return .Err("unexpected git diff --numstat record (${label})")
+    }
+    let del: str = cols[1u64]
+    if del == "-" { return .Ok(false) }
+    match ci_parse_u64(del) {
+        .Ok(n) => .Ok(n > 0u64),
+        .Err(e) => .Err("invalid git diff --numstat deleted count '${del}' (${label}): ${e}"),
+    }
+}
+
+priv fn DiffPlan.has_deleted_lines(
+    root: str,
+    base_oid: str,
+    head: RatchetHead,
+    pair: PathRewrite,
+) -> Result<bool, str> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-c", "core.quotepath=false", "diff", "--numstat",
+        "--no-ext-diff", "--no-textconv", "-z",
+    ]
+    match head {
+        .Commit { rev } => {
+            args.push("--no-renames")
+            args.push("${base_oid}:${pair.from}")
+            args.push("${rev}:${pair.to}")
+        },
+        .Worktree => {
+            if pair.from == pair.to {
+                args.push("--no-renames")
+                args.push(base_oid.clone())
+                args.push("--")
+                args.push(pair.to.clone())
+            } else {
+                args.push("--find-renames")
+                args.push(base_oid.clone())
+                args.push("--")
+                args.push(pair.from.clone())
+                args.push(pair.to.clone())
+            }
+        },
+    }
+    let run: CiBytesRun = ci_exec_bytes("git", args.view_of(), root, .None)
+    if !run.spawned || run.truncated || run.code != 0u64 {
+        let detail: str = ci_first_output(run.stderr, "")
+        return .Err("git diff --numstat failed for ${pair.from}: ${detail}")
+    }
+    DiffPlan.numstat_deleted(run.stdout.view_of(), pair.from)
+}
+
+priv fn DiffPlan.empty() -> DiffPlan {
+    DiffPlan {
+        head_files: [],
+        base_files: [],
+        added_files: [],
+        mod_files: Set.new<str>(),
+        del_files: Set.new<str>(),
+        renames: [],
+        rename_from: Map.new<str, str>(),
+        rename_to: Map.new<str, str>(),
+    }
+}
+
+priv fn DiffPlan.collect(
+    root: str,
+    base_oid: str,
+    head: RatchetHead,
+) -> Result<DiffPlan, str> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-c", "core.quotepath=false", "diff", "--name-status", "--find-renames",
+        "--no-ext-diff", "--no-textconv", "-z", base_oid.clone(),
+    ]
+    if head is .Commit { rev } { args.push(rev.clone()) }
+    args.push("--")
+    args.push("std/")
+    let run: CiBytesRun = ci_exec_bytes("git", args.view_of(), root, .None)
+    if !run.spawned || run.truncated || run.code != 0u64 {
+        return .Err("git diff failed: ${ci_first_output(run.stderr, "")}")
+    }
+    let tokens: Vec<str> = match ci_split_nul_strings(run.stdout.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("git diff parse error: ${e}"),
+    }
+    let plan: DiffPlan = DiffPlan.empty()
+    let idx: u64 = 0u64
+    while idx < tokens.len() {
+        let st: str = tokens[idx]
+        idx += 1u64
+        if st.len() == 0u64 || idx >= tokens.len() {
+            return .Err("truncated git diff --name-status record")
+        }
+        let code: u8 = st.byte(0u64)
+        if code == 'R' || code == 'C' {
+            if idx + 1u64 >= tokens.len() {
+                return .Err("truncated rename/copy record in git diff")
+            }
+            let old_p: str = tokens[idx]
+            let new_p: str = tokens[idx + 1u64]
+            idx += 2u64
+            let new_ok: bool = cl_is_std_path(new_p)
+            let old_ok: bool = cl_is_std_path(old_p)
+            if new_ok { plan.head_files.push(new_p.clone()) }
+            if code == 'R' && old_ok {
+                plan.base_files.push(old_p.clone())
+                if new_ok {
+                    plan.renames.push(PathRewrite { from: old_p.clone(), to: new_p.clone() })
+                    plan.rename_from.insert_str_view(old_p, new_p.clone())
+                    plan.rename_to.insert_str_view(new_p, old_p.clone())
+                }
+            }
+        } else if code == 'A' || code == 'M' || code == 'T' || code == 'D' {
+            let p: str = tokens[idx]
+            idx += 1u64
+            if !cl_is_std_path(p) { continue }
+            if code == 'A' {
+                plan.head_files.push(p.clone())
+                plan.added_files.push(p.clone())
+            } else if code == 'M' {
+                plan.head_files.push(p.clone())
+                plan.base_files.push(p.clone())
+                let _ = plan.mod_files.insert_str_view(p)
+            } else if code == 'T' {
+                plan.head_files.push(p.clone())
+                plan.base_files.push(p.clone())
+            } else {
+                plan.base_files.push(p.clone())
+                let _ = plan.del_files.insert_str_view(p)
+            }
+        } else {
+            return .Err("unsupported git diff status '${st}'")
+        }
+    }
+
+    if head is .Worktree {
+        let unt: CiBytesRun = ci_exec_bytes(
+            "git",
+            ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard",
+                "-z", "--", "std/"],
+            root,
+            .None,
+        )
+        if !unt.spawned || unt.truncated || unt.code != 0u64 {
+            return .Err("git ls-files failed: ${ci_first_output(unt.stderr, "")}")
+        }
+        let others: Vec<str> = match ci_split_nul_strings(unt.stdout.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("git ls-files parse error: ${e}"),
+        }
+        for p in others {
+            if !cl_is_std_path(p) { continue }
+            plan.head_files.push(p.clone())
+            plan.added_files.push(p.clone())
+        }
+    }
+
+    ci_sort_dedup(mut plan.head_files)
+    ci_sort_dedup(mut plan.base_files)
+    ci_sort_dedup(mut plan.added_files)
+    .Ok(plan)
+}
+
+priv fn DiffPlan.splits(
+    plan: DiffPlan,
+    root: str,
+    base_oid: str,
+    head: RatchetHead,
+) -> Result<Vec<PathRewrite>, str> needs { std.sys.Process } {
+    let out: Vec<PathRewrite> = []
+    let has_ancestors: bool = plan.del_files.len() > 0u64
+        || plan.mod_files.len() > 0u64
+        || plan.renames.len() > 0u64
+    if plan.added_files.len() == 0u64 || !has_ancestors { return .Ok(out) }
+    let del_cache: Map<str, bool> = Map.new<str, bool>()
+    for ap in plan.added_files {
+        let cur: str = ap.clone()
+        loop {
+            let anc: str = std.path.parent(cur) ?? ""
+            if anc.len() == 0u64 || anc == "." || anc == cur { break }
+            cur = anc.clone()
+            let cand: str = "${anc}.blood"
+            if plan.del_files.contains(cand) {
+                out.push(PathRewrite { from: ap.clone(), to: cand })
+                break
+            }
+            let pair_opt: Option<PathRewrite> = if plan.mod_files.contains(cand) {
+                .Some(PathRewrite { from: cand.clone(), to: cand.clone() })
+            } else if plan.rename_from.get_cloned(cand) is .Some(new_p) {
+                .Some(PathRewrite { from: cand.clone(), to: new_p })
+            } else if plan.rename_to.get_cloned(cand) is .Some(old_p) {
+                .Some(PathRewrite { from: old_p, to: cand.clone() })
+            } else {
+                .None
+            }
+            let .Some(pair) = pair_opt else { continue }
+            let ckey: str = "${pair.from.len()}:${pair.from}|${pair.to}"
+            let lost: bool = match del_cache.get_cloned(ckey) {
+                .Some(v) => v,
+                .None => {
+                    let v: bool = match DiffPlan.has_deleted_lines(root, base_oid, head, pair) {
+                        .Ok(b) => b,
+                        .Err(e) => return .Err(e),
+                    }
+                    del_cache.insert_str_view(ckey, v)
+                    v
+                },
+            }
+            if lost {
+                out.push(PathRewrite { from: ap.clone(), to: pair.to.clone() })
+                break
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Evaluates `std-silent-clone` regressions between the merge base of `req.base_ref` and `req.head`
+/// without mutating the working tree. Resolves `origin/<base_ref>` before local `<base_ref>` via
+/// `kaizen_resolve_base`.
+pub fn ratchet_diff_std_silent_clone(
+    req: RatchetDiffRequest,
+) -> Result<RatchetDiffReport, str> needs { std.sys.Fs, std.sys.Process } {
+    let (head, head_oid, head_label): (RatchetHead, str, str) = match req.head {
+        .Worktree => {
+            let oid: str = match ci_resolve_commit_oid(req.root, "HEAD") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            (.Worktree, oid, "worktree")
+        },
+        .Commit { rev } => {
+            let resolved: str = match ci_resolve_commit_oid(req.root, rev) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            (.Commit { rev: resolved.clone() }, resolved, rev.clone())
+        },
+    }
+    let from_sha: str = match kaizen_resolve_base(req.root, req.base_ref, head_oid) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let plan: DiffPlan = match DiffPlan.collect(req.root, from_sha, head) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let splits: Vec<PathRewrite> = match plan.splits(req.root, from_sha, head) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+
+    let head_findings: Vec<RatchetFinding> = []
+    for f in plan.head_files {
+        let text: str = match head {
+            .Worktree => match RatchetHead.read_worktree(req.root, f) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            },
+            .Commit { rev } => match RatchetHead.read_regular_blob(req.root, rev, f) {
+                .Ok(.Some(s)) => s,
+                .Ok(.None) => return .Err("${rev}:${f}: expected a regular file blob"),
+                .Err(e) => return .Err(e),
+            },
+        }
+        ratchet_scan_std_silent_clone(f, text, mut head_findings)
+    }
+
+    let base_findings: Vec<RatchetFinding> = []
+    for f in plan.base_files {
+        let text: str = match RatchetHead.read_regular_blob(req.root, from_sha, f) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => continue,
+            .Err(e) => return .Err(e),
+        }
+        ratchet_scan_std_silent_clone(f, text, mut base_findings)
+    }
+
+    let all_files: Vec<str> = Vec.with_capacity(plan.head_files.len() + plan.base_files.len())
+    for f in plan.head_files { all_files.push(f.clone()) }
+    for f in plan.base_files { all_files.push(f.clone()) }
+    ci_sort_dedup(mut all_files)
+
+    let report: RatchetDiffReport = ratchet_diff_findings(
+        base_findings.view_of(),
+        head_findings.view_of(),
+        plan.renames.view_of(),
+        splits.view_of(),
+    )
+    report.rule = STD_SILENT_CLONE_RULE
+    report.base_sha = from_sha
+    report.head_label = head_label
+    report.changed_files = all_files.len()
+    .Ok(report)
+}
+
+/// Renders `report` as human-readable text or pretty JSON, paired with its process exit code.
+pub fn RatchetDiffReport.render(
+    report: RatchetDiffReport,
+    mode: RatchetDiffMode,
+    format: OutputFormat,
+) -> (u8, str) {
+    let exit_code: u8 = if report.added > 0u64 && mode == .Enforce { 1u8 } else { 0u8 }
+    let mode_name: str = if mode == .Shadow { "shadow" } else { "enforce" }
+    let status: str = if report.added == 0u64 {
+        "pass"
+    } else if mode == .Shadow {
+        "shadow-fail"
+    } else {
+        "fail"
+    }
+    match format {
+        .Json => {
+            let env: JsonEnvelope = JsonEnvelope {
+                mode: mode_name,
+                status,
+                report: report.clone(),
+            }
+            (exit_code, "${std.json.encode_pretty(env)}\n")
+        },
+        .Human => {
+            let prefix: str = if mode == .Shadow { "shadow: " } else { "" }
+            let short: str = RatchetHead.short_sha(report.base_sha)
+            let label: str = if report.rule.len() > 0u64 { report.rule.clone() } else { "ratchet" }
+            if report.added == 0u64 {
+                let line: str = "${prefix}ok: ${label} ratchet clean vs ${short}"
+                line.push(" (0 new; ${report.head_total} total,")
+                line.push(" -${report.resolved} resolved; ${report.changed_files} file(s))\n")
+                return (exit_code, line)
+            }
+            let out: str = ""
+            for reg in report.regressions {
+                out.push("${reg.file}:${reg.line}: [${reg.rule}] ${reg.definition}")
+                out.push(" (occurrence ${reg.occurrence}): ${reg.message}\n")
+            }
+            out.push("${prefix}ratchet: ${report.added} new ${label} finding(s) vs ${short}")
+            out.push(" (${report.base_total} -> ${report.head_total},")
+            out.push(" -${report.resolved} resolved; ${report.changed_files} file(s))\n")
+            (exit_code, out)
+        },
+    }
+}
+
+priv fn CliOpts.parse(args: [str]) -> ParseResult {
+    let base_ref: str = ""
+    let head_rev: Option<str> = .None
+    let root_dir: Option<str> = .None
+    let ratchet: str = STD_SILENT_CLONE_RULE
+    let mode: RatchetDiffMode = .Enforce
+    let format: OutputFormat = .Human
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok: str = args[i]
+        i += 1u64
+        if tok == "-h" || tok == "--help" {
+            return .Help
+        } else if tok == "--shadow" {
+            mode = .Shadow
+        } else if tok == "--json" {
+            format = .Json
+        } else if tok == "--base" {
+            if i >= args.len() { return .Err { msg: "--base requires a value" } }
+            base_ref = args[i].clone()
+            i += 1u64
+        } else if ci_split_flag_eq(tok, "--base") is .Some(v) {
+            base_ref = v
+        } else if tok == "--head" {
+            if i >= args.len() { return .Err { msg: "--head requires a value" } }
+            head_rev = .Some(args[i].clone())
+            i += 1u64
+        } else if ci_split_flag_eq(tok, "--head") is .Some(v) {
+            head_rev = .Some(v)
+        } else if tok == "--root" {
+            if i >= args.len() { return .Err { msg: "--root requires a value" } }
+            root_dir = .Some(args[i].clone())
+            i += 1u64
+        } else if ci_split_flag_eq(tok, "--root") is .Some(v) {
+            root_dir = .Some(v)
+        } else if tok == "--ratchet" {
+            if i >= args.len() { return .Err { msg: "--ratchet requires a value" } }
+            ratchet = args[i].clone()
+            i += 1u64
+        } else if ci_split_flag_eq(tok, "--ratchet") is .Some(v) {
+            ratchet = v
+        } else {
+            return .Err { msg: "unknown option '${tok}'" }
+        }
+    }
+    if base_ref.len() == 0u64 { return .Err { msg: "--base REF is required" } }
+    if ratchet != STD_SILENT_CLONE_RULE {
+        return .Err {
+            msg: "unknown ratchet '${ratchet}' (supported: ${STD_SILENT_CLONE_RULE})",
+        }
+    }
+    .Run { opts: CliOpts { base_ref, head_rev, root_dir, mode, format } }
+}
+
+/// Entry point for `bdev ci ratchet-diff`.
+pub fn run_ci_ratchet_diff(
+    args: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let opts: CliOpts = match CliOpts.parse(args) {
+        .Run { opts } => opts,
+        .Help => return ci_write_out(CI_RATCHET_DIFF_USAGE),
+        .Err { msg } => {
+            std.sys.Stdio.eprintln("blood-dev ci ratchet-diff: ${msg}")
+            return 2u8
+        },
+    }
+    let root: str = match opts.root_dir {
+        .Some(dir) => dir,
+        .None => {
+            let top: CiRun = ci_exec("git", ["rev-parse", "--show-toplevel"], "", .None)
+            let trimmed: str = kz_trim_nl(top.stdout)
+            if !top.spawned || top.code != 0u64 || trimmed.len() == 0u64 {
+                std.sys.Stdio.eprintln("blood-dev ci ratchet-diff: not inside a git work tree")
+                return 2u8
+            }
+            trimmed
+        },
+    }
+    let head: RatchetHead = match opts.head_rev {
+        .Some(rev) => .Commit { rev },
+        .None => .Worktree,
+    }
+    let req: RatchetDiffRequest = RatchetDiffRequest { root, base_ref: opts.base_ref, head }
+    let report: RatchetDiffReport = match ratchet_diff_std_silent_clone(req) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("blood-dev ci ratchet-diff: ${msg}")
+            return 2u8
+        },
+    }
+    let (code, text): (u8, str) = report.render(opts.mode, opts.format)
+    let wrote: u8 = ci_write_out(text)
+    if wrote != 0u8 { return wrote }
+    code
+}

@@ -2264,3 +2264,201 @@ test "Loading u64.MAX overflow grow, lazy TinyLFU non-resurrection, window budge
     assert_slots_balanced(c_eager)
     assert_slots_balanced(c_lazy)
 }
+
+priv fn loading_test_index_updates<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) -> u64 {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let upd: u64 = st.index.updates
+    loading_unlock<K, V, E>(c, move st)
+    upd
+}
+
+priv fn loading_test_value_seq<V: std.Portable + std.Shareable, E: std.Portable>(
+    entries: Vec<Option<LoadingEntry<V, E>>>,
+    slot: u32,
+) -> Option<u64> {
+    if slot == NO_SLOT {
+        return .None
+    }
+    let si: u64 = slot.to_u64()
+    if si < entries.len_linear() && entries[si] is .Some(.Value { seq, .. }) {
+        .Some(seq)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy)
+priv struct InPlaceErrCheck {
+    priv ok: bool,
+    priv is_lru_tail: bool,
+    priv seq_changed: bool,
+    priv live_pending: u64,
+    priv deadline: Option<u64>,
+}
+
+priv fn loading_test_record_err_in_place(
+    c: Loading<str, u64, LoadErr>,
+    key: str,
+    now_ns: u64,
+    retry_ns: u64,
+    err_code: u64,
+) -> InPlaceErrCheck {
+    let st: LoadingState<str, u64, LoadErr> = loading_lock<str, u64, LoadErr>(c)
+    let upd0: u64 = st.index.updates
+    let len0: u64 = st.entries.len_linear()
+    let free0: u64 = st.free_entries.len()
+    let idx0: u32 = cache_probe<str, u32>(st.index, key, loading_key_m32<str>(key))
+    let slot0: u32 = if idx0 == NO_SLOT { NO_SLOT } else { st.index.slots.get(idx0.to_u64()).val }
+    let seq0: Option<u64> = loading_test_value_seq<u64, LoadErr>(st.entries, slot0)
+    let trash: Vec<std.sync.Shared<u64>> = Vec.new_linear<std.sync.Shared<u64>>()
+    let retained: bool = loading_record_err<str, u64, LoadErr>(
+        mut st,
+        key.clone(),
+        now_ns,
+        retry_ns,
+        100u64,
+        LoadErr { code: err_code },
+        mut trash,
+    )
+    let idx1: u32 = cache_probe<str, u32>(st.index, key, loading_key_m32<str>(key))
+    let slot1: u32 = if idx1 == NO_SLOT { NO_SLOT } else { st.index.slots.get(idx1.to_u64()).val }
+    let seq1: Option<u64> = loading_test_value_seq<u64, LoadErr>(st.entries, slot1)
+    let seq_changed: bool = seq0 is .Some(s0) && seq1 is .Some(s1) && s1 != s0
+    let live_pending: u64 = 0u64
+    for i in 0u64..st.pending_negatives.len() {
+        let p = st.pending_negatives[i]
+        if loading_pending_is_live<str, u64, LoadErr>(st, p.slot, p.seq, p.stale_until) {
+            live_pending += 1u64
+        }
+    }
+    let ok: bool = retained
+        && idx0 != NO_SLOT
+        && idx1 == idx0
+        && slot1 == slot0
+        && st.index.updates == upd0
+        && st.entries.len_linear() == len0
+        && st.free_entries.len() == free0
+        && trash.len_linear() == 0u64
+    let is_lru_tail: bool = idx1 != NO_SLOT && st.index.seg_tail[0] == idx1
+    let deadline: Option<u64> = if idx1 != NO_SLOT && st.index.has_custom_ttl && st.index.heap_pos.get(idx1.to_u64()) != NO_SLOT {
+        .Some(st.index.custom_expiry.get(idx1.to_u64()))
+    } else {
+        .None
+    }
+    loading_unlock<str, u64, LoadErr>(c, move st)
+    loading_release_vals<u64>(move trash)
+    InPlaceErrCheck { ok, is_lru_tail, seq_changed, live_pending, deadline }
+}
+
+test "Loading failed stale refresh extending backoff updates TTL in place on LRU" {
+    let calls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move calls) }
+    let cfg = LoadingConfig {
+        max_entries: 2u64,
+        policy: .Lru,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    }
+    let cl = must_loading<str, u64, LoadErr>(cfg)
+    defer cl.release()
+    assert get_u64_no_load(cl, "a", 0u64, 1u64, calls) == 1u64
+    assert get_u64_no_load(cl, "b", 5u64, 2u64, calls) == 2u64
+    let chk_lru = loading_test_record_err_in_place(cl, "a", 20u64, 50u64, 7u64)
+    assert chk_lru.ok && chk_lru.is_lru_tail && chk_lru.deadline == .Some(70u64)
+    assert loading_pending_len(cl) == 1u64
+    // Because "a" stayed at LRU tail, inserting "c" evicts "a" rather than "b".
+    assert get_u64_no_load(cl, "c", 25u64, 3u64, calls) == 3u64
+    assert loading_test_key_seg(cl, "a") == 255u8
+    assert loading_test_key_seg(cl, "b") != 255u8
+    assert_slots_balanced(cl)
+
+    // Without eviction, the stale value stays until stale_until (30), then serves the cached
+    // negative error until next_refresh_ns (70), and reloads at 70.
+    let cl_neg = must_loading<str, u64, LoadErr>(cfg)
+    defer cl_neg.release()
+    let s = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move s)
+    let r = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move r)
+    r.notify_all()
+    assert get_u64_no_load(cl_neg, "a", 0u64, 1u64, calls) == 1u64
+    let chk_neg = loading_test_record_err_in_place(cl_neg, "a", 20u64, 50u64, 9u64)
+    assert chk_neg.ok && chk_neg.is_lru_tail && chk_neg.deadline == .Some(70u64)
+    let c0: u64 = calls.load(.Acquire)
+    assert get_u64_err_code(cl_neg, "a", 25u64, 99u64, calls, s, r) == 1u64
+    assert get_u64_err_code(cl_neg, "a", 35u64, 99u64, calls, s, r) == 10009u64
+    assert calls.load(.Acquire) == c0
+    assert get_u64_no_load(cl_neg, "a", 70u64, 42u64, calls) == 42u64
+    assert calls.load(.Acquire) == c0 + 1u64
+    assert_slots_balanced(cl_neg)
+}
+
+test "Loading failed stale refresh extending backoff preserves TinyLFU segment and sketch" {
+    let calls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move calls) }
+    let s = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move s)
+    let r = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move r)
+    r.notify_all()
+
+    let ct = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 16u64,
+        policy: .TinyLfu,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    })
+    defer ct.release()
+    assert get_u64_no_load(ct, "a", 0u64, 1u64, calls) == 1u64
+    assert get_u64_no_load(ct, "b", 1u64, 2u64, calls) == 2u64
+    assert loading_test_key_seg(ct, "a") == SEG_PROBATION
+    let est0: u8 = loading_test_sketch_est(ct, "a")
+    let chk_ext = loading_test_record_err_in_place(ct, "a", 20u64, 50u64, 11u64)
+    assert chk_ext.ok && chk_ext.seq_changed && chk_ext.live_pending == 1u64 && chk_ext.deadline == .Some(70u64)
+    assert loading_pending_len(ct) == 1u64
+    assert loading_test_key_seg(ct, "a") == SEG_PROBATION
+    assert loading_test_sketch_est(ct, "a") == est0
+    // Overflowing retry_ns clears the custom-expiry heap node without promoting or bumping sketch,
+    // and advances seq so only the replacement pending negative node (12) remains live.
+    let chk_ovf = loading_test_record_err_in_place(ct, "a", 21u64, std.u64.MAX, 12u64)
+    assert chk_ovf.ok && chk_ovf.seq_changed && chk_ovf.live_pending == 1u64 && chk_ovf.deadline is .None
+    assert loading_pending_len(ct) == 2u64
+    assert loading_test_key_seg(ct, "a") == SEG_PROBATION
+    assert loading_test_sketch_est(ct, "a") == est0
+    assert get_u64_no_load(ct, "c", 35u64, 3u64, calls) == 3u64
+    assert loading_pending_len(ct) == 0u64
+    assert get_u64_err_code(ct, "a", 35u64, 99u64, calls, s, r) == 10012u64
+    assert get_u64_err_code(ct, "a", std.u64.MAX - 1u64, 99u64, calls, s, r) == 10012u64
+    assert_slots_balanced(ct)
+
+    // Inline failed stale refresh must not double-count in TinyLFU when retry_ns outlives stale_until.
+    let c_ext = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 16u64,
+        policy: .TinyLfu,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    })
+    defer c_ext.release()
+    let c_short = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 16u64,
+        policy: .TinyLfu,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 5u64,
+    })
+    defer c_short.release()
+    assert get_u64_no_load(c_ext, "a", 0u64, 1u64, calls) == 1u64
+    assert get_u64_no_load(c_short, "a", 0u64, 1u64, calls) == 1u64
+    assert get_u64_err_code(c_ext, "a", 12u64, 77u64, calls, s, r) == 1u64
+    assert get_u64_err_code(c_short, "a", 12u64, 77u64, calls, s, r) == 1u64
+    assert loading_test_sketch_est(c_ext, "a") == loading_test_sketch_est(c_short, "a")
+    assert loading_test_index_updates(c_ext) == 0u64
+    assert loading_test_index_updates(c_short) == 0u64
+    assert_slots_balanced(c_ext)
+    assert_slots_balanced(c_short)
+}

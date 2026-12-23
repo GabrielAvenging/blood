@@ -19,40 +19,6 @@ test "drive test_runner: link scratch paths sit in the output parent with bounde
     assert bare.rsp.starts_with(".blood-link-") && !bare.rsp.contains("/")
 }
 
-test "drive test_runner: scratch cleanup removes the response file, its Apple filelist and the staged temp" {
-    provide { std.os.Libc } {
-        let dir = scratch_work_dir("apple-scratch-clean")?
-        defer { std.os.remove_all(dir) ?? () }
-        let scratch = LinkScratch.of("$dir/app", 42i32, 77)
-        let rsp = scratch.rsp.clone()
-        let filelist = "${rsp}.filelist"
-        let tmp = scratch.tmp.clone()
-        write_rsp(rsp.clone(), "objs")?
-        write_rsp(filelist.clone(), "$dir/app.o\n")?
-        write_rsp(tmp.clone(), "binary")?
-        link_scratch_cleanup(scratch)?
-        assert !std.os.exists(rsp)?
-        assert !std.os.exists(filelist)?
-        assert !std.os.exists(tmp)?
-    }
-}
-
-/// Scratch removal is best effort: it runs after the binary is published (or after a linker's
-/// own diagnostic was captured), so a file it cannot remove must never fail the link.
-test "drive test_runner: a scratch path that cannot be removed is not a link failure" {
-    provide { std.os.Libc } {
-        let dir = scratch_work_dir("scratch-sweep")?
-        defer { std.os.remove_all(dir) ?? () }
-        let scratch = LinkScratch.of("$dir/app", 42i32, 77)
-        // A non-empty directory where the response file goes: unlink refuses it, the shape a
-        // Windows indexer's open handle takes on a finished build's temp files.
-        let stuck = scratch.rsp.clone()
-        std.os.mkdir_all("$stuck/keep")?
-        link_scratch_sweep(scratch)
-        assert std.os.exists("$stuck/keep")?
-    }
-}
-
 /// The link seam's exit mapping, the shell convention a failed cc or test child reports through.
 test "drive test_runner: a child exit maps to its code, 128 plus its signal, or 255" {
     assert exit_code(std.sys.Exit.Code { code: 3 }) == 3
@@ -175,6 +141,148 @@ test "drive test_runner: freestanding wasm32 and WASI executable/cdylib link mod
     }
 }
 
+/// Regression for issue #2770: `wasm-ld` (LLD 18+) records the basename of `-o` in the module's
+/// `name` section when symbols are retained (both `Release` with `keep_syms` and `Dev` builds),
+/// so linking the same object twice to different output paths must produce byte-identical
+/// modules with no temporary `.blood-link-` stem or output filename embedded, and leave no
+/// scratch entries behind on success or failure.
+test "drive test_runner: wasm32 links with retained symbols are byte-identical across output paths and clean up scratch" {
+    provide { std.os.Libc } {
+        let ld = link_wasm_ld_program()
+        if !run_cmd_ok([ld.clone(), "--version"]) { return }
+        let expect_module_name = (probe_lld_major(ld) ?? 0) >= 18
+        let cc = cc_program_for(WASM32_UNKNOWN)
+        if !run_cmd_ok([cc.clone(), "--version"]) { return }
+        let dir = scratch_work_dir("wasm-repro-name")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        write_rsp("$dir/app.ll", "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm32-unknown-unknown\"\ndefine i64 @app_run(i64 %i) #0 {\n  %r = add i64 %i, 1\n  ret i64 %r\n}\nattributes #0 = { \"wasm-export-name\"=\"app_run\" }\n")?
+        if !run_cmd_ok([cc.clone(), "-c", "--target=wasm32-unknown-unknown", "$dir/app.ll", "-o", "$dir/app.o"]) { return }
+
+        let disk = system_disk()
+        let cases: [(str, LinkKind, EmitPurpose, bool); 2] = [
+            ("rel", .CDylib, .Release, true),
+            ("dev", .Executable, .Dev, false),
+        ]
+        for (sub, kind, purpose, keep_syms) in cases {
+            let out_dir = "$dir/$sub"
+            std.os.mkdir_all(out_dir)?
+            let out1 = "$out_dir/1.wasm"
+            let out2 = "$out_dir/2.wasm"
+            let _ = link_objects_with(
+                LinkPlan {
+                    objects: ["$dir/app.o"],
+                    out_path: out1.clone(),
+                    kind,
+                    purpose,
+                    target: WASM32_UNKNOWN,
+                    keep_syms,
+                },
+                LinkInputs {},
+                cc,
+            )?
+            let _ = link_objects_with(
+                LinkPlan {
+                    objects: ["$dir/app.o"],
+                    out_path: out2.clone(),
+                    kind,
+                    purpose,
+                    target: WASM32_UNKNOWN,
+                    keep_syms,
+                },
+                LinkInputs {},
+                cc,
+            )?
+            let b1 = disk_read(mut disk, out1)?
+            let b2 = disk_read(mut disk, out2)?
+            assert b1.len() > 8 && b1[0] == 0 && b1[1] == 'a' && b1[2] == 's' && b1[3] == 'm'
+            assert std.bytes.eq(b1.view_of(), b2.view_of())
+            // `lld/wasm` added the `name` section's module-name subsection in LLVM 18; older
+            // fallback linkers (`LLD_FALLBACK_VERSIONS` includes 16 and 17) omit it.
+            if expect_module_name {
+                assert link_bytes_has(b1.view_of(), "module.wasm")
+            }
+            assert !link_bytes_has(b1.view_of(), ".blood-link-")
+            assert !link_bytes_has(b1.view_of(), "1.wasm")
+            assert !link_bytes_has(b1.view_of(), "2.wasm")
+
+            let entries = std.os.list_dir(out_dir)?
+            assert entries.len() == 2
+            for e in entries {
+                assert e.name == "1.wasm" || e.name == "2.wasm"
+            }
+        }
+
+        // A failing wasm link (WASI executable missing `_start`) also leaves no scratch dir.
+        let fail_dir = "$dir/fail"
+        std.os.mkdir_all(fail_dir)?
+        let failed = try {
+            let _ = link_objects_with(
+                LinkPlan {
+                    objects: ["$dir/app.o"],
+                    out_path: "$fail_dir/bad.wasm",
+                    kind: .Executable,
+                    purpose: .Dev,
+                    target: WASM32_WASI,
+                },
+                LinkInputs {},
+                cc,
+            )?
+            false
+        } catch { LinkFault.Cc { .. } => true, _ => ? }
+        assert failed
+        assert std.os.list_dir(fail_dir)?.len() == 0
+    }
+}
+
+test "drive test_runner: link_wasm_stage_out stages module.wasm inside scratch_dir" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("wasm-stage-out")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let plan = LinkPlan {
+            objects: [],
+            out_path: join_root_rel(dir, "app.wasm"),
+            kind: .CDylib,
+            purpose: .Release,
+            target: WASM32_UNKNOWN,
+        }
+        let scratch_dir = {
+            let (scratch, lease) = link_open_scratch(plan, 42, 7, LinkInputs {})?
+            let scratch_dir = lease.scratch.path.clone()
+            defer link_scratch_lease_cleanup(move lease)
+            assert scratch.scratch_dir == .Some(scratch_dir.clone())
+            let staged = link_wasm_stage_out(scratch_dir)
+            assert staged == join_root_rel(scratch_dir, "module.wasm")
+            assert !std.os.exists("${scratch.tmp}.d")?
+            write_file_bytes(staged, b"keep")?
+            let dup_code: i32 = try {
+                let (_, dup_lease) = link_open_scratch(plan, 42, 7, LinkInputs {})?
+                link_scratch_lease_cleanup(move dup_lease)
+                0
+            } catch {
+                std.os.Errno { code } => code
+            }
+            assert dup_code == std.os.EEXIST
+            assert link_test_read_text(staged)? == "keep"
+            scratch_dir
+        }
+        assert !std.os.exists(scratch_dir)?
+
+        if !(std.os.target() is .Windows | .Wasm) {
+            let bs_dir = "${dir}/a\\b"
+            std.os.mkdir_all(bs_dir)?
+            let bs_staged = link_wasm_stage_out(bs_dir)
+            assert bs_staged == "${bs_dir}/module.wasm"
+            write_rsp(bs_staged, "ok")?
+            assert std.os.exists("${bs_dir}/module.wasm")?
+            assert !std.os.exists("${bs_dir}\\module.wasm")?
+            std.os.remove_all(bs_dir)?
+            assert !std.os.exists(bs_staged)?
+        }
+    }
+}
+
 priv fn link_test_lock_dir_rejected(base: str, uid: u32) -> bool needs { std.os.Libc } {
     match move link_open_publish_lock_dir(base, uid) {
         .Some(d) => {
@@ -247,7 +355,6 @@ test "drive test_runner: publication leaves no .publish.lock beside the binary a
         let got = std.bytes.Bytes.new()
         std.os.read_file(out, mut got)?
         assert (got).to_str()? == "next"
-        link_scratch_cleanup(scratch)?
     }
 }
 
@@ -274,7 +381,6 @@ test "drive test_runner: two publications of one output serialize on the temp lo
         std.os.read_file(out, mut kept)?
         assert (kept).to_str()? == "published"
         assert std.os.exists(scratch.tmp)?
-        link_scratch_cleanup(scratch)?
     }
 }
 
@@ -334,36 +440,6 @@ priv fn link_test_set_tmp_env(tmpdir: str, temp: str, tmp: str) needs { std.os.L
     host_setenv("TMPDIR", tmpdir)
     host_setenv("TEMP", temp)
     host_setenv("TMP", tmp)
-}
-
-test "drive test_runner: scratch cleanup removes Apple prelink artifacts without touching unrelated files" {
-    provide { std.os.Libc } {
-        let dir = scratch_work_dir("apple-prelink-clean")?
-        defer { std.os.remove_all(dir) ?? () }
-        let scratch = LinkScratch.of("$dir/libfoo.a", 42i32, 77)
-        let prelink_exp = "${scratch.rsp}.prelink.exp"
-        let tmp_dir = "${scratch.tmp}.d"
-        let rsp_dir = "${scratch.rsp}.d"
-        let keep = "$dir/keep.txt"
-        write_rsp_exclusive(scratch.rsp.clone(), "objs")?
-        write_rsp_exclusive("${scratch.rsp}.filelist", "a.o\n")?
-        write_rsp_exclusive(prelink_exp.clone(), "_foo\n")?
-        write_rsp_exclusive(scratch.tmp.clone(), "ar")?
-        std.os.mkdir_all(tmp_dir)?
-        std.os.mkdir_all(rsp_dir)?
-        write_rsp_exclusive("$tmp_dir/nested.bin", "tmp")?
-        write_rsp_exclusive("$rsp_dir/prelink.o", "obj")?
-        write_rsp_exclusive(keep.clone(), "untouched")?
-        link_scratch_cleanup(scratch.clone())?
-        assert !std.os.exists(scratch.rsp)?
-        assert !std.os.exists("${scratch.rsp}.filelist")?
-        assert !std.os.exists(prelink_exp)?
-        assert !std.os.exists(scratch.tmp)?
-        assert !std.os.exists(tmp_dir)?
-        assert !std.os.exists(rsp_dir)?
-        assert std.os.exists(keep)?
-        assert link_test_read_text(keep)? == "untouched"
-    }
 }
 
 test "drive test_runner: publish lock refuses flat temp fallback when lock dir cannot be owned and rejects symlinks" {
@@ -707,7 +783,6 @@ test "drive test_runner: link_publish retries transient lock contention and succ
         }
         assert LockSleepCtrl.recorded() == [1_000_000u64]
         assert link_test_read_text(out)? == "new"
-        link_scratch_cleanup(scratch)?
     }
 }
 
@@ -2562,5 +2637,108 @@ test "publish companion paths and explicit cwd lock keys match host-aware split"
         } else {
             assert st.pdb_out == "a\\b.pdb" && st.implib_out == .Some("a\\b.lib")
         }
+    }
+}
+
+test "link_acquire_per_db_thinlto_lock disables cache without blocking on an exclusively locked alias" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("thinlto-perdb-alias")?
+        defer { std.os.remove_all(dir) ?? () }
+        let leaf = "0123456789abcdef"
+        let thin_dir = "$dir/thinlto"
+        let cache_dir = "$thin_dir/$leaf"
+        std.os.mkdir_all(thin_dir)?
+        let outer_fd = std.os.open(
+            "$dir/outer.lock",
+            std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC,
+            384,
+        )?
+        defer std.os.close_quiet(move outer_fd)
+        std.os.flock(outer_fd, .Exclusive)?
+        {
+            let root_dfd = std.os.DirFd.open_dir_nofollow(dir)?
+            defer std.os.DirFd.close_quiet(move root_dfd)
+            let thin_dfd = std.os.DirFd.open_dir_nofollow(thin_dir)?
+            defer std.os.DirFd.close_quiet(move thin_dfd)
+            root_dfd.borrow_dir().link_at_bytes(
+                std.bytes.of_str("outer.lock").view_of(),
+                thin_dfd.borrow_dir(),
+                std.bytes.of_str("${leaf}.lock").view_of(),
+                0,
+            )?
+            root_dfd.unlink_at("outer.lock", 0)?
+        }
+        assert link_test_lock_disabled(cache_dir)
+    }
+}
+
+test "link_objects_with directly sweeps stale dead-PID Blood scratch dirs beside output (#1850)" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let .Some(cur_scope) = link_stage_scope_with() else { assert false; return }
+        let dir = scratch_work_dir("link-exec-direct-sweep")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let fake_cc = path_join_sep(dir, "fake_cc.sh")
+        letest_write(fake_cc, "#!/bin/sh\nout=\nwhile [ $$# -gt 0 ]; do\n  if [ \"$$1\" = \"-o\" ]; then out=\"$$2\"; shift 2; continue; fi\n  shift\ndone\n[ -n \"$$out\" ] && printf 'BIN' > \"$$out\"\n")?
+        {
+            let fd_cc = std.os.open(fake_cc, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+            defer std.os.close_quiet(move fd_cc)
+            std.os.fchmod(fd_cc.borrow().raw_fd(), 493)?
+        }
+
+        let cmd = std.sys.command("/bin/sleep")
+        std.sys.arg(mut cmd, "30")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let dead_pid = child.pid()
+        std.sys.IoChild.abort(move child)
+
+        let out = path_join_sep(dir, "app")
+        let dead_scratch = link_scratch_stem(out, dead_pid.to_i32(), 77)
+        std.os.mkdir(dead_scratch, 448)?
+        write_file_bytes(path_join_sep(dead_scratch, LINK_STAGE_OWNER_FILE), link_stage_owner_payload(.Scratch, dead_pid, cur_scope))?
+        write_file_bytes(path_join_sep(dead_scratch, "link.rsp"), b"stale")?
+
+        let unmarked = path_join_sep(dir, ".b2-link-${dead_pid.to_u64()}-99")
+        std.os.mkdir(unmarked, 448)?
+        write_file_bytes(path_join_sep(unmarked, "keep"), b"user")?
+
+        let r = link_objects_with(
+            LinkPlan { objects: [], out_path: out.clone(), purpose: .Dev, target: host_target(), kind: .Executable },
+            LinkInputs {},
+            fake_cc,
+        )?
+        assert r.bin_path == out && std.os.exists(out)?
+        assert !std.os.exists(dead_scratch)?
+        assert link_test_read_text(path_join_sep(unmarked, "keep"))? == "user"
+    }
+}
+
+test "link_scratch_lease_cleanup preserves a replacement directory swapped into scratch_dir without falling back to unpinned sweep (#1850)" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-scratch-swap")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let out = path_join_sep(dir, "app")
+        let plan = LinkPlan { objects: [], out_path: out, target: host_target() }
+        let moved_away = path_join_sep(dir, "moved-away")
+        let victim = path_join_sep(dir, "victim")
+        std.os.mkdir(victim, 448)?
+        write_file_bytes(path_join_sep(victim, "precious"), b"keep-victim")?
+
+        let scratch_path = {
+            let (scratch, lease) = link_open_scratch(plan, std.os.current_pid().to_i32(), 42, LinkInputs {})?
+            defer link_scratch_lease_cleanup(move lease)
+            let .Some(sp) = scratch.scratch_dir else { assert false; return }
+            write_file_bytes(path_join_sep(sp, "link.rsp"), b"rsp")?
+            std.os.rename(sp, moved_away)?
+            std.os.rename(victim, sp)?
+            sp
+        }
+
+        assert link_test_read_text(path_join_sep(scratch_path, "precious"))? == "keep-victim"
+        assert !std.os.exists(path_join_sep(moved_away, "link.rsp"))?
     }
 }

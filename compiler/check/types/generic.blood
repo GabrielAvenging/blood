@@ -204,15 +204,143 @@ priv fn infer_evidence_slot(env: Env, slot: blood.SlotPath) -> Option<blood.Slot
     .None
 }
 
-priv fn infer_evidence_ty(env: Env, types: blood.Types, id: blood.TyId) -> blood.TyTree {
+pub fn infer_evidence_ty(env: Env, types: blood.Types, id: blood.TyId) -> blood.TyTree {
     let tree = blood.detach_ty(types, id)
     if env.sigs.slot.len() <= env.d.slots.len() { return tree }
     for node in mut tree.types.nodes {
         if node is .Named { slot, args } && infer_evidence_slot(env, slot) is .Some(path) {
             node = .Named { slot: path, args: args.clone() }
+        } else if node is .Variant { slot, variant } && infer_evidence_slot(env, slot) is .Some(path) {
+            node = .Variant { slot: path, variant }
         }
     }
     tree
+}
+
+priv struct ExpectedDiag {
+    priv expected: blood.TyTree
+    priv fix: Option<str>
+}
+
+/// Placeholder `TyId` for an unbound callee type parameter or abstract `Self` inside a diagnostic
+/// type tree. Reuses an existing solver variable when present; otherwise emits a synthetic
+/// `TyNode.Infer` past `s.elab.inf.slots.len()` without minting a solver slot, so `spell_ty`
+/// renders distinct `?N` placeholders that cannot collide with caller type parameters or trait
+/// names, and `ty_cut_back` still drops every temporary node.
+priv fn infer_diag_placeholder(
+    mut s: State,
+    existing: Option<blood.UVarId>,
+    mut next_var: u64,
+    at: blood.Site,
+) -> blood.TyId fails { blood.Unsupported } {
+    if existing is .Some(var) && elab_var_ty(s.elab.inf, var) is .Some(vty) {
+        return elab_head(mut s, vty)
+    }
+    if next_var > std.u32.MAX.to_u64() { fail missing(at, .Malformed) }
+    let var = blood.Ordinal.of<blood.UVarId>(next_var)
+    next_var += 1
+    ty(mut s, .Infer { var }, at)?
+}
+
+/// Import `pattern` from `sig.types` into the caller's slot space when some of `sig`'s generic
+/// parameters (or an open trait's `Self`) remain unbound, keeping fixed arguments and replacing
+/// unbound parameters and `Self` with distinct `?N` placeholders so diagnostic slot paths are
+/// always rebased without colliding with caller parameters or substituting the trait slot. Caller
+/// must wrap in `ty_cut` / `ty_cut_back`.
+priv fn infer_expected_pattern_id(
+    env: Env,
+    mut s: State,
+    sig: blood.Sig,
+    path: blood.SlotPath,
+    inf: Infer,
+    pattern: blood.TyId,
+    at: blood.Site,
+) -> blood.TyId fails { blood.Unsupported } {
+    let next_var = s.elab.inf.slots.len()
+    let binds: Vec<Option<blood.TyId>> = Vec.with_capacity(inf.binds.len())
+    for b in inf.binds {
+        let entry = match b {
+            .Fixed { ty: value } => value
+            .Var { var } => infer_diag_placeholder(mut s, .Some(var), mut next_var, at)?
+            .Open => infer_diag_placeholder(mut s, .None, mut next_var, at)?
+        }
+        binds.push(.Some(entry))
+    }
+    let self_map: TySelfMap = match (inf.self_mode, inf.self_ty) {
+        (.Open, .Some(value)) => .Replace { target: .Some(value) }
+        (.Open, .None) => .Replace {
+            target: .Some(infer_diag_placeholder(mut s, inf.self_var, mut next_var, at)?),
+        }
+        (.Closed, _) => .Keep
+    }
+    let spec = TyImportSpec {
+        params: .Subst { binds },
+        self_map,
+        paths: .Evidence { direct: env.d.slots.len() },
+        bounds: .Strict,
+        at,
+    }
+    // Every parameter binding is populated, `self_map` is never `Replace { target: None }`, and
+    // bounds are strict, so `None` violates the importer's contract.
+    sig_type_import(env.sigs, path, sig.types, pattern, spec, mut s.b.g.types, mut s.ty_index)?
+        ?? fail missing(at, .Malformed)
+}
+
+/// Shared evidence import, detachment, and `ty_cut` / `ty_cut_back` rollback for diagnostic
+/// expected types. When `mismatch` is given for a non-read check against a closed `pattern`, also
+/// compute `distinct_fix` before rolling back speculative type nodes.
+priv fn infer_expected_diag(
+    env: Env,
+    mut s: State,
+    sig: blood.Sig,
+    path: blood.SlotPath,
+    inf: Infer,
+    pattern: blood.TyId,
+    mismatch: Option<(blood.TyId, InferBindPolicy)>,
+    at: blood.Site,
+) -> ExpectedDiag fails { blood.Unsupported } {
+    let cut = ty_cut(s)
+    let out = try {
+        let paths = TyPathMap.Evidence { direct: env.d.slots.len() }
+        let hint = infer_hint_with_paths(env, mut s, sig, path, inf, pattern, at, paths)?
+        let imported = match hint {
+            .Some(value) => value
+            .None => infer_expected_pattern_id(env, mut s, sig, path, inf, pattern, at)?
+        }
+        let expected = infer_evidence_ty(env, s.b.g.types, imported)
+        let fix: Option<str> = match (mismatch, hint) {
+            (.Some((actual, policy)), .Some(dest)) if !(policy.rel is .Read) => {
+                let read_ctx = MatchContext { self_mode: inf.self_mode, rel: .Read, at }
+                let trial = MatchState { binds: inf.fixed(), self_ty: inf.self_ty }
+                if match_sig_type(env, s.b.g.types, sig.types, path, read_ctx, pattern, actual, mut trial)? {
+                    let why = distinct_fix(env, s.b.g.types, dest, actual, ExpectOrigin.to_distinct_fix(policy.origin), at)?
+                    if why != "" { .Some(why) } else { .None }
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        ExpectedDiag { expected, fix }
+    } catch {
+        err => { ty_cut_back(mut s, cut); fail err }
+    }
+    ty_cut_back(mut s, cut)
+    out
+}
+
+/// Detached expected-type tree for `pattern` in the caller's slot space, rolling back any
+/// speculative nodes interned into `s.b.g.types`.
+pub fn infer_expected_ty(
+    env: Env,
+    mut s: State,
+    sig: blood.Sig,
+    path: blood.SlotPath,
+    inf: Infer,
+    pattern: blood.TyId,
+    at: blood.Site,
+) -> blood.TyTree fails { blood.Unsupported } {
+    infer_expected_diag(env, mut s, sig, path, inf, pattern, .None, at)?.expected
 }
 
 pub fn infer_bind_rel(env: Env, mut s: State, mut inf: Infer, sig: blood.Sig, path: blood.SlotPath, pattern: blood.TyId, actual: blood.TyId, policy: InferBindPolicy) fails { blood.Rejected, blood.Unsupported } {
@@ -230,23 +358,12 @@ pub fn infer_bind_rel(env: Env, mut s: State, mut inf: Infer, sig: blood.Sig, pa
         infer_sync_vars(mut s, mut inf)?
         return
     }
-    let hint = infer_hint_with_paths(env, mut s, sig, path, inf, pattern, at, .Evidence { direct: env.d.slots.len() })?
-    let expected: blood.TyTree = match hint {
-        Option.Some(value) => infer_evidence_ty(env, s.b.g.types, value)
-        Option.None => blood.detach_ty(sig.types, pattern)
-    }
+    let diag = infer_expected_diag(env, mut s, sig, path, inf, pattern, .Some((actual, policy)), at)?
     let args: Vec<blood.DiagArg> = []
-    if !(policy.rel is Rel.Read) && hint is Option.Some(dest) {
-        let read_ctx = MatchContext { self_mode, rel: Rel.Read, at }
-        let trial = MatchState { binds: inf.fixed(), self_ty: inf.self_ty }
-        if match_sig_type(env, s.b.g.types, sig.types, path, read_ctx, pattern, actual, mut trial)? {
-            let why = distinct_fix(env, s.b.g.types, dest, actual, ExpectOrigin.to_distinct_fix(policy.origin), at)?
-            if why != "" { args.push(blood.DiagArg.Word { text: why }) }
-        }
-    }
-    args.push(blood.DiagArg.Ty { ty: expected })
-    args.push(blood.DiagArg.Ty { ty: infer_evidence_ty(env, s.b.g.types, actual) })
-    fail reject(at, blood.Code.TypeMismatch, args)
+    if diag.fix is .Some(text) { args.push(.Word { text }) }
+    args.push(.Ty { ty: diag.expected })
+    args.push(.Ty { ty: infer_evidence_ty(env, s.b.g.types, actual) })
+    fail reject(at, .TypeMismatch, args)
 }
 
 /// Bind the callee's generics (and a trait call's `Self`) from argument `node`. One still being
@@ -307,7 +424,10 @@ pub fn infer_try_solve(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotP
     if !inf.open() && !(inf.self_mode is MatchSelf.Open && inf.self_ty is Option.None) { return }
     let origin = ExpectOrigin.Branch { site: at }
     if hint is Option.Some(value) {
-        infer_bind_rel(env, mut s, mut inf, sig, path, ret, value, InferBindPolicy { rel: Rel.Read, origin })?
+        // The caller reads the result. The hint is the expected side of this relation.
+        let result = infer_param_cty(env, mut s, mut inf, sig, path, ret, origin)?
+        elab_unify_cty(env, mut s, value, result, Rel.Read, origin, blood.Code.TypeMismatch)?
+        infer_sync_vars(mut s, mut inf)?
     }
     let solved = inf.fixed()
     let _ = bound_solve(env, mut s, sig, path, mut solved, at, 0)?
@@ -624,9 +744,12 @@ priv fn match_sig_type_seen(env: Env, types: blood.Types, source: blood.Types, p
             match_binding_rel(env, types, ctx, mut st.self_ty, actual)?
         }
         blood.TyNode.View { elem } if ctx.rel is Rel.Read => {
-            // A view meets a view layer for layer: `view T` on a `view str` binds T = str.
-            let inner = if a is blood.TyNode.View { elem: ae } { below(actual, ae, ctx.at)? } else { actual }
-            match_sig_type_seen(env, types, source, prefix, ctx, below(pattern, elem, ctx.at)?, inner, mut st, mut seen)?
+            // Pair existing views. Adding one uses the entire conversion, even for a bound T.
+            let (inner, rel) = if a is blood.TyNode.View { elem: ae } {
+                (below(actual, ae, ctx.at)?, Rel.Read)
+            } else { (actual, Rel.Exact) }
+            let child = MatchContext { self_mode: ctx.self_mode, rel, at: ctx.at }
+            match_sig_type_seen(env, types, source, prefix, child, below(pattern, elem, ctx.at)?, inner, mut st, mut seen)?
         }
         _ => {
             if ctx.rel is Rel.Read && a is blood.TyNode.View { elem: inner } {
@@ -714,6 +837,29 @@ pub fn std_vec_in(env: Env, types: blood.Types, nominal: blood.TyId, at: blood.S
 
 pub fn std_vec(env: Env, s: State, nominal: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
     std_vec_in(env, s.b.g.types, nominal, at)?
+}
+
+/// `std.Vec<elem>` return type extracted from a callee signature without interning into
+/// `s.b.g.types`: `slot` is rebased into the caller's slot space and `elem` lives in `sig.types`.
+pub struct StdVecRet {
+    pub slot: blood.SlotPath
+    pub elem: blood.TyId
+}
+
+/// If `ret` in `sig.types` (reached via `path`) is `std.Vec<E>`, return its rebased `std.Vec`
+/// slot path and the signature-local `TyId` of `E`.
+pub fn std_vec_ret_in(
+    env: Env,
+    sig: blood.Sig,
+    path: blood.SlotPath,
+    ret: blood.TyId,
+    at: blood.Site,
+) -> Option<StdVecRet> fails { blood.Unsupported } {
+    if blood.Ordinal.index(ret) >= sig.types.nodes.len() { fail missing(at, .Malformed) }
+    let .Named { slot, args } = sig.types.nodes[blood.Ordinal.index(ret)] else { return .None }
+    let vec_slot = rebase(env, path, slot, at)?
+    let .Some(elem) = std_vec_sig(nominal_sig_view(env, vec_slot, at)?, ret, args, at)? else { return .None }
+    .Some(StdVecRet { slot: vec_slot, elem })
 }
 
 @derive(Copy)
@@ -806,8 +952,9 @@ pub fn arena_offset(env: Env, mut s: State, r: Request, index: std.meta.Expr, id
     let n = expr(env, mut s, child(r, index, Option.Some(id)))?
     let _ = elab_expect(env, mut s, n, id, Rel.Read, ExpectOrigin.Index { site: at }, blood.Code.InvalidIndexType)?
     let Option.Some(b) = arena_id_word_bits(env, s, id, at)? else { fail reject(at, blood.Code.InvalidIndexType, [pat_type_arg(s.b.g.types, id)]) }
+    let base = unview_arena_index(env, mut s, n, index)?
     let raw_ty = ty(mut s, blood.TyNode.Int { signed: false, bits: b }, at)?
-    let raw = agg_project(mut s, n, VStep.Field { index: 0, ty: raw_ty }, raw_ty, index)
+    let raw = agg_project(mut s, base, VStep.Field { index: 0, ty: raw_ty }, raw_ty, index)
     let word = index_ty(mut s, at)?
     widen_unsigned(env, mut s, raw, word, index)?
 }

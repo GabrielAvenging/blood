@@ -60,7 +60,8 @@ namespace cache
 /// not exceed [[MAX_ENTRIES]] (matching [[Config.validate]]).
 @derive(Eq, Show, Copy)
 pub struct LoadingConfig {
-    /// Maximum number of live cached entries (`0` = unbounded by count when `max_weight > 0`).
+    /// Maximum number of live cached entries (`0` = no explicit count limit when
+    /// `max_weight > 0`, still capped at [[MAX_ENTRIES]]).
     pub max_entries: u64 = 0,
     /// Maximum sum of live entry weights (`0` = disabled). In weight-only mode
     /// (`max_entries == 0`), a returned weight of `0` is charged as `1` so retained entries
@@ -798,15 +799,15 @@ priv fn loading_pending_needs_grow<K, V: std.Portable + std.Shareable, E: std.Po
     }
 }
 
-/// Normalizes TinyLFU segment weight/count budgets after global capacity is satisfied.
-/// A second `cache_evict_to_fit_into` call enters its `!cache_over_capacity` branch so Window
-/// is still demoted when expiry purging alone resolved global over-capacity.
+/// Normalizes TinyLFU segment weight/count budgets after a purge or `u64.MAX` pre-eviction.
+/// `cache_evict_to_fit_into` drains Window on both branches, so callers that already ran it only
+/// need `cache_demote_protected` directly.
 priv fn loading_normalize_segments<K, V: std.Portable + std.Shareable, E: std.Portable>(
     mut st: LoadingState<K, V, E>,
     now_ns: u64,
     mut evicted: Vec<u32>,
 ) {
-    if st.index.config.policy is Policy.TinyLfu {
+    if st.index.config.policy is .TinyLfu {
         cache_evict_to_fit_into<K, u32>(mut st.index, now_ns, true, mut evicted)
         cache_demote_protected<K, u32>(mut st.index)
     }
@@ -944,7 +945,9 @@ priv fn loading_reweight_entry_to_one<K: Eq + Hash, V: std.Portable + std.Sharea
     st.index.total_weight = st.index.total_weight + 1u64
     st.index.seg_weight[seg_idx] = st.index.seg_weight[seg_idx] + 1u64
     cache_evict_to_fit_into<K, u32>(mut st.index, now_ns, true, mut evicted)
-    loading_normalize_segments<K, V, E>(mut st, now_ns, mut evicted)
+    if st.index.config.policy is .TinyLfu {
+        cache_demote_protected<K, u32>(mut st.index)
+    }
     loading_drain_evicted_slots<K, V, E>(mut st, evicted, mut trash_vals)
 }
 
@@ -1327,9 +1330,9 @@ priv fn loading_detach_matching_flight<K: Eq + Hash, V: std.Portable + std.Share
 }
 
 /// Records a failed load for `key` while holding `st`. Returns `true` if a still-valid stale
-/// value was retained (extending its index TTL and saving `last_err` when `retry_ns` outlives
-/// `stale_until`), or `false` after storing a negative `Failure` entry (or removing `key`
-/// when `retry_ns == 0`).
+/// value was retained (extending its index TTL in place without touching recency, TinyLFU sketch
+/// counts, or `updates`, and saving `last_err` when `retry_ns` outlives `stale_until`), or `false`
+/// after storing a negative `Failure` entry (or removing `key` when `retry_ns == 0`).
 priv fn loading_record_err<K: Eq + Hash + Clone, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
     mut st: LoadingState<K, V, E>,
     key: K,
@@ -1340,7 +1343,9 @@ priv fn loading_record_err<K: Eq + Hash + Clone, V: std.Portable + std.Shareable
     mut trash_vals: Vec<std.sync.Shared<V>>,
 ) -> bool {
     loading_flush_stale_transitions<K, V, E>(mut st, store_now_ns, mut trash_vals)
-    if st.index.peek_at(key, store_now_ns) is .Some(slot) {
+    let idx_slot: u32 = cache_peek_slot_at<K, u32>(st.index, key, store_now_ns)
+    if idx_slot != NO_SLOT {
+        let slot: u32 = st.index.slots.get(idx_slot.to_u64()).val
         let si: u64 = slot.to_u64()
         let taken = loading_replace<Option<LoadingEntry<V, E>>>(mut st.entries[si], .None)
         if move taken is .Some(entry) {
@@ -1352,31 +1357,15 @@ priv fn loading_record_err<K: Eq + Hash + Clone, V: std.Portable + std.Shareable
                         } else {
                             loading_deadline_add(store_now_ns, retry_ns)
                         }
-                        if retry_ns > 0u64 && loading_deadline_after(next_r, stale_until) {
+                        let extends_past_stale: bool = retry_ns > 0u64 && loading_deadline_after(next_r, stale_until)
+                        let (next_seq, next_last_err): (u64, Option<E>) = if extends_past_stale {
                             let new_seq: u64 = loading_next_nonzero(mut st.next_seq)
                             let (use_custom, custom_ttl): (bool, u64) = loading_custom_ttl(store_now_ns, next_r)
-                            let updated = LoadingEntry<V, E>.Value {
-                                value: move value,
-                                fresh_until,
-                                stale_until,
-                                next_refresh_ns: next_r,
-                                weight,
-                                last_err: .Some(err.clone()),
-                                seq: new_seq,
-                            }
-                            let new_slot: u32 = loading_alloc_entry<K, V, E>(mut st, move updated, mut trash_vals)
-                            let evicted: Vec<u32> = Vec.new<u32>()
-                            cache_put_evicting<K, u32>(mut st.index, key.clone(), new_slot, weight, use_custom, custom_ttl, store_now_ns, mut evicted)
-                            loading_drain_evicted_slots<K, V, E>(mut st, evicted, mut trash_vals)
-                            if stale_until is .Some(st_ts) && loading_pending_is_live<K, V, E>(st, new_slot, new_seq, st_ts) {
-                                loading_pending_push<K, V, E>(mut st, PendingNegative<K> {
-                                    stale_until: st_ts,
-                                    slot: new_slot,
-                                    seq: new_seq,
-                                    key: key.clone(),
-                                })
-                            }
-                            return true
+                            let next_ttl: Option<u64> = if use_custom { .Some(custom_ttl) } else { .None }
+                            cache_set_ttl_in_place<K, u32>(mut st.index, idx_slot, store_now_ns, next_ttl)
+                            (new_seq, .Some(err.clone()))
+                        } else {
+                            (seq, .None)
                         }
                         let prev = loading_replace<Option<LoadingEntry<V, E>>>(
                             mut st.entries[si],
@@ -1386,11 +1375,19 @@ priv fn loading_record_err<K: Eq + Hash + Clone, V: std.Portable + std.Shareable
                                 stale_until,
                                 next_refresh_ns: next_r,
                                 weight,
-                                last_err: .None,
-                                seq,
+                                last_err: move next_last_err,
+                                seq: next_seq,
                             }),
                         )
                         loading_stash_entry_opt<V, E>(move prev, mut trash_vals)
+                        if extends_past_stale && stale_until is .Some(st_ts) {
+                            loading_pending_push<K, V, E>(mut st, PendingNegative<K> {
+                                stale_until: st_ts,
+                                slot,
+                                seq: next_seq,
+                                key: key.clone(),
+                            })
+                        }
                         return true
                     }
                     let prev = loading_replace<Option<LoadingEntry<V, E>>>(

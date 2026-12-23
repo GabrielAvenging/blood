@@ -131,13 +131,22 @@ priv fn qv2_same_program_surface(a: blood.drive_core.PkgProgram, b: blood.drive_
 
 /// Whether `ord` is a valid `LoadPurpose.Ordinary` projection of the drift-checked `Test`
 /// package `all`. In `pkg_table`, every package stays present with identical fields between
-/// `Test` and `Ordinary`, except a non-root package whose FFI was reachable only through
-/// `test_deps` or a test-rooted grant drops `allow_ffi` together with `Cap.Ffi.bit()`.
+/// `Test` and `Ordinary`, except non-external packages drop `test_deps` and a non-root package
+/// whose FFI was reachable only through `test_deps` or a test-rooted grant drops `allow_ffi`
+/// together with `Cap.Ffi.bit()`.
 priv fn qv2_ordinary_pkg_matches(all: blood.PkgMeta, ord: blood.PkgMeta) -> bool {
+    if ord.test_deps.len() != 0 { return false }
     if all == ord { return true }
     let ffi_bit = blood.Cap.Ffi.bit()
-    if all.is_root || !all.allow_ffi || ord.allow_ffi || (all.caps & ffi_bit) == 0u32 { return false }
-    blood.PkgMeta { allow_ffi: false, caps: all.caps & ~ffi_bit, ..all.clone() } == ord
+    let drop_ffi = !all.is_root && all.allow_ffi && !ord.allow_ffi && (all.caps & ffi_bit) != 0u32
+    let drop_test_deps = !all.is_external && all.test_deps.len() != 0
+    if !drop_ffi && !drop_test_deps { return false }
+    blood.PkgMeta {
+        allow_ffi: if drop_ffi { false } else { all.allow_ffi },
+        caps: if drop_ffi { all.caps & ~ffi_bit } else { all.caps },
+        test_deps: if drop_test_deps { [] } else { all.test_deps.clone() },
+        ..all.clone()
+    } == ord
 }
 
 /// Whether `ord` is an ordered subsequence of `all` (both sorted by `pkg_discover_purpose`):
@@ -157,7 +166,7 @@ priv fn qv2_unnameable_subseq(all: [str], ord: [str]) -> bool {
 /// Verify the `Ordinary` re-capture matches the drift-checked `Test` checkout: identical manifest
 /// digest, member/wildcard directories, package names, and decoded root manifest identity;
 /// `unnameable` is an ordered subsequence of `all_program.unnameable`; the same package table in
-/// order with at most non-root `test_deps`-only FFI cleared; and the exact ordered non-test file
+/// order with non-external `test_deps` and at most non-root `test_deps`-only FFI cleared; and the exact ordered non-test file
 /// subsequence with unchanged batches and digests.
 /// Any concurrent edit, capability widening, removal, addition, or rebatch fails closed as drift.
 priv fn qv2_ordinary_matches_all(
@@ -312,8 +321,8 @@ priv fn qv2_seal_has_test_units(cache_root: str, seal: blood.query.QueryIndex) -
 priv fn qv2_run_open_err(err: AdmitOpenError, store_dir: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     match err {
         .MissingHead => qv2_host_refused(HostRefusal { text: FROZEN_MISSING_HEAD_MESSAGE }, fmt, 1u8)
-        .OpenFailed { message } => blood.diag.Rendered { text: "error: the store at $store_dir cannot be opened: $message\n", code: 2u8 }
-        .WrongBranch => blood.diag.Rendered { text: "error: this store belongs to another branch\n", code: 2u8 }
+        .OpenFailed { message } => qv2_host_refused(HostRefusal { text: "the store at $store_dir cannot be opened: $message" }, fmt, 2)
+        .WrongBranch => qv2_host_refused(HostRefusal { text: "this store belongs to another branch" }, fmt, 2)
     }
 }
 
@@ -332,12 +341,130 @@ priv enum EmitSessionRetention {
     Keep
 }
 
-@derive(Copy)
+/// Standalone-script source overlay passed by `blood run FILE.blood`: attaches `default_ns` so the
+/// staged unit parses without rewriting source bytes (opting the run out of incremental
+/// stat/checkout reuse and workspace seal acceptance while `default_ns` is non-empty), and remaps
+/// `staged_path` back to `display_path` when rendering compile-time diagnostics.
+priv struct ScriptSourceOverride {
+    priv staged_path: str
+    priv display_path: str
+    priv default_ns: str = ""
+}
+
 priv struct Qv2RunOpts {
     build_resolved: bool = false
     force_scratch_artifacts: bool = false
     disable_dev_image: bool = false
     emit_retention: EmitSessionRetention = .Release
+    priv script_source: Option<ScriptSourceOverride> = .None
+}
+
+@derive(Copy)
+priv enum StagedUnitField { DefaultNs, Path }
+
+priv fn ScriptSourceOverride.remap_path(s: ScriptSourceOverride, path: str) -> str {
+    if path == s.staged_path { s.display_path.clone() } else { path.clone() }
+}
+
+priv fn ScriptSourceOverride.update_staged_units(s: ScriptSourceOverride, mut capture: QueryCapture, field: StagedUnitField) {
+    for i in 0u64..capture.delta.ops.len() {
+        let matched = capture.delta.ops[i] is .Upsert { unit } && unit.path == s.staged_path
+        if !matched { continue }
+        let taken = std.mem.replace<blood.ingest.DeltaOp>(mut capture.delta.ops[i], .RemoveFile { path: "" })
+        match move taken {
+            .Upsert { unit } => {
+                let updated = move unit
+                match field {
+                    .DefaultNs => { updated.default_ns = s.default_ns.clone() }
+                    .Path => { updated.path = s.display_path.clone() }
+                }
+                capture.delta.ops[i] = .Upsert { unit: move updated }
+            }
+            .RemoveKey { .. } | .RemoveFile { .. } => ()
+        }
+    }
+}
+
+/// Tag the staged script unit's `default_ns` in place. Kept as a namespace-private free function
+/// (rather than `priv fn ScriptSourceOverride.*`, which is file-private) so `run_tests.blood`
+/// shares the exact production helper without widening visibility.
+priv fn script_source_apply_default_ns(s: ScriptSourceOverride, mut capture: QueryCapture) {
+    if s.default_ns == "" { return }
+    s.update_staged_units(mut capture, .DefaultNs)
+}
+
+priv fn ScriptSourceOverride.remap_diag(s: ScriptSourceOverride, d: blood.Diag) -> blood.Diag {
+    let .Some(ds) = blood.declaration_sites(d) else { return d.clone() }
+    let first = s.remap_path(ds.first)
+    let second = s.remap_path(ds.second)
+    if first == ds.first && second == ds.second { return d.clone() }
+    blood.DeclarationSites { label: ds.label, first, second }.diagnostic(d.site)
+}
+
+priv fn ScriptSourceOverride.remap_capture(s: ScriptSourceOverride, mut capture: QueryCapture) {
+    if s.staged_path == s.display_path { return }
+    s.update_staged_units(mut capture, .Path)
+}
+
+/// Rewrite staged `.Store` context paths in place without cloning `StoreSpanContext` payloads.
+/// `query_issue_contexts` produces only `.Store` entries.
+priv fn ScriptSourceOverride.remap_contexts(s: ScriptSourceOverride, mut contexts: Map<blood_core.DefId, blood.diag.DiagSpanContext>) {
+    if s.staged_path == s.display_path { return }
+    let vals: [blood.diag.DiagSpanContext] = contexts.values_view_mut()
+    for i in 0u64..vals.len() {
+        let matched = vals[i] is .Store { ctx, .. } && ctx.path == s.staged_path
+        if !matched { continue }
+        let taken = std.mem.replace<blood.diag.DiagSpanContext>(mut vals[i], .Text { path: "", source: "" })
+        match move taken {
+            .Store { ctx, hint } => {
+                let updated = move ctx
+                updated.path = s.display_path.clone()
+                vals[i] = .Store { ctx: move updated, hint }
+            }
+            .Presented { .. } | .Text { .. } => ()
+        }
+    }
+}
+
+priv fn ScriptSourceOverride.refusal(
+    s: ScriptSourceOverride,
+    fault: ImportFault,
+    pin: blood_core.PublishFence,
+    mut capture: QueryCapture,
+    request: blood.query.QueryRequest,
+    fmt: blood.diag.RenderFormat,
+    errors: blood.diag.ErrorLimit,
+) -> blood.diag.Rendered {
+    if s.staged_path != s.display_path && fault is .Rejected(rows) {
+        let out: Vec<blood.ingest.LocatedFault> = Vec.with_capacity(rows.len())
+        for lf in rows {
+            let diags: Vec<blood.Diag> = [s.remap_diag(d) for d in lf.diags]
+            out.push(blood.ingest.LocatedFault {
+                path: s.remap_path(lf.path),
+                span: lf.span,
+                diags,
+                whole_file: lf.whole_file,
+            })
+        }
+        s.remap_capture(mut capture)
+        return qv2_refusal(.Rejected(out), pin, capture, request, fmt, errors)
+    }
+    qv2_refusal(fault, pin, capture, request, fmt, errors)
+}
+
+priv fn qv2_refusal_for(
+    fault: ImportFault,
+    pin: blood_core.PublishFence,
+    mut capture: QueryCapture,
+    request: blood.query.QueryRequest,
+    fmt: blood.diag.RenderFormat,
+    errors: blood.diag.ErrorLimit,
+    ov: Option<ScriptSourceOverride>,
+) -> blood.diag.Rendered {
+    match ov {
+        .Some(s) => s.refusal(fault, pin, mut capture, request, fmt, errors)
+        .None => qv2_refusal(fault, pin, capture, request, fmt, errors)
+    }
 }
 
 priv fn qv2_run_in(raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, build_resolved: bool) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
@@ -521,10 +648,11 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let build = cmd is .Build { kind, emit_ir: false, state_type: .None, .. } &&
         build_product_kind_ok(kind) && request.mode is .Incremental && !image
     let cache_root = k2_cache_dir(db)
-    let has_private_build = build && !inv.frozen &&
+    let script_default_ns = opts.script_source is .Some(s) && s.default_ns != ""
+    let has_private_build = !script_default_ns && build && !inv.frozen &&
         (std.sys.Fs.exists("$cache_root/build/cursor/HEAD") ?? false) &&
         qv2_usable_seal("$cache_root/build", .Selection, request)
-    let has_store_head = build && (std.sys.Fs.exists("${k2_store_dir(db)}/HEAD") ?? false)
+    let has_store_head = !script_default_ns && build && (std.sys.Fs.exists("${k2_store_dir(db)}/HEAD") ?? false)
     let ws_seal: Option<blood.query.QueryIndex> = if has_store_head {
         qv2_read_usable_seal(cache_root, .BranchGreen, request)
     } else { .None }
@@ -566,7 +694,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         request.cache_dir.push(if image { "/image" } else { "/build" })
     }
     let borrowed = build && can_borrow
-    let use_stats = (request.index is .Selection || qv2_accepts_checkout(cmd) || (borrowed && !inv.frozen)) && request.mode is .Incremental
+    let use_stats = !script_default_ns && (request.index is .Selection || qv2_accepts_checkout(cmd) || (borrowed && !inv.frozen)) && request.mode is .Incremental
     let stage_only = cmd is .Load { mode: .StageOnly, .. }
     let frozen_build = inv.frozen && !image && request.index is .BranchGreen && cmd is .Build { .. } && std.os.target_os() != 2u8
     // Scoped `check`, `load --stage-only`, and non-image POSIX `--frozen build` (including
@@ -575,7 +703,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     // incremental runs still save `sources.stat` whenever missed or newly settled files dirty it.
     // Windows stays off `frozen_build` because `capture_file` already disables source-stat hits
     // there (`target_os() != 2u8`) and `discovery_cache` lacks that guard on local manifests.
-    let read_stats = use_stats || (request.mode is .Incremental && (cmd is .Check { .. } || borrowed || stage_only || frozen_build))
+    let read_stats = !script_default_ns && (use_stats || (request.mode is .Incremental && (cmd is .Check { .. } || borrowed || stage_only || frozen_build)))
     let store_dir = if request.index is .Selection { "${request.cache_dir}/cursor" } else { k2_store_dir(db) }
     active_store_dir = store_dir.clone()
     // Never use a workspace owner for a disposable image cursor.
@@ -583,7 +711,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         (blood.query.IMAGE_WRITER, blood.query.IMAGE_BRANCH)
     } else { (blood.query.K2_WRITER, branch.clone()) }
     let oracle = blood.drive.admit.OracleMode.from_cache(request.mode)
-    let accept_head = qv2_accepts_checkout(cmd)
+    let accept_head = !script_default_ns && qv2_accepts_checkout(cmd)
     let policy = if inv.frozen { blood.drive.admit.AdmitPolicy.frozen_with(oracle) }
         else if accept_head { blood.drive.admit.AdmitPolicy.certify_policy(oracle) }
         else { blood.drive.admit.AdmitPolicy.stage(oracle) }
@@ -665,6 +793,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let discover_ns = blood.drive_core.advance_span(mut prof, mut phase, .Read)
     if lib.paths.len() != 0 { request.upstream = .Some(lib.key) }
     let capture = query_v2_capture_profiled(mut disk, root, program, mut stats, read_stats, mut prof)
+    if opts.script_source is .Some(s) { script_source_apply_default_ns(s, mut capture) }
     let read_ns = blood.drive_core.advance_span(mut prof, mut phase, .OpenStore)
     // A cold K2 store is created under the driver's own database directory, which this verb
     // owns because the shadow path never opens the legacy store.
@@ -683,7 +812,8 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     qv2_pkg_parameters(program.names, capture.delta.pkgs, lib.packages, mut request)
     if capture.faults.len() > 0 {
         blood.drive_core.advance_span(mut prof, mut phase, .Render)
-        let out = qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors)
+        let faults = std.mem.replace<Vec<blood.ingest.LocatedFault>>(mut capture.faults, [])
+        let out = qv2_refusal_for(.Rejected(move faults), owner.owner(), mut capture, request, fmt, inv.errors, opts.script_source)
         qv2_put_resident_session(mut resident, move owner)
         return out
     }
@@ -738,9 +868,11 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     if patch is .None && capture.omitted.len() != 0 {
         fallback_ns = blood.drive_core.advance_span(mut prof, mut phase, .Read)
         capture = query_v2_capture_profiled(mut disk, root, program, mut stats, false, mut prof)
+        if opts.script_source is .Some(s) { script_source_apply_default_ns(s, mut capture) }
         if capture.faults.len() != 0 {
             blood.drive_core.advance_span(mut prof, mut phase, .Render)
-            let out = qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors)
+            let faults = std.mem.replace<Vec<blood.ingest.LocatedFault>>(mut capture.faults, [])
+            let out = qv2_refusal_for(.Rejected(move faults), owner.owner(), mut capture, request, fmt, inv.errors, opts.script_source)
             qv2_put_resident_session(mut resident, move owner)
             return out
         }
@@ -761,15 +893,18 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         patch = lib.overlay(mut disk, root, std_cache, cmd, mut owner, capture.delta, workers, program.names, mut decls, mut sites)
         if patch is .Some { admit_path = "overlay" }
     }
-    let imported = if patch is .Some(edits) { edits } else {
+    let (imported, projection) = if patch is .Some(edits) { (edits, CheckoutProjection.Complete) } else {
         lib.load(mut disk, std_cache)?
         let full_t0 = qv2_sub_begin(prof)
         sites = ImportSites {}
-        let imported_edits: Vec<blood_core.EditOp> = try { import_query_edits(mut owner, lib, capture.delta, rule, [], workers, program.names, mut decls, mut sites)? }
+        let options = CheckoutImport {
+            workers, rule, retry: qv2_check_retry(disk, root, cmd, policy), errors: inv.errors, format: inv.format
+        }
+        let result = try { qv2_import_checkout(mut owner, lib, mut program, mut capture, mut decls, mut sites, options)? }
         catch { fault => {
             qv2_sub_end(mut prof, blood.drive_core.ProfileStage.FallbackFullStage, full_t0)
             blood.drive_core.advance_span(mut prof, mut phase, .Render)
-            let out = qv2_refusal(fault, owner.owner(), capture, request, fmt, inv.errors)
+            let out = qv2_refusal_for(fault, owner.owner(), mut capture, request, fmt, inv.errors, opts.script_source)
             if !(fault is .Query(_)) {
                 qv2_put_resident_session(mut resident, move owner)
             }
@@ -777,8 +912,11 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         } }
         qv2_sub_end(mut prof, blood.drive_core.ProfileStage.FallbackFullStage, full_t0)
         staged_edit = qv2_edited_from_staged(db, pre_edit_pin, request, sites)
-        imported_edits
+        result
     }
+    // A path-only retry must never publish the original workspace index or seed its head.
+    let projected = projection is .Projected(_)
+    if projected { checkout = .None; scoped_checkout = .None }
     let records = imported.len() + sites.library.records()
     if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
         provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("admit verb=$verb path=$admit_path edits=$records") }
@@ -835,7 +973,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             blood.store_v2.DiskFault.Superseded => return k2_render_query_fault(.Source(.Superseded), fmt)
             blood.store_v2.DiskFault.Corrupt => return k2_render_query_fault(.Source(.Corrupt), fmt)
             blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit | blood.store_v2.DiskFault.Unavailable => return k2_render_query_fault(.Unavailable, fmt)
-            std.sys.IoError { kind, path } => return blood.diag.Rendered { text: "error: $path: ${kind.message()}\n", code: 2u8 }
+            std.sys.IoError { kind, path } => return k2_render_query_fault(.Io(std.sys.io(kind, path)), fmt)
         }
         match prepared {
             .Ok(next) => if next != owner.current() {
@@ -856,13 +994,13 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
                 need_commit = true
                 let .Some(staged_digest) = checkout_content_digest(lib.key, capture.delta, capture.digests, program) else {
                     blood.drive_core.advance_span(mut prof, mut phase, .Render)
-                    return blood.diag.Rendered { text: "error: could not compute staged checkout digest\n", code: 2u8 }
+                    return qv2_host_refused(HostRefusal { text: "could not compute staged checkout digest" }, fmt, 2)
                 }
                 let seal_backing: Option<blood_core.ContentDigest> = if policy.is_incremental() { request.upstream } else { .None }
                 let (pub_err, cns) = admit_commit_staged_checkout(scap, db, mut owner, pin, staged_digest, seal_backing, request.sync, mut prof, mut phase)
                 if pub_err is .Some(why) {
                     blood.drive_core.advance_span(mut prof, mut phase, .Render)
-                    return blood.diag.Rendered { text: "error: $why\n", code: 2u8 }
+                    return qv2_host_refused(HostRefusal { text: why }, fmt, 2)
                 }
                 commit_ns = cns
             }
@@ -990,10 +1128,10 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     }
     if !inv.frozen { qv2_mkdir(mut disk, request.cache_dir) }
     if sites.reuse is .None && blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" && cmd is .Check { names, .. } {
-        let wanted = [qv2_target(root, arg) for arg in names]
+        let wanted = qv2_prepare_wanted(decls.view_of(), [qv2_target(root, arg) for arg in names])
         let labels: Vec<str> = []
         for d in decls {
-            if qv2_wanted(d, blood.declared_join(d.name.ns, d.name.label), wanted, request.scope) { labels.push(d.store_name.clone()) }
+            if qv2_wanted_args(d, blood.declared_join(d.name.ns, d.name.label), wanted, request.scope) { labels.push(d.store_name.clone()) }
         }
         labels.sort()
         let digest = blood.digest("b2.drive.roots.v1", blood_core.packed(labels))
@@ -1005,7 +1143,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let seed_commit_ns: u64 = 0
     let seed_publish_ns: u64 = 0
     let seeded_cold_staged = false
-    if !inv.frozen && !use_stats && !borrowed && !accept_head &&
+    if !projected && !inv.frozen && !use_stats && !borrowed && !accept_head &&
         request.mode is .Incremental && request.index is .BranchGreen &&
         cmd is .Check { names, .. } && names.len() != 0 &&
         pre_edit_pin.fence.generation.value == 0 && sites.reuse is .None &&
@@ -1333,6 +1471,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             let loaded: Option<()> = try lib.load(mut disk, std_cache)
             if loaded is .Some(_) {
                 let fresh = query_v2_capture_profiled(mut disk, root, program, mut stats, false, mut prof)
+                if opts.script_source is .Some(s) { script_source_apply_default_ns(s, mut fresh) }
                 if fresh.faults.len() == 0 && fresh.digests == capture.digests {
                     restore_sites(mut sites, lib, fresh.delta, rule, workers, program.names)
                 }
@@ -1340,6 +1479,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         }
     }
     let contexts = query_issue_contexts(mut cs, sites)
+    if opts.script_source is .Some(s) { s.remap_contexts(mut contexts) }
     if fmt is .Json {
         let out = qv2_json_render(mut cs, records, request, contexts, [], .None, !inv.frozen, move evidence_members)
         qv2_return_query_session(move cs_guard, mut resident, move cs)

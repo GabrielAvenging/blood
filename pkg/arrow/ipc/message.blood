@@ -9,15 +9,19 @@ priv const FB_MSG_RECORD_BATCH: u8 = 3u8
 
 /// Default safety limit for a single IPC message metadata header (64 MiB).
 pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 67_108_864u64
-/// Default safety limit for a single decompressed IPC buffer (256 MiB).
-/// For dictionary batches, this also caps total retained dictionary bytes, cumulative
-/// delta-concatenation work, and cumulative materialized wire/decompressed buffer bytes
-/// during decode. Each batch's decode budget is drawn from the remaining dictionary/delta-work
-/// headroom after accounting for other retained dictionaries (and, for delta batches, the
-/// existing dictionary's minimum retained bytes minus merge slack), so explicit all-valid
-/// bitmaps, trailing `Buffer.length` padding, null-slot payload bytes, cloned nested field
-/// metadata, timestamp timezones, and referenced inner dictionary copies count against that
-/// remaining headroom.
+/// Default safety limit (256 MiB) for materialized IPC data under `IpcReadOptions`.
+/// Caps cumulative materialized wire/decompressed buffer bytes, cloned referenced dictionary
+/// copies, and cloned `Schema` / nested field and timezone metadata (plus a fixed per-batch base)
+/// per `RecordBatch` in `decode_record_batch_ipc`, `StreamReader.next_batch`, and
+/// `FileReader.read_batch`, and across all `RecordBatch`es returned together by `read_stream`,
+/// `read_stream_with`, `read_file`, and `read_file_with`. Separately, for dictionary batches this
+/// caps total retained dictionary bytes, cumulative delta-concatenation work, and cumulative
+/// materialized wire/decompressed buffer bytes during decode. Each dictionary batch's decode
+/// budget is drawn from the remaining dictionary/delta-work headroom after accounting for other
+/// retained dictionaries (and, for delta batches, the existing dictionary's minimum retained bytes
+/// minus merge slack), so explicit all-valid bitmaps, trailing `Buffer.length` padding, null-slot
+/// payload bytes, cloned nested field metadata, timestamp timezones, and referenced inner
+/// dictionary copies count against that remaining headroom.
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 268_435_456u64
 
 /// Optional Arrow IPC body buffer compression codec (`BodyCompression`).
@@ -44,14 +48,19 @@ pub struct IpcWriteOptions {
 @derive(Copy, Eq, Show)
 pub struct IpcReadOptions {
     pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
-    /// Maximum decompressed buffer bytes; for dictionary batches also caps total retained
-    /// dictionary bytes, cumulative delta-concatenation work, and cumulative materialized
-    /// wire/decompressed buffer bytes during decode. Each batch's decode budget is drawn from
-    /// the remaining dictionary/delta-work headroom after accounting for other retained
-    /// dictionaries (and, for delta batches, the existing dictionary's minimum retained bytes
-    /// minus merge slack), so explicit all-valid bitmaps, trailing `Buffer.length` padding,
-    /// null-slot payload bytes, cloned nested field metadata, timestamp timezones, and
-    /// referenced inner dictionary copies count against that remaining headroom.
+    /// Maximum materialized wire/decompressed buffer bytes, cloned referenced dictionary copies,
+    /// and cloned `Schema` / nested field and timezone metadata (plus a fixed per-batch base)
+    /// per `RecordBatch` (`decode_record_batch_ipc`, `StreamReader.next_batch`,
+    /// `FileReader.read_batch`), or cumulatively across all `RecordBatch`es returned together by
+    /// `read_stream`, `read_stream_with`, `read_file`, and `read_file_with`. Separately, for
+    /// dictionary batches this also caps total retained dictionary bytes, cumulative
+    /// delta-concatenation work, and cumulative materialized wire/decompressed buffer bytes during
+    /// decode; each dictionary batch's decode budget is drawn from the remaining
+    /// dictionary/delta-work headroom after accounting for other retained dictionaries (and, for
+    /// delta batches, the existing dictionary's minimum retained bytes minus merge slack), so
+    /// explicit all-valid bitmaps, trailing `Buffer.length` padding, null-slot payload bytes,
+    /// cloned nested field metadata, timestamp timezones, and referenced inner dictionary copies
+    /// count against that remaining headroom.
     pub max_decompressed_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
 }
 
@@ -684,6 +693,59 @@ priv fn read_ipc_buffer_desc(
     (off, len)
 }
 
+/// Reject overlapping non-empty half-open `[start, end)` spans with `overlap_err`.
+/// Callers must pass spans with `start < end` (omit `start == end` when zero-length aliasing is
+/// permitted).
+priv fn validate_non_overlapping_spans(overlap_err: Error, mut spans: Vec<(u64, u64)>) fails { Error } {
+    if spans.len() <= 1u64 { return }
+    let sorted: bool = for i in 1u64..spans.len() {
+        if spans[i].0 < spans[i - 1u64].0 { break false }
+    } else {
+        true
+    }
+    if !sorted {
+        spans.sort_by { a, b =>
+            if a.0 < b.0 { .Less }
+            else if a.0 > b.0 { .Greater }
+            else if a.1 < b.1 { .Less }
+            else if a.1 > b.1 { .Greater }
+            else { .Equal }
+        }
+    }
+    for i in 1u64..spans.len() {
+        if spans[i].0 < spans[i - 1u64].1 { fail overlap_err }
+    }
+}
+
+/// Validate that every `Buffer` descriptor in `buf_bytes` lies within `body_len` and that no two
+/// non-empty (`len > 0`) descriptors overlap. Zero-length descriptors may share offsets.
+/// Takes a zero-allocation single pass when non-empty descriptors are in ascending, non-overlapping order.
+priv fn validate_non_overlapping_buffers(buf_bytes: [u8], buf_count: u64, body_len: u64) fails { Error }
+    requires buf_count <= buf_bytes.len() / 16u64
+{
+    let prev_end: u64 = 0u64
+    let idx: u64 = 0u64
+    let in_order: bool = for _ in 0u64..buf_count {
+        let (off, len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut idx, body_len)?
+        if len > 0u64 {
+            if off < prev_end { break false }
+            prev_end = off + len
+        }
+    } else {
+        true
+    }
+    if in_order { return }
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(buf_count)
+    let scan_idx: u64 = 0u64
+    for _ in 0u64..buf_count {
+        let (off, len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut scan_idx, body_len)?
+        if len > 0u64 {
+            spans.push((off, off + len))
+        }
+    }
+    validate_non_overlapping_spans(.InvalidBuffer, mut spans)?
+}
+
 priv const MAX_DECOMPRESS_PREALLOC: u64 = 65_536u64
 
 priv fn bounded_decompress_cap(uncomp: u64, payload_len: u64) -> u64 {
@@ -695,11 +757,9 @@ priv fn bounded_decompress_cap(uncomp: u64, payload_len: u64) -> u64 {
     std.num.min<u64>(uncomp, scaled)
 }
 
-priv fn charge_ipc_budget(mut budget: Option<u64>, n: u64) fails { Error } {
-    if budget is .Some(rem) {
-        if n > rem { fail Error.SizeLimit }
-        budget = .Some(rem - n)
-    }
+priv fn charge_ipc_budget(mut budget: u64, n: u64) fails { Error } {
+    if n > budget { fail .SizeLimit }
+    budget -= n
 }
 
 priv fn materialize_ipc_buffer(
@@ -707,21 +767,8 @@ priv fn materialize_ipc_buffer(
     off: u64,
     len: u64,
     comp: IpcCompression,
-    options: IpcReadOptions,
-    mut scratch: IpcDecompressScratch
-) -> Buffer fails { Error } {
-    let no_budget: Option<u64> = .None
-    materialize_ipc_buffer_with_budget(body, off, len, comp, options, mut scratch, mut no_budget)?
-}
-
-priv fn materialize_ipc_buffer_with_budget(
-    body: [u8],
-    off: u64,
-    len: u64,
-    comp: IpcCompression,
-    options: IpcReadOptions,
     mut scratch: IpcDecompressScratch,
-    mut budget: Option<u64>
+    mut budget: u64
 ) -> Buffer fails { Error } {
     if len == 0u64 {
         return Buffer.empty()
@@ -742,7 +789,6 @@ priv fn materialize_ipc_buffer_with_budget(
             }
             if uncomp_i < 0i64 { fail Error.InvalidBuffer }
             let uncomp: u64 = uncomp_i.to_u64()
-            if uncomp > options.max_decompressed_bytes { fail Error.SizeLimit }
             charge_ipc_budget(mut budget, uncomp)?
             let out: Vec<u8> = Vec.with_capacity(bounded_decompress_cap(uncomp, payload.len()))
             let got: u64 = try {
@@ -763,7 +809,6 @@ priv fn materialize_ipc_buffer_with_budget(
             }
             if uncomp_i < 0i64 { fail Error.InvalidBuffer }
             let uncomp: u64 = uncomp_i.to_u64()
-            if uncomp > options.max_decompressed_bytes { fail Error.SizeLimit }
             charge_ipc_budget(mut budget, uncomp)?
             let out: Vec<u8> = Vec.with_capacity(bounded_decompress_cap(uncomp, payload.len()))
             let got: u64 = try {
@@ -902,17 +947,17 @@ pub struct EmittedDict {
 }
 
 priv struct SeenDict {
-    id: i64
-    len: u64
-    raw_bytes: std.bytes.Bytes
-    generation: u64
+    priv id: i64
+    priv len: u64
+    priv raw_bytes: std.bytes.Bytes
+    priv generation: u64
 }
 
 @derive(Copy)
 priv struct PlannedDict {
-    ref_idx: u64
-    seen_idx: u64
-    existing_idx: Option<u64>
+    priv ref_idx: u64
+    priv seen_idx: u64
+    priv existing_idx: Option<u64>
 }
 
 priv fn serialize_dict_fingerprint(values: Array) -> std.bytes.Bytes fails { Error } {
@@ -933,7 +978,7 @@ priv fn with_array_at<R>(
     arr: Array,
     path: [u64],
     pos: u64,
-    visit: |Array| -> R from {}
+    visit: Array -> R from {},
 ) -> R from {} fails { Error } {
     if pos >= path.len() {
         return visit(arr)
@@ -955,23 +1000,18 @@ priv fn with_dict_values_at<R>(
     batch: RecordBatch,
     nodes: [PathNode],
     dr: SchemaDictRef,
-    visit: |Array| -> R from {}
+    visit: Array -> R from {},
 ) -> R from {} fails { Error } {
-    if dr.col_idx >= batch.num_columns() { fail Error.OutOfBounds }
-    let buf: [u64; 64] = [0u64; 64]
-    let start: u64 = unwind_dict_path(nodes, dr.path_node, mut buf)?
-    let path: [u64] = buf[start..64u64]
-    let res: Result<R, Error> = with_array_at<Result<R, Error>>(
-        batch.column(dr.col_idx),
-        path,
-        0u64,
-        |a: Array| -> Result<R, Error> {
-            match a {
-                .Dictionary(da) => .Ok(visit(da.values()))
-                _ => .Err(.TypeMismatch)
-            }
-        },
-    )?
+    if dr.col_idx >= batch.num_columns() { fail .OutOfBounds }
+    let buf: [u64; 64] = [0; 64]
+    let start = unwind_dict_path(nodes, dr.path_node, mut buf)?
+    let path = buf[start..buf.len()]
+    let res: Result<R, Error> = with_array_at(batch.column(dr.col_idx), path, 0) { a =>
+        match a {
+            .Dictionary(da) => .Ok(visit(da.values()))
+            _ => .Err(.TypeMismatch)
+        }
+    }?
     res?
 }
 
@@ -1022,14 +1062,9 @@ pub fn write_batch_dictionaries_with(
     for i in 0u64..dict_refs.len() {
         let dr: SchemaDictRef = dict_refs[i]
         let did: i64 = dr.id
-        let fp_res: Result<(std.bytes.Bytes, u64), Error> = with_dict_values_at<Result<(std.bytes.Bytes, u64), Error>>(
-            batch,
-            dict_nodes,
-            dr,
-            |vals: Array| -> Result<(std.bytes.Bytes, u64), Error> {
-                try { .Ok((serialize_dict_fingerprint(vals)?, vals.len())) } catch { e => .Err(e) }
-            },
-        )?
+        let fp_res: Result<(std.bytes.Bytes, u64), Error> = with_dict_values_at(batch, dict_nodes, dr) { vals =>
+            try { .Ok((serialize_dict_fingerprint(vals)?, vals.len())) } catch { e => .Err(e) }
+        }?
         let (fp, vlen): (std.bytes.Bytes, u64) = fp_res?
 
         // Intra-batch check: `collect_validated_schema_dicts` already ensured matching
@@ -1097,16 +1132,11 @@ pub fn write_batch_dictionaries_with(
         let si: u64 = plan.seen_idx
         let vt: DataType = clone_resolved_dict_value_type(schema, dict_index, plan.ref_idx)?
         let start_off: u64 = out.len()
-        let emit_res: Result<(u64, u64), Error> = with_dict_values_at<Result<(u64, u64), Error>>(
-            batch,
-            dict_nodes,
-            dr,
-            |vals: Array| -> Result<(u64, u64), Error> {
-                try {
-                    .Ok(write_dictionary_message(mut out, dr.id, vals, false, options, mut scratch)?)
-                } catch { e => .Err(e) }
-            },
-        )?
+        let emit_res: Result<(u64, u64), Error> = with_dict_values_at(batch, dict_nodes, dr) { vals =>
+            try {
+                .Ok(write_dictionary_message(mut out, dr.id, vals, false, options, mut scratch)?)
+            } catch { e => .Err(e) }
+        }?
         let (meta_len, body_len): (u64, u64) = emit_res?
         let fp_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(batch_seen[si].raw_bytes.len())
         fp_copy.push_bytes(batch_seen[si].raw_bytes.view_of())
@@ -1249,16 +1279,15 @@ priv fn decode_null_buffer_ipc(
     len: u64,
     declared_nulls: i64,
     comp: IpcCompression,
-    options: IpcReadOptions,
     mut scratch: IpcDecompressScratch,
-    mut budget: Option<u64>
+    mut budget: u64
 ) -> NullBuffer fails { Error } {
     let (off, blen): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
     if blen == 0u64 {
         if declared_nulls > 0i64 { fail Error.InvalidBatch }
         return NullBuffer.none(len)
     }
-    let buf: Buffer = materialize_ipc_buffer_with_budget(body, off, blen, comp, options, mut scratch, mut budget)?
+    let buf: Buffer = materialize_ipc_buffer(body, off, blen, comp, mut scratch, mut budget)?
     if declared_nulls == -1i64 {
         NullBuffer.from_buffer(move buf, 0u64, len)?
     } else {
@@ -1296,11 +1325,10 @@ priv fn decode_array_ipc(
     buf_count: u64,
     mut buf_idx: u64,
     comp: IpcCompression,
-    options: IpcReadOptions,
     mut scratch: IpcDecompressScratch,
     dicts: [DictEntry],
     depth: u64,
-    mut budget: Option<u64>
+    mut budget: u64
 ) -> Array fails { Error } {
     if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
     let (len, declared_nulls): (u64, i64) = read_field_node(node_bytes, node_count, mut node_idx)?
@@ -1311,10 +1339,10 @@ priv fn decode_array_ipc(
             Array.Null(NullArray.new(len))
         }
         .Boolean => {
-            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
             if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
             let (off, blen): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
-            let vals: Buffer = materialize_ipc_buffer_with_budget(body, off, blen, comp, options, mut scratch, mut budget)?
+            let vals: Buffer = materialize_ipc_buffer(body, off, blen, comp, mut scratch, mut budget)?
             Array.Boolean(BooleanArray.from_parts(move vals, move nulls, 0u64, len)?)
         }
         .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => {
@@ -1324,52 +1352,52 @@ priv fn decode_array_ipc(
                 .Binary => BinaryKind.Binary
                 _ => BinaryKind.LargeBinary
             }
-            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
             if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
             let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
             let (d_off, d_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
-            let offsets: Buffer = materialize_ipc_buffer_with_budget(body, o_off, o_len, comp, options, mut scratch, mut budget)?
-            let data: Buffer = materialize_ipc_buffer_with_budget(body, d_off, d_len, comp, options, mut scratch, mut budget)?
+            let offsets: Buffer = materialize_ipc_buffer(body, o_off, o_len, comp, mut scratch, mut budget)?
+            let data: Buffer = materialize_ipc_buffer(body, d_off, d_len, comp, mut scratch, mut budget)?
             Array.Binary(BinaryArray.from_parts(bkind, move offsets, move data, move nulls, 0u64, len)?)
         }
         .FixedSizeBinary { byte_width } => {
-            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
             if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
             let (off, blen): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
-            let data: Buffer = materialize_ipc_buffer_with_budget(body, off, blen, comp, options, mut scratch, mut budget)?
+            let data: Buffer = materialize_ipc_buffer(body, off, blen, comp, mut scratch, mut budget)?
             Array.FixedSizeBinary(FixedSizeBinaryArray.from_parts(byte_width, move data, move nulls, 0u64, len)?)
         }
         .List { item } => {
-            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
             if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
             let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
-            let offsets: Buffer = materialize_ipc_buffer_with_budget(body, o_off, o_len, comp, options, mut scratch, mut budget)?
+            let offsets: Buffer = materialize_ipc_buffer(body, o_off, o_len, comp, mut scratch, mut budget)?
             let item_f: Field = item.get()
-            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, comp, mut scratch, dicts, depth + 1u64, mut budget)?
             Array.List(ListArray.from_parts(move item_f, false, move offsets, move child, move nulls, 0u64, len)?)
         }
         .LargeList { item } => {
-            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
             if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
             let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
-            let offsets: Buffer = materialize_ipc_buffer_with_budget(body, o_off, o_len, comp, options, mut scratch, mut budget)?
+            let offsets: Buffer = materialize_ipc_buffer(body, o_off, o_len, comp, mut scratch, mut budget)?
             let item_f: Field = item.get()
-            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, comp, mut scratch, dicts, depth + 1u64, mut budget)?
             Array.List(ListArray.from_parts(move item_f, true, move offsets, move child, move nulls, 0u64, len)?)
         }
         .FixedSizeList { item, list_size } => {
-            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
             if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
             let item_f: Field = item.get()
-            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, comp, mut scratch, dicts, depth + 1u64, mut budget)?
             Array.FixedSizeList(FixedSizeListArray.from_parts(move item_f, list_size, move child, move nulls, 0u64, len)?)
         }
         .Struct { fields } => {
-            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
             if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
             let cols: Vec<Array> = Vec.with_capacity(fields.len())
             for i in 0u64..fields.len() {
-                let c: Array = decode_array_ipc(fields[i], body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+                let c: Array = decode_array_ipc(fields[i], body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, comp, mut scratch, dicts, depth + 1u64, mut budget)?
                 cols.push(move c)
             }
             Array.Struct(StructArray.from_parts(fields.clone(), move cols, move nulls, len)?)
@@ -1377,30 +1405,31 @@ priv fn decode_array_ipc(
         .Dictionary { key_type, value_type, ordered } => {
             let .Some(did) = field.dict_id else { fail Error.DictionaryNotFound }
             let .Some(didx) = find_dict(dicts, did) else { fail Error.DictionaryNotFound }
-            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
             if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
             let (off, blen): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
-            let kbuf: Buffer = materialize_ipc_buffer_with_budget(body, off, blen, comp, options, mut scratch, mut budget)?
+            let kbuf: Buffer = materialize_ipc_buffer(body, off, blen, comp, mut scratch, mut budget)?
             let keys: PrimitiveArray = PrimitiveArray.from_parts(key_type.to_data_type(), move kbuf, move nulls, 0u64, len)?
-            if budget is .Some(_) {
-                let dict_bytes: u64 = array_dict_bytes(dicts[didx].values)?
-                charge_ipc_budget(mut budget, dict_bytes)?
-            }
+            let dict_bytes: u64 = array_dict_bytes(dicts[didx].values)?
+            charge_ipc_budget(mut budget, dict_bytes)?
             let dict_vals: Array = dicts[didx].values.slice(0u64, dicts[didx].values.len())?
             if dict_vals.data_type() != value_type.view() { fail Error.TypeMismatch }
             Array.Dictionary(DictionaryArray.from_parts(key_type, ordered, move keys, move dict_vals)?)
         }
         _ => {
-            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
             if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
             let (off, blen): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
-            let vals: Buffer = materialize_ipc_buffer_with_budget(body, off, blen, comp, options, mut scratch, mut budget)?
+            let vals: Buffer = materialize_ipc_buffer(body, off, blen, comp, mut scratch, mut budget)?
             Array.Primitive(PrimitiveArray.from_parts(field.data_type.clone(), move vals, move nulls, 0u64, len)?)
         }
     }
 }
 
-/// Decode a `RecordBatch` table + body into an owned `RecordBatch`.
+/// Decode a `RecordBatch` table + body into an owned `RecordBatch`, enforcing a per-batch
+/// cumulative `options.max_decompressed_bytes` budget across cloned schema/nested metadata (plus
+/// a fixed per-batch base), materialized buffers, and cloned referenced dictionary values, and
+/// rejecting overlapping non-empty `Buffer` descriptors.
 pub fn decode_record_batch_ipc(
     schema: Schema,
     rb_tbl: FbTable,
@@ -1409,15 +1438,14 @@ pub fn decode_record_batch_ipc(
     mut scratch: IpcDecompressScratch,
     dicts: [DictEntry]
 ) -> RecordBatch fails { Error } {
-    let no_budget: Option<u64> = .None
+    let batch_budget: u64 = options.max_decompressed_bytes
     decode_record_batch_ipc_with_budget(
         schema,
         rb_tbl,
         body,
-        options,
         mut scratch,
         dicts,
-        mut no_budget,
+        mut batch_budget,
     )?
 }
 
@@ -1425,10 +1453,21 @@ priv fn decode_record_batch_ipc_with_budget(
     schema: Schema,
     rb_tbl: FbTable,
     body: [u8],
-    options: IpcReadOptions,
     mut scratch: IpcDecompressScratch,
     dicts: [DictEntry],
-    mut budget: Option<u64>
+    mut budget: u64
+) -> RecordBatch fails { Error } {
+    charge_ipc_budget(mut budget, record_batch_meta_bytes(schema)?)?
+    decode_record_batch_ipc_body(schema, rb_tbl, body, mut scratch, dicts, mut budget)?
+}
+
+priv fn decode_record_batch_ipc_body(
+    schema: Schema,
+    rb_tbl: FbTable,
+    body: [u8],
+    mut scratch: IpcDecompressScratch,
+    dicts: [DictEntry],
+    mut budget: u64
 ) -> RecordBatch fails { Error } {
     let rows_i: i64 = rb_tbl.get_i64(4u64, 0i64)?
     if rows_i < 0i64 { fail Error.InvalidBatch }
@@ -1436,6 +1475,7 @@ priv fn decode_record_batch_ipc_with_budget(
     let comp: IpcCompression = decode_body_compression(rb_tbl)?
     let .Some((node_bytes, node_count)) = rb_tbl.get_struct_vec(6u64, 16u64)? else { fail Error.InvalidBatch }
     let .Some((buf_bytes, buf_count)) = rb_tbl.get_struct_vec(8u64, 16u64)? else { fail Error.InvalidBatch }
+    validate_non_overlapping_buffers(buf_bytes, buf_count, body.len())?
 
     let node_idx: u64 = 0u64
     let buf_idx: u64 = 0u64
@@ -1451,7 +1491,6 @@ priv fn decode_record_batch_ipc_with_budget(
             buf_count,
             mut buf_idx,
             comp,
-            options,
             mut scratch,
             dicts,
             0u64,
@@ -1480,6 +1519,7 @@ priv fn array_dict_bytes(arr: Array) -> u64 fails { Error } {
     array_dict_bytes_at(arr, 0u64)?
 }
 
+priv const RECORD_BATCH_BASE_BYTES: u64 = 16u64
 priv const DICT_FIELD_NODE_BYTES: u64 = 16u64
 priv const DICT_META_ENTRY_BYTES: u64 = 16u64
 
@@ -1490,14 +1530,33 @@ priv fn DataType.timezone_bytes(dt: DataType) -> u64 {
     }
 }
 
-priv fn Field.meta_bytes_at(f: Field, depth: u64) -> u64 fails { Error } {
-    if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
-    let total: u64 = checked_add_u64(DICT_FIELD_NODE_BYTES, f.name.len())?
-    for i in 0u64..f.metadata.len() {
-        let entry_bytes: u64 = checked_add_u64(f.metadata[i].key.len(), f.metadata[i].value.len())?
+priv fn metadata_entries_bytes(entries: [MetadataEntry]) -> u64 fails { Error } {
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let entry_bytes: u64 = checked_add_u64(entries[i].key.len(), entries[i].value.len())?
         total = checked_add_u64(total, checked_add_u64(DICT_META_ENTRY_BYTES, entry_bytes)?)?
     }
+    total
+}
+
+priv fn Field.meta_bytes_at(f: Field, depth: u64) -> u64 fails { Error } {
+    if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
+    let head: u64 = checked_add_u64(DICT_FIELD_NODE_BYTES, f.name.len())?
+    let total: u64 = checked_add_u64(head, metadata_entries_bytes(f.metadata.view_of())?)?
     checked_add_u64(total, f.data_type.meta_bytes_at(depth)?)?
+}
+
+/// Metadata bytes charged per decoded `RecordBatch`: a fixed batch base, the cloned `Schema`
+/// (top-level metadata and each field subtree), and nested metadata/timezones cloned by
+/// `decode_array_ipc`.
+priv fn record_batch_meta_bytes(s: Schema) -> u64 fails { Error } {
+    let total: u64 = checked_add_u64(RECORD_BATCH_BASE_BYTES, metadata_entries_bytes(s.metadata.view_of())?)?
+    for i in 0u64..s.fields.len() {
+        let f_bytes: u64 = s.fields[i].meta_bytes_at(0u64)?
+        let c_bytes: u64 = s.fields[i].data_type.decoded_meta_bytes_at(0u64)?
+        total = checked_add_u64(total, checked_add_u64(f_bytes, c_bytes)?)?
+    }
+    total
 }
 
 priv fn DataType.meta_bytes_at(dt: DataType, depth: u64) -> u64 fails { Error } {
@@ -1621,10 +1680,10 @@ priv fn read_dict_batch_header(db_tbl: FbTable) -> (i64, bool, FbTable) from { d
 
 @derive(Copy)
 priv struct DictBatchPlan {
-    existing: Option<u64>
-    rem_budget: u64
-    concat_budget: u64
-    decode_limit: u64
+    priv existing: Option<u64>
+    priv rem_budget: u64
+    priv concat_budget: u64
+    priv decode_limit: u64
 }
 
 priv fn prepare_dict_batch_budget(
@@ -1687,7 +1746,8 @@ priv fn prepare_dict_batch_budget(
     }
 }
 
-/// Decode a `DictionaryBatch` message and install/replace the dictionary in `dicts`.
+/// Decode a `DictionaryBatch` message and install/replace the dictionary in `dicts`,
+/// rejecting overlapping non-empty `Buffer` descriptors.
 /// For dictionary batches, `options.max_decompressed_bytes` also caps total retained dictionary
 /// bytes, cumulative delta-concatenation work, and cumulative materialized wire/decompressed
 /// buffer bytes during decode. Each batch's decode budget is drawn from the remaining
@@ -1716,16 +1776,11 @@ pub fn apply_dictionary_batch_ipc(
     }
     let .Some(ref_idx) = ref_idx_opt else { fail Error.DictionaryNotFound }
     let delta_work: u64 = 0u64
-    let plan_res: Result<DictBatchPlan, Error> = with_dict_value_type_at<Result<DictBatchPlan, Error>>(
-        schema,
-        dict_index.nodes.view_of(),
-        dict_index.refs[ref_idx],
-        |vt: DataType| -> Result<DictBatchPlan, Error> {
-            try {
-                .Ok(prepare_dict_batch_budget(id, is_delta, rb_tbl, vt, options, dicts.view_of(), .AllowReplacement, delta_work)?)
-            } catch { e => .Err(e) }
-        },
-    )?
+    let plan_res: Result<DictBatchPlan, Error> = with_dict_value_type_at(schema, dict_index.nodes.view_of(), dict_index.refs[ref_idx]) { vt =>
+        try {
+            .Ok(prepare_dict_batch_budget(id, is_delta, rb_tbl, vt, options, dicts.view_of(), .AllowReplacement, delta_work)?)
+        } catch { e => .Err(e) }
+    }?
     let plan: DictBatchPlan = plan_res?
     let val_type: DataType = clone_resolved_dict_value_type(schema, dict_index, ref_idx)?
     apply_dictionary_batch_ipc_resolved(
@@ -1858,16 +1913,12 @@ priv fn apply_dictionary_batch_ipc_with(
     mut delta_work: u64
 ) fails { Error } {
     let (id, is_delta, rb_tbl): (i64, bool, FbTable) = read_dict_batch_header(db_tbl)?
-    let prep_opt: Option<Result<(DictBatchPlan, DataType), Error>> = with_explicit_dict_value_type<Result<(DictBatchPlan, DataType), Error>>(
-        schema.fields.view_of(),
-        id,
-        |vt: DataType| -> Result<(DictBatchPlan, DataType), Error> {
-            try {
-                let plan: DictBatchPlan = prepare_dict_batch_budget(id, is_delta, rb_tbl, vt, options, dicts.view_of(), policy, delta_work)?
-                .Ok((plan, vt.clone()))
-            } catch { e => .Err(e) }
-        },
-    )
+    let prep_opt: Option<Result<(DictBatchPlan, DataType), Error>> = with_explicit_dict_value_type(schema.fields.view_of(), id) { vt =>
+        try {
+            let plan = prepare_dict_batch_budget(id, is_delta, rb_tbl, vt, options, dicts.view_of(), policy, delta_work)?
+            .Ok((plan, vt.clone()))
+        } catch { e => .Err(e) }
+    }
     let .Some(prep_res) = prep_opt else { fail Error.DictionaryNotFound }
     let (plan, val_type): (DictBatchPlan, DataType) = prep_res?
     apply_dictionary_batch_ipc_resolved(
@@ -1898,12 +1949,13 @@ priv fn apply_dictionary_batch_ipc_resolved(
 ) fails { Error } {
     let single_field: Field = Field.new("dict", move val_type, true)
     let single_schema: Schema = Schema.new([move single_field])
-    let decode_budget: Option<u64> = .Some(plan.decode_limit)
-    let dict_batch: RecordBatch = decode_record_batch_ipc_with_budget(
+    let decode_budget: u64 = plan.decode_limit
+    // `prepare_dict_batch_budget` already deducted `val_type.decoded_meta_bytes_at(0)` from
+    // `plan.decode_limit`, and `single_schema` is discarded after `.slice`.
+    let dict_batch: RecordBatch = decode_record_batch_ipc_body(
         single_schema,
         rb_tbl,
         body,
-        options,
         mut scratch,
         dicts.view_of(),
         mut decode_budget,
@@ -1940,8 +1992,8 @@ priv fn apply_dictionary_batch_ipc_resolved(
 priv fn with_explicit_dict_value_type<R>(
     fields: [Field],
     target_id: i64,
-    visit: |DataType| -> R from {}
-) -> Option<R> from {} {
+    visit: DataType -> R,
+) -> Option<R> {
     with_explicit_dict_value_type_at<R>(fields, target_id, 0u64, visit)
 }
 
@@ -1949,8 +2001,8 @@ priv fn Field.with_explicit_dict_value_type<R>(
     f: Field,
     target_id: i64,
     depth: u64,
-    visit: |DataType| -> R from {}
-) -> Option<R> from {} {
+    visit: DataType -> R,
+) -> Option<R> {
     if depth > MAX_NESTING_DEPTH { return .None }
     if f.dict_id is .Some(did) {
         if did == target_id {
@@ -1966,8 +2018,8 @@ priv fn with_explicit_dict_value_type_at<R>(
     fields: [Field],
     target_id: i64,
     depth: u64,
-    visit: |DataType| -> R from {}
-) -> Option<R> from {} {
+    visit: DataType -> R,
+) -> Option<R> {
     if depth > MAX_NESTING_DEPTH { return .None }
     for i in 0u64..fields.len() {
         if fields[i].with_explicit_dict_value_type<R>(target_id, depth, visit) is .Some(res) {
@@ -1981,8 +2033,8 @@ priv fn DataType.with_explicit_dict_value_type<R>(
     dt: DataType,
     target_id: i64,
     depth: u64,
-    visit: |DataType| -> R from {}
-) -> Option<R> from {} {
+    visit: DataType -> R,
+) -> Option<R> {
     if depth > MAX_NESTING_DEPTH { return .None }
     match dt {
         .Struct { fields: cf } => with_explicit_dict_value_type_at<R>(cf.view_of(), target_id, depth + 1u64, visit)
@@ -2154,6 +2206,8 @@ priv fn concat_two_arrays(a: Array, b: Array, max_bytes: u64) -> Array fails { E
 // Zero-Copy BatchLayout Decoding (Uncompressed Flat Batches)
 // ---------------------------------------------------------------------------
 
+/// Decode an uncompressed flat `RecordBatch` into a zero-copy `BatchLayout` referencing
+/// `ipc_bytes`, rejecting overlapping non-empty `Buffer` descriptors.
 pub fn decode_batch_layout_ipc(
     schema: Schema,
     rb_tbl: FbTable,
@@ -2175,6 +2229,7 @@ pub fn decode_batch_layout_ipc(
     }
     let .Some((node_bytes, node_count)) = rb_tbl.get_struct_vec(6u64, 16u64)? else { fail Error.InvalidBatch }
     let .Some((buf_bytes, buf_count)) = rb_tbl.get_struct_vec(8u64, 16u64)? else { fail Error.InvalidBatch }
+    validate_non_overlapping_buffers(buf_bytes, buf_count, body_len)?
 
     let node_idx: u64 = 0u64
     let buf_idx: u64 = 0u64

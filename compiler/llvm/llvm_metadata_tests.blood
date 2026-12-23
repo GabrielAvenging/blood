@@ -5117,6 +5117,229 @@ test "triangular noalias rejects mismatched OwnershipOp overlays in outer trim, 
     }
 }
 
+priv fn tri_assert_no_inner_noalias(ir: str) {
+    assert !ir.contains("llvm.experimental.noalias.scope.decl")
+    assert !ir.contains(", !alias.scope !") && !ir.contains(", !noalias !")
+}
+
+priv fn tri_plan_for(m: BirModule, f: BirFunction) -> TriangularNoaliasPlan {
+    let .Some(own) = f.counted else { assert false; return TriangularNoaliasPlan {} }
+    let memo = emit_memo(m)
+    let c = FnCtx {
+        f: f.clone(), target: .X86_64Linux, abi: for_function(m, mut memo.abi, f),
+        ownership: own.clone(), strings: static_strings(), never_static: [0u32],
+    }
+    let frame = ValueFrame {
+        slots: [.Ptr { name: "%slot_$k" } for k in 0u64..f.slots.len()],
+        regs: ["%r_$k" for k in 0u64..f.reg_types.len()],
+        next: 0u64,
+        homes: Vec.filled(f.reg_types.len(), .ScratchAlloca),
+    }
+    let slot_homes = Vec.filled(f.slots.len(), SlotHome.Own)
+    let md = module_metadata(false)
+    plan_triangular_noalias(
+        c, m, flat_ops_of(f.blocks), frame, slot_homes, std.buf.new(),
+        function_debug_blocks(f), mut memo.abi, mut md,
+    )
+}
+
+test "triangular noalias guards overlay defs, projected local StorePlace, and outer-trim block kills" {
+    let m = tri_test_module(false, false)
+    m.types.push(.Array { elem: 3u32, len: 4u32 })
+
+    // 0. Sanity: direct `tri_plan_for` sees both inner noalias and outer trim on the baseline unit.
+    let base_u = tri_build_unit(0x7800u64, .Valid)?
+    let base_plan = tri_plan_for(m, base_u.function)
+    assert base_plan.insts.len() > 0u64 && base_plan.outer_trims.len() == 1u64
+
+    // 1a. Matching `Read` overlay on `H_out` `LoadPlace(slot_i)` keeps `def_flat` intact end-to-end.
+    {
+        let u = tri_build_unit(0x7810u64, .Valid)?
+        let .LoadPlace { dst: r_i_hdr, .. } = u.function.blocks[1].insts[0].op else { assert false; return }
+        tri_finalize_overlay(mut u, 1u64, 0u64, .Read { dst: r_i_hdr, access: .Root { at: nf_place(2u32) }, loan: 0u32 })?
+        let ir = emit_fn_unit(u)?
+        tri_assert_inner_noalias(ir)
+        tri_assert_outer_trim(ir)
+    }
+
+    // 1b. Def-table overlay tracking: redefining `b_pre`'s `Const 1` (`r_k`) via `CopyReg`, `BeginEdit`
+    //     (omitted by `own_def_reg`), or mismatched `Read` (`d0 != od0`), overlaying `LoadPlace` with
+    //     `Drop` (differing def shape, `od0 = .None`), and overlaying `Const 1` with same-`dst` `CopyReg`
+    //     (where `!has_own` still suppresses `has_const`) all disable inner noalias and outer trim.
+    for mode in 0u64..6u64 {
+        let u = tri_build_unit(0x7820u64 + mode * 0x10u64, .Valid)?
+        let f = u.function
+        let .Const { dst: r_zero, .. } = f.blocks[0].insts[2].op else { assert false; return }
+        let .Const { dst: r_k, .. } = f.blocks[2].insts[1].op else { assert false; return }
+        let (u_slot, r_u) = tri_add_unit_slot(mut f)
+        let r_tmp = nf_reg(mut f.reg_types, 1u32)
+        let exit_idx = f.blocks[6].insts.len()
+        if mode == 3u64 {
+            f.blocks[6].insts.push(quiet_inst(.LoadPlace { dst: r_tmp, place: nf_place(1u32) }))
+        } else {
+            f.blocks[6].insts.push(quiet_inst(.StorePlace { place: nf_place(u_slot), src: r_u }))
+        }
+        u.function = move f
+        let (blk, idx, own): (u64, u64, OwnershipOp) = if mode == 0u64 {
+            (6u64, exit_idx, .Fill { access: .Root { at: nf_place(u_slot) }, src: .Inspect { reg: r_u } })
+        } else if mode == 1u64 {
+            (6u64, exit_idx, .CopyReg { dst: r_k, src: .Inspect { reg: r_zero } })
+        } else if mode == 2u64 {
+            (6u64, exit_idx, .BeginEdit { dst: r_k, access: .Root { at: nf_place(u_slot) }, pair: 0u32 })
+        } else if mode == 3u64 {
+            (6u64, exit_idx, .Read { dst: r_k, access: .Root { at: nf_place(1u32) }, loan: 0u32 })
+        } else if mode == 4u64 {
+            (1u64, 0u64, .Drop { access: .Root { at: nf_place(u_slot) }, flag: .None, reuse: .None })
+        } else {
+            (2u64, 1u64, .CopyReg { dst: r_k, src: .Inspect { reg: r_zero } })
+        }
+        tri_finalize_overlay(mut u, blk, idx, move own)?
+        let plan = tri_plan_for(m, u.function)
+        if mode == 0u64 {
+            assert plan.insts.len() > 0u64 && plan.outer_trims.len() == 1u64
+            let ir = emit_fn_unit(u)?
+            tri_assert_inner_noalias(ir)
+            tri_assert_outer_trim(ir)
+        } else {
+            assert plan.insts.is_empty() && plan.outer_trims.is_empty()
+            if mode == 1u64 || mode == 5u64 {
+                let ir = emit_fn_unit(u)?
+                tri_assert_no_inner_noalias(ir)
+                tri_assert_no_outer_trim(ir)
+            }
+        }
+    }
+
+    // 2. Projected private-local `StorePlace` (`p.x = r_f0`): matching projected `Fill` (and `.None`)
+    //    pass; whole-slot `Fill`/`Replace` on `p` and wrong-field `Fill` on `p.vx` are rejected;
+    //    unprojected `StorePlace(dx, r_f0)` with `Consume` remains accepted.
+    for mode in 0u64..6u64 {
+        let u = tri_build_unit(0x7880u64 + mode * 0x10u64, .Valid)?
+        let f = u.function
+        let p_slot = f.slots.len().to_u32()
+        f.slots.push(BirSlot { id: p_slot, name: "tmp_pair", ty: 3u32, kind: .Local })
+        let r_f0 = nf_reg(mut f.reg_types, 2u32)
+        let r_p0 = nf_reg(mut f.reg_types, 3u32)
+        f.blocks[0].insts.push(quiet_inst(.Const { dst: r_f0, value: .Scalar { scalar: .F64, bits: 0u64 } }))
+        f.blocks[0].insts.push(quiet_inst(.MakeStruct { dst: r_p0, struct_hash: 10u32, fields: [r_f0, r_f0] }))
+        f.blocks[0].insts.push(quiet_inst(.StorePlace { place: nf_place(p_slot), src: r_p0 }))
+        let px = BirPlace { root: p_slot, projections: [.Field { field_idx: 0u64, field_ty: 2u32 }] }
+        let pvx = BirPlace { root: p_slot, projections: [.Field { field_idx: 1u64, field_ty: 2u32 }] }
+        let store_idx = f.blocks[4].insts.len()
+        if mode == 5u64 {
+            f.blocks[4].insts.push(quiet_inst(.StorePlace { place: nf_place(4u32), src: r_f0 }))
+        } else {
+            f.blocks[4].insts.push(quiet_inst(.StorePlace { place: px.clone(), src: r_f0 }))
+        }
+        attach_scalar_ownership(mut f)
+        verify_fn(m, f)?
+        if mode == 1u64 {
+            f.blocks[4].insts[store_idx].ownership = .Some(.Fill { access: .Root { at: px }, src: .Inspect { reg: r_f0 } })
+        } else if mode == 2u64 {
+            f.blocks[4].insts[store_idx].ownership = .Some(.Fill { access: .Root { at: nf_place(p_slot) }, src: .Inspect { reg: r_f0 } })
+        } else if mode == 3u64 {
+            f.blocks[4].insts[store_idx].ownership = .Some(.Replace { access: .Root { at: nf_place(p_slot) }, src: .Consume { reg: r_f0 } })
+        } else if mode == 4u64 {
+            f.blocks[4].insts[store_idx].ownership = .Some(.Fill { access: .Root { at: pvx }, src: .Inspect { reg: r_f0 } })
+        } else if mode == 5u64 {
+            f.blocks[4].insts[store_idx].ownership = .Some(.Fill { access: .Root { at: nf_place(4u32) }, src: .Consume { reg: r_f0 } })
+        }
+        let plan = tri_plan_for(m, f)
+        if mode == 0u64 || mode == 1u64 || mode == 5u64 {
+            assert plan.insts.len() > 0u64 && plan.outer_trims.len() == 1u64
+        } else {
+            assert plan.insts.is_empty() && plan.outer_trims.is_empty()
+        }
+    }
+
+    // 3a. `tri_verify_outer_trim` rejects non-clean `dead_on_entry` / `dead_uses` / `single_use_dead` /
+    //     `unused_def` kills on `H_out` (1), `b_pre` (2), `H_in -> l_out` hop (7), and `l_out` (5),
+    //     while preserving inner scoped noalias; `H_in` (3) kills reject both.
+    for target_bb in [1u64, 2u64, 7u64, 5u64, 3u64] {
+        for kind in 0u64..5u64 {
+            let u = tri_build_unit(0x7900u64 + (target_bb * 5u64 + kind) * 0x10u64, .Valid)?
+            let f = u.function
+            let r_clean = nf_reg(mut f.reg_types, 1u32)
+            let r_secret = nf_reg(mut f.reg_types, 1u32)
+            f.blocks[0].insts.push(quiet_inst(.Const { dst: r_clean, value: .Scalar { scalar: .U64, bits: 0u64 } }))
+            f.blocks[0].insts.push(quiet_inst(.Const { dst: r_secret, value: .Scalar { scalar: .U64, bits: 0u64 } }))
+            if target_bb == 7u64 {
+                let r_hu = nf_reg(mut f.reg_types, 0u32)
+                let .Branch { cond, then_bb, weights, .. } = f.blocks[3].term else { assert false; return }
+                f.blocks[3].term = .Branch { cond, then_bb, else_bb: 7u32, weights }
+                f.blocks.push(BirBlock {
+                    id: 7u32, label: "hop", insts: [quiet_inst(.Const { dst: r_hu, value: .Unit })],
+                    term: .Jump { target: 5u32 }, loop_origin: .None,
+                })
+            }
+            attach_scalar_ownership(mut f)
+            verify_fn(m, f)?
+            let .Some(own) = f.counted else { assert false; return }
+            own.regs[r_secret.to_u64()] = RcFlags { borrowed: false, needs_zero: true }
+            if kind == 0u64 {
+                own.blocks[target_bb].dead_on_entry.push(r_clean)
+            } else if kind == 1u64 {
+                own.blocks[target_bb].dead_on_entry.push(r_secret)
+            } else if kind == 2u64 {
+                own.blocks[target_bb].insts[0].dead_uses.push(r_secret)
+            } else if kind == 3u64 {
+                own.blocks[target_bb].insts[0].single_use_dead.push(r_secret)
+            } else {
+                own.blocks[target_bb].insts[0].unused_def = .Some(r_secret)
+            }
+            f.counted = .Some(own)
+            let plan = tri_plan_for(m, f)
+            if kind == 0u64 {
+                assert plan.insts.len() > 0u64 && plan.outer_trims.len() == 1u64
+            } else if target_bb == 3u64 {
+                assert plan.insts.is_empty() && plan.outer_trims.is_empty()
+            } else {
+                assert plan.insts.len() > 0u64 && plan.outer_trims.is_empty()
+            }
+            if target_bb == 5u64 && (kind == 0u64 || kind == 1u64) {
+                u.function = move f
+                let ir = emit_fn_unit(u)?
+                tri_assert_inner_noalias(ir)
+                if kind == 0u64 { tri_assert_outer_trim(ir) } else { tri_assert_no_outer_trim(ir) }
+            }
+        }
+    }
+
+    // 3b. Direct `tri_block_kills_clean`: fails closed on `borrowed` + `needs_zero`, owning `buf<Pair>`,
+    //     out-of-bounds block/register, and mismatched `ownership.blocks[b].insts.len()`.
+    {
+        let u = tri_build_unit(0x7c00u64, .Valid)?
+        let f = u.function
+        let r_buf = nf_reg(mut f.reg_types, 4u32)
+        attach_scalar_ownership(mut f)
+        let .Some(base_own) = f.counted else { assert false; return }
+        let memo = emit_memo(m)
+        let base_c = FnCtx {
+            f: f.clone(), target: .X86_64Linux, abi: for_function(m, mut memo.abi, f),
+            ownership: base_own.clone(), strings: static_strings(),
+        }
+        assert tri_block_kills_clean(base_c, m, mut memo.abi, 0u64)
+        assert !tri_block_kills_clean(base_c, m, mut memo.abi, f.blocks.len())
+        let own_bor = base_own.clone()
+        own_bor.regs[0] = RcFlags { borrowed: true, needs_zero: true }
+        own_bor.blocks[0].dead_on_entry.push(0u32)
+        base_c.ownership = move own_bor
+        assert !tri_block_kills_clean(base_c, m, mut memo.abi, 0u64)
+        let own_buf = base_own.clone()
+        own_buf.blocks[0].dead_on_entry.push(r_buf)
+        base_c.ownership = move own_buf
+        assert !tri_block_kills_clean(base_c, m, mut memo.abi, 0u64)
+        let own_oob = base_own.clone()
+        own_oob.blocks[0].dead_on_entry.push(f.reg_types.len().to_u32())
+        base_c.ownership = move own_oob
+        assert !tri_block_kills_clean(base_c, m, mut memo.abi, 0u64)
+        let own_len = base_own.clone()
+        let _ = own_len.blocks[0].insts.pop()?
+        base_c.ownership = move own_len
+        assert !tri_block_kills_clean(base_c, m, mut memo.abi, 0u64)
+    }
+}
+
 /// Compile `ir` together with a minimal LLVM IR `@main` harness at both `-O2` and `-O3` and assert
 /// the resulting `[4 x { double, double }]` array matches `want` (8 exact nonzero IEEE-754 decimal
 /// `double` literals checked via `fcmp oeq`, with a `noinline` call through a volatile pointer so

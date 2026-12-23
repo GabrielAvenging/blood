@@ -7,6 +7,20 @@ namespace blood.drive;
 /// One candidate definition, with the targets its signature check reads.
 struct BenchK2Row { name: str, path: str, input: blood.query.MemberInput }
 
+/// An otherwise-eligible benchmark excluded because it declares `needs { ... }`.
+priv struct BenchK2Excluded { priv name: str, priv path: str, priv services: Vec<str> }
+
+/// An otherwise-eligible excluded benchmark deferred until all target checks and `-k` finish,
+/// so service-name lookup never runs for filtered-out or aborted runs.
+priv struct BenchK2PendingExcluded { priv row: u64, priv def: blood.Def }
+
+priv struct BenchK2Discovered {
+    priv picks: Vec<blood.runner.BenchPick>
+    priv has: Set<str>
+    priv excluded: Vec<BenchK2PendingExcluded>
+    priv has_excluded: Set<str>
+}
+
 /// The request fields discovery reads, kept separate from the parsed `BenchRequest` so the
 /// K2 route never hands a V1 type to a reader.
 struct BenchK2Ask { targets: Vec<str>, filter: str, fmt: blood.diag.RenderFormat }
@@ -25,15 +39,150 @@ priv fn bench_k2_rows(mut read: Qv2Read) -> Vec<BenchK2Row> needs { std.sys.Fs }
     rows
 }
 
-/// V1's `bench_check_row`: privacy first, then a function, then the `std.perf.Bencher` signature.
-priv fn bench_k2_check(row: BenchK2Row, bencher_lin: blood.ingest.Lineage, bencher_def: blood.Hash) -> blood.runner.BenchSigCheck {
-    if row.input.visibility is blood.query.Visibility.Private { return blood.runner.BenchSigCheck.Private }
-    let def = try { blood.ingest.hydrate_slot_def(row.input.form, row.input.targets)? } catch {
-        blood.Unsupported { .. } => return blood.runner.BenchSigCheck.WrongSig { why: "definition uses an unsupported form" }
-        blood.drive_core.Corrupt { what, .. } => return blood.runner.BenchSigCheck.WrongSig { why: "its stored form is unreadable: $what" }
+priv fn bench_k2_matches_filter(name: str, filter: str) -> bool {
+    filter == "" || name.contains(filter)
+}
+
+/// Resolve declared service references for a `.NeedsServices` definition via `query_binding_name`,
+/// deduplicating by full target identity before formatting so distinct hashes with matching short
+/// prefixes are never collapsed. Pinned slots and unresolved followed slots format with
+/// `blood.drive_core.short_hash` (matching sibling slot formatters).
+priv fn bench_k2_service_names(
+    mut cs: blood.query.QuerySession,
+    mut cache: QueryDiagNameCache,
+    def: blood.Def,
+    targets: [blood.ingest.Target],
+) -> Vec<str> needs { std.sys.Fs } {
+    let .Fn { func } = def.kind else { return [] }
+    let out: Vec<str> = []
+    let seen_follow = Set.new<blood.ingest.Lineage>()
+    let seen_pinned = Set.new<blood.Hash>()
+    for sref in func.services.view_of() {
+        if sref.id >= def.refs.len() { continue }
+        match def.refs[sref.id] {
+            .External { slot } => {
+                let si = slot.to_u64()
+                if si >= targets.len() { continue }
+                match targets[si] {
+                    .Follow { lineage } => {
+                        if !seen_follow.insert(lineage) { continue }
+                        let name = query_binding_name(mut cs, mut cache, blood.query.as_id(lineage))
+                        if name != "" { out.push(name) } else { out.push(blood.drive_core.short_hash(blood.slot_lineage_handle(lineage.hi, lineage.lo))) }
+                    }
+                    .Pinned { def: h } => {
+                        if !seen_pinned.insert(h) { continue }
+                        out.push(blood.drive_core.short_hash(h))
+                    }
+                }
+            }
+            .SelfRef | .Member { .. } | .Open => ()
+        }
     }
-    if !(def.kind is blood.DefKind.Fn { .. }) { return blood.runner.BenchSigCheck.NotFn }
-    blood.runner.bench_check_fn_sig(def, row.input.targets.view_of(), bencher_lin, bencher_def)
+    out
+}
+
+/// How a candidate reached `bench_k2_admit`: discovery rows already passed `-k` and are silently
+/// skipped on signature mismatch, whereas explicit targets refuse mismatches before `-k`.
+@derive(Copy)
+priv enum BenchK2Origin {
+    Discovery
+    Explicit { raw: view str, fmt: blood.diag.RenderFormat, filter: view str }
+}
+
+priv fn bench_k2_keep(origin: BenchK2Origin, name: str) -> bool {
+    match origin {
+        .Discovery => true
+        .Explicit { filter, .. } => bench_k2_matches_filter(name, filter)
+    }
+}
+
+priv fn bench_k2_reject(origin: BenchK2Origin, kind: str, suffix: str) -> Option<blood.diag.Rendered> {
+    let .Explicit { raw, fmt, .. } = origin else { return .None }
+    .Some(render_bench_error(kind, "`$raw` $suffix", fmt))
+}
+
+priv fn bench_k2_reject_sig(origin: BenchK2Origin, why: str, detail: str) -> Option<blood.diag.Rendered> {
+    let .Explicit { raw, fmt, .. } = origin else { return .None }
+    .Some(render_bench_error("invalid_signature", "`$raw` does not match `$BENCH_EXPECTED_SIG`: ${why}${detail}", fmt))
+}
+
+/// Check one candidate definition against `std.perf.Bencher` and record it into `found` when its
+/// origin permits. Returns a rendered refusal only for `.Explicit` targets, and moves the hydrated
+/// `Def` into `found.excluded` on `.NeedsServices` without re-hydrating.
+priv fn bench_k2_admit(
+    row_idx: u64,
+    row: BenchK2Row,
+    origin: BenchK2Origin,
+    bencher_lin: blood.ingest.Lineage,
+    bencher_def: blood.Hash,
+    mut found: BenchK2Discovered,
+) -> Option<blood.diag.Rendered> {
+    let priv_suffix = "is private; remove `priv` so `blood bench` can invoke it"
+    if row.input.visibility is .Private { return bench_k2_reject(origin, "private_benchmark", priv_suffix) }
+    let def = try { blood.ingest.hydrate_slot_def(row.input.form, row.input.targets)? } catch {
+        blood.Unsupported { .. } => return bench_k2_reject_sig(origin, "definition uses an unsupported form", "")
+        blood.drive_core.Corrupt { what, .. } => return bench_k2_reject_sig(origin, "its stored form is unreadable: ", what)
+    }
+    match blood.runner.bench_check_fn_sig(def, row.input.targets.view_of(), bencher_lin, bencher_def) {
+        .Ok => {
+            if bench_k2_keep(origin, row.name) && found.has.insert(row.name.clone()) {
+                found.picks.push(blood.runner.BenchPick { name: row.name.clone(), path: row.path.clone(), row: 0, lineage: blood.ingest.zero_lineage() })
+            }
+            .None
+        }
+        .NeedsServices => {
+            if bench_k2_keep(origin, row.name) && found.has_excluded.insert(row.name.clone()) {
+                found.excluded.push(BenchK2PendingExcluded { row: row_idx, def: move def })
+            }
+            .None
+        }
+        .Private => bench_k2_reject(origin, "private_benchmark", priv_suffix)
+        .NotFn => bench_k2_reject(origin, "invalid_signature", "is not a function (expected `$BENCH_EXPECTED_SIG`)")
+        .WrongSig { why } => bench_k2_reject_sig(origin, why, "")
+    }
+}
+
+priv fn bench_k2_render_excluded(move excluded: Vec<BenchK2Excluded>, runnable: Vec<blood.runner.BenchPick>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let n = excluded.len()
+    let noun = if n == 1 { "benchmark" } else { "benchmarks" }
+    let verb = if n == 1 { "declares" } else { "declare" }
+    let msg = "excluded $n $noun that $verb `needs`:"
+    let items: Vec<BenchExcludedItemJson> = []
+    for e in move excluded {
+        let loc = if e.path != "" { " (${e.path})" } else { "" }
+        let (clause, reason) = if e.services.len() > 0 {
+            let joined = std.text.join(e.services, ", ")
+            ("needs { $joined }", "benchmark function declares `needs { $joined }`; `blood bench` does not provide services")
+        } else {
+            ("declares `needs`", "benchmark function declares `needs`; `blood bench` does not provide services")
+        }
+        msg.push("\n  ${e.name}$loc: $clause")
+        items.push(BenchExcludedItemJson { name: move e.name, path: move e.path, services: move e.services, reason })
+    }
+    msg.push("\nwhy: `blood bench` only runs functions matching `$BENCH_EXPECTED_SIG` with no `needs`; it does not wire or implicitly grant services.")
+    msg.push("\nfix: provide a non-host layer inside the function body (for example `provide { std.sys.MemFs } { ... }`) and remove `needs`, measure host services from `main` or a `test` with `provide { ... }`, or mark a shared helper `priv`.")
+    if runnable.len() > 0 {
+        let rn = runnable.len()
+        let rnoun = if rn == 1 { "benchmark" } else { "benchmarks" }
+        let rverb = if rn == 1 { "was" } else { "were" }
+        if rn <= 3 {
+            let names: Vec<str> = ["`${p.name}`" for p in runnable]
+            let names_list = std.text.join(names, ", ")
+            let pron = if rn == 1 { "it" } else { "them" }
+            msg.push("\nnote: $rn other matching $rnoun $rverb not run ($names_list); select $pron directly or narrow with `-k`.")
+        } else {
+            msg.push("\nnote: $rn other matching $rnoun $rverb not run; select targets directly or narrow with `-k`.")
+        }
+    }
+    match fmt {
+        .Tty | .Compact => blood.diag.Rendered { text: "bench: $msg\n", code: 1 }
+        .Json => blood.diag.Rendered.json(BenchExcludedJson {
+            ok: false,
+            error: "unsupported_service_needs",
+            message: msg,
+            excluded: items,
+        }, 1)
+    }
 }
 
 /// The `std.perf.Bencher` row and definition hash this checkout bound, or none when the library
@@ -51,12 +200,20 @@ priv fn bench_k2_bencher(mut read: Qv2Read) -> Option<(blood.ingest.Lineage, blo
     Option<(blood.ingest.Lineage, blood.Hash)>.None
 }
 
-/// A file or directory member `blood bench` collects from: public `bench_*` functions with the
-/// right signature, each once. Anything else is skipped, as V1's `bench_collect_file_rows` does.
-priv fn bench_k2_collect(row: BenchK2Row, bencher_lin: blood.ingest.Lineage, bencher_def: blood.Hash, mut has: Set<str>, mut picks: Vec<blood.runner.BenchPick>) {
-    if row.input.visibility is blood.query.Visibility.Private || !blood.runner.bench_is_convention_name(row.name) { return }
-    if !(bench_k2_check(row, bencher_lin, bencher_def) is blood.runner.BenchSigCheck.Ok) { return }
-    if has.insert(row.name.clone()) { picks.push(blood.runner.BenchPick { name: row.name.clone(), path: row.path.clone(), row: 0u32, lineage: blood.ingest.zero_lineage() }) }
+/// A file or directory member `blood bench` collects from: public `bench_*` functions matching
+/// `filter` with the right signature, each once. Otherwise-eligible `bench_*` functions matching
+/// `filter` that declare `needs` are deferred in `excluded` instead of silently dropped; nonmatches
+/// are skipped before hydrating their slot form, and anything else is ignored.
+priv fn bench_k2_collect(
+    row_idx: u64,
+    row: BenchK2Row,
+    filter: str,
+    bencher_lin: blood.ingest.Lineage,
+    bencher_def: blood.Hash,
+    mut found: BenchK2Discovered,
+) {
+    if row.input.visibility is .Private || !blood.runner.bench_is_convention_name(row.name) || !bench_k2_matches_filter(row.name, filter) { return }
+    let _ = bench_k2_admit(row_idx, row, .Discovery, bencher_lin, bencher_def, mut found)
 }
 
 /// The captured file a `.blood` target names: its root-relative key, its spelling, or the longest
@@ -81,51 +238,74 @@ priv fn bench_k2_missing(raw: str, fmt: blood.diag.RenderFormat) -> Result<Vec<b
     Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered>.Err(render_bench_error("not_found", "no file, directory or definition `$raw` in this checkout", fmt))
 }
 
-/// Every benchmark the targets name, following V1's `bench_discover` ladder: a `.blood` file, a
-/// directory (with or without its trailing `/`), then a definition by its full or unique leaf
-/// name. A named definition that is private, not a function or the wrong signature is a stated
-/// refusal; an ambiguous leaf names its candidates. `-k` filters last.
-priv fn bench_k2_discover(mut read: Qv2Read, req: BenchK2Ask, bencher_lin: blood.ingest.Lineage, bencher_def: blood.Hash, root: str) -> Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered> needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let rows = bench_k2_rows(mut read)?
-    let picks: Vec<blood.runner.BenchPick> = []
-    let has = Set.new<str>()
+/// Discovery over decoded candidate rows: a `.blood` file, a directory (with or without its
+/// trailing `/`), then a definition by its full or unique leaf name. A named definition that is
+/// private, not a function or the wrong signature is refused before `-k`. `-k` filters both
+/// eligible picks and otherwise-eligible benchmarks excluded for declaring `needs`; memoized
+/// service-name lookup runs only after all target checks and `-k` finish with at least one
+/// matching excluded benchmark.
+priv fn bench_k2_discover_rows(
+    mut cs: blood.query.QuerySession,
+    rows: Vec<BenchK2Row>,
+    observed: Map<str, blood_core.ContentDigest>,
+    req: BenchK2Ask,
+    bencher_lin: blood.ingest.Lineage,
+    bencher_def: blood.Hash,
+    root: str,
+) -> Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered> needs { std.sys.Fs } {
+    let found = BenchK2Discovered { picks: [], has: Set.new(), excluded: [], has_excluded: Set.new() }
     if req.targets.len() == 0 {
-        for row in rows { bench_k2_collect(row, bencher_lin, bencher_def, mut has, mut picks) }
+        for i in 0..rows.len() { bench_k2_collect(i, rows[i], req.filter, bencher_lin, bencher_def, mut found) }
     }
     for raw in req.targets {
         if raw.ends_with(".blood") {
             let rel = qv2_target(root, raw)
-            let .Some(file) = bench_k2_file(read.observed, rel, raw) else { return bench_k2_missing(raw, req.fmt) }
-            for row in rows { if row.path == file { bench_k2_collect(row, bencher_lin, bencher_def, mut has, mut picks) } }
+            let .Some(file) = bench_k2_file(observed, rel, raw) else { return bench_k2_missing(raw, req.fmt) }
+            for i in 0..rows.len() { if rows[i].path == file { bench_k2_collect(i, rows[i], req.filter, bencher_lin, bencher_def, mut found) } }
             continue
         }
         let explicit_dir = raw == "." || raw.ends_with("/") || raw.ends_with("\\")
         if explicit_dir || !raw.contains(":") {
             let dir = cli_path_key(qv2_rel_key(root, raw))
-            let matched = for fp in read.observed.keys_view() { if lint_in_dir(fp, dir) { break true } } else { false }
+            let matched = for fp in observed.keys_view() { if lint_in_dir(fp, dir) { break true } } else { false }
             if matched {
-                for row in rows { if lint_in_dir(row.path, dir) { bench_k2_collect(row, bencher_lin, bencher_def, mut has, mut picks) } }
+                for i in 0..rows.len() { if lint_in_dir(rows[i].path, dir) { bench_k2_collect(i, rows[i], req.filter, bencher_lin, bencher_def, mut found) } }
                 continue
             }
             if explicit_dir || raw.contains("/") { return bench_k2_missing(raw, req.fmt) }
         }
         let exact: Vec<u64> = [i for i in 0..rows.len() if rows[i].name == raw]
-        let found: Vec<u64> = if exact.len() != 0 { exact } else { [i for i in 0..rows.len() if rows[i].name.ends_with(".$raw") || rows[i].input.name.label == raw] }
-        if found.len() == 0 { return bench_k2_missing(raw, req.fmt) }
-        if found.len() > 1 {
-            let candidates: Vec<str> = [rows[i].name.clone() for i in found]
-            return Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered>.Err(render_bench_error("ambiguous_target", "`$raw` is ambiguous: ${std.text.join(candidates, ", ")}", req.fmt))
+        let matched_ids: Vec<u64> = if exact.len() != 0 { exact } else { [i for i in 0..rows.len() if rows[i].name.ends_with(".$raw") || rows[i].input.name.label == raw] }
+        if matched_ids.len() == 0 {
+            let lookup = normalize_raw_ident_path(raw)
+            if lookup != raw {
+                let norm_exact: Vec<u64> = [i for i in 0..rows.len() if rows[i].name == lookup]
+                matched_ids = if norm_exact.len() != 0 { norm_exact } else { [i for i in 0..rows.len() if rows[i].name.ends_with(".$lookup") || rows[i].input.name.label == lookup] }
+            }
         }
-        let row = rows[found[0]]
-        match bench_k2_check(row, bencher_lin, bencher_def) {
-            blood.runner.BenchSigCheck.Ok => if has.insert(row.name.clone()) { picks.push(blood.runner.BenchPick { name: row.name.clone(), path: row.path.clone(), row: 0u32, lineage: blood.ingest.zero_lineage() }) }
-            blood.runner.BenchSigCheck.Private => return Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered>.Err(render_bench_error("private_benchmark", "`$raw` is private; remove `priv` so `blood bench` can invoke it", req.fmt))
-            blood.runner.BenchSigCheck.NotFn => return Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered>.Err(render_bench_error("invalid_signature", "`$raw` is not a function (expected `$BENCH_EXPECTED_SIG`)", req.fmt))
-            blood.runner.BenchSigCheck.WrongSig { why } => return Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered>.Err(render_bench_error("invalid_signature", "`$raw` does not match `$BENCH_EXPECTED_SIG`: $why", req.fmt))
+        if matched_ids.len() == 0 { return bench_k2_missing(raw, req.fmt) }
+        if matched_ids.len() > 1 {
+            let candidates: Vec<str> = [rows[i].name.clone() for i in matched_ids]
+            return .Err(render_bench_error("ambiguous_target", "`$raw` is ambiguous: ${std.text.join(candidates, ", ")}", req.fmt))
+        }
+        let row_idx = matched_ids[0]
+        if bench_k2_admit(row_idx, rows[row_idx], .Explicit { raw, fmt: req.fmt, filter: req.filter }, bencher_lin, bencher_def, mut found) is .Some(err) {
+            return .Err(err)
         }
     }
-    let filtered: Vec<blood.runner.BenchPick> = if req.filter == "" { picks } else { [p.clone() for p in picks if p.name.contains(req.filter)] }
-    if filtered.len() == 0 {
+    found.picks.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+    if found.excluded.len() > 0 {
+        let cache = QueryDiagNameCache {}
+        let excluded: Vec<BenchK2Excluded> = []
+        for item in found.excluded {
+            let row = rows[item.row]
+            let services = bench_k2_service_names(mut cs, mut cache, item.def, row.input.targets.view_of())
+            excluded.push(BenchK2Excluded { name: row.name.clone(), path: row.path.clone(), services })
+        }
+        excluded.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+        return .Err(bench_k2_render_excluded(move excluded, found.picks, req.fmt))
+    }
+    if found.picks.len() == 0 {
         let detail = if req.filter != "" {
             "no matching benchmark functions for filter `-k ${req.filter}` (expected `bench_*` with signature `$BENCH_EXPECTED_SIG`)"
         } else if req.targets.len() > 0 {
@@ -133,10 +313,16 @@ priv fn bench_k2_discover(mut read: Qv2Read, req: BenchK2Ask, bencher_lin: blood
         } else {
             "no benchmark functions found (expected `bench_*` with signature `$BENCH_EXPECTED_SIG`)"
         }
-        return Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered>.Err(render_bench_error("no_benchmarks", detail, req.fmt))
+        return .Err(render_bench_error("no_benchmarks", detail, req.fmt))
     }
-    filtered.sort_by(|a: blood.runner.BenchPick, b: blood.runner.BenchPick| -> Ordering { std.Ord.cmp(a.name, b.name) })
-    Result.Ok(filtered)
+    .Ok(move found.picks)
+}
+
+/// Every benchmark the targets name, delegating filtering and deferred service-name lookup to
+/// `bench_k2_discover_rows`.
+priv fn bench_k2_discover(mut read: Qv2Read, req: BenchK2Ask, bencher_lin: blood.ingest.Lineage, bencher_def: blood.Hash, root: str) -> Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let rows = bench_k2_rows(mut read)?
+    bench_k2_discover_rows(mut read.cs, rows, read.observed, req, bencher_lin, bencher_def, root)
 }
 
 /// The options the driver is generated with: `--compare` judges instruction counts, so it always
@@ -198,7 +384,7 @@ pub fn dispatch_bench_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity
         }
     } catch {
         blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
-        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault("$path: errno $code", inv.format)
+        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
         blood.drive_core.Corrupt { what, at } => qv2_b2b_host_fault("corrupt $what at $at", inv.format)
     }
 }
@@ -360,3 +546,9 @@ priv const BENCH_EXPECTED_SIG: str = "fn <name>(mut b: std.perf.Bencher) -> u64"
 
 @derive(std.Json)
 priv struct BenchRunFailedJson { ok: bool, error: str, name: str, message: str, stderr: str }
+
+@derive(std.Json)
+priv struct BenchExcludedItemJson { priv name: str, priv path: str, priv services: Vec<str>, priv reason: str }
+
+@derive(std.Json)
+priv struct BenchExcludedJson { priv ok: bool, priv error: str, priv message: str, priv excluded: Vec<BenchExcludedItemJson> }

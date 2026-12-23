@@ -397,28 +397,28 @@ UI_LINUX_INTERNAL float effective_scale(const LinuxShell *s) {
     return bs * ui_scale_of(s);
 }
 
-static uint32_t gpu_px_for_pt(uint32_t pt, float es) {
+static uint32_t gpu_px_for_pt(uint32_t pt, float es, uint32_t max_dim) {
     float f = roundf((float)pt * es);
     if (!(f >= 1.0f)) return 1u;
-    if (f > 8192.0f) return 8192u;
+    if (f > (float)max_dim) return max_dim;
     return (uint32_t)f;
 }
 
 // Snap a logical extent so wgpu's roundf(pt * es) pixel count stays divisible by Wayland's
 // integer wl_surface buffer_scale (preventing fatal WL_SURFACE_ERROR_INVALID_SIZE).
-static uint32_t snap_pt_for_buffer_scale(uint32_t pt, float es, uint32_t bs) {
+static uint32_t snap_pt_for_buffer_scale(uint32_t pt, float es, uint32_t bs, uint32_t max_dim) {
     if (pt < 1u) pt = 1u;
     if (pt > 16384u) pt = 16384u;
-    if (bs <= 1u || gpu_px_for_pt(pt, es) % bs == 0u) return pt;
+    if (bs <= 1u || gpu_px_for_pt(pt, es, max_dim) % bs == 0u) return pt;
     for (uint32_t d = 1u; d <= bs * 4u; d++) {
-        if (pt <= 16384u - d && gpu_px_for_pt(pt + d, es) % bs == 0u) return pt + d;
-        if (pt > d && gpu_px_for_pt(pt - d, es) % bs == 0u) return pt - d;
+        if (pt <= 16384u - d && gpu_px_for_pt(pt + d, es, max_dim) % bs == 0u) return pt + d;
+        if (pt > d && gpu_px_for_pt(pt - d, es, max_dim) % bs == 0u) return pt - d;
     }
     return pt;
 }
 
 static void compute_wayland_gpu_dims(
-    uint32_t w_pt, uint32_t h_pt, float es, uint32_t comp_ver, float out_scale,
+    uint32_t w_pt, uint32_t h_pt, float es, uint32_t comp_ver, float out_scale, uint32_t max_dim,
     uint32_t *gw_out, uint32_t *gh_out, float *es_out, int32_t *bs_out
 ) {
     uint32_t gw = w_pt < 1u ? 1u : (w_pt > 16384u ? 16384u : w_pt);
@@ -430,13 +430,13 @@ static void compute_wayland_gpu_dims(
     if (want_bs > 4) want_bs = 4;
     if (want_bs > 1) {
         uint32_t ubs = (uint32_t)want_bs;
-        gw = snap_pt_for_buffer_scale(gw, px_scale, ubs);
-        gh = snap_pt_for_buffer_scale(gh, px_scale, ubs);
-        if (gpu_px_for_pt(gw, px_scale) % ubs != 0u || gpu_px_for_pt(gh, px_scale) % ubs != 0u) {
-            // Near-integer fractional ui_scale (e.g. 1.015x) or 8192 % 3 != 0 can lack a nearby
+        gw = snap_pt_for_buffer_scale(gw, px_scale, ubs, max_dim);
+        gh = snap_pt_for_buffer_scale(gh, px_scale, ubs, max_dim);
+        if (gpu_px_for_pt(gw, px_scale, max_dim) % ubs != 0u || gpu_px_for_pt(gh, px_scale, max_dim) % ubs != 0u) {
+            // Near-integer fractional ui_scale (e.g. 1.015x) or max_dim % 3 != 0 can lack a nearby
             // multiple; fall back to exact integer buffer_scale so swapchain px is always divisible
             // by want_bs without resizing the Wayland surface by 2x.
-            uint32_t max_pt = 8192u / ubs;
+            uint32_t max_pt = max_dim / ubs;
             gw = w_pt < 1u ? 1u : (w_pt > max_pt ? max_pt : w_pt);
             gh = h_pt < 1u ? 1u : (h_pt > max_pt ? max_pt : h_pt);
             out_es = (float)want_bs;
@@ -450,7 +450,7 @@ static void compute_wayland_gpu_dims(
 
 static void wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out) {
     int32_t want_bs = 1;
-    compute_wayland_gpu_dims(s->w_pt, s->h_pt, es, s->wl_comp_ver, s->scale, gw_out, gh_out, es_out, &want_bs);
+    compute_wayland_gpu_dims(s->w_pt, s->h_pt, es, s->wl_comp_ver, s->scale, ui_gpu_max_dim(s->gpu), gw_out, gh_out, es_out, &want_bs);
     if (s->wl_surf && s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
         wl_surface_set_buffer_scale(s->wl_surf, want_bs);
         s->wl_buffer_scale = want_bs;
@@ -1254,96 +1254,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
 // `UI_CAP_ICONS` stays unset because full-color BGRA8 icon atlasing and `blood_ui_evict_icon` are
 // not implemented yet; this keeps SF Symbols, file icons, and emoji visible on Linux without adding
 // a private PUA face slot.
-typedef struct LinuxIconMap {
-    const char *name;
-    const char *utf8; // Standard Unicode glyph covered by system sans / DejaVu Sans
-} LinuxIconMap;
-
-static const LinuxIconMap k_linux_icon_map[] = {
-    { "star",                       "\xE2\x98\x86" }, // ☆
-    { "star.fill",                  "\xE2\x98\x85" }, // ★
-    { "folder",                     "\xE2\x96\xA1" }, // □
-    { "folder.fill",                "\xE2\x96\xA0" }, // ■
-    { "doc",                        "\xE2\x96\xA1" }, // □
-    { "doc.fill",                   "\xE2\x96\xA0" }, // ■
-    { "doc.text",                   "\xE2\x96\xA1" }, // □
-    { "doc.on.doc",                 "\xE2\x96\xA1" }, // □
-    { "arrow.up",                   "\xE2\x86\x91" }, // ↑
-    { "arrow.down",                 "\xE2\x86\x93" }, // ↓
-    { "arrow.left",                 "\xE2\x86\x90" }, // ←
-    { "arrow.right",                "\xE2\x86\x92" }, // →
-    { "arrow.clockwise",            "\xE2\x86\xBB" }, // ↻
-    { "arrow.counterclockwise",     "\xE2\x86\xBA" }, // ↺
-    { "arrow.up.message.fill",      "\xE2\x86\x91" }, // ↑
-    { "arrow.down.circle",          "\xE2\x86\x93" }, // ↓
-    { "chevron.up",                 "\xE2\x96\xB4" }, // ▴
-    { "chevron.down",               "\xE2\x96\xBE" }, // ▾
-    { "chevron.left",               "\xE2\x97\x82" }, // ◂
-    { "chevron.right",              "\xE2\x96\xB8" }, // ▸
-    { "chevron.down.square.fill",   "\xE2\x96\xBE" }, // ▾
-    { "chevron.right.square.fill",  "\xE2\x96\xB8" }, // ▸
-    { "plus",                       "+" },
-    { "plus.circle",                "+" },
-    { "plus.circle.fill",           "+" },
-    { "minus",                      "-" },
-    { "minus.circle",               "-" },
-    { "xmark",                      "\xC3\x97" },     // ×
-    { "xmark.circle",               "\xC3\x97" },     // ×
-    { "xmark.circle.fill",          "\xC3\x97" },     // ×
-    { "checkmark",                  "\xE2\x9C\x93" }, // ✓
-    { "checkmark.circle",           "\xE2\x9C\x93" }, // ✓
-    { "checkmark.circle.fill",      "\xE2\x9C\x93" }, // ✓
-    { "magnifyingglass",            "?" },
-    { "gear",                       "\xE2\x9A\x99" }, // ⚙
-    { "gearshape",                  "\xE2\x9A\x99" }, // ⚙
-    { "gearshape.fill",             "\xE2\x9A\x99" }, // ⚙
-    { "trash",                      "\xC3\x97" },     // ×
-    { "trash.fill",                 "\xC3\x97" },     // ×
-    { "pencil",                     "\xE2\x9C\x8E" }, // ✎
-    { "square.and.pencil",          "\xE2\x9C\x8E" }, // ✎
-    { "paperplane",                 "\xE2\x96\xB8" }, // ▸
-    { "paperplane.fill",            "\xE2\x96\xB8" }, // ▸
-    { "bell",                       "!" },
-    { "bell.fill",                  "!" },
-    { "sparkles",                   "*" },
-    { "bolt",                       "\xE2\x9A\xA1" }, // ⚡
-    { "bolt.fill",                  "\xE2\x9A\xA1" }, // ⚡
-    { "flame",                      "*" },
-    { "flame.fill",                 "*" },
-    { "pin",                        "\xE2\x97\x86" }, // ◆
-    { "pin.fill",                   "\xE2\x97\x86" }, // ◆
-    { "slider.horizontal.3",        "\xE2\x89\xA1" }, // ≡
-    { "rectangle.split.2x1.fill",   "\xE2\x97\xAB" }, // ◫
-    { "text.alignleft",             "\xE2\x98\xB0" }, // ☰
-    { "message",                    "\xE2\x80\xA2" }, // •
-    { "message.fill",               "\xE2\x80\xA2" }, // •
-    { "bubble.left",                "\xE2\x80\xA2" }, // •
-    { "bubble.left.fill",           "\xE2\x80\xA2" }, // •
-    { "info.circle",                "\xE2\x84\xB9" }, // ℹ
-    { "exclamationmark.triangle",   "\xE2\x9A\xA0" }, // ⚠
-    { "play.fill",                  "\xE2\x96\xB6" }, // ▶
-    { "pause.fill",                 "=" },
-    { "stop.fill",                  "\xE2\x96\xA0" }, // ■
-    { "ellipsis",                   "\xE2\x80\xA6" }, // …
-    { "line.3.horizontal",          "\xE2\x98\xB0" }, // ☰
-    { "sidebar.left",               "\xE2\x97\xAB" }, // ◫
-    { "terminal",                   ">" },
-    { "terminal.fill",              ">" },
-    { "lock",                       "\xE2\x80\xA2" }, // •
-    { "lock.fill",                  "\xE2\x80\xA2" }, // •
-    { "eye",                        "o" },
-    { "eye.slash",                  "-" },
-    { "link",                       "#" },
-    { "globe",                      "o" },
-    { "clock",                      "o" },
-    { "calendar",                   "#" },
-    { "person",                     "o" },
-    { "person.fill",                "o" },
-    { "house",                      "^" },
-    { "house.fill",                 "^" },
-    { "square.and.arrow.up",        "^" },
-    { "tray",                       "=" },
-};
+#include "../ui_icons.h"
 
 static void *linux_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
     if (need <= *cap) return ptr;
@@ -1360,23 +1271,8 @@ static void *linux_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_s
     return grown;
 }
 
-static bool linux_icon_is_folder(const uint8_t *name, uint32_t len) {
-    if (len == 6u && memcmp(name, "folder", 6u) == 0) return true;
-    return len > 0u && (name[len - 1u] == '/' || name[len - 1u] == '\\');
-}
-
 static bool linux_utf8_valid(const uint8_t *s, size_t len) {
     return ui_utf8_clamp(s, len, len) == len;
-}
-
-static bool linux_is_ascii_keycap(const uint8_t *s, size_t len) {
-    if (!s || len < 4u) return false;
-    bool base = (s[0] == '#' || s[0] == '*' || (s[0] >= '0' && s[0] <= '9'));
-    if (!base) return false;
-    if (len == 4u) return s[1] == 0xE2u && s[2] == 0x83u && s[3] == 0xA3u; // [0-9#*] + U+20E3
-    if (len == 7u) return s[1] == 0xEFu && s[2] == 0xB8u && s[3] == 0x8Fu
-                       && s[4] == 0xE2u && s[5] == 0x83u && s[6] == 0xA3u; // [0-9#*] + VS16 + U+20E3
-    return false;
 }
 
 static bool linux_caller_run_valid(const TextRun *tr, const uint8_t *text_bytes, uint64_t text_len, uint32_t orig_cn) {
@@ -1391,17 +1287,6 @@ static bool linux_caller_run_valid(const TextRun *tr, const uint8_t *text_bytes,
         if (!(banded && ref_ix == UI_NO_CLIP) && ref_ix >= orig_cn) return false;
     }
     return true;
-}
-
-static const char *linux_lookup_symbol(const uint8_t *name, uint32_t len) {
-    size_t n = sizeof(k_linux_icon_map) / sizeof(k_linux_icon_map[0]);
-    for (size_t i = 0u; i < n; i++) {
-        size_t kl = strlen(k_linux_icon_map[i].name);
-        if (kl == (size_t)len && memcmp(k_linux_icon_map[i].name, name, kl) == 0) {
-            return k_linux_icon_map[i].utf8;
-        }
-    }
-    return "\xE2\x80\xA2"; // • neutral fallback for unmapped SF Symbols
 }
 
 static uint16_t linux_pack_size_milli(float pt) {
@@ -1615,15 +1500,15 @@ static void linux_lower_icons(
         const uint8_t *name = text_bytes + ic->byte_off;
         const char *glyph = NULL;
         bool passthrough = (base_kind == UI_ICON_EMOJI)
-                        || (base_kind == UI_ICON_SYMBOL && ((name[0] & 0x80u) != 0u || linux_is_ascii_keycap(name, ic->byte_len)));
+                        || (base_kind == UI_ICON_SYMBOL && ((name[0] & 0x80u) != 0u || ui_is_ascii_keycap(name, ic->byte_len)));
         if (passthrough) {
             if (!linux_utf8_valid(name, ic->byte_len)) continue;
             tr.byte_off = ic->byte_off;
             tr.byte_len = ic->byte_len;
         } else if (base_kind == UI_ICON_FILE) {
-            glyph = linux_icon_is_folder(name, ic->byte_len) ? "\xE2\x96\xA0" : "\xE2\x96\xA1";
+            glyph = ui_icon_is_folder(name, ic->byte_len) ? "\xE2\x96\xA0" : "\xE2\x96\xA1";
         } else {
-            glyph = linux_lookup_symbol(name, ic->byte_len);
+            glyph = ui_lookup_symbol(name, ic->byte_len);
         }
         tr.face = 0u;
 

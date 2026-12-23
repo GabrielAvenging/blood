@@ -127,8 +127,8 @@ expect_ok_grep "60 files warns and passes --strict" "pkg/foo (60)" --strict
 new_repo
 add_files "$repo" "pkg/foo" 40 "item"
 mkdir -p "$repo/pkg/foo/tests" "$repo/pkg/foo/std_tests" "$repo/pkg/foo/examples" "$repo/pkg/foo/refusals"
+: > "$repo/workspace.blood"
 : > "$repo/pkg/foo/package.blood"
-: > "$repo/pkg/foo/workspace.blood"
 : > "$repo/pkg/foo/tests.blood"
 : > "$repo/pkg/foo/dup_a_tests.blood"
 : > "$repo/pkg/foo/dup_b_tests.blood"
@@ -2807,13 +2807,20 @@ expect_fail_grep "Check #16 scans shipped std/sub/foo_bench.blood" \
 
 new_repo
 mkdir -p "$repo/std/tests" "$repo/std/sub/tests"
-for p in std/a_tests.blood std/a_test.blood std/a_spec.blood std/tests.blood std/tests/a.blood std/sub/tests/a.blood std/package.blood std/workspace.blood; do
+for p in std/a_tests.blood std/a_test.blood std/a_spec.blood std/tests.blood std/tests/a.blood std/sub/tests/a.blood std/package.blood std/sub/package.blood; do
     printf 'namespace std;\ntest "excluded" {}\n' > "$repo/$p"
 done
 printf 'namespace std;\npub fn ok() -> u64 { 1 }\n' > "$repo/std/keep.blood"
 git -C "$repo" add std
 expect_ok_grep "Check #16 excludes is_test_file_path and manifest_data_file paths" \
     "ok   no inline test declarations in shipped std/ (1 file(s))" --strict
+
+new_repo
+mkdir -p "$repo/std"
+printf 'namespace std;\ntest "ws inline" {}\n' > "$repo/std/workspace.blood"
+git -C "$repo" add std
+expect_fail_grep "Check #16 scans shipped std/workspace.blood" \
+    "std/workspace.blood:2: inline test declaration in shipped std/ (move to *_tests.blood)" --strict
 
 new_repo
 mkdir -p "$repo/std/sys/poll"

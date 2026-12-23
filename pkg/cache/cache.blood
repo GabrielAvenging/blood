@@ -663,6 +663,55 @@ priv fn cache_slot_expired<K, V>(c: Cache<K, V>, si: u64, now_ns: u64) -> bool {
     false
 }
 
+/// Updates the expiration deadline of live slot `target` (`target.to_u64() < c.slots.len()`) in
+/// place without touching recency, TinyLFU sketch counts, `tti_ns` access tracking, or
+/// `c.updates`.
+///
+/// `.Some(ttl_ns)` sets (or clears, on `now_ns + ttl_ns` overflow) a per-entry custom deadline,
+/// unlinking `target` from the default write list when `c.config.ttl_ns > 0`. `.None` clears any
+/// custom deadline and, when `c.config.ttl_ns > 0`, re-arms the default write-list TTL from
+/// `now_ns`.
+priv fn cache_set_ttl_in_place<K, V>(
+    mut c: Cache<K, V>,
+    target: u32,
+    now_ns: u64,
+    custom_ttl: Option<u64>,
+) {
+    let ei: u64 = target.to_u64()
+    match custom_ttl {
+        .Some(custom_ttl_ns) => {
+            if c.config.ttl_ns > 0u64 {
+                write_list_unlink<K, V>(mut c, target)
+                c.written_at.set(ei, now_ns)
+            }
+            if custom_ttl_ns <= std.u64.MAX - now_ns {
+                cache_enable_custom_ttl<K, V>(mut c)
+                heap_set_deadline<K, V>(mut c, target, now_ns + custom_ttl_ns)
+            } else if c.has_custom_ttl {
+                heap_remove_slot<K, V>(mut c, target)
+            }
+        },
+        .None => {
+            if c.has_custom_ttl {
+                heap_remove_slot<K, V>(mut c, target)
+            }
+            if c.config.ttl_ns > 0u64 {
+                write_list_unlink<K, V>(mut c, target)
+                c.written_at.set(ei, now_ns)
+                if now_ns < c.last_write_ns {
+                    if c.config.ttl_ns <= std.u64.MAX - now_ns {
+                        cache_enable_custom_ttl<K, V>(mut c)
+                        heap_set_deadline<K, V>(mut c, target, now_ns + c.config.ttl_ns)
+                    }
+                } else {
+                    c.last_write_ns = now_ns
+                    write_list_push_head<K, V>(mut c, target)
+                }
+            }
+        },
+    }
+}
+
 /// Removes dense slot `slot` via O(1) swap-remove, updating segment links, write-list links,
 /// tagged table via backward-shift/reseat, and custom-TTL heap backpointer, returning `(key, val)`.
 priv fn cache_remove_slot<K, V>(mut c: Cache<K, V>, slot: u32) -> (K, V) {
@@ -1295,35 +1344,8 @@ priv fn cache_put_hashed_into<K: Eq + Hash, V>(
             c.seg_weight[seg_idx] = c.seg_weight[seg_idx] - old_w + w
         }
         let prev_v: V = cache_replace_val<K, V>(mut c.slots, ei, move v)
-        if use_custom_ttl {
-            if c.config.ttl_ns > 0u64 {
-                write_list_unlink<K, V>(mut c, target)
-                c.written_at.set(ei, now_ns)
-            }
-            if custom_ttl_ns <= std.u64.MAX - now_ns {
-                cache_enable_custom_ttl<K, V>(mut c)
-                heap_set_deadline<K, V>(mut c, target, now_ns + custom_ttl_ns)
-            } else if c.has_custom_ttl {
-                heap_remove_slot<K, V>(mut c, target)
-            }
-        } else if c.config.ttl_ns > 0u64 {
-            if c.has_custom_ttl {
-                heap_remove_slot<K, V>(mut c, target)
-            }
-            write_list_unlink<K, V>(mut c, target)
-            c.written_at.set(ei, now_ns)
-            if now_ns < c.last_write_ns {
-                if c.config.ttl_ns <= std.u64.MAX - now_ns {
-                    cache_enable_custom_ttl<K, V>(mut c)
-                    heap_set_deadline<K, V>(mut c, target, now_ns + c.config.ttl_ns)
-                }
-            } else {
-                c.last_write_ns = now_ns
-                write_list_push_head<K, V>(mut c, target)
-            }
-        } else if c.has_custom_ttl {
-            heap_remove_slot<K, V>(mut c, target)
-        }
+        let next_ttl: Option<u64> = if use_custom_ttl { .Some(custom_ttl_ns) } else { .None }
+        cache_set_ttl_in_place<K, V>(mut c, target, now_ns, next_ttl)
         cache_touch_hit<K, V>(mut c, target, mixed32, now_ns)
         c.updates = c.updates + 1u64
         cache_evict_to_fit_into<K, V>(mut c, now_ns, collect, mut evicted)
@@ -1625,21 +1647,30 @@ pub fn Cache.with_get_mut_at<K: Eq + Hash, V, R>(
     .Some(f(mut s[si].val))
 }
 
-/// Looks up `k` at `now_ns` without modifying recency, frequency, TTI, or stats.
-/// Returns `None` if absent or expired at `now_ns`.
+/// Returns the dense slot index of live (non-expired) key `k` at `now_ns`, or `NO_SLOT`.
 @inline
 @overflow(wrap)
-pub fn Cache.peek_at<K: Eq + Hash, V: Clone>(c: Cache<K, V>, k: K, now_ns: u64) -> Option<V> {
+priv fn cache_peek_slot_at<K: Eq + Hash, V>(c: Cache<K, V>, k: K, now_ns: u64) -> u32 {
     let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
     let slot: u32 = cache_probe<K, V>(c, k, m32)
     if slot == NO_SLOT {
+        return NO_SLOT
+    }
+    if cache_has_any_expiry<K, V>(c) && cache_slot_expired<K, V>(c, slot.to_u64(), now_ns) {
+        return NO_SLOT
+    }
+    slot
+}
+
+/// Looks up `k` at `now_ns` without modifying recency, frequency, TTI, or stats.
+/// Returns `None` if absent or expired at `now_ns`.
+@inline
+pub fn Cache.peek_at<K: Eq + Hash, V: Clone>(c: Cache<K, V>, k: K, now_ns: u64) -> Option<V> {
+    let slot: u32 = cache_peek_slot_at<K, V>(c, k, now_ns)
+    if slot == NO_SLOT {
         return .None
     }
-    let si: u64 = slot.to_u64()
-    if cache_has_any_expiry<K, V>(c) && cache_slot_expired<K, V>(c, si, now_ns) {
-        return .None
-    }
-    .Some(c.slots.get(si).val.clone())
+    .Some(c.slots.get(slot.to_u64()).val.clone())
 }
 
 /// Convenience [[Cache.peek_at]] at `now_ns = 0`.

@@ -471,6 +471,10 @@ BLOOD_VK_INTERNAL void blood_vk_text_destroy(BloodVkText *vt, bool safe_to_destr
     free(vt);
 }
 
+BLOOD_VK_INTERNAL void blood_vk_text_set_fonts(BloodVkText *vt, struct BloodAndroidFonts *fonts) {
+    if (vt) blood_android_text_set_fonts(vt->text, fonts);
+}
+
 BLOOD_VK_INTERNAL void blood_vk_text_set_scale(BloodVkText *vt, float scale) {
     if (vt != NULL && vt->atlas != NULL) (void)blood_android_text_atlas_set_scale(vt->atlas, scale);
 }

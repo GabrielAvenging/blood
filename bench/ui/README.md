@@ -34,9 +34,17 @@ frame folds its counts and transition/pick state into an observable `sink` check
 | `adversarial` | 292 | 16-level alternating `col`/`row` nesting, 3-track grid, rounded/shadowed clipped wrapping cards, virtual list window, embedded surface slot, and alternating dirty resize/clean idle frames. |
 | `noop_warm_frame` | 121 | Idle ticks on a warmed `typical` scene asserting `FrameKind.Idle` and 0 warm heap allocations/bytes. |
 | `steady_hover` | 121 | Alternating pointer hover moves + `Scene.pick` on a warmed `typical` scene asserting 0 rebuilds and 0 warm heap allocations/bytes. |
+| `wheel_probe_long` | `1..=8` probed | Batched (16) `ui.Input.Wheel` events over the `body` container of the `probe_long` scene (`on_input` returns `.Take`); checks `FrameKind.Idle`, no scroll move, and 0 warm heap allocations/bytes. |
+| `on_input_move_long` | `1..=8` probed | Batched (16) alternating `ui.Input.Move` events over `body` (`on_input` returns `.Pass`); checks 0 rebuilds, `input_hover` stays on `body`, and 0 warm heap allocations/bytes. |
+| `drag_probe_long` | `1..=8` probed | Batched (16) alternating `ui.Input.Move` events while dragging the probe shell's `grip`; checks 0 rebuilds, active drag/press on `grip`, and 0 warm heap allocations/bytes. |
+| `typing_probe_long` | `1..=8` probed | Batched (4) alternating `a` and `Backspace` key events into the focused `search` field; checks the updated field value (does not gate `ok` on 0 warm heap allocations/bytes). |
 
 Warm-frame loops are additionally enforced at runtime with `@budget(max_heap_allocs: 0)` and
 `ui.Tape.run` `allocs_from(1) == 0`.
+
+The four `*_probe_long` rows belong to `--suite probe` (also included in `--suite all`). They wrap
+the 2,505-node `long` tree in the probe shell (`shell` -> `bar` with `search` and `grip`, plus
+`body` with `on_input`), call `Scene.input_with`, and record `last_probe_nodes` in `nodes`.
 
 ## Multi-shard (`k > 1`) driver rationale
 
@@ -66,6 +74,7 @@ blood build bench.ui.main -o /tmp/ui-bench
 /tmp/ui-bench --check-sizes --table
 /tmp/ui-bench --table
 /tmp/ui-bench --suite short --iters 50 --table
+/tmp/ui-bench --suite probe --table
 
 # Run through the unified benchmark runner
 blood-dev bench-run --dry-run --suite ui

@@ -35,6 +35,7 @@
 
 #include "../AndroidApp.h"
 #include "android_renderer.h"
+#include "image_store.h"
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
@@ -112,6 +113,7 @@ typedef struct BloodAndroidHost {
     float                       origin_x_dp;
     float                       origin_y_dp;
     float                       previous_y_dp;
+    AndroidImages               images;
     bool                        has_renderer;
     bool                        dragging;
     // `grabbed`: EV_DOWN returned BLOOD_ANDROID_REQ_DRAGGING (active View.on_drag).
@@ -492,6 +494,7 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
             free(host->saved_state);
             host->saved_state = NULL;
             host->saved_state_len = 0;
+            for (uint32_t id = 1; id <= ANDROID_IMAGE_SLOTS; id++) android_image_release(&host->images, id);
             free(host);
             return false;
         }
@@ -1081,6 +1084,7 @@ static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool f
         node->renderer = r;
         node->window = win;
         node->ops = ops;
+        if (ops.set_images) ops.set_images(r, &host->images);
         host->renderer = r;
         host->renderer_ops = ops;
         host->renderer_retire_node = node;
@@ -1194,6 +1198,23 @@ BLOOD_ANDROID_EXPORT float blood_ui_measure_text(
     }
     (void)blood_android_unpin(s);
     return width;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_image(uint64_t host, uint64_t id,
+    const uint8_t *rgba, uint64_t len, uint64_t w, uint64_t h) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    uint32_t result = android_image_put(&s->images, id, rgba, len, w, h);
+    (void)blood_android_unpin(s);
+    return result;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_image_release(uint64_t host, uint64_t id) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    uint64_t result = android_image_release(&s->images, id);
+    (void)blood_android_unpin(s);
+    return result;
 }
 
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(

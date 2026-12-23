@@ -1129,6 +1129,14 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     s->gpu = ui_gpu_create(&sd, gw, gh, es);
     if (!s->gpu) goto fail;
     s->kind = UI_SURFACE_WAYLAND;
+    // The size above assumed the largest limit; a smaller one can break its fit to buffer_scale.
+    // Re-check without eagerly configuring the swapchain when (gw, gh, es) did not change.
+    if (ui_gpu_max_dim(s->gpu) < UI_MAX_IMAGE_DIM) {
+        float es2 = effective_scale(s);
+        uint32_t gw2 = s->w_pt, gh2 = s->h_pt;
+        ui_linux_wayland_gpu_dims(s, es2, &gw2, &gh2, &es2);
+        if (gw2 != gw || gh2 != gh || es2 != es) ui_gpu_resize(s->gpu, gw2, gh2, es2);
+    }
     return true;
 fail:
     teardown_wayland(s);

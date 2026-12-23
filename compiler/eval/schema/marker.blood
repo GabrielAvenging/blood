@@ -1,0 +1,2414 @@
+/// Structural marker-trait satisfaction (`Copy`, `Clone`, `Discard`, `Storable`, `Portable`,
+/// `Shareable`) and generic-impl argument entry checks (`CopiedArg`, `LinearArg`) over reflected
+/// schema types and `World` definitions.
+///
+/// Sync points kept in parity with the real checker and ownership analyzer (verified by
+/// differential parity tests in `compiler/eval/schema_marker_tests.blood`):
+/// - Type-rule & impl-arg checks mirror `blood.check.call_type_blocker` and
+///   `blood.check.call_param_discardable` (nominal nesting cap `SCHEMA_TYPE_RULE_MAX_NOMINALS`,
+///   closure reachability cap `SCHEMA_CLOSURE_MAX_DEPTH`).
+/// - Crossing checks (`marker_crossing.blood`) mirror `blood.own.collect_crossing`,
+///   `blood.own.nominal_crossing_with`, and `blood.own.tm_crossing_keep` (depth cap
+///   `blood.own.MAX_TYPE_DEPTH`).
+namespace blood.eval
+
+/// Nominal nesting cap for structural type-rule and impl-arg walks (matches
+/// `blood.check.call_type_blocker`).
+priv const SCHEMA_TYPE_RULE_MAX_NOMINALS: u32 = 128
+
+/// Recursion cap for closure-reachability scans under views and slices (matches
+/// `blood.check.blocker_contains_closure_memo`).
+priv const SCHEMA_CLOSURE_MAX_DEPTH: u32 = 128
+
+@derive(Eq, std.Hash, Copy)
+priv enum MarkerQuery {
+    Copy,
+    Clone,
+    Discard,
+    Storable,
+    Portable,
+    Shareable,
+    CopiedArg,
+    LinearArg,
+}
+
+@derive(Eq, std.Hash, Copy)
+priv struct MarkerMemoKey {
+    priv ty_id: u64,
+    priv query: MarkerQuery,
+}
+
+/// Distinguishes nominal frames (which carry a popped-graph vertex ID and support stale-SCC reuse)
+/// from structural compound nodes (`Tuple`, `Buf`, `Array`), which reuse only `active_valid`
+/// entries so stale lookups always descend to nominals with exact reachability identity.
+@derive(Copy)
+priv enum MarkerProvKind {
+    Nominal,
+    Structural,
+}
+
+/// Controls whether `schema_walk_merge` / `crossing_merge` preserves popped-graph reachability
+/// across merged children (needed for shared `Tuple` nodes) or discards it (nominal fields record
+/// edges directly onto the active nominal vertex).
+@derive(Copy)
+priv enum MarkerMergeGid {
+    Keep,
+    Discard,
+}
+
+/// Controls whether `schema_popped_graph_bfs_pass` / `schema_popped_graph_bfs_nocut` includes the
+/// starting vertex even while it is still marked active (used when clamping or closing an SCC root
+/// before popping it).
+@derive(Copy)
+priv enum MarkerBfsStart {
+    SkipActive,
+    IncludeStart,
+}
+
+/// Controls which edges and summaries a single `schema_popped_graph_bfs_pass` uses:
+/// - `SpokesAndCuts`: traverses `edges`, summarizes exclusive-to-parent spokes via `spoke_tail`,
+///   and cuts at active-valid nominal summaries plus exact conditional multi-exit spokes.
+/// - `SpokesNoCuts`: traverses `edges` with `spoke_tail`, without any cuts.
+/// - `FullWithCondSpokes`: traverses `edges` + `spoke_edges` with pure `closed_tail` and exact
+///   conditional multi-exit spoke cuts (used when clamping popped frames).
+/// - `FullNoCuts`: traverses `edges` + `spoke_edges` with pure `closed_tail` only and zero cuts.
+@derive(Copy)
+priv enum MarkerBfsMode {
+    SpokesAndCuts,
+    SpokesNoCuts,
+    FullWithCondSpokes,
+    FullNoCuts,
+}
+
+/// Exact 128-bit active-stack dependency mask (`0..127`, covering `SCHEMA_TYPE_RULE_MAX_NOMINALS`,
+/// `SCHEMA_CLOSURE_MAX_DEPTH`, and `blood.own.MAX_TYPE_DEPTH`) so popping a frame clears bits
+/// `>= saved` and recovers the exact deepest active ancestor strictly below `saved` without
+/// clamping `high_idx` to `saved - 1`.
+@derive(Copy)
+priv struct MarkerDepMask {
+    priv lo: u64 = 0,
+    priv hi: u64 = 0,
+}
+
+priv fn schema_dep_mask_empty() -> MarkerDepMask {
+    MarkerDepMask {}
+}
+
+priv fn schema_dep_mask_is_empty(m: MarkerDepMask) -> bool {
+    m.lo == 0 && m.hi == 0
+}
+
+priv fn schema_dep_mask_bit(idx: u64) -> MarkerDepMask {
+    if idx < 64 {
+        MarkerDepMask { lo: 1 << idx, hi: 0 }
+    } else if idx < 128 {
+        MarkerDepMask { lo: 0, hi: 1 << (idx - 64) }
+    } else {
+        MarkerDepMask {}
+    }
+}
+
+priv fn schema_dep_mask_or(a: MarkerDepMask, b: MarkerDepMask) -> MarkerDepMask {
+    MarkerDepMask { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+
+priv fn schema_dep_mask_below(m: MarkerDepMask, bound: u64) -> MarkerDepMask {
+    if bound == 0 {
+        MarkerDepMask {}
+    } else if bound < 64 {
+        let mask: u64 = (1 << bound) - 1
+        MarkerDepMask { lo: m.lo & mask, hi: 0 }
+    } else if bound == 64 {
+        MarkerDepMask { lo: m.lo, hi: 0 }
+    } else if bound < 128 {
+        let mask: u64 = (1 << (bound - 64)) - 1
+        MarkerDepMask { lo: m.lo, hi: m.hi & mask }
+    } else {
+        m
+    }
+}
+
+priv fn schema_dep_mask_low(m: MarkerDepMask) -> u64 {
+    if m.lo != 0 {
+        let x = m.lo
+        let i: u64 = 0
+        while (x & 1) == 0 { x >>= 1; i += 1 }
+        i
+    } else if m.hi != 0 {
+        let x = m.hi
+        let i: u64 = 64
+        while (x & 1) == 0 { x >>= 1; i += 1 }
+        i
+    } else {
+        0
+    }
+}
+
+priv fn schema_dep_mask_high(m: MarkerDepMask) -> u64 {
+    if m.hi != 0 {
+        let x = m.hi
+        let i: u64 = 63
+        while x > 0 { x >>= 1; i += 1 }
+        i
+    } else if m.lo != 0 {
+        let x = m.lo
+        let i: u64 = 0
+        while x > 1 { x >>= 1; i += 1 }
+        i
+    } else {
+        0
+    }
+}
+
+/// Active-ancestor cycle dependency carried by an open-SCC provisional entry: `mask` records the
+/// exact set of active ancestors relied on, `low` is the shallowest bit, and `(high_idx, high_id)`
+/// pins the exact deepest active frame strictly below the frame that produced this entry.
+@derive(Copy)
+priv struct MarkerOpenDep {
+    priv mask: MarkerDepMask,
+    priv low: u64,
+    priv high_idx: u64,
+    priv high_id: u64,
+}
+
+@derive(Copy)
+priv struct MarkerBfsPassOut {
+    priv tot: u32,
+    priv used_cut: bool,
+    priv used_spoke: bool,
+    priv touched_mask: MarkerDepMask,
+}
+
+/// Snapshot of one `MarkerPoppedGraph` vertex's mutable summary fields for rollback on frame failure
+/// or `.NoCommit` exit.
+priv struct MarkerGraphSaved {
+    priv weight: u32,
+    priv closed_tail: u32,
+    priv spoke_tail: u32,
+    priv valid_mask: MarkerDepMask,
+    priv valid_high_idx: u64,
+    priv valid_high_id: u64,
+    priv valid_height: u32,
+    priv valid_gen: u64,
+    priv valid_pop_seq: u32,
+    priv valid_exact: bool,
+    priv spoke_owner: u32,
+    priv ext_mask: MarkerDepMask,
+    priv ext_high_idx: u64,
+    priv ext_high_id: u64,
+}
+
+/// Per-query popped-nominal reachability graph shared by the type-rule, closure-scan, and crossing
+/// walkers. Vertex `0` is the empty sentinel; each nominal vertex records its single-node step
+/// weight (`1` for type-rule, max local wrapper-to-nominal depth for closure/crossing), pure
+/// closed-clean tail (`closed_tail`), exclusive-to-parent spoke tail (`spoke_tail`), conditional
+/// multi-exit spoke ownership (`spoke_owner` + `ext_*`, so spokes exiting to their parent plus
+/// still-active ancestors cut cleanly from their parent even after the parent becomes stale), and
+/// active-valid cut summary (clamped against no-cut BFS with `touched_mask` merged when the
+/// nominal used stale reuse), while shared structural compounds (`Tuple`) allocate weight-0
+/// junction vertices only when merging two distinct open dependencies.
+priv struct MarkerPoppedGraph {
+    priv weight: Vec<u32> = [0],
+    priv closed_tail: Vec<u32> = [0],
+    priv spoke_tail: Vec<u32> = [0],
+    priv is_active: Vec<bool> = [false],
+    priv active_idx: Vec<u64> = [0],
+    priv valid_mask: Vec<MarkerDepMask> = [MarkerDepMask {}],
+    priv valid_high_idx: Vec<u64> = [0],
+    priv valid_high_id: Vec<u64> = [0],
+    priv valid_height: Vec<u32> = [0],
+    priv valid_gen: Vec<u64> = [0],
+    priv valid_pop_seq: Vec<u32> = [0],
+    priv valid_exact: Vec<bool> = [false],
+    priv spoke_owner: Vec<u32> = [0],
+    priv ext_mask: Vec<MarkerDepMask> = [MarkerDepMask {}],
+    priv ext_high_idx: Vec<u64> = [0],
+    priv ext_high_id: Vec<u64> = [0],
+    priv active_ids: Vec<u64> = [],
+    priv edges: Vec<Vec<u32>> = [[]],
+    priv spoke_edges: Vec<Vec<u32>> = [[]],
+    priv edge_set: Set<u64> = Set.new(),
+    priv spoke_edge_set: Set<u64> = Set.new(),
+    priv edge_log: Vec<u64> = [],
+    priv spoke_edge_log: Vec<u64> = [],
+    priv vis: Vec<u32> = [0],
+    priv gen: u32 = 0,
+    /// Cumulative BFS vertex-visit counter across the lifetime of this graph (never reset across
+    /// queries in one schema build). Bounded by `SCHEMA_BFS_WORK_LIMIT` so repeated failed stale
+    /// BFS passes never consume the walker's shared `EVAL_PLAN_VISIT_LIMIT` or run unboundedly.
+    priv bfs_work: u64 = 0,
+}
+
+priv const SCHEMA_BFS_WORK_LIMIT: u64 = 4_194_304
+
+priv fn schema_popped_graph_reset(mut g: MarkerPoppedGraph) {
+    g.weight = [0]
+    g.closed_tail = [0]
+    g.spoke_tail = [0]
+    g.is_active = [false]
+    g.active_idx = [0]
+    g.valid_mask = [MarkerDepMask {}]
+    g.valid_high_idx = [0]
+    g.valid_high_id = [0]
+    g.valid_height = [0]
+    g.valid_gen = [0]
+    g.valid_pop_seq = [0]
+    g.valid_exact = [false]
+    g.spoke_owner = [0]
+    g.ext_mask = [MarkerDepMask {}]
+    g.ext_high_idx = [0]
+    g.ext_high_id = [0]
+    g.active_ids = []
+    g.edges = [[]]
+    g.spoke_edges = [[]]
+    g.edge_set = Set.new()
+    g.spoke_edge_set = Set.new()
+    g.edge_log = []
+    g.spoke_edge_log = []
+    g.vis = [0]
+    g.gen = 0
+}
+
+priv fn schema_popped_graph_alloc_node(mut g: MarkerPoppedGraph) -> u32 {
+    let gid = g.weight.len().to_u32()
+    g.weight.push(0)
+    g.closed_tail.push(0)
+    g.spoke_tail.push(0)
+    g.is_active.push(false)
+    g.active_idx.push(0)
+    g.valid_mask.push(MarkerDepMask {})
+    g.valid_high_idx.push(0)
+    g.valid_high_id.push(0)
+    g.valid_height.push(0)
+    g.valid_gen.push(0)
+    g.valid_pop_seq.push(0)
+    g.valid_exact.push(false)
+    g.spoke_owner.push(0)
+    g.ext_mask.push(MarkerDepMask {})
+    g.ext_high_idx.push(0)
+    g.ext_high_id.push(0)
+    g.edges.push([])
+    g.spoke_edges.push([])
+    g.vis.push(0)
+    gid
+}
+
+priv fn schema_popped_graph_save_node(g: MarkerPoppedGraph, gid: u32) -> MarkerGraphSaved {
+    let gu = gid.to_u64()
+    MarkerGraphSaved {
+        weight: g.weight[gu],
+        closed_tail: g.closed_tail[gu],
+        spoke_tail: g.spoke_tail[gu],
+        valid_mask: g.valid_mask[gu],
+        valid_high_idx: g.valid_high_idx[gu],
+        valid_high_id: g.valid_high_id[gu],
+        valid_height: g.valid_height[gu],
+        valid_gen: g.valid_gen[gu],
+        valid_pop_seq: g.valid_pop_seq[gu],
+        valid_exact: g.valid_exact[gu],
+        spoke_owner: g.spoke_owner[gu],
+        ext_mask: g.ext_mask[gu],
+        ext_high_idx: g.ext_high_idx[gu],
+        ext_high_id: g.ext_high_id[gu],
+    }
+}
+
+priv fn schema_popped_graph_restore_node(mut g: MarkerPoppedGraph, gid: u32, saved: MarkerGraphSaved) {
+    let gu = gid.to_u64()
+    g.weight[gu] = saved.weight
+    g.closed_tail[gu] = saved.closed_tail
+    g.spoke_tail[gu] = saved.spoke_tail
+    g.valid_mask[gu] = saved.valid_mask
+    g.valid_high_idx[gu] = saved.valid_high_idx
+    g.valid_high_id[gu] = saved.valid_high_id
+    g.valid_height[gu] = saved.valid_height
+    g.valid_gen[gu] = saved.valid_gen
+    g.valid_pop_seq[gu] = saved.valid_pop_seq
+    g.valid_exact[gu] = saved.valid_exact
+    g.spoke_owner[gu] = saved.spoke_owner
+    g.ext_mask[gu] = saved.ext_mask
+    g.ext_high_idx[gu] = saved.ext_high_idx
+    g.ext_high_id[gu] = saved.ext_high_id
+}
+
+priv fn schema_popped_graph_set_cut(
+    mut g: MarkerPoppedGraph,
+    gid: u32,
+    dep: MarkerOpenDep,
+    height: u32,
+    shared_gen: u64,
+    is_exact: bool,
+    parent_idx: u64,
+    parent_gid: u32,
+) {
+    let gu = gid.to_u64()
+    g.valid_mask[gu] = dep.mask
+    g.valid_high_idx[gu] = dep.high_idx
+    g.valid_high_id[gu] = dep.high_id
+    g.valid_height[gu] = height
+    g.valid_gen[gu] = shared_gen
+    g.valid_pop_seq[gu] = (g.weight.len() - 1).to_u32()
+    g.valid_exact[gu] = is_exact
+    if dep.low < parent_idx && dep.high_idx == parent_idx {
+        let em = schema_dep_mask_below(dep.mask, parent_idx)
+        let ehi = schema_dep_mask_high(em)
+        g.spoke_owner[gu] = parent_gid
+        g.ext_mask[gu] = em
+        g.ext_high_idx[gu] = ehi
+        g.ext_high_id[gu] = if ehi < g.active_ids.len() { g.active_ids[ehi] } else { 0 }
+    } else {
+        g.spoke_owner[gu] = 0
+        g.ext_high_id[gu] = 0
+    }
+}
+
+priv fn schema_popped_graph_clear_cut(mut g: MarkerPoppedGraph, gid: u32) {
+    let gu = gid.to_u64()
+    g.valid_high_id[gu] = 0
+    g.spoke_owner[gu] = 0
+    g.ext_high_id[gu] = 0
+}
+
+priv fn schema_popped_graph_edge_key(from_gid: u32, to_gid: u32) -> u64 {
+    (from_gid.to_u64() << 32) | to_gid.to_u64()
+}
+
+priv fn schema_popped_graph_add_edge(mut g: MarkerPoppedGraph, from_gid: u32, to_gid: u32) {
+    if from_gid == 0 || to_gid == 0 || from_gid == to_gid { return }
+    let fu = from_gid.to_u64()
+    if fu >= g.edges.len() { return }
+    let key = schema_popped_graph_edge_key(from_gid, to_gid)
+    if !g.edge_set.insert(key) { return }
+    g.edges[fu].push(to_gid)
+    g.edge_log.push(key)
+}
+
+priv fn schema_popped_graph_add_spoke_edge(mut g: MarkerPoppedGraph, from_gid: u32, to_gid: u32) {
+    if from_gid == 0 || to_gid == 0 || from_gid == to_gid { return }
+    let fu = from_gid.to_u64()
+    if fu >= g.spoke_edges.len() { return }
+    let key = schema_popped_graph_edge_key(from_gid, to_gid)
+    if !g.spoke_edge_set.insert(key) { return }
+    g.spoke_edges[fu].push(to_gid)
+    g.spoke_edge_log.push(key)
+}
+
+priv fn schema_popped_graph_merge_gid(mut g: MarkerPoppedGraph, a_gid: u32, b_gid: u32) -> u32 {
+    if a_gid == 0 { return b_gid }
+    if b_gid == 0 || a_gid == b_gid { return a_gid }
+    let j = schema_popped_graph_alloc_node(mut g)
+    let ju = j.to_u64()
+    g.edges[ju].push(a_gid)
+    g.edges[ju].push(b_gid)
+    j
+}
+
+@derive(Copy)
+priv struct MarkerEdgeMark {
+    priv edge_mark: u64,
+    priv spoke_mark: u64,
+}
+
+priv fn schema_popped_graph_mark_edges(g: MarkerPoppedGraph) -> MarkerEdgeMark {
+    MarkerEdgeMark { edge_mark: g.edge_log.len(), spoke_mark: g.spoke_edge_log.len() }
+}
+
+priv fn schema_popped_graph_rollback_edges(mut g: MarkerPoppedGraph, mark: MarkerEdgeMark) {
+    while g.edge_log.len() > mark.edge_mark {
+        let last = g.edge_log.len() - 1
+        let key = g.edge_log[last]
+        let fg = key >> 32
+        g.edge_log.truncate(last)
+        let _ = g.edge_set.remove(key)
+        let elen = g.edges[fg].len()
+        if elen > 0 { g.edges[fg].truncate(elen - 1) }
+    }
+    while g.spoke_edge_log.len() > mark.spoke_mark {
+        let last = g.spoke_edge_log.len() - 1
+        let key = g.spoke_edge_log[last]
+        let fg = key >> 32
+        g.spoke_edge_log.truncate(last)
+        let _ = g.spoke_edge_set.remove(key)
+        let elen = g.spoke_edges[fg].len()
+        if elen > 0 { g.spoke_edges[fg].truncate(elen - 1) }
+    }
+}
+
+priv fn schema_popped_graph_bfs_pass(
+    mut g: MarkerPoppedGraph,
+    cur_gen: u64,
+    start_gid: u32,
+    budget: u32,
+    cap: u32,
+    start_mode: MarkerBfsStart,
+    mode: MarkerBfsMode,
+) -> MarkerBfsPassOut {
+    let su = start_gid.to_u64()
+    if su == 0 || su >= g.weight.len() {
+        return MarkerBfsPassOut { tot: 0, used_cut: false, used_spoke: false, touched_mask: schema_dep_mask_empty() }
+    }
+    if g.bfs_work >= SCHEMA_BFS_WORK_LIMIT {
+        return MarkerBfsPassOut { tot: cap, used_cut: false, used_spoke: false, touched_mask: schema_dep_mask_empty() }
+    }
+    if g.gen == std.u32.MAX {
+        for v in mut g.vis { v = 0 }
+        g.gen = 1
+    } else {
+        g.gen += 1
+    }
+    let gen = g.gen
+    let queue: Vec<u32> = [start_gid]
+    g.vis[su] = gen
+    let head: u64 = 0
+    let sum_w: u32 = 0
+    let max_extra: u32 = 0
+    let used_cut = false
+    let used_spoke = false
+    let touched = schema_dep_mask_empty()
+    let alen = g.active_ids.len()
+    let cond_limit: u64 = if start_mode is .IncludeStart {
+        if alen > 0 { alen - 1 } else { 0 }
+    } else {
+        alen
+    }
+    let allow_cuts = mode is .SpokesAndCuts
+    let allow_cond_spokes = mode is .SpokesAndCuts | .FullWithCondSpokes
+    let expand_spokes = mode is .FullWithCondSpokes | .FullNoCuts
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        let uu = u.to_u64()
+        if g.is_active[uu] && (start_mode is .SkipActive || u != start_gid) {
+            touched = schema_dep_mask_or(touched, schema_dep_mask_bit(g.active_idx[uu]))
+            continue
+        }
+        if g.bfs_work >= SCHEMA_BFS_WORK_LIMIT {
+            return MarkerBfsPassOut { tot: cap, used_cut: false, used_spoke: false, touched_mask: schema_dep_mask_empty() }
+        }
+        g.bfs_work += 1
+        if allow_cuts && u != start_gid && g.valid_high_id[uu] != 0 && g.valid_gen[uu] == cur_gen {
+            let hi = g.valid_high_idx[uu]
+            let ok_depth = if g.valid_exact[uu] {
+                hi < alen
+            } else {
+                hi + 1 < alen || g.valid_pop_seq[uu] < start_gid
+            }
+            if ok_depth && hi < alen && g.active_ids[hi] == g.valid_high_id[uu] {
+                used_cut = true
+                touched = schema_dep_mask_or(touched, g.valid_mask[uu])
+                let vh = g.valid_height[uu]
+                if vh > max_extra { max_extra = vh }
+                let tot = schema_sat_add_u32(sum_w, max_extra, cap)
+                if tot >= budget {
+                    return MarkerBfsPassOut { tot, used_cut, used_spoke, touched_mask: touched }
+                }
+                continue
+            }
+        }
+        let w = g.weight[uu]
+        let ct = g.closed_tail[uu]
+        let st: u32 = if expand_spokes { 0 } else { g.spoke_tail[uu] }
+        let tail = if st > ct { st } else { ct }
+        if !expand_spokes && st > ct && st > w { used_spoke = true }
+        sum_w = schema_sat_add_u32(sum_w, w, cap)
+        let extra: u32 = if tail > w { tail - w } else { 0 }
+        if extra > max_extra { max_extra = extra }
+        let tot = schema_sat_add_u32(sum_w, max_extra, cap)
+        if tot >= budget {
+            return MarkerBfsPassOut { tot, used_cut, used_spoke, touched_mask: touched }
+        }
+        for v in g.edges[uu] {
+            let vu = v.to_u64()
+            if g.is_active[vu] {
+                touched = schema_dep_mask_or(touched, schema_dep_mask_bit(g.active_idx[vu]))
+            } else if allow_cond_spokes && g.valid_exact[vu] && g.spoke_owner[vu] == u && g.ext_high_id[vu] != 0 && g.valid_gen[vu] == cur_gen {
+                let ehi = g.ext_high_idx[vu]
+                if ehi < cond_limit && g.active_ids[ehi] == g.ext_high_id[vu] {
+                    used_cut = true
+                    touched = schema_dep_mask_or(touched, g.ext_mask[vu])
+                    let vh = g.valid_height[vu]
+                    if vh > max_extra { max_extra = vh }
+                    let tot2 = schema_sat_add_u32(sum_w, max_extra, cap)
+                    if tot2 >= budget {
+                        return MarkerBfsPassOut { tot: tot2, used_cut, used_spoke, touched_mask: touched }
+                    }
+                    continue
+                }
+                if g.vis[vu] != gen {
+                    g.vis[vu] = gen
+                    queue.push(v)
+                }
+            } else if g.vis[vu] != gen {
+                g.vis[vu] = gen
+                queue.push(v)
+            }
+        }
+        if expand_spokes {
+            for v in g.spoke_edges[uu] {
+                let vu = v.to_u64()
+                if g.is_active[vu] {
+                    touched = schema_dep_mask_or(touched, schema_dep_mask_bit(g.active_idx[vu]))
+                } else if g.vis[vu] != gen {
+                    g.vis[vu] = gen
+                    queue.push(v)
+                }
+            }
+        }
+    }
+    MarkerBfsPassOut { tot: schema_sat_add_u32(sum_w, max_extra, cap), used_cut, used_spoke, touched_mask: touched }
+}
+
+/// Stale-lookup reachability bound: tries `SpokesAndCuts` first (O(1) on wide hubs), falls back
+/// to `SpokesNoCuts` if cuts overshoot, and falls back to `FullNoCuts` (pure reachable vertices
+/// via `edges` + `spoke_edges`, skipping unrelated active ancestors) whenever either preliminary
+/// pass observed an absorbed `spoke_tail`. Returns `(bound, touched_active_mask)`.
+priv fn schema_popped_graph_bfs_stale(
+    mut g: MarkerPoppedGraph,
+    cur_gen: u64,
+    start_gid: u32,
+    budget: u32,
+    cap: u32,
+) -> (u32, MarkerDepMask) {
+    if g.bfs_work >= SCHEMA_BFS_WORK_LIMIT { return (cap, schema_dep_mask_empty()) }
+    let best = schema_popped_graph_bfs_pass(mut g, cur_gen, start_gid, budget, cap, .SkipActive, .SpokesAndCuts)
+    if best.tot < budget { return (best.tot, best.touched_mask) }
+    let saw_spoke = best.used_spoke
+    if best.used_cut {
+        let r2 = schema_popped_graph_bfs_pass(mut g, cur_gen, start_gid, budget, cap, .SkipActive, .SpokesNoCuts)
+        if r2.used_spoke { saw_spoke = true }
+        if r2.tot < best.tot { best = r2 }
+        if best.tot < budget { return (best.tot, best.touched_mask) }
+    }
+    if saw_spoke {
+        let r3 = schema_popped_graph_bfs_pass(mut g, cur_gen, start_gid, budget, cap, .SkipActive, .FullNoCuts)
+        if r3.tot < best.tot { best = r3 }
+    }
+    (best.tot, best.touched_mask)
+}
+
+/// Non-cut reachability bound for clamping a popped frame (`IncludeStart`, returning `(tot, touched)`
+/// so callers widen `open_dep` whenever the clamp skips an active frame not already in `res.dep`)
+/// or bounding an SCC member avoiding the currently active root (`SkipActive`).
+priv fn schema_popped_graph_bfs_nocut(
+    mut g: MarkerPoppedGraph,
+    cur_gen: u64,
+    start_gid: u32,
+    budget: u32,
+    cap: u32,
+    start_mode: MarkerBfsStart,
+) -> (u32, MarkerDepMask) {
+    if g.bfs_work >= SCHEMA_BFS_WORK_LIMIT { return (cap, schema_dep_mask_empty()) }
+    if start_mode is .IncludeStart {
+        let r1 = schema_popped_graph_bfs_pass(mut g, cur_gen, start_gid, budget, cap, .IncludeStart, .FullWithCondSpokes)
+        if r1.tot < budget || !r1.used_cut { return (r1.tot, r1.touched_mask) }
+        let r2 = schema_popped_graph_bfs_pass(mut g, cur_gen, start_gid, budget, cap, .IncludeStart, .FullNoCuts)
+        return if r2.tot < r1.tot { (r2.tot, r2.touched_mask) } else { (r1.tot, r1.touched_mask) }
+    }
+    let r1 = schema_popped_graph_bfs_pass(mut g, cur_gen, start_gid, budget, cap, .SkipActive, .SpokesNoCuts)
+    if r1.tot < budget || !r1.used_spoke { return (r1.tot, r1.touched_mask) }
+    let r2 = schema_popped_graph_bfs_pass(mut g, cur_gen, start_gid, budget, cap, .SkipActive, .FullNoCuts)
+    if r2.tot < r1.tot { (r2.tot, r2.touched_mask) } else { (r1.tot, r1.touched_mask) }
+}
+
+@derive(Copy)
+priv struct MarkerActiveFrame {
+    priv ty_id: u64,
+    priv id: u64,
+    priv popped_min_low: u64,
+    priv gid: u32,
+    priv query: MarkerQuery,
+    priv used_popped: bool = false,
+}
+
+@derive(Copy)
+priv struct MarkerLowFwd {
+    priv low: u64,
+    priv low_id: u64,
+}
+
+@derive(Copy)
+priv struct MarkerWalkRes {
+    priv ok: bool,
+    priv dep: MarkerDepMask,
+    priv max_depth: u32,
+    priv back_depth: u32,
+    priv closed_max_depth: u32,
+    priv spoke_max_depth: u32,
+    priv gid: u32,
+}
+
+priv struct MarkerProvEntry {
+    priv dep: Option<MarkerOpenDep>,
+    priv low_id: u64,
+    priv gid: u32,
+    priv height: u32,
+    priv back_height: u32,
+    priv closed_height: u32,
+}
+
+priv struct MarkerProvLog {
+    priv key: MarkerMemoKey,
+    priv prev: Option<MarkerProvEntry>,
+    priv gid: u32,
+    priv height: u32,
+    priv back_height: u32,
+    priv high_idx: u64,
+}
+
+priv struct MarkerWalk {
+    priv sc: SchemaBuild,
+    priv cw: CrossingState = crossing_state_new(),
+    priv active: Vec<MarkerActiveFrame> = [],
+    priv cleared: Map<MarkerMemoKey, u32> = Map.new(),
+    priv prov: Map<MarkerMemoKey, MarkerProvEntry> = Map.new(),
+    priv prov_log: Vec<MarkerProvLog> = [],
+    priv popped_fwd: Map<u64, MarkerLowFwd> = Map.new(),
+    priv graph: MarkerPoppedGraph = MarkerPoppedGraph {},
+    priv graph_keys: Map<MarkerMemoKey, u32> = Map.new(),
+    priv has_closure_memo: Map<u64, bool> = Map.new(),
+    priv closure_bfs_work: u64 = 0,
+    priv next_frame_id: u64 = 1,
+}
+
+priv struct MarkerGate {
+    priv stable: u64,
+    priv memo: Map<MarkerMemoKey, bool> = Map.new(),
+    priv walk: Option<MarkerWalk> = .None,
+}
+
+priv fn schema_marker_query_of(m: blood.MarkerTrait) -> MarkerQuery {
+    match m {
+        .Copy => .Copy
+        .Clone => .Clone
+        .Discard => .Discard
+        .Storable => .Storable
+        .Portable => .Portable
+        .Shareable => .Shareable
+    }
+}
+
+priv fn schema_trait_marker(w: World, trait_h: blood.Hash) -> Option<blood.MarkerTrait> {
+    let .Some(ti) = w.defs.index_of_opt(trait_h) else { return .None }
+    let .Trait { origin, .. } = w.defs.values[ti].kind else { return .None }
+    blood.marker_trait_origin(blood.NominalOrigin.from_bytes(origin))
+}
+
+priv fn schema_walk_ok(depth: u32) -> MarkerWalkRes {
+    MarkerWalkRes { ok: true, dep: schema_dep_mask_empty(), max_depth: depth, back_depth: 0, closed_max_depth: depth, spoke_max_depth: 0, gid: 0 }
+}
+
+priv fn schema_walk_fail(depth: u32) -> MarkerWalkRes {
+    MarkerWalkRes { ok: false, dep: schema_dep_mask_empty(), max_depth: depth, back_depth: 0, closed_max_depth: 0, spoke_max_depth: 0, gid: 0 }
+}
+
+priv fn schema_sat_add_u32(a: u32, b: u32, cap: u32) -> u32 {
+    if a >= cap || b >= cap - a { cap } else { a + b }
+}
+
+priv fn schema_dep_closed_at(dep: MarkerDepMask, saved: u64) -> bool {
+    schema_dep_mask_is_empty(schema_dep_mask_below(dep, saved))
+}
+
+priv fn schema_dep_closed_strictly_below(dep: MarkerDepMask, saved: u64) -> bool {
+    schema_dep_mask_is_empty(schema_dep_mask_below(dep, saved + 1))
+}
+
+priv fn schema_walk_dep_below(mw: MarkerWalk, dep: MarkerDepMask, bound: u64) -> Option<MarkerOpenDep> {
+    let m = schema_dep_mask_below(dep, bound)
+    if schema_dep_mask_is_empty(m) { return .None }
+    let hi = schema_dep_mask_high(m)
+    .Some(MarkerOpenDep { mask: m, low: schema_dep_mask_low(m), high_idx: hi, high_id: mw.active[hi].id })
+}
+
+priv fn schema_walk_merge(
+    mut mw: MarkerWalk,
+    a: MarkerWalkRes,
+    b: MarkerWalkRes,
+    bound: u64,
+    gid_mode: MarkerMergeGid,
+) -> MarkerWalkRes {
+    let max_depth = if b.max_depth > a.max_depth { b.max_depth } else { a.max_depth }
+    let back_depth = if b.back_depth > a.back_depth { b.back_depth } else { a.back_depth }
+    let ca: u32 = if schema_dep_mask_is_empty(a.dep) && a.max_depth > a.closed_max_depth {
+        a.max_depth
+    } else {
+        a.closed_max_depth
+    }
+    let cb: u32 = if schema_dep_mask_is_empty(b.dep) && b.max_depth > b.closed_max_depth {
+        b.max_depth
+    } else {
+        b.closed_max_depth
+    }
+    let closed_max_depth = if cb > ca { cb } else { ca }
+    let sa: u32 = if !schema_dep_mask_is_empty(a.dep) && schema_dep_closed_at(a.dep, bound) && a.max_depth > a.spoke_max_depth {
+        a.max_depth
+    } else {
+        a.spoke_max_depth
+    }
+    let sb: u32 = if !schema_dep_mask_is_empty(b.dep) && schema_dep_closed_at(b.dep, bound) && b.max_depth > b.spoke_max_depth {
+        b.max_depth
+    } else {
+        b.spoke_max_depth
+    }
+    let spoke_max_depth = if sb > sa { sb } else { sa }
+    let gid: u32 = match gid_mode {
+        .Keep => schema_popped_graph_merge_gid(mut mw.graph, a.gid, b.gid)
+        .Discard => 0
+    }
+    MarkerWalkRes {
+        ok: a.ok && b.ok,
+        dep: schema_dep_mask_or(a.dep, b.dep),
+        max_depth,
+        back_depth,
+        closed_max_depth,
+        spoke_max_depth,
+        gid,
+    }
+}
+
+priv fn schema_marker_active_index(
+    active: Vec<MarkerActiveFrame>,
+    ty_id: u64,
+    query: MarkerQuery,
+) -> Option<u64> {
+    for i in 0..active.len() {
+        if active[i].ty_id == ty_id && active[i].query == query {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn schema_marker_intern_gid(mut mw: MarkerWalk, ckey: MarkerMemoKey) -> u32 {
+    if mw.graph_keys.get_cloned(ckey) is .Some(gid) { return gid }
+    let gid = schema_popped_graph_alloc_node(mut mw.graph)
+    mw.graph_keys.insert(ckey, gid)
+    gid
+}
+
+priv fn schema_marker_push_active(
+    mut mw: MarkerWalk,
+    ckey: MarkerMemoKey,
+) -> (u64, u32, MarkerEdgeMark, MarkerGraphSaved) {
+    let saved = mw.active.len()
+    let gid = schema_marker_intern_gid(mut mw, ckey)
+    let gu = gid.to_u64()
+    let old_node = schema_popped_graph_save_node(mw.graph, gid)
+    let edge_mark = schema_popped_graph_mark_edges(mw.graph)
+    mw.graph.is_active[gu] = true
+    mw.graph.active_idx[gu] = saved
+    let id = mw.next_frame_id
+    mw.next_frame_id += 1
+    mw.graph.active_ids.push(id)
+    mw.active.push(MarkerActiveFrame {
+        ty_id: ckey.ty_id,
+        id,
+        popped_min_low: saved,
+        gid,
+        query: ckey.query,
+    })
+    (saved, gid, edge_mark, old_node)
+}
+
+priv fn schema_marker_cleared_put(mut cleared: Map<MarkerMemoKey, u32>, key: MarkerMemoKey, height: u32) {
+    if cleared.get_cloned(key) is .Some(prev) {
+        if height < prev { cleared.insert(key, height) }
+    } else {
+        cleared.insert(key, height)
+    }
+}
+
+priv fn schema_marker_cleared_lookup(
+    mw: MarkerWalk,
+    ckey: MarkerMemoKey,
+    cur_depth: u32,
+) -> Option<MarkerWalkRes> {
+    let .Some(h) = mw.cleared.get_cloned(ckey) else { return .None }
+    if h >= SCHEMA_TYPE_RULE_MAX_NOMINALS || cur_depth >= SCHEMA_TYPE_RULE_MAX_NOMINALS - h { return .None }
+    .Some(schema_walk_ok(cur_depth + h))
+}
+
+priv fn schema_marker_resolve_low(mw: MarkerWalk, dep: Option<MarkerOpenDep>, low_id: u64) -> u64 {
+    let .Some(d) = dep else { return 0 }
+    let idx = d.low
+    let id = low_id
+    for _ in 0..(SCHEMA_TYPE_RULE_MAX_NOMINALS.to_u64() + 1) {
+        if idx < mw.active.len() && mw.active[idx].id == id {
+            return mw.active[idx].popped_min_low
+        }
+        let .Some(nxt) = mw.popped_fwd.get_cloned(id) else { return 0 }
+        idx = nxt.low
+        id = nxt.low_id
+    }
+    0
+}
+
+priv fn schema_marker_prov_lookup(
+    mut mw: MarkerWalk,
+    ckey: MarkerMemoKey,
+    cur_depth: u32,
+    pkind: MarkerProvKind,
+) -> Option<MarkerWalkRes> {
+    let .Some(pv) = mw.prov.get_view(ckey) else { return .None }
+    let p_dep = pv.dep
+    let p_low_id = pv.low_id
+    let p_gid = pv.gid
+    let p_height = pv.height
+    let p_back_height = pv.back_height
+    let p_closed_height = pv.closed_height
+    let limit = SCHEMA_TYPE_RULE_MAX_NOMINALS
+    let active_valid: bool = match p_dep {
+        .None => true
+        .Some(d) => d.high_idx < mw.active.len() && mw.active[d.high_idx].id == d.high_id
+    }
+    if active_valid {
+        if p_height >= limit || cur_depth >= limit - p_height { return .None }
+        let pmask = match p_dep {
+            .Some(d) => d.mask
+            .None => schema_dep_mask_empty()
+        }
+        let eff_h = if p_back_height > p_height { p_back_height } else { p_height }
+        let closed_on_top: bool = if mw.active.len() > 0 {
+            let top = mw.active.len() - 1
+            let is_local = match p_dep {
+                .Some(d) => d.low >= top
+                .None => true
+            }
+            if p_gid != 0 {
+                if is_local {
+                    schema_popped_graph_add_spoke_edge(mut mw.graph, mw.active[top].gid, p_gid)
+                } else {
+                    schema_popped_graph_add_edge(mut mw.graph, mw.active[top].gid, p_gid)
+                }
+            }
+            is_local
+        } else {
+            false
+        }
+        let back_depth: u32 = if p_back_height > 0 {
+            schema_sat_add_u32(cur_depth, p_back_height, limit)
+        } else {
+            0
+        }
+        let closed_max_depth: u32 = if p_closed_height > 0 {
+            schema_sat_add_u32(cur_depth, p_closed_height, limit)
+        } else {
+            0
+        }
+        let spoke_max_depth: u32 = if closed_on_top {
+            schema_sat_add_u32(cur_depth, eff_h, limit)
+        } else {
+            0
+        }
+        return .Some(MarkerWalkRes {
+            ok: true,
+            dep: pmask,
+            max_depth: cur_depth + p_height,
+            back_depth,
+            closed_max_depth,
+            spoke_max_depth,
+            gid: p_gid,
+        })
+    }
+    if pkind is .Structural || mw.active.len() == 0 || cur_depth >= limit { return .None }
+    let budget = limit - cur_depth
+    let (total_h, touched_mask) = schema_popped_graph_bfs_stale(mut mw.graph, 0, p_gid, budget, limit)
+    if total_h >= budget { return .None }
+    let low_keep: u64 = schema_marker_resolve_low(mw, p_dep, p_low_id)
+    let top = mw.active.len() - 1
+    mw.active[top].used_popped = true
+    let hit_mask = schema_dep_mask_below(touched_mask, mw.active.len())
+    let final_mask = schema_dep_mask_or(hit_mask, schema_dep_mask_bit(low_keep))
+    let closed_on_top = schema_dep_closed_at(final_mask, top)
+    if closed_on_top {
+        schema_popped_graph_add_spoke_edge(mut mw.graph, mw.active[top].gid, p_gid)
+    } else {
+        schema_popped_graph_add_edge(mut mw.graph, mw.active[top].gid, p_gid)
+    }
+    let out_d = cur_depth + total_h
+    .Some(MarkerWalkRes {
+        ok: true,
+        dep: final_mask,
+        max_depth: out_d,
+        back_depth: out_d,
+        closed_max_depth: 0,
+        spoke_max_depth: if closed_on_top { out_d } else { 0 },
+        gid: p_gid,
+    })
+}
+
+priv fn schema_marker_prov_rollback(mut mw: MarkerWalk, mark: u64) {
+    while mw.prov_log.len() > mark {
+        let last = mw.prov_log.len() - 1
+        let key = mw.prov_log[last].key
+        let prev = mw.prov_log[last].prev
+        mw.prov_log.truncate(last)
+        match prev {
+            .Some(old) => mw.prov.insert(key, old)
+            .None => { let _ = mw.prov.remove(key) }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum MarkerCommitMode {
+    AllowCommit,
+    LocalProvOnly,
+    NoCommit,
+}
+
+priv fn schema_marker_mark_min_low(mut mw: MarkerWalk, low: u64, bound: u64) {
+    for i in low..bound {
+        if low < mw.active[i].popped_min_low { mw.active[i].popped_min_low = low }
+    }
+}
+
+/// Finish a nominal frame pushed at `saved` (before popping `mw.active` back to `saved`):
+/// - On failure, rolls back provisional entries and popped-graph edges recorded inside this frame.
+/// - On self-contained success (`dep` closed at `>= saved`), commits `ckey` with its root-specific
+///   nominal-entry height (clamped via `schema_popped_graph_bfs_nocut` when `cur_used`) and commits
+///   SCC members in `prov_log[prov_mark..]` using root-avoiding bounds, then rolls back this closed
+///   SCC's popped-graph edges so enclosing frames account for it purely through `closed_tail`.
+/// - On open-SCC success (`dep` points `< saved`), clamps `cut_h` (widening `open_dep` with any
+///   active frames touched during clamping), records cut/spoke summaries, and stores `ckey`
+///   provisionally so dense SCCs, wide spoke hubs, diamonds, rings, and cliques stay linear.
+priv fn schema_marker_finish_frame(
+    mut mw: MarkerWalk,
+    ckey: MarkerMemoKey,
+    saved: u64,
+    gid: u32,
+    prov_mark: u64,
+    edge_mark: MarkerEdgeMark,
+    old_node: MarkerGraphSaved,
+    entry_depth: u32,
+    res: MarkerWalkRes,
+) -> MarkerWalkRes {
+    let limit = SCHEMA_TYPE_RULE_MAX_NOMINALS
+    let gu = gid.to_u64()
+    if !res.ok {
+        schema_marker_prov_rollback(mut mw, prov_mark)
+        schema_popped_graph_rollback_edges(mut mw.graph, edge_mark)
+        schema_popped_graph_restore_node(mut mw.graph, gid, old_node)
+        mw.graph.is_active[gu] = false
+        mw.graph.active_ids.truncate(saved)
+        mw.active.truncate(saved)
+        return res
+    }
+    let cur_used = mw.active[saved].used_popped
+    let cur_id = mw.active[saved].id
+    let cur_min_low = mw.active[saved].popped_min_low
+    let root_h: u32 = if res.max_depth > entry_depth { res.max_depth - entry_depth } else { 0 }
+    let back_h: u32 = if res.back_depth > entry_depth { res.back_depth - entry_depth } else { 0 }
+    let closed_tail: u32 = if res.closed_max_depth > entry_depth { res.closed_max_depth - entry_depth } else { 0 }
+    let spoke_tail: u32 = if res.spoke_max_depth > entry_depth { res.spoke_max_depth - entry_depth } else { 0 }
+    let eff_h = if back_h > root_h { back_h } else { root_h }
+    if 1 > mw.graph.weight[gu] { mw.graph.weight[gu] = 1 }
+    if closed_tail > mw.graph.closed_tail[gu] { mw.graph.closed_tail[gu] = closed_tail }
+    if spoke_tail > mw.graph.spoke_tail[gu] { mw.graph.spoke_tail[gu] = spoke_tail }
+    if schema_dep_closed_at(res.dep, saved) {
+        // Commit root with `root_h` (0-indexed deepest fresh nominal entry, excluding successful
+        // self/inner cycle-closing back-edges at `saved_now == 128`) so exact-boundary recursive
+        // diamonds reuse `cleared` cleanly while `prov_log` members still add `e.back_height`.
+        let commit_root_h: u32 = if cur_used {
+            let (bh, _) = schema_popped_graph_bfs_nocut(mut mw.graph, 0, gid, root_h, limit, .IncludeStart)
+            if bh < root_h { bh } else { root_h }
+        } else {
+            root_h
+        }
+        if commit_root_h < limit { schema_marker_cleared_put(mut mw.cleared, ckey, commit_root_h) }
+        while mw.prov_log.len() > prov_mark {
+            let last = mw.prov_log.len() - 1
+            let key = mw.prov_log[last].key
+            let prev = mw.prov_log[last].prev
+            let egid = mw.prov_log[last].gid
+            let height = mw.prov_log[last].height
+            let bheight = mw.prov_log[last].back_height
+            let e_hi = mw.prov_log[last].high_idx
+            mw.prov_log.truncate(last)
+            let e_eff = if bheight > height { bheight } else { height }
+            let avoid_h: u32 = if e_hi == saved {
+                e_eff
+            } else {
+                let (bh, _) = schema_popped_graph_bfs_nocut(mut mw.graph, 0, egid, limit, limit, .SkipActive)
+                if bh > e_eff { bh } else { e_eff }
+            }
+            let member_h = schema_sat_add_u32(avoid_h, commit_root_h, limit)
+            if member_h < limit {
+                schema_marker_cleared_put(mut mw.cleared, key, member_h)
+            }
+            match prev {
+                .Some(old) => mw.prov.insert(key, old)
+                .None => { let _ = mw.prov.remove(key) }
+            }
+        }
+        schema_popped_graph_rollback_edges(mut mw.graph, edge_mark)
+        schema_popped_graph_clear_cut(mut mw.graph, gid)
+        mw.graph.is_active[gu] = false
+        mw.graph.active_ids.truncate(saved)
+        mw.active.truncate(saved)
+        let out_d = schema_sat_add_u32(entry_depth, commit_root_h, limit)
+        let out_back = if res.back_depth > out_d { res.back_depth } else { out_d }
+        return MarkerWalkRes {
+            dep: schema_dep_mask_empty(),
+            max_depth: out_d,
+            back_depth: out_back,
+            closed_max_depth: out_d,
+            spoke_max_depth: 0,
+            gid: 0,
+            ..res
+        }
+    }
+    let parent = saved - 1
+    let wide_mask = res.dep
+    let cut_h = if cur_used {
+        mw.active[parent].used_popped = true
+        let (bh, touched) = schema_popped_graph_bfs_nocut(mut mw.graph, 0, gid, eff_h, limit, .IncludeStart)
+        if bh < eff_h {
+            wide_mask = schema_dep_mask_or(wide_mask, schema_dep_mask_below(touched, saved))
+            bh
+        } else {
+            eff_h
+        }
+    } else {
+        eff_h
+    }
+    let .Some(open_dep) = schema_walk_dep_below(mw, wide_mask, saved) else {
+        schema_marker_prov_rollback(mut mw, prov_mark)
+        schema_popped_graph_rollback_edges(mut mw.graph, edge_mark)
+        schema_popped_graph_restore_node(mut mw.graph, gid, old_node)
+        mw.graph.is_active[gu] = false
+        mw.graph.active_ids.truncate(saved)
+        mw.active.truncate(saved)
+        return res
+    }
+    let store_rh = if root_h < cut_h { root_h } else { cut_h }
+    let store_bh = if back_h < cut_h { back_h } else { cut_h }
+    schema_popped_graph_set_cut(mut mw.graph, gid, open_dep, cut_h, 0, !cur_used, parent, mw.active[parent].gid)
+    let new_low = if cur_min_low < open_dep.low { cur_min_low } else { open_dep.low }
+    schema_marker_mark_min_low(mut mw, new_low, saved)
+    let low_id = mw.active[open_dep.low].id
+    mw.popped_fwd.insert(cur_id, MarkerLowFwd { low: new_low, low_id: mw.active[new_low].id })
+    let prev = mw.prov.get_cloned(ckey)
+    mw.prov_log.push(MarkerProvLog {
+        key: ckey,
+        prev,
+        gid,
+        height: store_rh,
+        back_height: store_bh,
+        high_idx: open_dep.high_idx,
+    })
+    mw.prov.insert(ckey, MarkerProvEntry {
+        dep: .Some(open_dep),
+        low_id,
+        gid,
+        height: store_rh,
+        back_height: store_bh,
+        closed_height: closed_tail,
+    })
+    mw.graph.is_active[gu] = false
+    mw.graph.active_ids.truncate(saved)
+    mw.active.truncate(saved)
+    let out_d = schema_sat_add_u32(entry_depth, cut_h, limit)
+    let out_max = if res.max_depth < out_d { res.max_depth } else { out_d }
+    let out_back = if res.back_depth < out_d { res.back_depth } else { out_d }
+    if open_dep.low < parent {
+        schema_popped_graph_add_edge(mut mw.graph, mw.active[parent].gid, gid)
+        MarkerWalkRes { dep: wide_mask, max_depth: out_max, back_depth: out_back, closed_max_depth: 0, spoke_max_depth: 0, gid, ..res }
+    } else {
+        // Exclusive to `parent`: record in `spoke_edges` (traversed by `FullWithCondSpokes` and `FullNoCuts`)
+        // and absorb into `parent.spoke_tail`, while keeping `max_depth` at fresh-entry height `out_max`.
+        schema_popped_graph_add_spoke_edge(mut mw.graph, mw.active[parent].gid, gid)
+        MarkerWalkRes { dep: wide_mask, max_depth: out_max, back_depth: out_back, closed_max_depth: 0, spoke_max_depth: out_d, gid, ..res }
+    }
+}
+
+/// Memoize a compound structural node (`Tuple`, `Array`, `Buf`) so shared structural DAGs stay
+/// linear: self-contained results commit to `cleared` (child SCCs already folded conservative
+/// popped heights into `res.max_depth`), and open-SCC results record in `prov` with rollback.
+priv fn schema_marker_memo_structural(
+    mut mw: MarkerWalk,
+    ckey: MarkerMemoKey,
+    entry_depth: u32,
+    res: MarkerWalkRes,
+) {
+    let limit = SCHEMA_TYPE_RULE_MAX_NOMINALS
+    if !res.ok { return }
+    let h: u32 = if res.max_depth > entry_depth { res.max_depth - entry_depth } else { 0 }
+    let bh: u32 = if res.back_depth > entry_depth { res.back_depth - entry_depth } else { 0 }
+    let ch: u32 = if res.closed_max_depth > entry_depth { res.closed_max_depth - entry_depth } else { 0 }
+    let bound = mw.active.len()
+    if schema_dep_closed_at(res.dep, bound) {
+        if h < limit { schema_marker_cleared_put(mut mw.cleared, ckey, h) }
+        return
+    }
+    let .Some(open_dep) = schema_walk_dep_below(mw, res.dep, bound) else { return }
+    schema_marker_mark_min_low(mut mw, open_dep.low, bound)
+    let low_id = mw.active[open_dep.low].id
+    let prev = mw.prov.get_cloned(ckey)
+    mw.prov_log.push(MarkerProvLog {
+        key: ckey,
+        prev,
+        gid: res.gid,
+        height: h,
+        back_height: bh,
+        high_idx: open_dep.high_idx,
+    })
+    mw.prov.insert(ckey, MarkerProvEntry {
+        dep: .Some(open_dep),
+        low_id,
+        gid: res.gid,
+        height: h,
+        back_height: bh,
+        closed_height: ch,
+    })
+}
+
+/// Canonicalize `Named { def, args }` after materializing omitted generic defaults so `S<u32>`
+/// and `S` (where `T = u32`) share the exact same key and cycle-detection identity.
+priv fn schema_marker_canon_named(
+    mut sc: SchemaBuild,
+    def: std.meta.Def,
+    full_args: Vec<std.meta.Ty>,
+    mut work: u64,
+) -> u64 fails { Gap } {
+    let key = schema_ty_named_args_key(def.id, full_args)
+    schema_push_ty_work(mut sc, key, .Named { def, args: full_args.clone() }, mut work)?.id
+}
+
+/// Record declared bounds for foreign data-definition type parameters (`param@<hash>:<k>`)
+/// present in `s.types`, without granting implicit `Discard` (data headers allow linear types
+/// unless explicitly bounded, matching `blood.check.call_param_discardable`) and with `own: false`
+/// so bare foreign parameters never enter the root `Schema.implemented` set.
+priv fn schema_collect_foreign_param_tys(
+    w: World,
+    s: SchemaBuild,
+    mut ptys: Vec<ParamTy>,
+    mut work: u64,
+) fails { Gap } {
+    schema_impl_charge(mut work, s.defs.len())?
+    for h in s.defs {
+        if h == s.target { continue }
+        let .Some(di) = w.defs.index_of_opt(h) else { continue }
+        let d = w.defs.values[di]
+        let type_params: Vec<blood.TypeParam> = match d.kind {
+            .Struct { type_params: tp, .. } | .Enum { type_params: tp, .. } => tp
+            _ => continue
+        }
+        if type_params.len() == 0 { continue }
+        let hex = hash_hex(h)
+        for k in 0..type_params.len() {
+            schema_impl_charge(mut work, 1)?
+            let .Some(ty) = s.type_keys.get_cloned("param@${hex}:$k") else { continue }
+            schema_impl_charge(mut work, type_params[k].bounds.len())?
+            let traits: Vec<blood.Hash> = []
+            let seen_traits = Set.new<blood.Hash>()
+            for b in type_params[k].bounds {
+                if b.args.len() == 0 {
+                    let bh = world_ref(d, h, b.target)?
+                    if seen_traits.insert(bh) { traits.push(bh) }
+                }
+            }
+            ptys.push(ParamTy { ty, traits, discard: false, own: false })
+        }
+    }
+}
+
+priv fn schema_param_meets_marker(
+    w: World,
+    ptys: Vec<ParamTy>,
+    ty_id: u64,
+    need: blood.MarkerTrait,
+    mut work: u64,
+) -> bool fails { Gap } {
+    schema_impl_charge(mut work, ptys.len())?
+    for p in ptys {
+        if p.ty != ty_id { continue }
+        if need is .Discard && p.discard { return true }
+        schema_impl_charge(mut work, p.traits.len())?
+        for bh in p.traits {
+            if schema_trait_marker(w, bh) is .Some(m) && m.implies(need) {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+@derive(Copy)
+priv struct ClosureActiveDef {
+    priv def_h: blood.Hash,
+    priv id: u64,
+    priv popped_min_low: u64,
+    priv gid: u32,
+    priv used_popped: bool = false,
+}
+
+priv struct ClosureProvDef {
+    priv dep: Option<MarkerOpenDep>,
+    priv low_id: u64,
+    priv gid: u32,
+    priv height: u32,
+    priv closed_height: u32,
+    priv edge_height: u32,
+}
+
+priv struct ClosureProvLog {
+    priv def_h: blood.Hash,
+    priv prev: Option<ClosureProvDef>,
+    priv gid: u32,
+    priv height: u32,
+    priv high_idx: u64,
+}
+
+/// Height-aware, SCC-memoized closure-scan result: `dep` tracks exact open-SCC nominal back-edges
+/// via a 128-bit mask so cyclic graphs (double-edge rings, wide hubs, cliques) scan in linear time
+/// while enforcing exact `SCHEMA_CLOSURE_MAX_DEPTH` (`128`) single-edge depth parity and failing
+/// closed on missing defs.
+@derive(Copy)
+priv struct ClosureScanRes {
+    priv has_closure: bool,
+    priv dep: MarkerDepMask,
+    priv max_depth: u32,
+    priv closed_max_depth: u32,
+    priv spoke_max_depth: u32,
+    priv local_edge_depth: u32,
+    priv local_cycle: bool,
+}
+
+priv struct ClosureScanState {
+    priv active_defs: Vec<ClosureActiveDef> = [],
+    priv clean_defs: Map<blood.Hash, u32> = Map.new(),
+    priv prov_defs: Map<blood.Hash, ClosureProvDef> = Map.new(),
+    priv prov_log: Vec<ClosureProvLog> = [],
+    priv popped_fwd: Map<u64, MarkerLowFwd> = Map.new(),
+    priv graph: MarkerPoppedGraph = MarkerPoppedGraph {},
+    priv graph_keys: Map<blood.Hash, u32> = Map.new(),
+    priv next_def_id: u64 = 1,
+    priv active_sc_tys: Set<u64> = Set.new(),
+    priv clean_sc_tys: Map<u64, u32> = Map.new(),
+}
+
+priv fn closure_intern_gid(mut cs: ClosureScanState, def_h: blood.Hash) -> u32 {
+    if cs.graph_keys.get_cloned(def_h) is .Some(gid) { return gid }
+    let gid = schema_popped_graph_alloc_node(mut cs.graph)
+    cs.graph_keys.insert(def_h, gid)
+    gid
+}
+
+priv fn closure_mark_min_low(mut cs: ClosureScanState, low: u64, bound: u64) {
+    for i in low..bound {
+        if low < cs.active_defs[i].popped_min_low { cs.active_defs[i].popped_min_low = low }
+    }
+}
+
+priv fn closure_resolve_low(cs: ClosureScanState, dep: Option<MarkerOpenDep>, low_id: u64) -> u64 {
+    let .Some(d) = dep else { return 0 }
+    let idx = d.low
+    let id = low_id
+    for _ in 0..(SCHEMA_CLOSURE_MAX_DEPTH.to_u64() + 1) {
+        if idx < cs.active_defs.len() && cs.active_defs[idx].id == id {
+            return cs.active_defs[idx].popped_min_low
+        }
+        let .Some(nxt) = cs.popped_fwd.get_cloned(id) else { return 0 }
+        idx = nxt.low
+        id = nxt.low_id
+    }
+    0
+}
+
+priv fn closure_prov_hit(
+    mut cs: ClosureScanState,
+    p: ClosureProvDef,
+    depth: u32,
+    pkind: MarkerProvKind,
+) -> Option<ClosureScanRes> {
+    let active_ok: bool = match p.dep {
+        .None => true
+        .Some(d) => d.high_idx < cs.active_defs.len() && cs.active_defs[d.high_idx].id == d.high_id
+    }
+    let edge_d: u32 = if pkind is .Nominal {
+        depth
+    } else {
+        schema_sat_add_u32(depth, p.edge_height, SCHEMA_CLOSURE_MAX_DEPTH)
+    }
+    if active_ok {
+        if p.height < SCHEMA_CLOSURE_MAX_DEPTH && depth < SCHEMA_CLOSURE_MAX_DEPTH - p.height {
+            let pmask = match p.dep {
+                .Some(d) => d.mask
+                .None => schema_dep_mask_empty()
+            }
+            let closed_on_top: bool = if cs.active_defs.len() > 0 {
+                let top = cs.active_defs.len() - 1
+                let is_local = match p.dep {
+                    .Some(d) => d.low >= top
+                    .None => true
+                }
+                if p.gid != 0 {
+                    if is_local {
+                        schema_popped_graph_add_spoke_edge(mut cs.graph, cs.active_defs[top].gid, p.gid)
+                    } else {
+                        schema_popped_graph_add_edge(mut cs.graph, cs.active_defs[top].gid, p.gid)
+                    }
+                }
+                is_local
+            } else {
+                false
+            }
+            let closed_d: u32 = if p.closed_height > 0 {
+                schema_sat_add_u32(depth, p.closed_height, SCHEMA_CLOSURE_MAX_DEPTH)
+            } else {
+                0
+            }
+            let spoke_d: u32 = if closed_on_top { depth + p.height } else { 0 }
+            return .Some(ClosureScanRes {
+                has_closure: false,
+                dep: pmask,
+                max_depth: depth + p.height,
+                closed_max_depth: closed_d,
+                spoke_max_depth: spoke_d,
+                local_edge_depth: edge_d,
+                local_cycle: false,
+            })
+        }
+        return .None
+    }
+    if pkind is .Structural || cs.active_defs.len() == 0 || depth >= SCHEMA_CLOSURE_MAX_DEPTH {
+        return .None
+    }
+    let budget = SCHEMA_CLOSURE_MAX_DEPTH - depth
+    let (total_h, touched_mask) = schema_popped_graph_bfs_stale(
+        mut cs.graph,
+        0,
+        p.gid,
+        budget,
+        SCHEMA_CLOSURE_MAX_DEPTH,
+    )
+    if total_h >= budget { return .None }
+    let low_keep: u64 = closure_resolve_low(cs, p.dep, p.low_id)
+    let top = cs.active_defs.len() - 1
+    cs.active_defs[top].used_popped = true
+    let hit_mask = schema_dep_mask_below(touched_mask, cs.active_defs.len())
+    let final_mask = schema_dep_mask_or(hit_mask, schema_dep_mask_bit(low_keep))
+    let closed_on_top = schema_dep_closed_at(final_mask, top)
+    if closed_on_top {
+        schema_popped_graph_add_spoke_edge(mut cs.graph, cs.active_defs[top].gid, p.gid)
+    } else {
+        schema_popped_graph_add_edge(mut cs.graph, cs.active_defs[top].gid, p.gid)
+    }
+    let out_d = depth + total_h
+    .Some(ClosureScanRes {
+        has_closure: false,
+        dep: final_mask,
+        max_depth: out_d,
+        closed_max_depth: 0,
+        spoke_max_depth: if closed_on_top { out_d } else { 0 },
+        local_edge_depth: edge_d,
+        local_cycle: false,
+    })
+}
+
+priv fn closure_clean(depth: u32) -> ClosureScanRes {
+    ClosureScanRes {
+        has_closure: false,
+        dep: schema_dep_mask_empty(),
+        max_depth: depth,
+        closed_max_depth: depth,
+        spoke_max_depth: 0,
+        local_edge_depth: 0,
+        local_cycle: false,
+    }
+}
+
+priv fn closure_found(depth: u32) -> ClosureScanRes {
+    ClosureScanRes {
+        has_closure: true,
+        dep: schema_dep_mask_empty(),
+        max_depth: depth,
+        closed_max_depth: 0,
+        spoke_max_depth: 0,
+        local_edge_depth: 0,
+        local_cycle: false,
+    }
+}
+
+priv fn closure_dep_below(cs: ClosureScanState, dep: MarkerDepMask, bound: u64) -> Option<MarkerOpenDep> {
+    let m = schema_dep_mask_below(dep, bound)
+    if schema_dep_mask_is_empty(m) { return .None }
+    let hi = schema_dep_mask_high(m)
+    .Some(MarkerOpenDep { mask: m, low: schema_dep_mask_low(m), high_idx: hi, high_id: cs.active_defs[hi].id })
+}
+
+priv fn closure_merge(a: ClosureScanRes, b: ClosureScanRes, bound: u64) -> ClosureScanRes {
+    let max_depth = if b.max_depth > a.max_depth { b.max_depth } else { a.max_depth }
+    let ca: u32 = if schema_dep_mask_is_empty(a.dep) && a.max_depth > a.closed_max_depth {
+        a.max_depth
+    } else {
+        a.closed_max_depth
+    }
+    let cb: u32 = if schema_dep_mask_is_empty(b.dep) && b.max_depth > b.closed_max_depth {
+        b.max_depth
+    } else {
+        b.closed_max_depth
+    }
+    let closed_max_depth = if cb > ca { cb } else { ca }
+    let sa: u32 = if !schema_dep_mask_is_empty(a.dep) && schema_dep_closed_at(a.dep, bound) && a.max_depth > a.spoke_max_depth {
+        a.max_depth
+    } else {
+        a.spoke_max_depth
+    }
+    let sb: u32 = if !schema_dep_mask_is_empty(b.dep) && schema_dep_closed_at(b.dep, bound) && b.max_depth > b.spoke_max_depth {
+        b.max_depth
+    } else {
+        b.spoke_max_depth
+    }
+    let spoke_max_depth = if sb > sa { sb } else { sa }
+    let local_edge_depth = if b.local_edge_depth > a.local_edge_depth { b.local_edge_depth } else { a.local_edge_depth }
+    ClosureScanRes {
+        has_closure: a.has_closure || b.has_closure,
+        dep: schema_dep_mask_or(a.dep, b.dep),
+        max_depth,
+        closed_max_depth,
+        spoke_max_depth,
+        local_edge_depth,
+        local_cycle: a.local_cycle || b.local_cycle,
+    }
+}
+
+priv fn closure_active_def_index(active: Vec<ClosureActiveDef>, def_h: blood.Hash) -> Option<u64> {
+    for i in 0..active.len() {
+        if active[i].def_h == def_h { return .Some(i) }
+    }
+    .None
+}
+
+priv fn closure_prov_rollback(mut cs: ClosureScanState, mark: u64) {
+    while cs.prov_log.len() > mark {
+        let last = cs.prov_log.len() - 1
+        let def_h = cs.prov_log[last].def_h
+        let prev = cs.prov_log[last].prev
+        cs.prov_log.truncate(last)
+        match prev {
+            .Some(old) => cs.prov_defs.insert(def_h, old)
+            .None => { let _ = cs.prov_defs.remove(def_h) }
+        }
+    }
+}
+
+priv fn closure_cache_put(mut map: Map<u64, u32>, key: u64, height: u32) {
+    if map.get_cloned(key) is .Some(prev) {
+        if height < prev { map.insert(key, height) }
+    } else {
+        map.insert(key, height)
+    }
+}
+
+priv fn closure_def_cache_put(mut map: Map<blood.Hash, u32>, key: blood.Hash, height: u32) {
+    if map.get_cloned(key) is .Some(prev) {
+        if height < prev { map.insert(key, height) }
+    } else {
+        map.insert(key, height)
+    }
+}
+
+/// Whether `ty_id` inside `mw.cw.norm_defs[nidx].out.def` (already structurally interned with
+/// omitted trailing and dependent defaults filled and substituted into `owner`'s table) reaches a
+/// closure type, counting one depth step per descent, failing closed on missing definitions, and
+/// memoizing clean/open-SCC subtree heights.
+priv fn schema_def_ty_has_closure(
+    w: World,
+    mut mw: MarkerWalk,
+    owner: blood.Hash,
+    nidx: u64,
+    ty_id: u64,
+    frame_args: Vec<std.meta.Ty>,
+    depth: u32,
+    mut cs: ClosureScanState,
+    mut active_tys: Set<u64>,
+    mut clean_tys: Map<u64, u32>,
+    mut prov_tys: Map<u64, ClosureProvDef>,
+    mut work: u64,
+) -> ClosureScanRes fails { Gap } {
+    schema_impl_charge(mut work, 1)?
+    if depth >= SCHEMA_CLOSURE_MAX_DEPTH || ty_id >= mw.cw.norm_defs[nidx].out.def.types.len() {
+        return closure_found(depth)
+    }
+    if clean_tys.get_cloned(ty_id) is .Some(h) && h < SCHEMA_CLOSURE_MAX_DEPTH && depth < SCHEMA_CLOSURE_MAX_DEPTH - h {
+        return closure_clean(depth + h)
+    }
+    if prov_tys.get_view(ty_id) is .Some(p) {
+        if closure_prov_hit(mut cs, p, depth, .Structural) is .Some(hit) { return hit }
+    }
+    if !active_tys.insert(ty_id) {
+        return ClosureScanRes {
+            has_closure: false,
+            dep: schema_dep_mask_empty(),
+            max_depth: depth,
+            closed_max_depth: 0,
+            spoke_max_depth: 0,
+            local_edge_depth: depth,
+            local_cycle: true,
+        }
+    }
+    let bound = cs.active_defs.len()
+    let node = mw.cw.norm_defs[nidx].out.def.types[ty_id].clone()
+    let res: ClosureScanRes = match node {
+        .Closure { .. } | .ClosureFrom { .. } => closure_found(depth)
+        .Unit | .Bool | .Scalar { .. } | .Str | .Simd { .. } | .Text { .. } | .Fn { .. } => closure_clean(depth)
+        .Param { index } => {
+            let idx = index.to_u64()
+            if idx < frame_args.len() {
+                schema_marker_has_closure_walk(w, mut mw, frame_args[idx].id, depth + 1, mut cs, mut work)?
+            } else {
+                closure_clean(depth)
+            }
+        }
+        .View { elem } | .Mut { elem } | .Slice { elem } | .Array { elem, .. } | .Buf { elem } =>
+            schema_def_ty_has_closure(w, mut mw, owner, nidx, elem.id, frame_args, depth + 1, mut cs, mut active_tys, mut clean_tys, mut prov_tys, mut work)?
+        .Tuple { items } => {
+            schema_impl_charge(mut work, items.len())?
+            let acc = closure_clean(depth)
+            for it in items {
+                let c = schema_def_ty_has_closure(w, mut mw, owner, nidx, it.id, frame_args, depth + 1, mut cs, mut active_tys, mut clean_tys, mut prov_tys, mut work)?
+                if c.has_closure { acc = c; break }
+                acc = closure_merge(acc, c, bound)
+            }
+            acc
+        }
+        .Named { def, args } => {
+            schema_impl_charge(mut work, args.len())?
+            let acc = closure_clean(depth)
+            for a in args {
+                let c = schema_def_ty_has_closure(w, mut mw, owner, nidx, a.id, frame_args, depth + 1, mut cs, mut active_tys, mut clean_tys, mut prov_tys, mut work)?
+                if c.has_closure { acc = c; break }
+                acc = closure_merge(acc, c, bound)
+            }
+            if !acc.has_closure {
+                let target_h = world_ref(mw.cw.norm_defs[nidx].out.def, owner, def)?
+                let nc = schema_nominal_has_closure(w, mut mw, target_h, depth, mut cs, mut work)?
+                acc = if nc.has_closure { nc } else { closure_merge(acc, ClosureScanRes { local_edge_depth: depth, ..nc }, bound) }
+            }
+            acc
+        }
+        .Variant { target, .. } => {
+            let target_h = world_ref(mw.cw.norm_defs[nidx].out.def, owner, target)?
+            let nc = schema_nominal_has_closure(w, mut mw, target_h, depth, mut cs, mut work)?
+            if nc.has_closure { nc } else { ClosureScanRes { local_edge_depth: depth, ..nc } }
+        }
+        _ => closure_found(depth)
+    }
+    let _ = active_tys.remove(ty_id)
+    if !res.has_closure && !res.local_cycle {
+        let h = if res.max_depth > depth { res.max_depth - depth } else { 0 }
+        let ch = if res.closed_max_depth > depth { res.closed_max_depth - depth } else { 0 }
+        let eh = if res.local_edge_depth > depth { res.local_edge_depth - depth } else { 0 }
+        if schema_dep_closed_at(res.dep, bound) {
+            closure_cache_put(mut clean_tys, ty_id, h)
+        } else if closure_dep_below(cs, res.dep, bound) is .Some(open_dep) {
+            closure_mark_min_low(mut cs, open_dep.low, bound)
+            let low_id = cs.active_defs[open_dep.low].id
+            prov_tys.insert(ty_id, ClosureProvDef {
+                dep: .Some(open_dep),
+                low_id,
+                gid: 0,
+                height: h,
+                closed_height: ch,
+                edge_height: eh,
+            })
+        }
+    }
+    res
+}
+
+/// Inspect nominal `def_h` at `depth`: normalizes each field into `mw.cw.norm_defs[def_h]`
+/// (filling and substituting omitted trailing/dependent defaults), fails closed on absent defs,
+/// and uses provisional per-SCC memoization backed by `MarkerPoppedGraph` so cyclic graphs scan
+/// in linear time.
+priv fn schema_nominal_has_closure(
+    w: World,
+    mut mw: MarkerWalk,
+    def_h: blood.Hash,
+    depth: u32,
+    mut cs: ClosureScanState,
+    mut work: u64,
+) -> ClosureScanRes fails { Gap } {
+    schema_impl_charge(mut work, 1)?
+    if depth >= SCHEMA_CLOSURE_MAX_DEPTH { return closure_found(depth) }
+    if cs.clean_defs.get_cloned(def_h) is .Some(h) && h < SCHEMA_CLOSURE_MAX_DEPTH && depth < SCHEMA_CLOSURE_MAX_DEPTH - h {
+        return closure_clean(depth + h)
+    }
+    if closure_active_def_index(cs.active_defs, def_h) is .Some(si) {
+        if cs.active_defs.len() > 0 && si + 1 < cs.active_defs.len() {
+            schema_popped_graph_add_edge(mut cs.graph, cs.active_defs[cs.active_defs.len() - 1].gid, cs.active_defs[si].gid)
+        }
+        return ClosureScanRes {
+            has_closure: false,
+            dep: schema_dep_mask_bit(si),
+            max_depth: depth,
+            closed_max_depth: 0,
+            spoke_max_depth: 0,
+            local_edge_depth: depth,
+            local_cycle: false,
+        }
+    }
+    if cs.prov_defs.get_cloned(def_h) is .Some(p) {
+        if closure_prov_hit(mut cs, p, depth, .Nominal) is .Some(hit) { return hit }
+    }
+    let .Some(di) = w.defs.index_of_opt(def_h) else { return closure_found(depth) }
+    let nd = w.defs.values[di]
+    let nidx = crossing_ensure_norm_def(mut mw.cw, def_h)
+    let prov_mark = cs.prov_log.len()
+    let saved = cs.active_defs.len()
+    let gid = closure_intern_gid(mut cs, def_h)
+    let gu = gid.to_u64()
+    let old_node = schema_popped_graph_save_node(cs.graph, gid)
+    let edge_mark = schema_popped_graph_mark_edges(cs.graph)
+    cs.graph.is_active[gu] = true
+    cs.graph.active_idx[gu] = saved
+    let fid = cs.next_def_id
+    cs.next_def_id += 1
+    cs.graph.active_ids.push(fid)
+    cs.active_defs.push(ClosureActiveDef {
+        def_h,
+        id: fid,
+        popped_min_low: saved,
+        gid,
+    })
+    let active_tys = Set.new<u64>()
+    let clean_tys = Map.new<u64, u32>()
+    let prov_tys = Map.new<u64, ClosureProvDef>()
+    let res: ClosureScanRes = match nd.kind {
+        .Struct { fields, .. } => {
+            schema_impl_charge(mut work, fields.len())?
+            let acc = ClosureScanRes { closed_max_depth: 0, ..closure_clean(depth) }
+            for f in fields {
+                let .Some(nid) = crossing_norm_def_ty(w, mut mw.cw, def_h, nd, f.ty, mut work)? else {
+                    acc = closure_found(depth)
+                    break
+                }
+                let c = schema_def_ty_has_closure(w, mut mw, def_h, nidx, nid, [], depth + 1, mut cs, mut active_tys, mut clean_tys, mut prov_tys, mut work)?
+                if c.has_closure { acc = c; break }
+                acc = closure_merge(acc, c, saved)
+            }
+            acc
+        }
+        .Enum { variants, .. } => {
+            schema_impl_charge(mut work, variants.len())?
+            let acc = ClosureScanRes { closed_max_depth: 0, ..closure_clean(depth) }
+            for v in variants {
+                schema_impl_charge(mut work, v.fields.len())?
+                for f in v.fields {
+                    let .Some(nid) = crossing_norm_def_ty(w, mut mw.cw, def_h, nd, f.ty, mut work)? else {
+                        acc = closure_found(depth)
+                        break
+                    }
+                    let c = schema_def_ty_has_closure(w, mut mw, def_h, nidx, nid, [], depth + 1, mut cs, mut active_tys, mut clean_tys, mut prov_tys, mut work)?
+                    if c.has_closure { acc = c; break }
+                    acc = closure_merge(acc, c, saved)
+                }
+                if acc.has_closure { break }
+            }
+            acc
+        }
+        .Refined { base, .. } => match crossing_norm_def_ty(w, mut mw.cw, def_h, nd, base, mut work)? {
+            .Some(nid) => schema_def_ty_has_closure(w, mut mw, def_h, nidx, nid, [], depth + 1, mut cs, mut active_tys, mut clean_tys, mut prov_tys, mut work)?
+            .None => closure_found(depth)
+        }
+        _ => closure_found(depth)
+    }
+    if res.has_closure || res.local_cycle {
+        closure_prov_rollback(mut cs, prov_mark)
+        schema_popped_graph_rollback_edges(mut cs.graph, edge_mark)
+        schema_popped_graph_restore_node(mut cs.graph, gid, old_node)
+        cs.graph.is_active[gu] = false
+        cs.graph.active_ids.truncate(saved)
+        cs.active_defs.truncate(saved)
+        return res
+    }
+    let cur_used = cs.active_defs[saved].used_popped
+    let cur_id = cs.active_defs[saved].id
+    let cur_min_low = cs.active_defs[saved].popped_min_low
+    let out = res
+    let lim = SCHEMA_CLOSURE_MAX_DEPTH
+    let root_h: u32 = if res.max_depth > depth { res.max_depth - depth } else { 0 }
+    let closed_tail: u32 = if res.closed_max_depth > depth { res.closed_max_depth - depth } else { 0 }
+    let spoke_tail: u32 = if res.spoke_max_depth > depth { res.spoke_max_depth - depth } else { 0 }
+    let local_step: u32 = if res.local_edge_depth > depth { res.local_edge_depth - depth } else { 1 }
+    if local_step > cs.graph.weight[gu] { cs.graph.weight[gu] = local_step }
+    if closed_tail > cs.graph.closed_tail[gu] { cs.graph.closed_tail[gu] = closed_tail }
+    if spoke_tail > cs.graph.spoke_tail[gu] { cs.graph.spoke_tail[gu] = spoke_tail }
+    if schema_dep_closed_at(res.dep, saved) {
+        let commit_root_h: u32 = if cur_used {
+            let (bh, _) = schema_popped_graph_bfs_nocut(mut cs.graph, 0, gid, root_h, lim, .IncludeStart)
+            if bh < root_h { bh } else { root_h }
+        } else {
+            root_h
+        }
+        if commit_root_h < lim {
+            closure_def_cache_put(mut cs.clean_defs, def_h, commit_root_h)
+        }
+        while cs.prov_log.len() > prov_mark {
+            let last = cs.prov_log.len() - 1
+            let k_def = cs.prov_log[last].def_h
+            let prev = cs.prov_log[last].prev
+            let egid = cs.prov_log[last].gid
+            let eh = cs.prov_log[last].height
+            let e_hi = cs.prov_log[last].high_idx
+            cs.prov_log.truncate(last)
+            let avoid_h: u32 = if e_hi == saved {
+                eh
+            } else {
+                let (bh, _) = schema_popped_graph_bfs_nocut(mut cs.graph, 0, egid, lim, lim, .SkipActive)
+                if bh > eh { bh } else { eh }
+            }
+            let mh = schema_sat_add_u32(avoid_h, commit_root_h, lim)
+            if mh < lim {
+                closure_def_cache_put(mut cs.clean_defs, k_def, mh)
+            }
+            match prev {
+                .Some(old) => cs.prov_defs.insert(k_def, old)
+                .None => { let _ = cs.prov_defs.remove(k_def) }
+            }
+        }
+        schema_popped_graph_rollback_edges(mut cs.graph, edge_mark)
+        schema_popped_graph_clear_cut(mut cs.graph, gid)
+        let out_d = schema_sat_add_u32(depth, commit_root_h, lim)
+        out = ClosureScanRes { dep: schema_dep_mask_empty(), max_depth: out_d, closed_max_depth: out_d, spoke_max_depth: 0, ..res }
+    } else {
+        let parent = saved - 1
+        let wide_mask = res.dep
+        let cut_h = if cur_used {
+            cs.active_defs[parent].used_popped = true
+            let (bh, touched) = schema_popped_graph_bfs_nocut(mut cs.graph, 0, gid, root_h, lim, .IncludeStart)
+            if bh < root_h {
+                wide_mask = schema_dep_mask_or(wide_mask, schema_dep_mask_below(touched, saved))
+                bh
+            } else {
+                root_h
+            }
+        } else {
+            root_h
+        }
+        if closure_dep_below(cs, wide_mask, saved) is .Some(open_dep) {
+            schema_popped_graph_set_cut(mut cs.graph, gid, open_dep, cut_h, 0, !cur_used, parent, cs.active_defs[parent].gid)
+            let new_low = if cur_min_low < open_dep.low { cur_min_low } else { open_dep.low }
+            closure_mark_min_low(mut cs, new_low, saved)
+            let low_id = cs.active_defs[open_dep.low].id
+            cs.popped_fwd.insert(cur_id, MarkerLowFwd { low: new_low, low_id: cs.active_defs[new_low].id })
+            let prev = cs.prov_defs.get_cloned(def_h)
+            cs.prov_log.push(ClosureProvLog { def_h, prev, gid, height: cut_h, high_idx: open_dep.high_idx })
+            cs.prov_defs.insert(def_h, ClosureProvDef {
+                dep: .Some(open_dep),
+                low_id,
+                gid,
+                height: cut_h,
+                closed_height: closed_tail,
+                edge_height: 0,
+            })
+            let out_d = schema_sat_add_u32(depth, cut_h, lim)
+            if open_dep.low < parent {
+                schema_popped_graph_add_edge(mut cs.graph, cs.active_defs[parent].gid, gid)
+                out = ClosureScanRes { dep: wide_mask, max_depth: out_d, closed_max_depth: 0, spoke_max_depth: 0, ..res }
+            } else {
+                schema_popped_graph_add_spoke_edge(mut cs.graph, cs.active_defs[parent].gid, gid)
+                out = ClosureScanRes { dep: wide_mask, max_depth: out_d, closed_max_depth: 0, spoke_max_depth: out_d, ..res }
+            }
+        } else {
+            closure_prov_rollback(mut cs, prov_mark)
+            schema_popped_graph_rollback_edges(mut cs.graph, edge_mark)
+            schema_popped_graph_restore_node(mut cs.graph, gid, old_node)
+        }
+    }
+    cs.graph.is_active[gu] = false
+    cs.graph.active_ids.truncate(saved)
+    cs.active_defs.truncate(saved)
+    out
+}
+
+priv fn schema_marker_has_closure_walk(
+    w: World,
+    mut mw: MarkerWalk,
+    ty_id: u64,
+    depth: u32,
+    mut cs: ClosureScanState,
+    mut work: u64,
+) -> ClosureScanRes fails { Gap } {
+    schema_impl_charge(mut work, 1)?
+    if depth >= SCHEMA_CLOSURE_MAX_DEPTH || ty_id >= mw.sc.types.len() { return closure_found(depth) }
+    if cs.clean_sc_tys.get_cloned(ty_id) is .Some(h) && h < SCHEMA_CLOSURE_MAX_DEPTH && depth < SCHEMA_CLOSURE_MAX_DEPTH - h {
+        return closure_clean(depth + h)
+    }
+    if !cs.active_sc_tys.insert(ty_id) {
+        return ClosureScanRes {
+            has_closure: false,
+            dep: schema_dep_mask_empty(),
+            max_depth: depth,
+            closed_max_depth: 0,
+            spoke_max_depth: 0,
+            local_edge_depth: depth,
+            local_cycle: true,
+        }
+    }
+    let node = mw.sc.types[ty_id].clone()
+    let res: ClosureScanRes = match node {
+        .Closure { .. } | .ClosureFrom { .. } => closure_found(depth)
+        .Unit | .Bool | .Scalar { .. } | .Str | .Simd { .. } | .Text { .. } | .Fn { .. } | .Param { .. } => closure_clean(depth)
+        .View { elem } | .Mut { elem } | .Slice { elem } | .Array { elem, .. } | .Buf { elem } =>
+            schema_marker_has_closure_walk(w, mut mw, elem.id, depth + 1, mut cs, mut work)?
+        .Tuple { items } => {
+            schema_impl_charge(mut work, items.len())?
+            let acc = closure_clean(depth)
+            for it in items {
+                let c = schema_marker_has_closure_walk(w, mut mw, it.id, depth + 1, mut cs, mut work)?
+                if c.has_closure { acc = c; break }
+                acc = closure_merge(acc, c, 0)
+            }
+            acc
+        }
+        .Named { def, args } => {
+            if def.id >= mw.sc.defs.len() {
+                closure_found(depth)
+            } else {
+                let def_h = mw.sc.defs[def.id]
+                let full_args: Vec<std.meta.Ty> = if w.defs.index_of_opt(def_h) is .Some(di) {
+                    let td = w.defs.values[di]
+                    match td.kind {
+                        .Struct { type_params, .. } | .Enum { type_params, .. } => {
+                            if args.len() < type_params.len() && type_params[args.len()].default is .Some(_) {
+                                let .Some(fa) = schema_materialize_args_work(w, def_h, td, type_params, args, mut mw.sc, mut work)? else {
+                                    let _ = cs.active_sc_tys.remove(ty_id)
+                                    return closure_found(depth)
+                                }
+                                fa
+                            } else {
+                                args
+                            }
+                        }
+                        _ => args
+                    }
+                } else {
+                    args
+                }
+                schema_impl_charge(mut work, full_args.len())?
+                let acc = closure_clean(depth)
+                for a in full_args {
+                    let c = schema_marker_has_closure_walk(w, mut mw, a.id, depth + 1, mut cs, mut work)?
+                    if c.has_closure { acc = c; break }
+                    acc = closure_merge(acc, c, 0)
+                }
+                if !acc.has_closure {
+                    let nc = schema_nominal_has_closure(w, mut mw, def_h, depth, mut cs, mut work)?
+                    acc = if nc.has_closure { nc } else { closure_merge(acc, nc, 0) }
+                }
+                acc
+            }
+        }
+        .Variant { target, .. } => {
+            if target.id < mw.sc.defs.len() {
+                let def_h = mw.sc.defs[target.id]
+                schema_nominal_has_closure(w, mut mw, def_h, depth, mut cs, mut work)?
+            } else {
+                closure_found(depth)
+            }
+        }
+        _ => closure_found(depth)
+    }
+    let _ = cs.active_sc_tys.remove(ty_id)
+    if !res.has_closure && !res.local_cycle {
+        let h = if res.max_depth > depth { res.max_depth - depth } else { 0 }
+        closure_cache_put(mut cs.clean_sc_tys, ty_id, h)
+    }
+    res
+}
+
+priv fn schema_marker_has_closure(
+    w: World,
+    mut mw: MarkerWalk,
+    ty_id: u64,
+    mut work: u64,
+) -> bool fails { Gap } {
+    if mw.has_closure_memo.get_cloned(ty_id) is .Some(cached) { return cached }
+    let cs = ClosureScanState {}
+    cs.graph.bfs_work = mw.closure_bfs_work
+    let ans = schema_marker_has_closure_walk(w, mut mw, ty_id, 0, mut cs, mut work)?.has_closure
+    mw.closure_bfs_work = cs.graph.bfs_work
+    mw.has_closure_memo.insert(ty_id, ans)
+    ans
+}
+
+priv fn schema_marker_decl_ok(
+    query: MarkerQuery,
+    ownership: blood.DeclOwnership,
+    mut_mode: blood.own.NominalInteriorMut,
+) -> bool {
+    match query {
+        .Copy => !ownership.is_linear() && !(mut_mode is .InteriorMut) && ownership is .Copy
+        .Clone => !ownership.is_linear() && !(mut_mode is .InteriorMut)
+        .Discard | .CopiedArg => !ownership.is_linear()
+        .Storable | .LinearArg => true
+        .Portable | .Shareable => false
+    }
+}
+
+priv fn schema_marker_enum_has_variant(
+    w: World,
+    sc: SchemaBuild,
+    target: std.meta.Def,
+    variant: str,
+    mut work: u64,
+) -> bool fails { Gap } {
+    if target.id >= sc.defs.len() { return false }
+    let def_h = sc.defs[target.id]
+    let .Some(di) = w.defs.index_of_opt(def_h) else { return false }
+    let .Enum { type_params, variants, .. } = w.defs.values[di].kind else { return false }
+    if type_params.len() != 0 { return false }
+    schema_impl_charge(mut work, variants.len())?
+    for v in variants {
+        if v.name == variant { break true }
+    } else { false }
+}
+
+/// Per-generic-nominal memo cache shared across all fields/variants of one `(owner, args)` frame
+/// so repeated `view T` / `slice T` fields and shared wrappers scan each normalized element and
+/// referenced definition at most once while preserving the `Param`-resolution depth step.
+priv struct FrameViewCache {
+    priv cs: ClosureScanState = ClosureScanState {},
+    priv clean_tys: Map<u64, u32> = Map.new(),
+    priv prov_tys: Map<u64, ClosureProvDef> = Map.new(),
+    priv clean_elems: Set<u64> = Set.new(),
+    priv seen_tys: Set<u64> = Set.new(),
+}
+
+/// Closure scan for a `view`/`slice` field declared inside a generic nominal (`fi != 0`),
+/// preserving the `+1` depth step when `blocker_contains_closure_node` resolves a `Param` to its
+/// caller argument before scanning `args[index]` in `mw.sc`.
+priv fn schema_def_frame_has_closure(
+    w: World,
+    mut mw: MarkerWalk,
+    owner: blood.Hash,
+    d: blood.Def,
+    elem: std.meta.Ty,
+    args: Vec<std.meta.Ty>,
+    mut vcache: FrameViewCache,
+    mut work: u64,
+) -> bool fails { Gap } {
+    let .Some(nid) = crossing_norm_def_ty(w, mut mw.cw, owner, d, elem, mut work)? else { return true }
+    if vcache.clean_elems.contains(nid) { return false }
+    let nidx = crossing_ensure_norm_def(mut mw.cw, owner)
+    let active_tys = Set.new<u64>()
+    vcache.cs.graph.bfs_work = mw.closure_bfs_work
+    let found = schema_def_ty_has_closure(
+        w,
+        mut mw,
+        owner,
+        nidx,
+        nid,
+        args,
+        0,
+        mut vcache.cs,
+        mut active_tys,
+        mut vcache.clean_tys,
+        mut vcache.prov_tys,
+        mut work,
+    )?.has_closure
+    mw.closure_bfs_work = vcache.cs.graph.bfs_work
+    if !found { let _ = vcache.clean_elems.insert(nid) }
+    found
+}
+
+/// Check any `View`/`Slice` directly reachable inside `d`'s field type through `Buf`/`Array`/
+/// `Tuple` wrappers (which stay in the same generic frame `fi != 0` in `blocker_walk_node`),
+/// preserving the `Param`-resolution depth step without re-walking `Named`/`Param` subtrees.
+priv fn schema_def_direct_views_have_closure(
+    w: World,
+    mut mw: MarkerWalk,
+    owner: blood.Hash,
+    d: blood.Def,
+    ty: std.meta.Ty,
+    args: Vec<std.meta.Ty>,
+    query: MarkerQuery,
+    struct_depth: u64,
+    mut vcache: FrameViewCache,
+    mut work: u64,
+) -> bool fails { Gap } {
+    schema_impl_charge(mut work, 1)?
+    if struct_depth >= EVAL_TREE_STACK_LIMIT || ty.id >= d.types.len() { return true }
+    if !vcache.seen_tys.insert(ty.id) { return false }
+    match d.types[ty.id] {
+        .View { elem } | .Slice { elem } =>
+            schema_def_frame_has_closure(w, mut mw, owner, d, elem, args, mut vcache, mut work)?
+        .Buf { elem } => {
+            if query is .Copy {
+                false
+            } else {
+                schema_def_direct_views_have_closure(w, mut mw, owner, d, elem, args, query, struct_depth + 1, mut vcache, mut work)?
+            }
+        }
+        .Array { elem, .. } =>
+            schema_def_direct_views_have_closure(w, mut mw, owner, d, elem, args, query, struct_depth + 1, mut vcache, mut work)?
+        .Tuple { .. } => {
+            let .Tuple { items } = d.types[ty.id].clone() else { return false }
+            schema_impl_charge(mut work, items.len())?
+            for it in items {
+                if schema_def_direct_views_have_closure(w, mut mw, owner, d, it, args, query, struct_depth + 1, mut vcache, mut work)? {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn schema_marker_rule_fields(
+    w: World,
+    ptys: Vec<ParamTy>,
+    mut mw: MarkerWalk,
+    owner: blood.Hash,
+    d: blood.Def,
+    fields: Vec<blood.DefField>,
+    args: Vec<std.meta.Ty>,
+    query: MarkerQuery,
+    saved: u64,
+    start: MarkerWalkRes,
+    mut vcache: FrameViewCache,
+    mut work: u64,
+) -> MarkerWalkRes fails { Gap } {
+    let acc = start
+    schema_impl_charge(mut work, fields.len())?
+    let inst_memo = Map.new<u64, SchemaTyMemo>()
+    let check_frame_views = args.len() > 0 && !(query is .Storable | .Discard)
+    for f in fields {
+        if check_frame_views && f.ty.id < d.types.len() {
+            match d.types[f.ty.id] {
+                .View { elem } | .Slice { elem } => {
+                    if schema_def_frame_has_closure(w, mut mw, owner, d, elem, args, mut vcache, mut work)? {
+                        return schema_walk_fail(acc.max_depth)
+                    }
+                    continue
+                }
+                _ => ()
+            }
+        }
+        let .Some(inst) = schema_ty_subst_in(w, owner, d, f.ty, args, mut mw.sc, mut inst_memo, mut work)? else {
+            return schema_walk_fail(acc.max_depth)
+        }
+        let child = schema_marker_rule_walk(w, ptys, mut mw, inst.id, query, 0, mut work)?
+        if !child.ok { return child }
+        if check_frame_views && f.ty.id < d.types.len() {
+            match d.types[f.ty.id] {
+                .Buf { .. } | .Array { .. } | .Tuple { .. } => {
+                    if schema_def_direct_views_have_closure(w, mut mw, owner, d, f.ty, args, query, 0, mut vcache, mut work)? {
+                        return schema_walk_fail(acc.max_depth)
+                    }
+                }
+                _ => ()
+            }
+        }
+        acc = schema_walk_merge(mut mw, acc, child, saved, .Discard)
+    }
+    acc
+}
+
+/// Evaluate `Copy`, `Clone`, `Discard`, `Storable`, `CopiedArg`, and `LinearArg` on a nominal
+/// type, failing closed on absent definitions, matching `blood.check.call_type_blocker`'s nominal
+/// nesting cap (`128`) and full-enum `Variant` semantics, with provisional per-SCC memoization
+/// and height-aware global commits.
+priv fn schema_marker_rule_nominal(
+    w: World,
+    ptys: Vec<ParamTy>,
+    mut mw: MarkerWalk,
+    ty_id: u64,
+    def: std.meta.Def,
+    move args: Vec<std.meta.Ty>,
+    query: MarkerQuery,
+    mut work: u64,
+) -> MarkerWalkRes fails { Gap } {
+    if def.id >= mw.sc.defs.len() { return schema_walk_fail(0) }
+    let def_h = mw.sc.defs[def.id]
+    let .Some(di) = w.defs.index_of_opt(def_h) else { return schema_walk_fail(0) }
+    let d = w.defs.values[di]
+    let saved_now = mw.active.len()
+    let saved_u32 = saved_now.to_u32()
+    let (canon_id, full_args): (u64, Vec<std.meta.Ty>) = match d.kind {
+        .Struct { type_params, .. } | .Enum { type_params, .. } => {
+            if args.len() == type_params.len() {
+                (ty_id, args)
+            } else {
+                let .Some(fa) = schema_materialize_args_work(w, def_h, d, type_params, args, mut mw.sc, mut work)? else {
+                    return schema_walk_fail(0)
+                }
+                let cid = schema_marker_canon_named(mut mw.sc, def, fa, mut work)?
+                (cid, fa)
+            }
+        }
+        .Refined { .. } => {
+            if args.len() != 0 { return schema_walk_fail(0) }
+            (ty_id, [])
+        }
+        _ => return schema_walk_fail(0)
+    }
+    let ckey = MarkerMemoKey { ty_id: canon_id, query }
+    if schema_marker_cleared_lookup(mw, ckey, saved_u32) is .Some(hit) {
+        return hit
+    }
+    if schema_marker_active_index(mw.active, canon_id, query) is .Some(si) {
+        if query is .Copy { return schema_walk_fail(saved_u32) }
+        let agid = mw.active[si].gid
+        if mw.active.len() > 0 && si + 1 < mw.active.len() {
+            schema_popped_graph_add_edge(mut mw.graph, mw.active[mw.active.len() - 1].gid, agid)
+        }
+        return MarkerWalkRes {
+            ok: true,
+            dep: schema_dep_mask_bit(si),
+            max_depth: 0,
+            back_depth: saved_u32,
+            closed_max_depth: 0,
+            spoke_max_depth: 0,
+            gid: agid,
+        }
+    }
+    if schema_marker_prov_lookup(mut mw, ckey, saved_u32, .Nominal) is .Some(hit) {
+        return hit
+    }
+    if saved_now >= SCHEMA_TYPE_RULE_MAX_NOMINALS.to_u64() { return schema_walk_fail(saved_u32) }
+    match d.kind {
+        .Struct { origin, ownership, fields, interior_mut, .. } => {
+            let mut_mode: blood.own.NominalInteriorMut = if interior_mut { .InteriorMut } else { .None }
+            if !schema_marker_decl_ok(query, ownership, mut_mode) { return schema_walk_fail(0) }
+            if query is .Storable && blood.own.is_scope_ref_origin(blood.NominalOrigin.from_bytes(origin)) {
+                return schema_walk_fail(0)
+            }
+            let prov_mark = mw.prov_log.len()
+            let (saved, gid, edge_mark, old_node) = schema_marker_push_active(mut mw, ckey)
+            let vcache = FrameViewCache {}
+            let res = schema_marker_rule_fields(
+                w,
+                ptys,
+                mut mw,
+                def_h,
+                d,
+                fields,
+                full_args,
+                query,
+                saved,
+                MarkerWalkRes { closed_max_depth: 0, ..schema_walk_ok(saved_u32) },
+                mut vcache,
+                mut work,
+            )?
+            schema_marker_finish_frame(mut mw, ckey, saved, gid, prov_mark, edge_mark, old_node, saved_u32, res)
+        }
+        .Enum { ownership, variants, .. } => {
+            if !schema_marker_decl_ok(query, ownership, .None) { return schema_walk_fail(0) }
+            let prov_mark = mw.prov_log.len()
+            let (saved, gid, edge_mark, old_node) = schema_marker_push_active(mut mw, ckey)
+            let vcache = FrameViewCache {}
+            schema_impl_charge(mut work, variants.len())?
+            let acc = MarkerWalkRes { closed_max_depth: 0, ..schema_walk_ok(saved_u32) }
+            for v in variants {
+                acc = schema_marker_rule_fields(
+                    w,
+                    ptys,
+                    mut mw,
+                    def_h,
+                    d,
+                    v.fields,
+                    full_args,
+                    query,
+                    saved,
+                    acc,
+                    mut vcache,
+                    mut work,
+                )?
+                if !acc.ok { break }
+            }
+            schema_marker_finish_frame(mut mw, ckey, saved, gid, prov_mark, edge_mark, old_node, saved_u32, acc)
+        }
+        .Refined { base, .. } => {
+            let prov_mark = mw.prov_log.len()
+            let (saved, gid, edge_mark, old_node) = schema_marker_push_active(mut mw, ckey)
+            let res: MarkerWalkRes = match schema_ty_subst_work(w, def_h, d, base, [], mut mw.sc, mut work)? {
+                .Some(inst) => {
+                    let child = schema_marker_rule_walk(w, ptys, mut mw, inst.id, query, 0, mut work)?
+                    if child.ok {
+                        schema_walk_merge(mut mw, schema_walk_ok(saved_u32), child, saved, .Discard)
+                    } else {
+                        child
+                    }
+                }
+                .None => schema_walk_fail(saved_u32)
+            }
+            schema_marker_finish_frame(mut mw, ckey, saved, gid, prov_mark, edge_mark, old_node, saved_u32, res)
+        }
+        _ => schema_walk_fail(0)
+    }
+}
+
+/// `Copy`, `Clone`, `Discard`, `Storable`, `CopiedArg`, and `LinearArg` judge a `TyNode.Variant`
+/// (`E.Good`) across the entire enum `E` (matching `blood.check.call_type_blocker`), so a sibling
+/// variant carrying a linear token or borrowed reference still blocks the enum.
+priv fn schema_marker_rule_variant(
+    w: World,
+    ptys: Vec<ParamTy>,
+    mut mw: MarkerWalk,
+    target: std.meta.Def,
+    variant: str,
+    query: MarkerQuery,
+    mut work: u64,
+) -> MarkerWalkRes fails { Gap } {
+    if !schema_marker_enum_has_variant(w, mw.sc, target, variant, mut work)? {
+        return schema_walk_fail(0)
+    }
+    let enum_ty = schema_push_ty_work(
+        mut mw.sc,
+        schema_ty_named_key(target.id),
+        .Named { def: target, args: [] },
+        mut work,
+    )?
+    schema_marker_rule_nominal(w, ptys, mut mw, enum_ty.id, target, move [], query, mut work)?
+}
+
+priv fn schema_marker_rule_walk(
+    w: World,
+    ptys: Vec<ParamTy>,
+    mut mw: MarkerWalk,
+    ty_id: u64,
+    query: MarkerQuery,
+    struct_depth: u64,
+    mut work: u64,
+) -> MarkerWalkRes fails { Gap } {
+    schema_impl_charge(mut work, 1)?
+    if struct_depth >= EVAL_TREE_STACK_LIMIT || ty_id >= mw.sc.types.len() {
+        return schema_walk_fail(0)
+    }
+    let nom_depth = mw.active.len().to_u32()
+    let ckey = MarkerMemoKey { ty_id, query }
+    if schema_marker_cleared_lookup(mw, ckey, nom_depth) is .Some(hit) {
+        return hit
+    }
+    if schema_marker_prov_lookup(mut mw, ckey, nom_depth, .Structural) is .Some(hit) {
+        return hit
+    }
+    match mw.sc.types[ty_id] {
+        .Unit | .Bool | .Scalar { .. } | .Simd { .. } => return schema_walk_ok(0)
+        .Str => return if query is .Copy { schema_walk_fail(0) } else { schema_walk_ok(0) }
+        .Text { form } => return match form {
+            .String => if query is .Copy { schema_walk_fail(0) } else { schema_walk_ok(0) }
+            .Substring => if query is .Storable { schema_walk_fail(0) } else { schema_walk_ok(0) }
+        }
+        .Fn { .. } => return if query is .Copy | .Storable { schema_walk_fail(0) } else { schema_walk_ok(0) }
+        .Closure { .. } | .ClosureFrom { .. } | .Mut { .. } => {
+            return if query is .Discard { schema_walk_ok(0) } else { schema_walk_fail(0) }
+        }
+        .View { elem } | .Slice { elem } => return match query {
+            .Storable => schema_walk_fail(0)
+            .Discard => schema_walk_ok(0)
+            _ => {
+                let elem_id = elem.id
+                if schema_marker_has_closure(w, mut mw, elem_id, mut work)? {
+                    schema_walk_fail(0)
+                } else {
+                    schema_walk_ok(0)
+                }
+            }
+        }
+        .Param { .. } => {
+            let ok: bool = match query {
+                .Copy => schema_param_meets_marker(w, ptys, ty_id, .Copy, mut work)?
+                .Clone => schema_param_meets_marker(w, ptys, ty_id, .Clone, mut work)?
+                .Discard | .CopiedArg => schema_param_meets_marker(w, ptys, ty_id, .Discard, mut work)?
+                .Storable => schema_param_meets_marker(w, ptys, ty_id, .Storable, mut work)?
+                .LinearArg => true
+                .Portable | .Shareable => false
+            }
+            return if ok { schema_walk_ok(0) } else { schema_walk_fail(0) }
+        }
+        .Buf { elem } => {
+            if query is .Copy { return schema_walk_fail(0) }
+            let elem_id = elem.id
+            let res = schema_marker_rule_walk(w, ptys, mut mw, elem_id, query, struct_depth + 1, mut work)?
+            schema_marker_memo_structural(mut mw, ckey, nom_depth, res)
+            return res
+        }
+        .Array { elem, .. } => {
+            let elem_id = elem.id
+            let res = schema_marker_rule_walk(w, ptys, mut mw, elem_id, query, struct_depth + 1, mut work)?
+            schema_marker_memo_structural(mut mw, ckey, nom_depth, res)
+            return res
+        }
+        .Tuple { .. } | .Named { .. } | .Variant { .. } => ()
+        _ => return schema_walk_fail(0)
+    }
+    match mw.sc.types[ty_id].clone() {
+        .Tuple { items } => {
+            schema_impl_charge(mut work, items.len())?
+            let bound = mw.active.len()
+            let acc = schema_walk_ok(0)
+            for it in items {
+                let child = schema_marker_rule_walk(w, ptys, mut mw, it.id, query, struct_depth + 1, mut work)?
+                if !child.ok { return child }
+                acc = schema_walk_merge(mut mw, acc, child, bound, .Keep)
+            }
+            schema_marker_memo_structural(mut mw, ckey, nom_depth, acc)
+            acc
+        }
+        .Named { def, args } => schema_marker_rule_nominal(w, ptys, mut mw, ty_id, def, move args, query, mut work)?
+        .Variant { target, variant } => schema_marker_rule_variant(w, ptys, mut mw, target, variant, query, mut work)?
+        _ => schema_walk_fail(0)
+    }
+}
+
+/// Fast O(1) verdict for primitive and uninstantiated leaf nodes that never need a `MarkerWalk`
+/// arena copy. Returns `None` for compound, nominal, variant, or parameter nodes.
+priv fn schema_marker_fast_answer(node: std.meta.TyNode, query: MarkerQuery) -> Option<bool> {
+    match node {
+        .Unit | .Bool | .Scalar { .. } | .Simd { .. } => .Some(true)
+        .Str => .Some(!(query is .Copy))
+        .Text { form } => match form {
+            .String => .Some(!(query is .Copy))
+            .Substring => .Some(!(query is .Storable | .Portable))
+        }
+        .Fn { .. } => .Some(!(query is .Copy | .Storable | .Portable | .Shareable))
+        .Closure { .. } | .ClosureFrom { .. } | .Mut { .. } => .Some(query is .Discard)
+        .Other | .Any { .. } | .SelfType | .Emitted { .. } => .Some(false)
+        _ => .None
+    }
+}
+
+/// Lazy, memoized structural query for both the six structural marker traits and the generic-impl
+/// entry argument gates (`CopiedArg` / `LinearArg`), avoiding eager walks over unrelated arena
+/// types and cloning `s` into `MarkerWalk` only when a non-trivial query actually runs.
+priv fn schema_marker_query_meets(
+    w: World,
+    s: SchemaBuild,
+    ptys: Vec<ParamTy>,
+    mut gate: MarkerGate,
+    ty_id: u64,
+    query: MarkerQuery,
+    mut work: u64,
+) -> bool fails { Gap } {
+    schema_impl_charge(mut work, 1)?
+    if ty_id >= gate.stable || ty_id >= s.types.len() { return false }
+    if schema_marker_fast_answer(s.types[ty_id], query) is .Some(ans) { return ans }
+    let key = MarkerMemoKey { ty_id, query }
+    if gate.memo.get_cloned(key) is .Some(cached) { return cached }
+    let mw: MarkerWalk = match std.mem.replace(mut gate.walk, .None) {
+        .Some(existing) => existing
+        .None => MarkerWalk { sc: s.clone() }
+    }
+    mw.popped_fwd = Map.new()
+    mw.graph_keys = Map.new()
+    schema_popped_graph_reset(mut mw.graph)
+    let ok: bool = match query {
+        .Portable => schema_marker_crossing_root(w, ptys, mut mw, ty_id, .Portable, mut work)?
+        .Shareable => schema_marker_crossing_root(w, ptys, mut mw, ty_id, .Shareable, mut work)?
+        _ => schema_marker_rule_walk(w, ptys, mut mw, ty_id, query, 0, mut work)?.ok
+    }
+    schema_marker_prov_rollback(mut mw, 0)
+    mw.popped_fwd = Map.new()
+    mw.graph_keys = Map.new()
+    schema_popped_graph_reset(mut mw.graph)
+    gate.walk = .Some(mw)
+    gate.memo.insert(key, ok)
+    ok
+}

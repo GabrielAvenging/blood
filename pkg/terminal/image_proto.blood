@@ -1,0 +1,1451 @@
+/// Pure outbound terminal image protocol encoders: Kitty graphics (base64 chunked
+/// PNG/RGB/RGBA transmission, optional zlib, placements, deletion, tmux passthrough),
+/// Sixel (Wu 33^3-moment box quantizer and RLE payload), and the pure state machine of
+/// the Kitty file-transport probe and lease accounting. Zero FFI, zero filesystem
+/// syscalls, and no new dependencies.
+namespace terminal
+
+/// Errors raised by the image protocol encoders and quantizer.
+@derive(Eq, Show, Copy)
+pub enum ImgProtoError {
+    /// Image dimensions, pixels, palette or indices are invalid or overflow.
+    InvalidImageData,
+    /// A caller argument (such as the color limit) is outside its accepted range.
+    InvalidArgument,
+}
+
+/// A decoded image view for outbound encoding. `pixels` holds RGBA bytes and
+/// `png` holds the original PNG bytes when present (format 100). `has_png` marks an encoded
+/// PNG present even when `png` is empty (OpenTUI's `encoded_png: .Some(&.{})`); a non-empty
+/// `png` also selects PNG passthrough.
+@derive(Copy)
+pub struct ImgProtoImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: [u8],
+    pub png: [u8],
+    pub has_alpha: bool,
+    pub has_png: bool = false,
+}
+
+/// Requested pixel format for Kitty raw transmission.
+@derive(Eq, Show, Copy)
+pub enum KittyPixelFormat { Auto, Rgb, Rgba }
+
+/// Compression choice for `write_kitty_transmit_encoded`.
+@derive(Eq, Show, Copy)
+pub enum KittyCompression { None, Zlib }
+
+/// Medium parameter choice for `write_kitty_transmit_format` (`Implicit` omits `t=`; `Direct` emits `t=d`).
+@derive(Eq, Show, Copy)
+pub enum KittyMedium { Implicit, Direct }
+
+/// Whether a Kitty delete APC frees the underlying image data (`Free`, uppercase selector)
+/// or keeps it (`Keep`, lowercase selector).
+@derive(Eq, Show, Copy)
+pub enum KittyDeleteData { Keep, Free }
+
+/// Effective Kitty transmission encoding reported by the encoder.
+@derive(Eq, Show, Copy)
+pub enum KittyEncoding { Raw, Zlib, Png, File }
+
+/// Transport selection for the Kitty file-transfer state machine.
+@derive(Eq, Show, Copy)
+pub enum KittyMode { Raw, Zlib, File }
+
+/// Probe/availability state of Kitty file transfer.
+@derive(Eq, Show, Copy)
+pub enum KittyFileState { Disabled, Probing, Ready, Unsupported, Timeout, IoError, Cancelled }
+
+/// Why a Kitty image fell back to direct transmission.
+@derive(Eq, Show, Copy)
+pub enum KittyFallback { None, NotReady, Unavailable, Budget, Busy, Preparation, Compression }
+
+/// Errors reserving a file-transport lease slot.
+@derive(Eq, Show, Copy)
+pub enum KittyLeaseError { Budget, Busy, InvalidPath }
+
+/// Upper bound on the payload prepared for a single Kitty image (64 MiB).
+pub const KITTY_PREPARE_BYTES_MAX: u64 = 64 * 1024 * 1024
+
+/// Raw bytes carried per Kitty graphics APC chunk (base64-encoded to 4096 ASCII bytes).
+pub const KITTY_RAW_CHUNK: u64 = 3072
+
+/// Largest legal Kitty image/placement identifier (26 bits, matching OpenTUI IMAGE_ID_MASK).
+pub const KITTY_IMAGE_ID_MASK: u32 = 0x03FF_FFFF
+
+/// Maximum simultaneous Kitty file-transport leases per transport.
+pub const KITTY_LEASES_MAX: u64 = 8
+
+/// Maximum total size of Kitty file-transport leases (64 MiB).
+pub const KITTY_TRANSPORT_BYTES_MAX: u64 = KITTY_PREPARE_BYTES_MAX
+
+/// A stalled terminal pins a lease for at most five seconds before timeout cancellation.
+pub const KITTY_TRANSPORT_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Maximum stored lease path length.
+pub const KITTY_LEASE_PATH_MAX: u64 = 768
+
+priv const KITTY_TMUX_APC_START: str = "\u{1b}Ptmux;\u{1b}\u{1b}_G"
+priv const KITTY_APC_START: str = "\u{1b}_G"
+priv const KITTY_TMUX_APC_END: str = "\u{1b}\u{1b}\\\u{1b}\\"
+priv const KITTY_APC_END: str = "\u{1b}\\"
+
+@derive(Copy)
+priv enum KittyApcWrap { Direct, Tmux }
+
+@derive(Copy)
+priv enum KittyChunkState { Final, More }
+
+/// One lease slot in the pure Kitty file-transport state machine. The caller owns the
+/// actual file; releasing a lease clears the slot and the caller unlinks the path.
+pub struct KittyLease {
+    pub id: u32 = 0,
+    pub path: [u8; 768] = [0; 768],
+    pub path_len: u64 = 0,
+    pub size: u64 = 0,
+    pub deadline_ns: Option<u64> = .None,
+    pub unpublished: bool = false,
+}
+
+/// Pure Kitty file-transport state machine: probe query/upload/delete transitions,
+/// lease slot accounting, expiry and frame cleanup. No filesystem calls are made here.
+pub struct KittyTransport {
+    pub mode: KittyMode = .Raw,
+    pub effective: KittyEncoding = .Raw,
+    pub file_state: KittyFileState = .Disabled,
+    pub fallback: KittyFallback = .None,
+    pub leases: [KittyLease; 8] = [
+        KittyLease {}, KittyLease {}, KittyLease {}, KittyLease {},
+        KittyLease {}, KittyLease {}, KittyLease {}, KittyLease {},
+    ],
+    pub query_id: u32 = 0,
+    pub upload_probe_id: u32 = 0,
+    pub query_ok: bool = false,
+    pub upload_ok: bool = false,
+    pub retry_images: bool = false,
+}
+
+priv fn img_proto_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 {
+        .Some(0)
+    } else if a > std.u64.MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+priv fn img_proto_pixel_count(img: ImgProtoImage) -> u64 fails { ImgProtoError } {
+    match img_proto_mul(img.width.to_u64(), img.height.to_u64()) {
+        .Some(count) => count,
+        .None => fail .InvalidImageData,
+    }
+}
+
+priv fn img_proto_rgba_len(count: u64) -> u64 fails { ImgProtoError } {
+    match img_proto_mul(count, 4) {
+        .Some(len) => len,
+        .None => fail .InvalidImageData,
+    }
+}
+
+priv fn img_proto_rgb_len(count: u64) -> u64 fails { ImgProtoError } {
+    match img_proto_mul(count, 3) {
+        .Some(len) => len,
+        .None => fail .InvalidImageData,
+    }
+}
+
+priv fn img_proto_has_png(img: ImgProtoImage) -> bool {
+    img.has_png || img.png.len() > 0
+}
+
+/// Number of payload bytes `write_kitty_payload` will emit: the PNG length when present,
+/// otherwise 3 bytes per pixel without alpha or 4 bytes per pixel with alpha.
+pub fn kitty_payload_size(img: ImgProtoImage) -> u64 fails { ImgProtoError } {
+    if img_proto_has_png(img) { return img.png.len() }
+    let count = img_proto_pixel_count(img)?
+    let bytes_per_pixel: u64 = if img.has_alpha { 4 } else { 3 }
+    match img_proto_mul(count, bytes_per_pixel) {
+        .Some(size) => size,
+        .None => fail .InvalidImageData,
+    }
+}
+
+/// Validates `img` dimensions and pixel buffer length, returning the serialized payload size.
+priv fn img_proto_validate_payload(img: ImgProtoImage) -> u64 fails { ImgProtoError } {
+    let count = img_proto_pixel_count(img)?
+    let rgba_len = img_proto_rgba_len(count)?
+    if img_proto_has_png(img) { return img.png.len() }
+    if img.pixels.len() != rgba_len { fail .InvalidImageData }
+    if img.has_alpha { rgba_len } else { img_proto_rgb_len(count)? }
+}
+
+/// Appends the raw Kitty payload: PNG passthrough bytes when present, else RGBA pixels
+/// (or tightly packed RGB pixels when the image has no alpha).
+pub fn write_kitty_payload(mut out: std.bytes.Bytes, img: ImgProtoImage) fails { ImgProtoError } {
+    if img_proto_has_png(img) {
+        out.push_bytes(img.png)
+        return
+    }
+    let count = img_proto_pixel_count(img)?
+    let rgba_len = img_proto_rgba_len(count)?
+    if img.pixels.len() != rgba_len { fail .InvalidImageData }
+    if img.has_alpha {
+        out.push_bytes(img.pixels[0..rgba_len])
+        return
+    }
+    let i: u64 = 0
+    while i < count {
+        let at = i * 4
+        out.push_byte(img.pixels[at])
+        out.push_byte(img.pixels[at + 1])
+        out.push_byte(img.pixels[at + 2])
+        i += 1
+    }
+}
+
+priv fn kitty_push_apc_start(mut out: std.bytes.Bytes, wrap: KittyApcWrap) {
+    match wrap {
+        .Tmux => out.push_str(KITTY_TMUX_APC_START),
+        .Direct => out.push_str(KITTY_APC_START),
+    }
+}
+
+priv fn kitty_push_apc_end(mut out: std.bytes.Bytes, wrap: KittyApcWrap) {
+    match wrap {
+        .Tmux => out.push_str(KITTY_TMUX_APC_END),
+        .Direct => out.push_str(KITTY_APC_END),
+    }
+}
+
+priv fn kitty_push_more(mut out: std.bytes.Bytes, state: KittyChunkState) {
+    out.push_str("m=")
+    out.push_byte(match state { .More => '1', .Final => '0' })
+    out.push_str(",q=2;")
+}
+
+/// Appends one Kitty file-reference APC: `ESC _ G a=<action>,t=f,f=...,s=...,v=...,i=...,q=0;<base64 path> ST`.
+/// Non-letter `action` bytes fall back to `'t'` so caller input cannot inject control bytes or delimiters.
+pub fn write_kitty_reference(
+    mut out: std.bytes.Bytes,
+    path: [u8],
+    format: u32,
+    width: u32,
+    height: u32,
+    id: u32,
+    action: u8,
+) {
+    let safe_action: u8 = if std.text.is_ascii_alpha(action) { action } else { 't' }
+    out.push_str(KITTY_APC_START)
+    out.push_str("a=")
+    out.push_byte(safe_action)
+    out.push_str(",t=f,f=")
+    out.push_u64(format.to_u64())
+    out.push_str(",s=")
+    out.push_u64(width.to_u64())
+    out.push_str(",v=")
+    out.push_u64(height.to_u64())
+    out.push_str(",i=")
+    out.push_u64(id.to_u64())
+    out.push_str(",q=0;")
+    term_push_base64(mut out, path)
+    out.push_str(KITTY_APC_END)
+}
+
+/// Compresses the raw Kitty payload with zlib `o=z` only when `compression` is `.Zlib` and its
+/// base64 form plus the 4-byte `,o=z` parameter is strictly smaller than the uncompressed base64
+/// payload; otherwise emits raw transmission and reports the effective encoding. PNG passthrough
+/// is never compressed.
+pub fn write_kitty_transmit_encoded(
+    mut out: std.bytes.Bytes,
+    img: ImgProtoImage,
+    id: u32,
+    tmux: bool,
+    compression: KittyCompression,
+) -> KittyEncoding fails { ImgProtoError } {
+    let fallback: KittyEncoding = if img_proto_has_png(img) { .Png } else { .Raw }
+    let wrap: KittyApcWrap = if tmux { .Tmux } else { .Direct }
+    if compression is .Zlib && fallback is .Raw {
+        let size = kitty_payload_size(img)?
+        if size > 8 && size <= KITTY_PREPARE_BYTES_MAX {
+            let raw = std.bytes.Bytes.with_capacity(size)
+            let payload_res: Result<(), ImgProtoError> = try write_kitty_payload(mut raw, img)
+            if payload_res is .Ok(_) {
+                let compressed = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1)
+                let raw_b64 = std.enc.base64_encoded_len(size, .Standard)
+                let zlib_b64 = std.enc.base64_encoded_len(compressed.len(), .Standard)
+                if zlib_b64 + 4 < raw_b64 {
+                    let payload = compressed.view_of()
+                    let format: u64 = if img.has_alpha { 32 } else { 24 }
+                    let offset: u64 = 0
+                    let first = true
+                    while offset < payload.len() {
+                        let end = if payload.len() - offset > KITTY_RAW_CHUNK { offset + KITTY_RAW_CHUNK } else { payload.len() }
+                        let chunk: KittyChunkState = if end < payload.len() { .More } else { .Final }
+                        kitty_push_apc_start(mut out, wrap)
+                        if first {
+                            out.push_str("a=t,f=")
+                            out.push_u64(format)
+                            out.push_str(",s=")
+                            out.push_u64(img.width.to_u64())
+                            out.push_str(",v=")
+                            out.push_u64(img.height.to_u64())
+                            out.push_str(",i=")
+                            out.push_u64(id.to_u64())
+                            out.push_str(",o=z,")
+                            kitty_push_more(mut out, chunk)
+                        } else {
+                            kitty_push_more(mut out, chunk)
+                        }
+                        term_push_base64(mut out, payload[offset..end])
+                        kitty_push_apc_end(mut out, wrap)
+                        offset = end
+                        first = false
+                    }
+                    return .Zlib
+                }
+            }
+        }
+    }
+    write_kitty_transmit(mut out, img, id, tmux)?
+    fallback
+}
+
+/// Appends Kitty transmit (`a=t`) APC chunks using automatic format selection. Display
+/// separately via `write_kitty_placement` or `write_kitty_placement_at_cursor`.
+pub fn write_kitty_transmit(
+    mut out: std.bytes.Bytes,
+    img: ImgProtoImage,
+    id: u32,
+    tmux: bool,
+) fails { ImgProtoError } {
+    write_kitty_transmit_format(mut out, img, id, tmux, .Auto)?
+}
+
+/// Appends Kitty transmit (`a=t`) APC chunks in the requested format. Automatic format
+/// prefers PNG passthrough (`f=100`) when PNG bytes exist, else RGB (`f=24`) without
+/// alpha or RGBA (`f=32`) with alpha. Chunks carry at most 3072 raw bytes with `m=1`
+/// until the final chunk (`m=0`). When `medium` is `.Direct` the first chunk carries `t=d`.
+pub fn write_kitty_transmit_format(
+    mut out: std.bytes.Bytes,
+    img: ImgProtoImage,
+    id: u32,
+    tmux: bool,
+    requested_format: KittyPixelFormat,
+    medium: KittyMedium = .Implicit,
+) fails { ImgProtoError } {
+    let wrap: KittyApcWrap = if tmux { .Tmux } else { .Direct }
+    let direct = medium is .Direct
+    let count = img_proto_pixel_count(img)?
+    let rgba_len = img_proto_rgba_len(count)?
+    if requested_format is .Auto && img_proto_has_png(img) {
+        let png = img.png
+        let offset: u64 = 0
+        let first = true
+        while offset < png.len() {
+            let end = if png.len() - offset > KITTY_RAW_CHUNK { offset + KITTY_RAW_CHUNK } else { png.len() }
+            let chunk: KittyChunkState = if end < png.len() { .More } else { .Final }
+            kitty_push_apc_start(mut out, wrap)
+            if first {
+                out.push_str("a=t,")
+                if direct { out.push_str("t=d,") }
+                out.push_str("f=100,i=")
+                out.push_u64(id.to_u64())
+                out.push_str(",")
+                kitty_push_more(mut out, chunk)
+            } else {
+                kitty_push_more(mut out, chunk)
+            }
+            term_push_base64(mut out, png[offset..end])
+            kitty_push_apc_end(mut out, wrap)
+            offset = end
+            first = false
+        }
+        return
+    }
+    if img.pixels.len() != rgba_len { fail .InvalidImageData }
+    let format: KittyPixelFormat = if requested_format is .Auto {
+        if img.has_alpha { .Rgba } else { .Rgb }
+    } else {
+        requested_format
+    }
+    if format is .Rgb {
+        let rgb_len = img_proto_rgb_len(count)?
+        let raw: [u8; 3072] = [0; 3072]
+        let offset: u64 = 0
+        let first = true
+        while offset < rgb_len {
+            let chunk_len = if rgb_len - offset > KITTY_RAW_CHUNK { KITTY_RAW_CHUNK } else { rgb_len - offset }
+            let first_pixel = offset / 3
+            let chunk_pixels = chunk_len / 3
+            let index: u64 = 0
+            while index < chunk_pixels {
+                let source = (first_pixel + index) * 4
+                raw[index * 3] = img.pixels[source]
+                raw[index * 3 + 1] = img.pixels[source + 1]
+                raw[index * 3 + 2] = img.pixels[source + 2]
+                index += 1
+            }
+            let chunk: KittyChunkState = if offset + chunk_len < rgb_len { .More } else { .Final }
+            kitty_push_apc_start(mut out, wrap)
+            if first {
+                out.push_str("a=t,")
+                if direct { out.push_str("t=d,") }
+                out.push_str("f=24,s=")
+                out.push_u64(img.width.to_u64())
+                out.push_str(",v=")
+                out.push_u64(img.height.to_u64())
+                out.push_str(",i=")
+                out.push_u64(id.to_u64())
+                out.push_str(",")
+                kitty_push_more(mut out, chunk)
+            } else {
+                kitty_push_more(mut out, chunk)
+            }
+            term_push_base64(mut out, raw[0..chunk_len])
+            kitty_push_apc_end(mut out, wrap)
+            offset += chunk_len
+            first = false
+        }
+        return
+    }
+    let offset: u64 = 0
+    let first = true
+    while offset < rgba_len {
+        let end = if rgba_len - offset > KITTY_RAW_CHUNK { offset + KITTY_RAW_CHUNK } else { rgba_len }
+        let chunk: KittyChunkState = if end < rgba_len { .More } else { .Final }
+        kitty_push_apc_start(mut out, wrap)
+        if first {
+            out.push_str("a=t,")
+            if direct { out.push_str("t=d,") }
+            out.push_str("f=32,s=")
+            out.push_u64(img.width.to_u64())
+            out.push_str(",v=")
+            out.push_u64(img.height.to_u64())
+            out.push_str(",i=")
+            out.push_u64(id.to_u64())
+            out.push_str(",")
+            kitty_push_more(mut out, chunk)
+        } else {
+            kitty_push_more(mut out, chunk)
+        }
+        term_push_base64(mut out, img.pixels[offset..end])
+        kitty_push_apc_end(mut out, wrap)
+        offset = end
+        first = false
+    }
+}
+
+/// Kitty z-index for a placement: `INT32_MIN/2 + placement_id`, keeping images above
+/// cell backgrounds and below glyphs. Every legal 26-bit placement id stays negative.
+pub fn kitty_placement_z(placement_id: u32) -> i32 {
+    let id = if placement_id > KITTY_IMAGE_ID_MASK { KITTY_IMAGE_ID_MASK } else { placement_id }
+    let below_bg: i32 = -1_073_741_824
+    below_bg + id.to_i32()
+}
+
+/// Moves the cursor and appends a Kitty placement APC with source crop rectangle,
+/// columns/rows cell size (`c`/`r`), z-index and quiet mode `q=2`.
+pub fn write_kitty_placement(
+    mut out: std.bytes.Bytes,
+    id: u32,
+    placement_id: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    source_x: u32,
+    source_y: u32,
+    source_width: u32,
+    source_height: u32,
+    z: i32,
+    tmux: bool,
+) {
+    let wrap: KittyApcWrap = if tmux { .Tmux } else { .Direct }
+    out.push_str("\u{1b}[")
+    out.push_u64(y.to_u64() + 1)
+    out.push_byte(';')
+    out.push_u64(x.to_u64() + 1)
+    out.push_byte('H')
+    kitty_push_apc_start(mut out, wrap)
+    out.push_str("a=p,i=")
+    out.push_u64(id.to_u64())
+    out.push_str(",p=")
+    out.push_u64(placement_id.to_u64())
+    out.push_str(",c=")
+    out.push_u64(width.to_u64())
+    out.push_str(",r=")
+    out.push_u64(height.to_u64())
+    out.push_str(",x=")
+    out.push_u64(source_x.to_u64())
+    out.push_str(",y=")
+    out.push_u64(source_y.to_u64())
+    out.push_str(",w=")
+    out.push_u64(source_width.to_u64())
+    out.push_str(",h=")
+    out.push_u64(source_height.to_u64())
+    out.push_str(",C=1,z=")
+    out.push_i64(z.to_i64())
+    out.push_str(",q=2")
+    kitty_push_apc_end(mut out, wrap)
+}
+
+/// Appends a Kitty placement at the current cursor without moving it.
+pub fn write_kitty_placement_at_cursor(
+    mut out: std.bytes.Bytes,
+    id: u32,
+    placement_id: u32,
+    width: u32,
+    height: u32,
+    z: i32,
+    tmux: bool,
+) {
+    let wrap: KittyApcWrap = if tmux { .Tmux } else { .Direct }
+    kitty_push_apc_start(mut out, wrap)
+    out.push_str("a=p,i=")
+    out.push_u64(id.to_u64())
+    out.push_str(",p=")
+    out.push_u64(placement_id.to_u64())
+    out.push_str(",c=")
+    out.push_u64(width.to_u64())
+    out.push_str(",r=")
+    out.push_u64(height.to_u64())
+    out.push_str(",C=1,z=")
+    out.push_i64(z.to_i64())
+    out.push_str(",q=2")
+    kitty_push_apc_end(mut out, wrap)
+}
+
+/// Appends a Kitty delete image by id (`a=d,d=I|i,i=id[,p=placement],q=2`).
+/// `data` selects uppercase `I` (`Free`) vs lowercase `i` (`Keep`).
+pub fn write_kitty_delete(
+    mut out: std.bytes.Bytes,
+    id: u32,
+    placement_id: Option<u32>,
+    data: KittyDeleteData,
+    tmux: bool,
+) {
+    let wrap: KittyApcWrap = if tmux { .Tmux } else { .Direct }
+    kitty_push_apc_start(mut out, wrap)
+    out.push_str("a=d,d=")
+    out.push_byte(match data { .Free => 'I', .Keep => 'i' })
+    out.push_str(",i=")
+    out.push_u64(id.to_u64())
+    if placement_id is .Some(value) {
+        out.push_str(",p=")
+        out.push_u64(value.to_u64())
+    }
+    out.push_str(",q=2")
+    kitty_push_apc_end(mut out, wrap)
+}
+
+/// Appends a Kitty delete-all APC (`a=d,d=A|a,q=2`).
+pub fn write_kitty_delete_all(
+    mut out: std.bytes.Bytes,
+    data: KittyDeleteData,
+    tmux: bool,
+) {
+    let wrap: KittyApcWrap = if tmux { .Tmux } else { .Direct }
+    kitty_push_apc_start(mut out, wrap)
+    out.push_str("a=d,d=")
+    out.push_byte(match data { .Free => 'A', .Keep => 'a' })
+    out.push_str(",q=2")
+    kitty_push_apc_end(mut out, wrap)
+}
+
+/// Appends a Kitty delete-placement APC for image `id` and `placement_id` (`a=d,d=I|i,i=id,p=placement,q=2`).
+pub fn write_kitty_delete_placement(
+    mut out: std.bytes.Bytes,
+    id: u32,
+    placement_id: u32,
+    data: KittyDeleteData,
+    tmux: bool,
+) {
+    write_kitty_delete(mut out, id, .Some(placement_id), data, tmux)
+}
+
+/// Appends a Kitty delete-at-cursor APC (`a=d,d=C|c,q=2`).
+pub fn write_kitty_delete_at_cursor(
+    mut out: std.bytes.Bytes,
+    data: KittyDeleteData,
+    tmux: bool,
+) {
+    let wrap: KittyApcWrap = if tmux { .Tmux } else { .Direct }
+    kitty_push_apc_start(mut out, wrap)
+    out.push_str("a=d,d=")
+    out.push_byte(match data { .Free => 'C', .Keep => 'c' })
+    out.push_str(",q=2")
+    kitty_push_apc_end(mut out, wrap)
+}
+
+/// Appends a Kitty delete-by-z-index APC (`a=d,d=Z|z,z=<z_index>,q=2`).
+pub fn write_kitty_delete_by_z(
+    mut out: std.bytes.Bytes,
+    z_index: i32,
+    data: KittyDeleteData,
+    tmux: bool,
+) {
+    let wrap: KittyApcWrap = if tmux { .Tmux } else { .Direct }
+    kitty_push_apc_start(mut out, wrap)
+    out.push_str("a=d,d=")
+    out.push_byte(match data { .Free => 'Z', .Keep => 'z' })
+    out.push_str(",z=")
+    out.push_i64(z_index.to_i64())
+    out.push_str(",q=2")
+    kitty_push_apc_end(mut out, wrap)
+}
+
+// --- Sixel -----------------------------------------------------------------
+
+/// One Sixel palette color.
+@derive(Eq, Show, Copy)
+pub struct SixelColor {
+    pub r: u8 = 0,
+    pub g: u8 = 0,
+    pub b: u8 = 0,
+}
+
+/// Result of adaptive Sixel quantization: up to 255 palette colors and one index per
+/// pixel (255 marks transparent pixels).
+pub struct QuantizedSixel {
+    pub palette: [SixelColor; 255],
+    pub palette_len: u64,
+    pub indices: Vec<u8>,
+}
+
+@derive(Copy)
+priv struct SixelMoment {
+    priv count: u64 = 0,
+    priv r: u64 = 0,
+    priv g: u64 = 0,
+    priv b: u64 = 0,
+    priv square: u64 = 0,
+}
+
+@derive(Copy)
+priv struct SixelBox {
+    priv r0: u64 = 0,
+    priv r1: u64 = 32,
+    priv g0: u64 = 0,
+    priv g1: u64 = 32,
+    priv b0: u64 = 0,
+    priv b1: u64 = 32,
+}
+
+@derive(Copy)
+priv struct SixelStats {
+    priv count: u64 = 0,
+    priv r: u64 = 0,
+    priv g: u64 = 0,
+    priv b: u64 = 0,
+}
+
+@derive(Copy)
+priv struct SixelCut {
+    priv axis: u8 = 0,
+    priv at: u64 = 0,
+    priv score: f64 = 0.0,
+}
+
+priv const SIXEL_HISTOGRAM_SIDE: u64 = 33
+priv const SIXEL_HISTOGRAM_LEN: u64 = 33 * 33 * 33
+priv const SIXEL_RLE_MAX: u64 = 255
+priv const SIXEL_FAST_MASK_MAX: u64 = 1024 * 1024
+
+priv fn sixel_moment_index(r: u64, g: u64, b: u64) -> u64 {
+    (r * SIXEL_HISTOGRAM_SIDE + g) * SIXEL_HISTOGRAM_SIDE + b
+}
+
+priv fn sixel_moment_add(a: SixelMoment, b: SixelMoment) -> SixelMoment {
+    SixelMoment {
+        count: a.count + b.count,
+        r: a.r + b.r,
+        g: a.g + b.g,
+        b: a.b + b.b,
+        square: a.square + b.square,
+    }
+}
+
+priv fn sixel_corner(moments: buf<SixelMoment>, r: u64, g: u64, b: u64) -> SixelMoment {
+    moments.get(sixel_moment_index(r, g, b))
+}
+
+priv fn sixel_volume_stats(moments: buf<SixelMoment>, box: SixelBox) -> SixelStats {
+    let c0 = sixel_corner(moments, box.r1, box.g1, box.b1)
+    let c1 = sixel_corner(moments, box.r1, box.g1, box.b0)
+    let c2 = sixel_corner(moments, box.r1, box.g0, box.b1)
+    let c3 = sixel_corner(moments, box.r1, box.g0, box.b0)
+    let c4 = sixel_corner(moments, box.r0, box.g1, box.b1)
+    let c5 = sixel_corner(moments, box.r0, box.g1, box.b0)
+    let c6 = sixel_corner(moments, box.r0, box.g0, box.b1)
+    let c7 = sixel_corner(moments, box.r0, box.g0, box.b0)
+    let count = c0.count.to_i64() - c1.count.to_i64() - c2.count.to_i64() + c3.count.to_i64()
+        - c4.count.to_i64() + c5.count.to_i64() + c6.count.to_i64() - c7.count.to_i64()
+    let r = c0.r.to_i64() - c1.r.to_i64() - c2.r.to_i64() + c3.r.to_i64()
+        - c4.r.to_i64() + c5.r.to_i64() + c6.r.to_i64() - c7.r.to_i64()
+    let g = c0.g.to_i64() - c1.g.to_i64() - c2.g.to_i64() + c3.g.to_i64()
+        - c4.g.to_i64() + c5.g.to_i64() + c6.g.to_i64() - c7.g.to_i64()
+    let b = c0.b.to_i64() - c1.b.to_i64() - c2.b.to_i64() + c3.b.to_i64()
+        - c4.b.to_i64() + c5.b.to_i64() + c6.b.to_i64() - c7.b.to_i64()
+    SixelStats { count: count.to_u64(), r: r.to_u64(), g: g.to_u64(), b: b.to_u64() }
+}
+
+priv fn sixel_volume_square(moments: buf<SixelMoment>, box: SixelBox) -> u64 {
+    let c0 = sixel_corner(moments, box.r1, box.g1, box.b1)
+    let c1 = sixel_corner(moments, box.r1, box.g1, box.b0)
+    let c2 = sixel_corner(moments, box.r1, box.g0, box.b1)
+    let c3 = sixel_corner(moments, box.r1, box.g0, box.b0)
+    let c4 = sixel_corner(moments, box.r0, box.g1, box.b1)
+    let c5 = sixel_corner(moments, box.r0, box.g1, box.b0)
+    let c6 = sixel_corner(moments, box.r0, box.g0, box.b1)
+    let c7 = sixel_corner(moments, box.r0, box.g0, box.b0)
+    let value = c0.square.to_i64() - c1.square.to_i64() - c2.square.to_i64() + c3.square.to_i64()
+        - c4.square.to_i64() + c5.square.to_i64() + c6.square.to_i64() - c7.square.to_i64()
+    value.to_u64()
+}
+
+priv fn sixel_stats_energy(stats: SixelStats) -> f64 {
+    if stats.count == 0 { return 0.0 }
+    let r = stats.r.to_f64()
+    let g = stats.g.to_f64()
+    let b = stats.b.to_f64()
+    (2.0 * r * r + 4.0 * g * g + 3.0 * b * b) / (8.0 * stats.count.to_f64())
+}
+
+priv fn sixel_box_variance(moments: buf<SixelMoment>, box: SixelBox) -> f64 {
+    let square = sixel_volume_square(moments, box).to_f64() / 8.0
+    let diff = square - sixel_stats_energy(sixel_volume_stats(moments, box))
+    if diff > 0.0 { diff } else { 0.0 }
+}
+
+priv fn sixel_best_box_cut(moments: buf<SixelMoment>, box: SixelBox) -> Option<SixelCut> {
+    let best: Option<SixelCut> = .None
+    let axis: u64 = 0
+    while axis < 3 {
+        let low = if axis == 0 { box.r0 } else if axis == 1 { box.g0 } else { box.b0 }
+        let high = if axis == 0 { box.r1 } else if axis == 1 { box.g1 } else { box.b1 }
+        let at = low + 1
+        while at < high {
+            let first = box
+            let second = box
+            if axis == 0 {
+                first.r1 = at
+                second.r0 = at
+            } else if axis == 1 {
+                first.g1 = at
+                second.g0 = at
+            } else {
+                first.b1 = at
+                second.b0 = at
+            }
+            let first_stats = sixel_volume_stats(moments, first)
+            let second_stats = sixel_volume_stats(moments, second)
+            if first_stats.count != 0 && second_stats.count != 0 {
+                let score = sixel_stats_energy(first_stats) + sixel_stats_energy(second_stats)
+                let take = match best {
+                    .Some(current) => score > current.score,
+                    .None => true,
+                }
+                if take {
+                    best = .Some(SixelCut { axis: axis.to_u8(), at, score })
+                }
+            }
+            at += 1
+        }
+        axis += 1
+    }
+    best
+}
+
+/// Quantizes an RGBA image to at most `max_colors` Sixel palette entries using Wu's
+/// 33x33x33 moment-box cut and maps each pixel by its tagged final box. Transparent
+/// pixels (alpha < 128) receive index 255.
+pub fn quantize_sixel(img: ImgProtoImage, max_colors: u64) -> QuantizedSixel fails { ImgProtoError } {
+    if max_colors == 0 || max_colors > 255 { fail .InvalidArgument }
+    let count = img_proto_pixel_count(img)?
+    let rgba_len = img_proto_rgba_len(count)?
+    if img.pixels.len() < rgba_len { fail .InvalidImageData }
+    let moments = std.buf.filled<SixelMoment>(SIXEL_HISTOGRAM_LEN, SixelMoment {})
+    let active_bins: u64 = 0
+    let pixel: u64 = 0
+    while pixel < count {
+        let offset = pixel * 4
+        if img.pixels[offset + 3] >= 128 {
+            let r = img.pixels[offset].to_u64()
+            let g = img.pixels[offset + 1].to_u64()
+            let b = img.pixels[offset + 2].to_u64()
+            let bin_index = sixel_moment_index((r >> 3) + 1, (g >> 3) + 1, (b >> 3) + 1)
+            let old = moments.get(bin_index)
+            if old.count == 0 { active_bins += 1 }
+            let square_add = 2 * r * r + 4 * g * g + 3 * b * b
+            moments.set(bin_index, SixelMoment {
+                count: old.count + 1,
+                r: old.r + r,
+                g: old.g + g,
+                b: old.b + b,
+                square: old.square + square_add,
+            })
+        }
+        pixel += 1
+    }
+    let r_i: u64 = 1
+    while r_i < SIXEL_HISTOGRAM_SIDE {
+        let area: [SixelMoment; 33] = [SixelMoment {}; 33]
+        let g_i: u64 = 1
+        while g_i < SIXEL_HISTOGRAM_SIDE {
+            let line = SixelMoment {}
+            let b_i: u64 = 1
+            while b_i < SIXEL_HISTOGRAM_SIDE {
+                let idx = sixel_moment_index(r_i, g_i, b_i)
+                line = sixel_moment_add(line, moments.get(idx))
+                area[b_i] = sixel_moment_add(area[b_i], line)
+                let cumulative = sixel_moment_add(moments.get(sixel_moment_index(r_i - 1, g_i, b_i)), area[b_i])
+                moments.set(idx, cumulative)
+                b_i += 1
+            }
+            g_i += 1
+        }
+        r_i += 1
+    }
+    let indices = Vec.filled<u8>(count, 255)
+    if active_bins == 0 {
+        return QuantizedSixel { palette: [SixelColor {}; 255], palette_len: 0, indices }
+    }
+    let boxes: [SixelBox; 255] = [SixelBox {}; 255]
+    let variances: [f64; 255] = [0.0; 255]
+    variances[0] = sixel_box_variance(moments, boxes[0])
+    let box_count: u64 = 1
+    let target = if active_bins < max_colors { active_bins } else { max_colors }
+    while box_count < target {
+        let split_index: Option<u64> = .None
+        let highest: f64 = 0.0
+        let i: u64 = 0
+        while i < box_count {
+            if variances[i] > highest {
+                highest = variances[i]
+                split_index = .Some(i)
+            }
+            i += 1
+        }
+        let .Some(split) = split_index else { break }
+        match sixel_best_box_cut(moments, boxes[split]) {
+            .None => {
+                variances[split] = 0.0
+            },
+            .Some(cut) => {
+                let second = boxes[split]
+                if cut.axis == 0 {
+                    boxes[split].r1 = cut.at
+                    second.r0 = cut.at
+                } else if cut.axis == 1 {
+                    boxes[split].g1 = cut.at
+                    second.g0 = cut.at
+                } else {
+                    boxes[split].b1 = cut.at
+                    second.b0 = cut.at
+                }
+                boxes[box_count] = second
+                variances[split] = sixel_box_variance(moments, boxes[split])
+                variances[box_count] = sixel_box_variance(moments, second)
+                box_count += 1
+            },
+        }
+    }
+    let palette_len = box_count
+    let box_counts: [u64; 255] = [0; 255]
+    let bi: u64 = 0
+    while bi < box_count {
+        box_counts[bi] = sixel_volume_stats(moments, boxes[bi]).count
+        bi += 1
+    }
+    let sort_i: u64 = 1
+    while sort_i < box_count {
+        let box = boxes[sort_i]
+        let count_i = box_counts[sort_i]
+        let destination = sort_i
+        while destination > 0 && box_counts[destination - 1] < count_i {
+            boxes[destination] = boxes[destination - 1]
+            box_counts[destination] = box_counts[destination - 1]
+            destination -= 1
+        }
+        boxes[destination] = box
+        box_counts[destination] = count_i
+        sort_i += 1
+    }
+    let palette: [SixelColor; 255] = [SixelColor {}; 255]
+    let tags: [u8; 32768] = [0; 32768]
+    let p_i: u64 = 0
+    while p_i < box_count {
+        let box = boxes[p_i]
+        let stats = sixel_volume_stats(moments, box)
+        let half = stats.count / 2
+        palette[p_i] = SixelColor {
+            r: ((stats.r + half) / stats.count).to_u8(),
+            g: ((stats.g + half) / stats.count).to_u8(),
+            b: ((stats.b + half) / stats.count).to_u8(),
+        }
+        let rr = box.r0
+        while rr < box.r1 {
+            let gg = box.g0
+            while gg < box.g1 {
+                let bb = box.b0
+                while bb < box.b1 {
+                    tags[(rr << 10) | (gg << 5) | bb] = p_i.to_u8()
+                    bb += 1
+                }
+                gg += 1
+            }
+            rr += 1
+        }
+        p_i += 1
+    }
+    let w64 = img.width.to_u64()
+    let h64 = img.height.to_u64()
+    let y: u64 = 0
+    while y < h64 {
+        let x: u64 = 0
+        while x < w64 {
+            let pixel_index = y * w64 + x
+            let offset = pixel_index * 4
+            if img.pixels[offset + 3] < 128 {
+                let dst = indices.slice_mut(pixel_index, pixel_index + 1)
+                dst[0] = 255
+            } else {
+                let tag = (img.pixels[offset].to_u64() >> 3) << 10
+                    | (img.pixels[offset + 1].to_u64() >> 3) << 5
+                    | (img.pixels[offset + 2].to_u64() >> 3)
+                let dst = indices.slice_mut(pixel_index, pixel_index + 1)
+                dst[0] = tags[tag]
+            }
+            x += 1
+        }
+        y += 1
+    }
+    QuantizedSixel { palette, palette_len, indices }
+}
+
+priv fn sixel_push_palette(mut out: std.bytes.Bytes, palette: [SixelColor]) {
+    for index in 0..palette.len() {
+        let color = palette[index]
+        out.push_byte('#')
+        out.push_u64(index)
+        out.push_str(";2;")
+        out.push_u64((color.r.to_u64() * 100 + 127) / 255)
+        out.push_byte(';')
+        out.push_u64((color.g.to_u64() * 100 + 127) / 255)
+        out.push_byte(';')
+        out.push_u64((color.b.to_u64() * 100 + 127) / 255)
+    }
+}
+
+priv fn sixel_push_run(mut out: std.bytes.Bytes, ch: u8, run: u64) {
+    let rem = run
+    while rem > 0 {
+        let chunk = if rem > SIXEL_RLE_MAX { SIXEL_RLE_MAX } else { rem }
+        if chunk >= 4 {
+            out.push_byte('!')
+            out.push_u64(chunk)
+            out.push_byte(ch)
+        } else {
+            let ri: u64 = 0
+            while ri < chunk {
+                out.push_byte(ch)
+                ri += 1
+            }
+        }
+        rem -= chunk
+    }
+}
+
+/// Appends a sixel payload with `0;1;0q"1;1;width;height` raster framing, palette
+/// definitions, per-band run-length encoded planes, and `-` band separators.
+pub fn write_sixel_indexed_payload(
+    mut out: std.bytes.Bytes,
+    indices: [u8],
+    palette: [SixelColor],
+    width: u32,
+    height: u32,
+) fails { ImgProtoError } {
+    if width == 0 || height == 0 || palette.len() == 0 || palette.len() > 255 { fail .InvalidImageData }
+    let width64 = width.to_u64()
+    let height64 = height.to_u64()
+    let count = match img_proto_mul(width64, height64) {
+        .Some(value) => value,
+        .None => fail .InvalidImageData,
+    }
+    if indices.len() < count { fail .InvalidImageData }
+    // Validate all palette indices upfront so `out` is never partially written on error.
+    let pal_len = palette.len()
+    for idx_i in 0..count {
+        let p = indices[idx_i]
+        if p != 255 && p.to_u64() >= pal_len { fail .InvalidImageData }
+    }
+    // Single-pass per-color mask table when palette * width <= 1 MiB; O(width) single-plane fallback otherwise.
+    let fast_size = match img_proto_mul(pal_len, width64) {
+        .Some(v) => if v <= SIXEL_FAST_MASK_MAX { v } else { 0 },
+        .None => 0,
+    }
+    let use_fast = fast_size > 0
+    let masks = std.buf.filled<u8>(if use_fast { fast_size } else { width64 }, 0)
+    out.push_str("0;1;0q")
+    out.push_byte('"')
+    out.push_str("1;1;")
+    out.push_u64(width64)
+    out.push_byte(';')
+    out.push_u64(height64)
+    sixel_push_palette(mut out, palette)
+    let generations: [u32; 256] = [0; 256]
+    let last_nonzero: [u64; 256] = [0; 256]
+    let generation: u32 = 0
+    let band_y: u64 = 0
+    while band_y < height64 {
+        generation += 1
+        let band_end = if band_y + 6 < height64 { band_y + 6 } else { height64 }
+        for bit in 0..(band_end - band_y) {
+            let row_base = (band_y + bit) * width64
+            let bit_mask: u8 = 1 << bit.to_u8()
+            for x in 0..width64 {
+                let palette_index = indices[row_base + x]
+                if palette_index != 255 {
+                    let pi = palette_index.to_u64()
+                    if generations[pi] != generation {
+                        generations[pi] = generation
+                        if use_fast {
+                            let mask_base = pi * width64
+                            for zx in 0..width64 { masks.set(mask_base + zx, 0) }
+                        }
+                        last_nonzero[pi] = x + 1
+                    } else if x + 1 > last_nonzero[pi] {
+                        last_nonzero[pi] = x + 1
+                    }
+                    if use_fast {
+                        let slot = pi * width64 + x
+                        masks.set(slot, masks.get(slot) | bit_mask)
+                    }
+                }
+            }
+        }
+        let first_plane = true
+        for pi in 0..pal_len {
+            if generations[pi] == generation {
+                if !first_plane { out.push_byte('$') }
+                first_plane = false
+                out.push_byte('#')
+                out.push_u64(pi)
+                let plane_len = last_nonzero[pi]
+                if plane_len > 0 {
+                    let plane_base = if use_fast {
+                        pi * width64
+                    } else {
+                        let target = pi.to_u8()
+                        for x in 0..plane_len { masks.set(x, 0) }
+                        for bit in 0..(band_end - band_y) {
+                            let row_base = (band_y + bit) * width64
+                            let bit_mask: u8 = 1 << bit.to_u8()
+                            for x in 0..plane_len {
+                                if indices[row_base + x] == target {
+                                    masks.set(x, masks.get(x) | bit_mask)
+                                }
+                            }
+                        }
+                        0
+                    }
+                    let plane = std.buf.slice_u8(masks, plane_base, plane_base + plane_len)
+                    let px: u64 = 0
+                    while px < plane.len() {
+                        let mask = plane[px]
+                        let ch: u8 = 63 + mask
+                        let run: u64 = 1
+                        while px + run < plane.len() && plane[px + run] == mask {
+                            run += 1
+                        }
+                        sixel_push_run(mut out, ch, run)
+                        px += run
+                    }
+                }
+            }
+        }
+        if band_y + 6 < height64 { out.push_byte('-') }
+        band_y += 6
+    }
+}
+
+/// Quantizes `img` to up to 255 colors and appends its sixel payload.
+/// A non-empty fully transparent image emits the empty sixel raster header (`0;1;0q"1;1;w;h`).
+pub fn write_sixel_payload(mut out: std.bytes.Bytes, img: ImgProtoImage) fails { ImgProtoError } {
+    if img.width == 0 || img.height == 0 { fail .InvalidImageData }
+    let quantized = quantize_sixel(img, 255)?
+    if quantized.palette_len == 0 {
+        out.push_str("0;1;0q")
+        out.push_byte('"')
+        out.push_str("1;1;")
+        out.push_u64(img.width.to_u64())
+        out.push_byte(';')
+        out.push_u64(img.height.to_u64())
+        return
+    }
+    let palette_slice = quantized.palette[0..quantized.palette_len]
+    write_sixel_indexed_payload(mut out, quantized.indices.view_of(), palette_slice, img.width, img.height)?
+}
+
+/// Wraps a sixel payload in DCS framing (with doubled ESC tmux passthrough when `tmux`).
+pub fn write_sixel_framed_payload(
+    mut out: std.bytes.Bytes,
+    payload: [u8],
+    tmux: bool,
+) {
+    if tmux {
+        out.push_str("\u{1b}Ptmux;\u{1b}\u{1b}P")
+        let at: u64 = 0
+        while at < payload.len() {
+            let hit = std.bytes.find_byte(payload, at, payload.len(), 27)
+            if hit > at { out.push_bytes(payload[at..hit]) }
+            if hit >= payload.len() { break }
+            out.push_str("\u{1b}\u{1b}")
+            at = hit + 1
+        }
+        out.push_str("\u{1b}\u{1b}\\\u{1b}\\")
+    } else {
+        out.push_str("\u{1b}P")
+        out.push_bytes(payload)
+        out.push_str("\u{1b}\\")
+    }
+}
+
+/// Quantizes `img` and appends a complete framed sixel sequence to `out`.
+pub fn write_sixel(
+    mut out: std.bytes.Bytes,
+    img: ImgProtoImage,
+    tmux: bool,
+) fails { ImgProtoError } {
+    let payload = std.bytes.Bytes.new()
+    write_sixel_payload(mut payload, img)?
+    write_sixel_framed_payload(mut out, payload.view_of(), tmux)
+}
+
+// --- Kitty file-transport state machine (pure) ----------------------------
+
+priv fn kitty_saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Total payload bytes currently held by active file-transport leases.
+pub fn KittyTransport.pending_bytes(t: KittyTransport) -> u64 {
+    let bytes: u64 = 0
+    for i in 0..KITTY_LEASES_MAX {
+        bytes += t.leases[i].size
+    }
+    bytes
+}
+
+/// Number of active file-transport lease slots.
+pub fn KittyTransport.pending_count(t: KittyTransport) -> u64 {
+    let count: u64 = 0
+    for i in 0..KITTY_LEASES_MAX {
+        if t.leases[i].path_len != 0 { count += 1 }
+    }
+    count
+}
+
+/// Cancels file transport, clearing every lease slot and marking `retry_images` when a
+/// previously ready medium was lost. The caller unlinks the cleared paths.
+pub fn KittyTransport.cancel(mut t: KittyTransport, reason: KittyFileState) {
+    if t.file_state is .Ready { t.retry_images = true }
+    for i in 0..KITTY_LEASES_MAX {
+        t.leases[i] = KittyLease {}
+    }
+    if t.mode is .File || !(t.file_state is .Disabled) {
+        t.file_state = reason
+    }
+}
+
+/// Releases unpublished leases when a frame is not published; a published frame keeps
+/// leases until ACK or expiry and clears their unpublished flag.
+pub fn KittyTransport.finish_frame(
+    mut t: KittyTransport,
+    published: bool,
+) {
+    for i in 0..KITTY_LEASES_MAX {
+        if t.leases[i].unpublished && !published {
+            t.leases[i] = KittyLease {}
+        } else {
+            t.leases[i].unpublished = false
+        }
+    }
+}
+
+/// Releases the new unpublished lease of an upload that a published frame left out.
+pub fn KittyTransport.discard(mut t: KittyTransport, id: u32) {
+    for i in 0..KITTY_LEASES_MAX {
+        if t.leases[i].unpublished && t.leases[i].id == id {
+            t.leases[i] = KittyLease {}
+        }
+    }
+}
+
+/// Arms deadlines of newly created leases at `now_ns`, clamping to the end of the clock
+/// range so a timeout never wraps.
+pub fn KittyTransport.arm(mut t: KittyTransport, now_ns: u64) {
+    for i in 0..KITTY_LEASES_MAX {
+        if t.leases[i].path_len != 0 && t.leases[i].deadline_ns is .None {
+            t.leases[i].deadline_ns = .Some(kitty_saturating_add(now_ns, KITTY_TRANSPORT_TIMEOUT_NS))
+        }
+    }
+}
+
+/// Arms new leases and cancels the medium with `Timeout` once any active lease reaches
+/// its five-second deadline. Timeout disables the medium permanently.
+pub fn KittyTransport.expire(mut t: KittyTransport, now_ns: u64) {
+    t.arm(now_ns)
+    for i in 0..KITTY_LEASES_MAX {
+        if t.leases[i].path_len != 0 {
+            if t.leases[i].deadline_ns is .Some(deadline) && now_ns >= deadline {
+                t.cancel(.Timeout)
+                return
+            }
+        }
+    }
+}
+
+/// Reserves one lease slot without touching the filesystem: checks the 64 MiB budget,
+/// rejects `id == 0` or a duplicate active id (`Busy`) and empty/overlong/control-byte paths
+/// (`InvalidPath`), copies `path` into the slot and returns its index.
+pub fn KittyTransport.create_lease(
+    mut t: KittyTransport,
+    id: u32,
+    size: u64,
+    path: [u8],
+) -> u64 fails { KittyLeaseError } {
+    if id == 0 { fail .Busy }
+    if t.file_state is .Probing && id == t.query_id { fail .Busy }
+    let pending = t.pending_bytes()
+    if pending > KITTY_TRANSPORT_BYTES_MAX || size > KITTY_TRANSPORT_BYTES_MAX - pending {
+        fail .Budget
+    }
+    if path.len() == 0 || path.len() > KITTY_LEASE_PATH_MAX { fail .InvalidPath }
+    for b in path {
+        if b < 32 { fail .InvalidPath }
+    }
+    let slot: Option<u64> = .None
+    for i in 0..KITTY_LEASES_MAX {
+        if t.leases[i].path_len != 0 && t.leases[i].id == id { fail .Busy }
+        if t.leases[i].path_len == 0 && slot is .None { slot = .Some(i) }
+    }
+    let .Some(index) = slot else { fail .Budget }
+    let lease = KittyLease {
+        id,
+        path_len: path.len(),
+        size,
+        deadline_ns: .None,
+        unpublished: false,
+    }
+    for pi in 0..path.len() {
+        lease.path[pi] = path[pi]
+    }
+    t.leases[index] = move lease
+    index
+}
+
+/// Starts the Kitty file-transport probe when the mode is `File` and the state is still
+/// `Disabled`: enters `Probing`, reserves the 1x1 RGB probe lease on `probe_path`, and
+/// emits the query, upload probe and delete commands. The caller creates the lease file.
+pub fn KittyTransport.start_probe(
+    mut t: KittyTransport,
+    mut out: std.bytes.Bytes,
+    first_id: u32,
+    probe_path: [u8],
+) fails { KittyLeaseError } {
+    if !(t.mode is .File) || !(t.file_state is .Disabled) { return }
+    t.file_state = .Probing
+    t.query_ok = false
+    t.upload_ok = false
+    let qid: u32 = if first_id == 0 { 1 } else { first_id }
+    for i in 0..KITTY_LEASES_MAX {
+        if t.leases[i].path_len != 0 && t.leases[i].id == qid {
+            t.cancel(.IoError)
+            fail .Busy
+        }
+    }
+    t.query_id = qid
+    t.upload_probe_id = if qid == std.u32.MAX { 1 } else { qid + 1 }
+    let size: u64 = 3
+    let result: Result<u64, KittyLeaseError> = try {
+        .Ok(t.create_lease(t.upload_probe_id, size, probe_path)?)
+    } catch {
+        err => .Err(err),
+    }
+    match result {
+        .Err(err) => {
+            t.cancel(.IoError)
+            fail err
+        },
+        .Ok(_) => {
+            write_kitty_reference(mut out, probe_path, 24, 1, 1, t.query_id, 'q')
+            write_kitty_reference(mut out, probe_path, 24, 1, 1, t.upload_probe_id, 't')
+            write_kitty_delete(mut out, t.upload_probe_id, .None, .Free, false)
+        },
+    }
+}
+
+/// Handles a Kitty graphics reply (`ESC _ G ... ;OK/ERROR ESC \`). Returns true when the reply
+/// belongs to the file-transport probe or one of its leases. Malformed or foreign replies
+/// return false. A successful query and upload probe pair moves `Probing` to `Ready`.
+pub fn KittyTransport.handle_reply(mut t: KittyTransport, response: [u8]) -> bool {
+    if t.file_state is .Disabled || response.len() > 4096 { return false }
+    if !std.bytes.starts_with(response, b"\x1b_G") || !std.bytes.ends_with(response, b"\x1b\\") { return false }
+    if response.len() < 5 { return false }
+    // Reject concatenated APC frames or embedded ST terminators before mutating state.
+    if std.bytes.find(response, 3, response.len() - 2, b"\x1b\\") < response.len() - 2 { return false }
+    let sep = std.bytes.find_byte(response, 0, response.len(), ';')
+    if sep >= response.len() { return false }
+    if sep + 1 >= response.len() - 2 { return false }
+    for b in response[3..sep] {
+        if b < 32 || b >= 127 { return false }
+    }
+    let id_opt: Option<u32> = .None
+    let at: u64 = 3
+    while at < sep {
+        let comma = std.bytes.find_byte(response, at, sep, ',')
+        let end = if comma < sep { comma } else { sep }
+        let eq = std.bytes.find_byte(response, at, end, '=')
+        if eq <= at || eq + 1 >= end { return false }
+        // Kitty graphics replies carry only numeric id/placement keys (i, p, I); reject command keys like a=t.
+        if eq != at + 1 { return false }
+        let key = response[at]
+        if key != 'i' && key != 'p' && key != 'I' { return false }
+        let value: u64 = 0
+        let p = eq + 1
+        while p < end {
+            let c = response[p]
+            if !std.text.is_ascii_digit(c) { return false }
+            let digit = (c - '0').to_u64()
+            if value > (std.u32.MAX.to_u64() - digit) / 10 { return false }
+            value = value * 10 + digit
+            p += 1
+        }
+        if key == 'i' {
+            if id_opt is .Some(_) { return false }
+            id_opt = .Some(value.to_u32())
+        }
+        if end >= sep { break }
+        if end + 1 >= sep { return false }
+        at = end + 1
+    }
+    let .Some(image_id) = id_opt else { return false }
+    if image_id == 0 { return false }
+    let status = response[sep + 1..response.len() - 2]
+    for b in status {
+        if b < 32 || b >= 127 { return false }
+    }
+    let ok = std.bytes.eq(status, b"OK")
+    // Kitty error replies are "ERROR" or "<CODE>:<detail>" where <CODE> is [A-Z][A-Z0-9_]+.
+    if !ok && !std.bytes.eq(status, b"ERROR") {
+        let colon = std.bytes.find_byte(status, 0, status.len(), ':')
+        if colon < 2 || colon >= status.len() || !std.text.is_ascii_upper(status[0]) { return false }
+        for ci in 1..colon {
+            let ch = status[ci]
+            if !(std.text.is_ascii_upper(ch) || std.text.is_ascii_digit(ch) || ch == '_') { return false }
+        }
+    }
+    if t.file_state is .Probing && (image_id == t.query_id || image_id == t.upload_probe_id) {
+        if !ok {
+            t.cancel(.Unsupported)
+        } else {
+            if image_id == t.query_id { t.query_ok = true } else { t.upload_ok = true }
+            if t.query_ok && t.upload_ok {
+                for i in 0..KITTY_LEASES_MAX {
+                    if t.leases[i].id == t.upload_probe_id {
+                        t.leases[i] = KittyLease {}
+                    }
+                }
+                t.file_state = .Ready
+                if t.mode is .File { t.retry_images = true }
+            }
+        }
+        return true
+    }
+    for i in 0..KITTY_LEASES_MAX {
+        if !t.leases[i].unpublished && t.leases[i].path_len != 0 && t.leases[i].id == image_id {
+            if ok {
+                t.leases[i] = KittyLease {}
+            } else {
+                t.cancel(.Unsupported)
+            }
+            return true
+        }
+    }
+    // Suppress late duplicate probe replies after probing completed when no active lease holds that id.
+    image_id == t.query_id || image_id == t.upload_probe_id
+}
+
+/// Emits one image through the selected transport mode: a file lease reference when
+/// `mode` is `File` and the probe is ready, otherwise direct/RGB/A or zlib transmission.
+/// The caller creates the lease file at `lease_path` before a published file frame.
+pub fn KittyTransport.transmit(
+    mut t: KittyTransport,
+    mut out: std.bytes.Bytes,
+    img: ImgProtoImage,
+    id: u32,
+    tmux: bool,
+    lease_path: [u8],
+) fails { ImgProtoError } {
+    t.fallback = .None
+    if t.mode is .File {
+        if t.file_state != .Ready || tmux {
+            t.fallback = if t.file_state is .Probing { .NotReady } else { .Unavailable }
+        } else {
+            let size_result: Result<u64, ImgProtoError> = try {
+                .Ok(img_proto_validate_payload(img)?)
+            } catch {
+                err => .Err(err),
+            }
+            match size_result {
+                .Err(_) => {
+                    t.fallback = .Preparation
+                    if t.pending_count() == 0 {
+                        t.cancel(.IoError)
+                    }
+                },
+                .Ok(size) => {
+                    if size == 0 {
+                        t.effective = if img_proto_has_png(img) { .Png } else { .Raw }
+                        return
+                    }
+                    let lease_result: Result<u64, KittyLeaseError> = try {
+                        .Ok(t.create_lease(id, size, lease_path)?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    match lease_result {
+                        .Err(err) => {
+                            match err {
+                                .Budget => { t.fallback = .Budget },
+                                .Busy => { t.fallback = .Busy },
+                                .InvalidPath => {
+                                    t.fallback = .Preparation
+                                    if t.pending_count() == 0 {
+                                        t.cancel(.IoError)
+                                    }
+                                },
+                            }
+                        },
+                        .Ok(slot) => {
+                            t.leases[slot].unpublished = true
+                            let format: u32 = if img_proto_has_png(img) { 100 } else if img.has_alpha { 32 } else { 24 }
+                            write_kitty_reference(mut out, lease_path, format, img.width, img.height, id, 't')
+                            t.effective = .File
+                            return
+                        },
+                    }
+                },
+            }
+        }
+    }
+    let compression: KittyCompression = if t.mode is .Zlib { .Zlib } else { .None }
+    t.effective = write_kitty_transmit_encoded(mut out, img, id, tmux, compression)?
+    if t.mode is .Zlib && t.effective is .Raw {
+        t.fallback = .Compression
+    }
+}

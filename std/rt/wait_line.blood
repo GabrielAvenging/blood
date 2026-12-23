@@ -1136,17 +1136,7 @@ pub fn wait_round_commit_park_coop(round_a: u64) -> bool {
 /// Marks a `READY`, `ARMING`, or `PARKING` round `RUNNING` once resumed.
 @overflow(trap)
 pub fn wait_round_mark_running(round_a: u64) -> bool {
-    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
-    loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
-        let st: u64 = wait_ctl_state(cur)
-        if st == WAIT_STATE_RUNNING { break true }
-        if st != WAIT_STATE_READY && st != WAIT_STATE_ARMING && st != WAIT_STATE_PARKING { break false }
-        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
-            ctl_a, cur, (cur & WAIT_STATE_CLEAR) | WAIT_STATE_RUNNING, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
-        )
-        if won { break true }
-        continue(prev)
-    }
+    wait_round_mark_running_uc(round_a)
 }
 
 @overflow(trap)
@@ -1414,6 +1404,167 @@ pub fn wait_line_detach_all_uc(line_a: u64, is_cancel: bool, acc: u64) -> u64 {
     out
 }
 
+/// Step-uncounted (`@cold`, zero counted callees) 3-state futex lock acquisition matching
+/// `std.rt.mutex_lock_raw` (using `std.sync.MUTEX_UNLOCKED` / `MUTEX_LOCKED` /
+/// `MUTEX_LOCKED_CONTENDED`).
+@cold
+@overflow(wrap)
+pub fn wait_raw_lock_uc(lock_a: u64) {
+    let (lc0, lwon0) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, .Acquire, .Relaxed)
+    if lwon0 { return }
+    let lc = lc0
+    let spins: u32 = 0
+    while lc == std.sync.MUTEX_LOCKED && spins < 40 {
+        lc = atomic_load_at<u32>(lock_a, .Relaxed)
+        spins = spins + 1
+    }
+    let parked = false
+    loop {
+        if lc == std.sync.MUTEX_UNLOCKED {
+            let want = if parked { std.sync.MUTEX_LOCKED_CONTENDED } else { std.sync.MUTEX_LOCKED }
+            let (lp, ok) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, want, .Acquire, .Relaxed)
+            if ok { break }
+            lc = lp
+            continue
+        }
+        if lc == std.sync.MUTEX_LOCKED {
+            let (lp, sw) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_LOCKED, std.sync.MUTEX_LOCKED_CONTENDED, .Relaxed, .Relaxed)
+            if !sw { lc = lp; continue }
+        }
+        parked = true
+        park_u32_raw(lock_a, std.sync.MUTEX_LOCKED_CONTENDED)
+        lc = atomic_load_at<u32>(lock_a, .Relaxed)
+    }
+}
+
+/// Step-uncounted (`@cold`, zero counted callees) release of one `firing_ref` pin on `round_a`,
+/// running the `WAIT_STATE_RETIRING && refs == 1 && WAIT_FLAG_RETIRE_WAIT -> WAIT_STATE_DRAINING`
+/// wake handshake before the final decrement.
+@cold
+@overflow(wrap)
+pub fn wait_round_unpin_uc(round_a: u64) {
+    let bell_a = round_a + WAIT_ROUND_BELL
+    loop (u = atomic_load_at<u64>(round_a, .Acquire)) {
+        let ur = (u >> WAIT_REF_SHIFT) & WAIT_REF_MASK
+        if ur == 0 {
+            rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0)
+            break
+        }
+        if (u & WAIT_STATE_MASK) == WAIT_STATE_RETIRING && ur == 1 && (u & WAIT_FLAG_RETIRE_WAIT) != 0 {
+            let un = ((u & WAIT_STATE_CLEAR) & WAIT_CTL_CLEAR_RETIRE_WAIT) | WAIT_STATE_DRAINING
+            let (up, uok) = atomic_cas_at<u64>(round_a, u, un, .SeqCst, .Acquire)
+            if !uok { continue(up) }
+            let _ = atomic_fetch_add_at<u32>(bell_a, 1, .SeqCst)
+            wake_one_u32_raw(bell_a)
+            let _ = atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, .AcqRel)
+            break
+        }
+        let (up, uok) = atomic_cas_at<u64>(round_a, u, u - WAIT_FIRING_REF_ONE, .AcqRel, .Acquire)
+        if uok { break }
+        continue(up)
+    }
+}
+
+/// Step-uncounted (`@cold`, zero counted callees) companion to [[wait_round_mark_running]].
+@cold
+@overflow(wrap)
+pub fn wait_round_mark_running_uc(round_a: u64) -> bool {
+    loop (rc = atomic_load_at<u64>(round_a, .Acquire)) {
+        let st = rc & WAIT_STATE_MASK
+        if st == WAIT_STATE_RUNNING { break true }
+        if st != WAIT_STATE_READY && st != WAIT_STATE_ARMING && st != WAIT_STATE_PARKING { break false }
+        let (rp, rok) = atomic_cas_at<u64>(round_a, rc, (rc & WAIT_STATE_CLEAR) | WAIT_STATE_RUNNING, .AcqRel, .Acquire)
+        if rok { break true }
+        continue(rp)
+    }
+}
+
+/// Step-uncounted (`@cold`, zero counted callees) enrollment of `arm_a` onto a `WaitFlag`'s wait
+/// line under `lock_a`, returning `false` without linking if `WAIT_FLAG_STATE_SET` is already set.
+@cold
+@overflow(wrap)
+pub fn wait_flag_arm_uc(state_a: u64, line_a: u64, lock_a: u64, arm_a: u64) -> bool {
+    if arm_a == 0 || (arm_a & WAIT_TARGET_META_MASK) != 0 || line_a == 0 || (line_a & WAIT_TARGET_META_MASK) != 0 {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0)
+        return false
+    }
+    wait_raw_lock_uc(lock_a)
+    if (atomic_load_at<u32>(state_a, .Acquire) & WAIT_FLAG_STATE_SET) != 0 {
+        let up = atomic_swap_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, .Release)
+        if up == std.sync.MUTEX_LOCKED_CONTENDED { wake_one_u32_raw(lock_a) }
+        return false
+    }
+    let tail_a = line_a + WAIT_LINE_TAIL
+    let tail = atomic_load_at<u64>(tail_a, .Relaxed)
+    if tail == 0 {
+        atomic_store_at<u64>(arm_a + WAIT_ARM_PREV, arm_a, .Relaxed)
+        atomic_store_at<u64>(arm_a + WAIT_ARM_NEXT, arm_a, .Relaxed)
+    } else {
+        let head = atomic_load_at<u64>(tail + WAIT_ARM_NEXT, .Relaxed)
+        atomic_store_at<u64>(arm_a + WAIT_ARM_PREV, tail, .Relaxed)
+        atomic_store_at<u64>(arm_a + WAIT_ARM_NEXT, head, .Relaxed)
+        atomic_store_at<u64>(head + WAIT_ARM_PREV, arm_a, .Relaxed)
+        atomic_store_at<u64>(tail + WAIT_ARM_NEXT, arm_a, .Relaxed)
+    }
+    atomic_store_at<u64>(arm_a + WAIT_ARM_LINE, line_a, .Release)
+    atomic_store_at<u64>(tail_a, arm_a, .Relaxed)
+    if (atomic_load_at<u32>(state_a, .Acquire) & WAIT_FLAG_STATE_HAS_LINE) == 0 {
+        let _ = atomic_fetch_or_at<u32>(state_a, WAIT_FLAG_STATE_HAS_LINE, .SeqCst)
+    }
+    let armed = if (atomic_load_at<u32>(state_a, .SeqCst) & WAIT_FLAG_STATE_SET) != 0 {
+        if atomic_load_at<u64>(arm_a + WAIT_ARM_LINE, .Acquire) == line_a {
+            let prev = atomic_load_at<u64>(arm_a + WAIT_ARM_PREV, .Relaxed)
+            let next = atomic_load_at<u64>(arm_a + WAIT_ARM_NEXT, .Relaxed)
+            if next == arm_a {
+                atomic_store_at<u64>(tail_a, 0, .Relaxed)
+            } else {
+                atomic_store_at<u64>(next + WAIT_ARM_PREV, prev, .Relaxed)
+                atomic_store_at<u64>(prev + WAIT_ARM_NEXT, next, .Relaxed)
+                if atomic_load_at<u64>(tail_a, .Relaxed) == arm_a {
+                    atomic_store_at<u64>(tail_a, prev, .Relaxed)
+                }
+            }
+            atomic_store_at<u64>(arm_a + WAIT_ARM_PREV, 0, .Relaxed)
+            atomic_store_at<u64>(arm_a + WAIT_ARM_NEXT, 0, .Relaxed)
+            atomic_store_at<u64>(arm_a + WAIT_ARM_LINE, 0, .Release)
+        }
+        false
+    } else {
+        true
+    }
+    let up = atomic_swap_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, .Release)
+    if up == std.sync.MUTEX_LOCKED_CONTENDED { wake_one_u32_raw(lock_a) }
+    armed
+}
+
+/// Step-uncounted (`@cold`, zero counted callees) unlink of `arm_a` from `line_a` under `lock_a`
+/// when `arm_a` has not already been detached by a notifier.
+@cold
+@overflow(wrap)
+pub fn wait_flag_unlink_uc(line_a: u64, lock_a: u64, arm_a: u64) {
+    if (atomic_load_at<u64>(arm_a + WAIT_ARM_LINE, .Acquire) & WAIT_ARM_DETACHED_BIT) != 0 { return }
+    wait_raw_lock_uc(lock_a)
+    if atomic_load_at<u64>(arm_a + WAIT_ARM_LINE, .Acquire) == line_a {
+        let prev = atomic_load_at<u64>(arm_a + WAIT_ARM_PREV, .Relaxed)
+        let next = atomic_load_at<u64>(arm_a + WAIT_ARM_NEXT, .Relaxed)
+        let tail_a = line_a + WAIT_LINE_TAIL
+        if next == arm_a {
+            atomic_store_at<u64>(tail_a, 0, .Relaxed)
+        } else {
+            atomic_store_at<u64>(next + WAIT_ARM_PREV, prev, .Relaxed)
+            atomic_store_at<u64>(prev + WAIT_ARM_NEXT, next, .Relaxed)
+            if atomic_load_at<u64>(tail_a, .Relaxed) == arm_a {
+                atomic_store_at<u64>(tail_a, prev, .Relaxed)
+            }
+        }
+        atomic_store_at<u64>(arm_a + WAIT_ARM_PREV, 0, .Relaxed)
+        atomic_store_at<u64>(arm_a + WAIT_ARM_NEXT, 0, .Relaxed)
+        atomic_store_at<u64>(arm_a + WAIT_ARM_LINE, 0, .Release)
+    }
+    let up = atomic_swap_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, .Release)
+    if up == std.sync.MUTEX_LOCKED_CONTENDED { wake_one_u32_raw(lock_a) }
+}
+
 /// Step-uncounted (`@cold`, zero counted callees) companion to [[wait_arm_fire_detached_chain]].
 /// Batch-splices any `WAIT_BACKEND_CONT` frame crossing `PARKED -> READY` onto the live global
 /// pool's `POOL_CONT_READY_OFF` queue in one `SeqCst` CAS (and flags handoff/rescue wake inside
@@ -1455,29 +1606,19 @@ pub fn wait_line_fire_chain_uc(head: u64) -> (u64, bool) {
                 if retire_wake {
                     let _ = atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
                 } else {
-                    // Unpin with RETIRE_WAIT -> DRAINING handshake inline (zero counted callees).
-                    loop (u: u64 = atomic_load_at<u64>(round_a, std.sync.Ordering.Acquire)) {
-                        let ur: u64 = (u >> WAIT_REF_SHIFT) & WAIT_REF_MASK
-                        if ur == 0u64 { rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64); break }
-                        if (u & WAIT_STATE_MASK) == WAIT_STATE_RETIRING && ur == 1u64 && (u & WAIT_FLAG_RETIRE_WAIT) != 0u64 {
-                            let un: u64 = ((u & WAIT_STATE_CLEAR) & WAIT_CTL_CLEAR_RETIRE_WAIT) | WAIT_STATE_DRAINING
-                            let (up, uok): (u64, bool) = atomic_cas_at<u64>(round_a, u, un, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
-                            if !uok { continue(up) }
-                            let _ = atomic_fetch_add_at<u32>(bell_a, 1u32, std.sync.Ordering.SeqCst)
-                            wake_one_u32_raw(bell_a)
-                            let _ = atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
-                            break
-                        }
-                        let (up, uok): (u64, bool) = atomic_cas_at<u64>(round_a, u, u - WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-                        if uok { break }
-                        continue(up)
-                    }
+                    wait_round_unpin_uc(round_a)
                 }
             }
             if backend == WAIT_BACKEND_CONT.to_u64() && parked {
-                let hdr: u64 = raw_target & WAIT_TARGET_ADDR_MASK
-                if hdr == 0u64 || round_a != hdr + CONT_HDR_BYTES {
-                    rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+                let hdr = raw_target & WAIT_TARGET_ADDR_MASK
+                if hdr == 0 || round_a < CONT_HDR_BYTES || round_a - CONT_HDR_BYTES != hdr {
+                    rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0)
+                    break
+                }
+                let owner_w = atomic_load_at<u64>(hdr + CONT_OWNER_NEXT, .Acquire)
+                let arms = (atomic_load_at<u64>(hdr + CONT_LAYOUT, .Relaxed) >> CONT_ARM_SHIFT) & CONT_U16_MASK
+                if (owner_w & CONT_OWNER_POOL_BIT) == 0 || arms != 1 {
+                    rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0)
                     break
                 }
                 let (_, qok): (u64, bool) = atomic_cas_at<u64>(
@@ -1511,24 +1652,7 @@ pub fn wait_line_fire_chain_uc(head: u64) -> (u64, bool) {
             rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
             return (fired, false)
         }
-        let _ = atomic_fetch_add_at<u64>(page + POOL_CONT_COUNT_OFF, c_count, std.sync.Ordering.SeqCst)
-        let q_a: u64 = page + POOL_CONT_READY_OFF
-        loop (old: u64 = atomic_load_at<u64>(q_a, std.sync.Ordering.Acquire)) {
-            atomic_store_at<u64>(c_tail + CONT_QUEUE_NEXT, old, std.sync.Ordering.Relaxed)
-            let (prev, won): (u64, bool) = atomic_cas_at<u64>(
-                q_a, old, c_head, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed,
-            )
-            if won { break }
-            continue(prev)
-        }
-        // Arm handoff/rescue wake before returning to a potentially step-counted caller so a
-        // recoverable step trap before `pool_cont_wake` cannot strand the spliced batch.
-        atomic_store_at<u32>(page + POOL_HANDOFF_PENDING_OFF, 1u32, std.sync.Ordering.SeqCst)
-        if atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, std.sync.Ordering.SeqCst) >= 2u32 {
-            atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1u32, std.sync.Ordering.SeqCst)
-            let _ = atomic_fetch_add_at<u32>(page + POOL_RESCUE_GEN_OFF, 1u32, std.sync.Ordering.SeqCst)
-            wake_one_u32_raw(page + POOL_RESCUE_GEN_OFF)
-        }
+        pool_cont_splice_nudge_uc(page, c_head, c_tail, c_count)
         (fired, true)
     } else {
         (fired, false)
@@ -1565,32 +1689,7 @@ pub fn wait_flag_notify_commit_uc(state_a: u64, wake_a: u64, line_a: u64, lock_a
         wake_all_u32_raw(wake_a)
     }
     if (prev & WAIT_FLAG_STATE_HAS_LINE) == 0u32 { return false }
-    let (lc0, lwon0): (u32, bool) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
-    if !lwon0 {
-        let lc: u32 = lc0
-        let spins: u32 = 0u32
-        while lc == std.sync.MUTEX_LOCKED && spins < 40u32 {
-            lc = atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed)
-            spins = spins + 1u32
-        }
-        let parked: bool = false
-        loop {
-            if lc == std.sync.MUTEX_UNLOCKED {
-                let want: u32 = if parked { std.sync.MUTEX_LOCKED_CONTENDED } else { std.sync.MUTEX_LOCKED }
-                let (lp, ok): (u32, bool) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, want, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
-                if ok { break }
-                lc = lp
-                continue
-            }
-            if lc == std.sync.MUTEX_LOCKED {
-                let (lp, sw): (u32, bool) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_LOCKED, std.sync.MUTEX_LOCKED_CONTENDED, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
-                if !sw { lc = lp; continue }
-            }
-            parked = true
-            park_u32_raw(lock_a, std.sync.MUTEX_LOCKED_CONTENDED)
-            lc = atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed)
-        }
-    }
+    wait_raw_lock_uc(lock_a)
     let head: u64 = wait_line_detach_all_uc(line_a, false, 0u64)
     let uprev: u32 = atomic_swap_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, std.sync.Ordering.Release)
     if uprev == std.sync.MUTEX_LOCKED_CONTENDED { wake_one_u32_raw(lock_a) }

@@ -263,61 +263,131 @@ priv const POOL_WAKE_EPOCH_OFF: u64 = 46984u64;
 /// single-threaded binaries that never call [[pool_page]].
 priv const POOL_HOOK_OFF: u64 = 47104u64;
 
-/// Lock-free producer continuation ready-queue head (`8 B`) and consumer-side queue words packed
-/// onto one 128-byte cache line past [[POOL_HOOK_OFF]] (`47232..47360`, inside `POOL_PAGE_BYTES`).
+/// Lock-free producer continuation ready-queue head (`8 B`, reusing [[ContReadyQueue]]'s layout
+/// and [[cont_ready_splice_seqcst_uc]]) and consumer-side queue words packed onto one 128-byte
+/// cache line past [[POOL_HOOK_OFF]] (`47232..47360`, inside `POOL_PAGE_BYTES`).
 /// - `+0` (`POOL_CONT_READY_OFF`): lock-free MPSC/MPMC Treiber stack head spliced by producers.
 /// - `+8` (`POOL_CONT_POP_LOCK_OFF`): untracked 4 B raw consumer mutex guarding `TAIL` refills.
 /// - `+16` (`POOL_CONT_TAIL_OFF`): consumer-side popped head; workers pop strictly one frame at a
 ///   time in O(1) so sibling frames stay visible for peer stealing/waking (zero hoarding deadlock).
-/// - `+24` (`POOL_CONT_COUNT_OFF`): queued continuation count (`+k` `SeqCst` before splice, `-1`
-///   `SeqCst` after consumer pops one), giving exact burst depth with no `(0, 0)` handoff window.
-pub const POOL_CONT_READY_OFF: u64 = 47232u64;
-priv const POOL_CONT_POP_LOCK_OFF: u64 = 47240u64;
-priv const POOL_CONT_TAIL_OFF: u64 = 47248u64;
-pub const POOL_CONT_COUNT_OFF: u64 = 47256u64;
+/// - `+24` (`POOL_CONT_COUNT_OFF`): conservative queued-continuation reservation (`+k` `SeqCst`
+///   before splice, `-1` `SeqCst` under `POP_LOCK` after pop), avoiding transient `(0, 0)` handoff
+///   windows; may briefly exceed visible nodes between increment and splice.
+/// - `+32` (`POOL_CONT_EXP_DELTA_OFF`): one-time cached `rt_try_run` `TLS_EXPORT_DEPTH` delta
+///   encoded as `0` (unprobed) or `delta + 1`, avoiding a per-drain `setjmp` probe.
+priv const POOL_CONT_READY_OFF: u64 = 47232
+priv const POOL_CONT_POP_LOCK_OFF: u64 = 47240
+priv const POOL_CONT_TAIL_OFF: u64 = 47248
+priv const POOL_CONT_COUNT_OFF: u64 = 47256
+priv const POOL_CONT_EXP_DELTA_OFF: u64 = 47264
 
 /// Continuation park-arm kinds passed to [[cont_park_begin]].
-pub const CONT_ARM_YIELD: u64 = 0u64;
-pub const CONT_ARM_WAIT_FLAG: u64 = 1u64;
+pub const CONT_ARM_YIELD: u64 = 0
+pub const CONT_ARM_WAIT_FLAG: u64 = 1
 
-/// Low-bit sentinel written to `CONT_OWNER_NEXT` (otherwise 8-byte-aligned linkage or `0`) so a
-/// continuation that parks with `0` saved payload bytes still enters with [[CONT_STATE_RESUMING]].
-priv const CONT_OWNER_RESUMED_BIT: u64 = 1u64;
+/// Wake mode passed to [[pool_cont_wake]].
+@derive(Copy, Eq)
+pub enum PoolContWake {
+    /// Normal wake-or-spawn path (may start a carrier or nudge rescue under `rt_try_run`).
+    Normal,
+    /// Wake-only path for trap unwind (`@__blood_in_trap != 0`): no `rt_try_run` or spawning.
+    WakeOnly,
+}
+
+/// Byte offsets of fields inside [[ContParkCtx]] (matching its `@repr(C)` layout).
+priv const CONT_CTX_SCRATCH_OFF: u64 = 0
+priv const CONT_CTX_ARM_KIND_OFF: u64 = 8
+priv const CONT_CTX_A_OFF: u64 = 16
+priv const CONT_CTX_B_OFF: u64 = 24
+priv const CONT_CTX_C_OFF: u64 = 32
+priv const CONT_CTX_DEADLINE_OFF: u64 = 40
+priv const CONT_CTX_BASE_EXP_OFF: u64 = 48
 
 /// Stack-resident active continuation park descriptor referenced via [[TLS_CONT_CTX]] while a
 /// worker runs a cooperative continuation frame.
 @repr(C) @interior_mut
 priv struct ContParkCtx {
-    scratch_ptr: u64 = 0u64,
-    arm_kind: u64 = 0u64,
-    a: u64 = 0u64,
-    b: u64 = 0u64,
-    c: u64 = 0u64,
-    deadline_ns: u64 = 0u64,
-    base_export_depth: u64 = 0u64,
+    priv scratch_ptr: u64 = 0,
+    priv arm_kind: u64 = 0,
+    priv a: u64 = 0,
+    priv b: u64 = 0,
+    priv c: u64 = 0,
+    priv deadline_ns: u64 = 0,
+    priv base_export_depth: u64 = 0,
 }
-@inline priv fn cont_park_ctx_addr(ctx: ContParkCtx) -> u64 = @intrinsic("atomic_addr");
+@inline priv fn cont_park_ctx_addr(ctx: ContParkCtx) -> u64 = @intrinsic("atomic_addr")
+
+/// 1-word stack box for firewalled `rt_try_run` scalar return values.
+@repr(C) @interior_mut
+priv struct PoolContWord {
+    priv value: u64 = 0,
+}
+@inline priv fn pool_cont_word_addr(w: PoolContWord) -> u64 = @intrinsic("atomic_addr")
+
+/// Stack cleanup node layout matching `CNODE_PREV`..`CNODE_DEPTH` for [[unwind_cleanup_push]].
+@repr(C) @interior_mut
+priv struct ContCleanupNode {
+    priv prev: u64 = 0,
+    priv code: u64 = 0,
+    priv env: u64 = 0,
+    priv depth: u64 = 0,
+}
+@inline priv fn cont_cleanup_node_addr(n: ContCleanupNode) -> u64 = @intrinsic("atomic_addr")
+
+/// 6-word stack ownership tracker (`cur_hdr`, `next_hdr`, `scratch_ptr`, `prof_wctx`,
+/// `prof_active`, `prev_run_head`) unwound by [[ContCleanupNode]] if a recoverable `_longjmp`
+/// (such as a heap-budget trap inside [[cont_scratch_materialize]]) escapes [[pool_cont_drain_on]].
+@repr(C) @interior_mut
+priv struct PoolContOwn {
+    priv cur_hdr: u64 = 0,
+    priv next_hdr: u64 = 0,
+    priv scratch_ptr: u64 = 0,
+    priv prof_wctx: u64 = 0,
+    priv prof_active: u64 = 0,
+    priv prev_run_head: u64 = 0,
+}
+@inline priv fn pool_cont_own_addr(o: PoolContOwn) -> u64 = @intrinsic("atomic_addr")
+priv const CONT_OWN_CUR_OFF: u64 = 0
+priv const CONT_OWN_NEXT_OFF: u64 = 8
+priv const CONT_OWN_SCRATCH_OFF: u64 = 16
+priv const CONT_OWN_PROF_WCTX_OFF: u64 = 24
+priv const CONT_OWN_PROF_ACTIVE_OFF: u64 = 32
+priv const CONT_OWN_RUN_HEAD_OFF: u64 = 40
 
 /// 4 KiB 16-byte-aligned inline scratch buffer reused across up to [[CONT_COOP_BUDGET]]
 /// continuation steps in one [[pool_cont_drain_on]] call.
 @repr(C) @align(16) @interior_mut
 priv struct ContScratchBuf {
-    words: [u64; 512] = [0u64; 512],
+    priv words: [u64; 512] = [0u64; 512],
 }
-@inline priv fn cont_scratch_buf_addr(buf: ContScratchBuf) -> u64 = @intrinsic("atomic_addr");
+@inline priv fn cont_scratch_buf_addr(buf: ContScratchBuf) -> u64 = @intrinsic("atomic_addr")
 
-/// Returns the queued continuation count on `page` (`Acquire`), or `0` if `page == 0`.
+/// Bit flags inside `DQ_CONT_TURN` keeping periodic-tick and idle/help alternation independent.
+priv const DQ_CONT_TURN_IDLE: u64 = 1
+priv const DQ_CONT_TURN_TICK: u64 = 2
+
+/// Returns the conservative queued continuation reservation on `page` (`Acquire`), or `0`.
 @inline
 @overflow(wrap)
 priv fn pool_cont_count_on(page: u64) -> u64 {
-    if page == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(page + POOL_CONT_COUNT_OFF, std.sync.Ordering.Acquire) }
+    if page == 0 { 0 } else { atomic_load_at<u64>(page + POOL_CONT_COUNT_OFF, .Acquire) }
 }
 
-/// Returns `true` when `page` has at least one queued continuation frame (`Acquire`).
+/// Returns `true` when `page` has at least one queued continuation reservation (`Acquire`).
 @inline
 @overflow(wrap)
 priv fn pool_cont_has_work_on(page: u64) -> bool {
-    pool_cont_count_on(page) != 0u64
+    pool_cont_count_on(page) != 0
+}
+
+/// Flips `bit` in `d`'s owner-only `DQ_CONT_TURN` word, returning `true` on the continuation turn
+/// so continuously yielding continuations cannot starve injected jobs or peer steals.
+@inline
+@overflow(wrap)
+priv fn pool_cont_take_turn_bit(d: u64, bit: u64) -> bool {
+    let t = rt_load_u64(d, DQ_CONT_TURN)
+    rt_store_u64(d, DQ_CONT_TURN, t ^ bit)
+    (t & bit) == 0
 }
 
 /// Returns `true` iff the calling thread is executing inside a cooperative continuation driver
@@ -326,326 +396,349 @@ priv fn pool_cont_has_work_on(page: u64) -> bool {
 @overflow(wrap)
 pub fn cont_active() -> bool {
     if std.os.target_os() == 3u8 { return false }
-    std.perf.steps() == 0u64 && rt_tls_has_ext512() && tls_get(TLS_CONT_CTX) != 0u64
+    std.perf.steps() == 0 && rt_tls_has_ext512() && tls_get(TLS_CONT_CTX) != 0
 }
 
 /// Transitions the active continuation into [[CONT_STATE_PARKING]], pointing [[TLS_CONT_END]] at
 /// the worker's stack [[ContScratch]] so enclosing split frames save their state on unwind and the
 /// driver arms the materialized frame using `(arm_kind, a, b, c, deadline_ns)`.
 ///
-/// Returns `false` (leaving TLS untouched) when outside a continuation driver, already parking,
-/// given an unknown `arm_kind` or finite deadline (timer-wheel arming is deferred), masked
-/// (`defer`/`errdefer`), inside a nested `@export` boundary (beyond `base_export_depth`), holding
-/// an unwind-tracked `Mutex` or hot lease, or inside a tracked `scope` (`STATE_ACTIVE_SCOPE != 0`, linked at `TLS_EXPORT_DEPTH != 0`).
+/// Requires [[TLS_CONT_STATE]] to be [[CONT_STATE_RUNNING]] or [[CONT_STATE_RESUMING]] (never
+/// overwrites [[CONT_STATE_PARKING]] or a pending [[CONT_STATE_INTERRUPTED]]). Returns `false`
+/// (leaving TLS untouched) when outside a continuation driver, given an unknown `arm_kind` or
+/// finite deadline (timer-wheel arming is deferred), masked (`defer`/`errdefer`), inside a nested
+/// `@export` boundary (beyond `base_export_depth`), holding an unwind-tracked `Mutex` or hot
+/// lease, or inside a tracked `scope` (`STATE_ACTIVE_SCOPE != 0`, linked at `TLS_EXPORT_DEPTH != 0`).
 @inline
 @overflow(wrap)
 pub fn cont_park_begin(arm_kind: u64, a: u64, b: u64, c: u64, deadline_ns: u64) -> bool {
     if !cont_active() { return false }
     if arm_kind != CONT_ARM_YIELD && arm_kind != CONT_ARM_WAIT_FLAG { return false }
     if deadline_ns != WAIT_DEADLINE_NONE { return false }
-    if tls_get(TLS_CONT_STATE) == CONT_STATE_PARKING { return false }
-    if (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) != 0u64 { return false }
-    let ctx_a: u64 = tls_get(TLS_CONT_CTX);
-    if tls_get(std.sync.TLS_EXPORT_DEPTH) != rt_load_u64(ctx_a, 48u64) { return false }
-    if tls_get(std.sync.TLS_HELD_MUTEX) != 0u64 || tls_get(264u64) != 0u64 { return false }
-    if rt_state_get(STATE_ACTIVE_SCOPE) != 0u64 { return false }
-    let scratch_p: u64 = rt_load_u64(ctx_a, 0u64);
-    if scratch_p == 0u64 { return false }
-    rt_store_u64(ctx_a, 8u64, arm_kind);
-    rt_store_u64(ctx_a, 16u64, a);
-    rt_store_u64(ctx_a, 24u64, b);
-    rt_store_u64(ctx_a, 32u64, c);
-    rt_store_u64(ctx_a, 40u64, deadline_ns);
-    tls_set(TLS_CONT_END, scratch_p);
-    tls_set(TLS_CONT_STATE, CONT_STATE_PARKING);
+    let cur_st = tls_get(TLS_CONT_STATE)
+    if cur_st != CONT_STATE_RUNNING && cur_st != CONT_STATE_RESUMING { return false }
+    if (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) != 0 { return false }
+    let ctx_a = tls_get(TLS_CONT_CTX)
+    if tls_get(std.sync.TLS_EXPORT_DEPTH) != rt_load_u64(ctx_a, CONT_CTX_BASE_EXP_OFF) { return false }
+    if tls_get(std.sync.TLS_HELD_MUTEX) != 0 || tls_get(std.hot.TLS_HELD_HOT_LEASE) != 0 { return false }
+    if rt_state_get(STATE_ACTIVE_SCOPE) != 0 { return false }
+    let scratch_p = rt_load_u64(ctx_a, CONT_CTX_SCRATCH_OFF)
+    if scratch_p == 0 { return false }
+    rt_store_u64(ctx_a, CONT_CTX_ARM_KIND_OFF, arm_kind)
+    rt_store_u64(ctx_a, CONT_CTX_A_OFF, a)
+    rt_store_u64(ctx_a, CONT_CTX_B_OFF, b)
+    rt_store_u64(ctx_a, CONT_CTX_C_OFF, c)
+    rt_store_u64(ctx_a, CONT_CTX_DEADLINE_OFF, deadline_ns)
+    tls_set(TLS_CONT_END, scratch_p)
+    tls_set(TLS_CONT_STATE, CONT_STATE_PARKING)
     true
 }
 
 /// Wake dispatch invoked after [[wait_flag_notify_commit_uc]] or [[wait_line_drain_and_fire_uc]]
-/// splices one or more parked continuations onto the global root pool's [[POOL_CONT_READY_OFF]]
-/// queue. Dispatches through [[POOL_HOOK_OFF]] so non-pool binaries stay decoupled from `PoolTasks`,
-/// and listed in `RT_PROCESS_BOUNDARIES` (`vm_safe: true`). When `wake_only` is `true` (trap unwind
-/// paths where `@__blood_in_trap != 0`), avoids `rt_try_run` and thread spawning.
+/// splices one or more parked continuations onto the global root pool's continuation ready queue.
+/// Dispatches through [[POOL_HOOK_OFF]] so non-pool binaries stay decoupled from `PoolTasks`, and
+/// listed in `RT_PROCESS_BOUNDARIES` (`vm_safe: true`). Pass `.WakeOnly` on trap-unwind paths
+/// (`@__blood_in_trap != 0`) to avoid `rt_try_run` and thread spawning.
 @overflow(wrap)
-pub fn pool_cont_wake(wake_only: bool = false) {
-    if std.os.target_os() == 3u8 { return () }
-    if std.perf.steps() != 0u64 { return () }
-    let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire);
-    if !pool_page_is_real(page) { return () }
-    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) != POOL_RUNNING { return () }
-    let fp: u64 = std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, std.sync.Ordering.Acquire);
-    if fp == 0u64 { return () }
-    let mode: u64 = if wake_only { 1u64 } else { 0u64 };
-    let _ = provide { PoolHookCall } { PoolHookCall.call(fp, POOL_HOOK_CONT_WAKE, page, mode, 0u64, 0u64) };
+pub fn pool_cont_wake(mode: PoolContWake = .Normal) {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0 { return }
+    let page = atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+    if !pool_page_is_real(page) { return }
+    if atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) != POOL_RUNNING { return }
+    let fp = atomic_load_at<u64>(page + POOL_HOOK_OFF, .Acquire)
+    if fp == 0 { return }
+    let mode_u: u64 = if mode is .WakeOnly { 1 } else { 0 }
+    let _ = provide { PoolHookCall } { PoolHookCall.call(fp, POOL_HOOK_CONT_WAKE, page, mode_u, 0, 0) }
+}
+
+/// Step-uncounted (`@cold`, zero counted callees) shared reservation, `SeqCst` Treiber splice,
+/// and handoff/rescue wake tail shared by [[pool_cont_push_owned_uc]] and
+/// [[wait_line_fire_chain_uc]]. Covers minimal/degraded rescue (`POOL_CLOTMON_ARMED_OFF == 0`),
+/// disarmed (`CLOTMON_STATE_DISARMED`), idle-armed (`CLOTMON_STATE_ARMED_IDLE`), extended idle
+/// backoff, and unstarted rescue (`POOL_RESCUE_STATE_OFF == 0`, waking one parked live detached
+/// carrier directly without locks or spawning).
+@cold
+@overflow(wrap)
+pub fn pool_cont_splice_nudge_uc(page: u64, head: u64, tail: u64, count: u64) {
+    let _ = atomic_fetch_add_at<u64>(page + POOL_CONT_COUNT_OFF, count, .SeqCst)
+    cont_ready_splice_seqcst_uc(page + POOL_CONT_READY_OFF, head, tail)
+    atomic_store_at<u32>(page + POOL_HANDOFF_PENDING_OFF, 1, .SeqCst)
+    let rstate = atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, .SeqCst)
+    if rstate == 1 || rstate == 2 {
+        if atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst) != CLOTMON_STATE_ARMED {
+            atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1, .SeqCst)
+            let _ = atomic_fetch_add_at<u32>(page + POOL_RESCUE_GEN_OFF, 1, .SeqCst)
+            wake_one_u32_raw(page + POOL_RESCUE_GEN_OFF)
+        }
+        // Only return early when rescue is alive (state 2); starting (1), stopping (3), and
+        // unstarted (0) fall through to wake one parked live detached carrier directly.
+        if rstate == 2 { return }
+    }
+    if atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) != POOL_RUNNING { return }
+    let n = atomic_load_at<u64>(page + POOL_CHUNKS_ACTIVE_OFF, .Acquire)
+    let nchunks = if n <= 1 { 1 } else if n > POOL_MAX_CHUNKS { POOL_MAX_CHUNKS } else { n }
+    let ci: u64 = 0
+    while ci < nchunks {
+        let base_p = if ci == 0 {
+            page
+        } else {
+            atomic_load_at<u64>(page + POOL_CHUNKS_OFF + (ci << 3), .Acquire)
+        }
+        if base_p != 0 {
+            let pk_a = base_p + (if ci == 0 { POOL_PARKED_OFF } else { CH_PARKED_OFF })
+            let dead_a = base_p + (if ci == 0 { POOL_DEAD_OFF } else { CH_DEAD_OFF })
+            let dq_base = base_p + (if ci == 0 { POOL_DEQUES_OFF } else { CH_DEQUES_OFF })
+            let skip0: u64 = if ci == 0 { 0xFFFF_FFFF_FFFF_FFFE } else { 0xFFFF_FFFF_FFFF_FFFF }
+            loop {
+                let dead = atomic_load_at<u64>(dead_a, .Acquire)
+                let pm = atomic_load_at<u64>(pk_a, .SeqCst)
+                let cand = pm & skip0 & (dead ^ 0xFFFF_FFFF_FFFF_FFFF)
+                if cand == 0 { break }
+                let bit = cand & (0u64 - cand)
+                let (_, won) = atomic_cas_at<u64>(pk_a, pm, pm ^ bit, .SeqCst, .Relaxed)
+                if won {
+                    let idx: u64 = 0
+                    let tmp = bit
+                    while tmp > 1 { tmp = tmp >> 1; idx = idx + 1 }
+                    let wake_a = dq_base + idx * DQ_BYTES + DQ_WAKE
+                    let _ = atomic_fetch_add_at<u32>(wake_a, 1, .SeqCst)
+                    if atomic_load_at<u64>(page + POOL_UNWINDING_OFF, .SeqCst) != 0 {
+                        let _ = atomic_fetch_add_at<u64>(page + POOL_WAKE_EPOCH_OFF, 1, .SeqCst)
+                    }
+                    wake_one_u32_raw(wake_a)
+                    return
+                }
+            }
+        }
+        ci = ci + 1
+    }
 }
 
 /// Step-uncounted (`@cold`, zero counted callees) fused transition `RUNNING`/`OWNED` ->
-/// `CONT_SCHED_QUEUED_DIRECT`, `+1` `SeqCst` on `POOL_CONT_COUNT_OFF`, and `SeqCst` Treiber splice
-/// onto `POOL_CONT_READY_OFF`. Prevents a recoverable `@budget(max_steps)` trap from leaking `hdr`
-/// or stranding `POOL_CONT_COUNT_OFF` above the actual queue length.
+/// `CONT_SCHED_QUEUED_DIRECT`, clearing `own_slot_a` (when non-zero) on transfer, followed by
+/// [[pool_cont_splice_nudge_uc]].
 @cold
 @overflow(wrap)
-pub fn pool_cont_push_owned_uc(page: u64, hdr: u64) {
-    if page == 0u64 || hdr == 0u64 {
-        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64);
-        return ()
+pub fn pool_cont_push_owned_uc(page: u64, hdr: u64, own_slot_a: u64 = 0) {
+    if page == 0 || hdr == 0 {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0)
+        return
     }
-    let sched_a: u64 = hdr + CONT_SCHED_STATE;
-    loop (cur: u64 = std.rt.atomic_load_at<u64>(sched_a, std.sync.Ordering.Acquire)) {
+    let sched_a = hdr + CONT_SCHED_STATE
+    loop (cur = atomic_load_at<u64>(sched_a, .Acquire)) {
         if cur != CONT_SCHED_RUNNING && cur != CONT_SCHED_OWNED {
-            rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64);
-            return ()
+            rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0)
+            return
         }
-        let (prev, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
-            sched_a, cur, CONT_SCHED_QUEUED_DIRECT, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
-        );
+        let (prev, won) = atomic_cas_at<u64>(sched_a, cur, CONT_SCHED_QUEUED_DIRECT, .AcqRel, .Acquire)
         if won { break }
         continue(prev)
     }
-    let _ = std.rt.atomic_fetch_add_at<u64>(page + POOL_CONT_COUNT_OFF, 1u64, std.sync.Ordering.SeqCst);
-    let q_a: u64 = page + POOL_CONT_READY_OFF;
-    loop (old: u64 = std.rt.atomic_load_at<u64>(q_a, std.sync.Ordering.Acquire)) {
-        std.rt.atomic_store_at<u64>(hdr + CONT_QUEUE_NEXT, old, std.sync.Ordering.Relaxed);
-        let (prev, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
-            q_a, old, hdr, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed,
-        );
-        if won { break }
-        continue(prev)
+    if own_slot_a != 0 { atomic_store_at<u64>(own_slot_a, 0, .Relaxed) }
+    pool_cont_splice_nudge_uc(page, hdr, hdr, 1)
+}
+
+/// Step-uncounted (`@cold`, zero counted callees) initial allocation + `CONT_OWNER_POOL_BIT` mark
+/// + [[pool_cont_push_owned_uc]], closing the recoverable step-trap window between alloc and push.
+@cold
+@overflow(wrap)
+pub fn pool_cont_spawn_push_uc(page: u64, code: u64, env: u64) {
+    let hdr = cont_frame_alloc(ContFrameInit { root_code: code, root_env: env, arm_count: 1, gen: 1 }, 0, false)
+    atomic_store_at<u64>(hdr + CONT_OWNER_NEXT, CONT_OWNER_POOL_BIT, .Release)
+    pool_cont_push_owned_uc(page, hdr, 0)
+}
+
+/// Step-uncounted (`@cold`, zero counted callees) 2-phase `WaitFlag` arm + cooperative park commit
+/// (and fallback unlink on race), keeping `lock_a` strictly inside an uncounted boundary. Clears
+/// `own_slot_a` to `0` when ownership transfers to the parked `WaitLine`.
+@cold
+@overflow(wrap)
+pub fn pool_cont_park_wait_flag_uc(next_hdr: u64, state_a: u64, line_a: u64, lock_a: u64, own_slot_a: u64) -> bool {
+    let round_a = next_hdr + CONT_HDR_BYTES
+    let arm0 = round_a + WAIT_ROUND_BYTES
+    if state_a == 0 || line_a == 0 || lock_a == 0 || !wait_flag_arm_uc(state_a, line_a, lock_a, arm0) {
+        let _ = wait_round_mark_running_uc(round_a)
+        return false
     }
+    let sched_a = next_hdr + CONT_SCHED_STATE
+    let (_, was_run) = atomic_cas_at<u64>(sched_a, CONT_SCHED_RUNNING, CONT_SCHED_PARKED, .AcqRel, .Acquire)
+    if !was_run {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0)
+        return false
+    }
+    let began = loop (c = atomic_load_at<u64>(round_a, .Acquire)) {
+        if (c & WAIT_STATE_MASK) != WAIT_STATE_ARMING || (c & (WAIT_FLAG_CANCELLED | WAIT_FLAG_ABORTED)) != 0 {
+            break false
+        }
+        if atomic_load_at<u32>(round_a + WAIT_ROUND_CLAIM, .Acquire) != WAIT_CLAIM_NONE { break false }
+        let (p, ok) = atomic_cas_at<u64>(round_a, c, (c & WAIT_STATE_CLEAR) | WAIT_STATE_PARKING, .SeqCst, .Acquire)
+        if ok { break true }
+        continue(p)
+    }
+    let committed = if began {
+        loop (c = atomic_load_at<u64>(round_a, .Acquire)) {
+            if (c & WAIT_STATE_MASK) != WAIT_STATE_PARKING || (c & (WAIT_FLAG_CANCELLED | WAIT_FLAG_ABORTED)) != 0 {
+                break false
+            }
+            let (p, ok) = atomic_cas_at<u64>(round_a, c, (c & WAIT_STATE_CLEAR) | WAIT_STATE_PARKED, .SeqCst, .Acquire)
+            if ok { break true }
+            continue(p)
+        }
+    } else {
+        false
+    }
+    if committed {
+        if own_slot_a != 0 { atomic_store_at<u64>(own_slot_a, 0, .Relaxed) }
+        return true
+    }
+    let (_, rev) = atomic_cas_at<u64>(sched_a, CONT_SCHED_PARKED, CONT_SCHED_RUNNING, .AcqRel, .Acquire)
+    if !rev { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0) }
+    wait_flag_unlink_uc(line_a, lock_a, arm0)
+    let _ = wait_round_mark_running_uc(round_a)
+    false
 }
 
 /// Step-uncounted (`@cold`, zero counted callees) amortized-O(1) single-frame pop from `page`'s
 /// continuation queue under `POOL_CONT_POP_LOCK_OFF`, decrementing `POOL_CONT_COUNT_OFF` before
-/// unlocking, marking the popped frame `CONT_SCHED_RUNNING` (and its embedded `WaitRound`
-/// `RUNNING`), and releasing any transferred `firing_ref` pin (with the `RETIRE_WAIT -> DRAINING`
-/// handshake). Returns `0` when empty.
+/// unlocking, recording the popped `hdr` in `own_slot_a` (when non-zero), marking `hdr`
+/// `CONT_SCHED_RUNNING` (and its embedded `WaitRound` `RUNNING`), and releasing any transferred
+/// `firing_ref` pin via [[wait_round_unpin_uc]]. Returns `0` when empty.
 @cold
 @overflow(wrap)
-pub fn pool_cont_pop_one_uc(page: u64) -> u64 {
-    if page == 0u64 { return 0u64 }
-    let lock_a: u64 = page + POOL_CONT_POP_LOCK_OFF;
-    let (lc0, lwon0): (u32, bool) = std.rt.atomic_cas_at<u32>(lock_a, 0u32, 1u32, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed);
-    if !lwon0 {
-        let lc: u32 = lc0;
-        let spins: u32 = 0u32;
-        while lc == 1u32 && spins < 40u32 {
-            lc = std.rt.atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed);
-            spins = spins + 1u32
-        }
-        let parked: bool = false;
-        loop {
-            if lc == 0u32 {
-                let want: u32 = if parked { 2u32 } else { 1u32 };
-                let (lp, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(lock_a, 0u32, want, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed);
-                if ok { break }
-                lc = lp;
-                continue
-            }
-            if lc == 1u32 {
-                let (lp, sw): (u32, bool) = std.rt.atomic_cas_at<u32>(lock_a, 1u32, 2u32, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed);
-                if !sw { lc = lp; continue }
-            }
-            parked = true;
-            park_u32_raw(lock_a, 2u32);
-            lc = std.rt.atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed)
+pub fn pool_cont_pop_one_uc(page: u64, own_slot_a: u64 = 0) -> u64 {
+    if page == 0 { return 0 }
+    let lock_a = page + POOL_CONT_POP_LOCK_OFF
+    wait_raw_lock_uc(lock_a)
+    let tail_a = page + POOL_CONT_TAIL_OFF
+    let hdr = atomic_load_at<u64>(tail_a, .Relaxed)
+    if hdr == 0 {
+        let q_a = page + POOL_CONT_READY_OFF
+        if atomic_load_at<u64>(q_a, .Acquire) != 0 {
+            hdr = atomic_swap_at<u64>(q_a, 0, .AcqRel)
         }
     }
-    let tail_a: u64 = page + POOL_CONT_TAIL_OFF;
-    let hdr: u64 = std.rt.atomic_load_at<u64>(tail_a, std.sync.Ordering.Relaxed);
-    if hdr == 0u64 {
-        let q_a: u64 = page + POOL_CONT_READY_OFF;
-        if std.rt.atomic_load_at<u64>(q_a, std.sync.Ordering.Acquire) != 0u64 {
-            hdr = std.rt.atomic_swap_at<u64>(q_a, 0u64, std.sync.Ordering.AcqRel)
-        }
+    if hdr != 0 {
+        let next = atomic_load_at<u64>(hdr + CONT_QUEUE_NEXT, .Relaxed)
+        atomic_store_at<u64>(hdr + CONT_QUEUE_NEXT, 0, .Relaxed)
+        atomic_store_at<u64>(tail_a, next, .Release)
+        let _ = atomic_fetch_sub_at<u64>(page + POOL_CONT_COUNT_OFF, 1, .SeqCst)
+        if own_slot_a != 0 { atomic_store_at<u64>(own_slot_a, hdr, .Relaxed) }
     }
-    if hdr != 0u64 {
-        let next: u64 = std.rt.atomic_load_at<u64>(hdr + CONT_QUEUE_NEXT, std.sync.Ordering.Relaxed);
-        std.rt.atomic_store_at<u64>(hdr + CONT_QUEUE_NEXT, 0u64, std.sync.Ordering.Relaxed);
-        std.rt.atomic_store_at<u64>(tail_a, next, std.sync.Ordering.Release);
-        let _ = std.rt.atomic_fetch_sub_at<u64>(page + POOL_CONT_COUNT_OFF, 1u64, std.sync.Ordering.SeqCst)
-    }
-    let uprev: u32 = std.rt.atomic_swap_at<u32>(lock_a, 0u32, std.sync.Ordering.Release);
-    if uprev == 2u32 { wake_one_u32_raw(lock_a) }
-    if hdr == 0u64 { return 0u64 }
-    let prev: u64 = std.rt.atomic_swap_at<u64>(hdr + CONT_SCHED_STATE, CONT_SCHED_RUNNING, std.sync.Ordering.AcqRel);
+    let uprev = atomic_swap_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, .Release)
+    if uprev == std.sync.MUTEX_LOCKED_CONTENDED { wake_one_u32_raw(lock_a) }
+    if hdr == 0 { return 0 }
+    let prev = atomic_swap_at<u64>(hdr + CONT_SCHED_STATE, CONT_SCHED_RUNNING, .AcqRel)
     if prev != CONT_SCHED_QUEUED_PINNED && prev != CONT_SCHED_QUEUED_DIRECT {
-        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64);
-        return 0u64
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0)
+        return 0
     }
-    let round_a: u64 = hdr + CONT_HDR_BYTES;
-    loop (rc: u64 = std.rt.atomic_load_at<u64>(round_a, std.sync.Ordering.Acquire)) {
-        let st: u64 = rc & WAIT_STATE_MASK;
-        if st == WAIT_STATE_RUNNING { break }
-        if st != WAIT_STATE_READY && st != WAIT_STATE_ARMING && st != WAIT_STATE_PARKING {
-            rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64);
-            return 0u64
-        }
-        let (rp, rok): (u64, bool) = std.rt.atomic_cas_at<u64>(
-            round_a, rc, (rc & WAIT_STATE_CLEAR) | WAIT_STATE_RUNNING, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
-        );
-        if rok { break }
-        continue(rp)
+    let round_a = hdr + CONT_HDR_BYTES
+    if !wait_round_mark_running_uc(round_a) {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0)
+        return 0
     }
-    if prev == CONT_SCHED_QUEUED_PINNED {
-        let bell_a: u64 = round_a + WAIT_ROUND_BELL;
-        loop (u: u64 = std.rt.atomic_load_at<u64>(round_a, std.sync.Ordering.Acquire)) {
-            let ur: u64 = (u >> WAIT_REF_SHIFT) & WAIT_REF_MASK;
-            if ur == 0u64 {
-                rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64);
-                break
-            }
-            if (u & WAIT_STATE_MASK) == WAIT_STATE_RETIRING && ur == 1u64 && (u & WAIT_FLAG_RETIRE_WAIT) != 0u64 {
-                let un: u64 = ((u & WAIT_STATE_CLEAR) & WAIT_CTL_CLEAR_RETIRE_WAIT) | WAIT_STATE_DRAINING;
-                let (up, uok): (u64, bool) = std.rt.atomic_cas_at<u64>(round_a, u, un, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire);
-                if !uok { continue(up) }
-                let _ = std.rt.atomic_fetch_add_at<u32>(bell_a, 1u32, std.sync.Ordering.SeqCst);
-                wake_one_u32_raw(bell_a);
-                let _ = std.rt.atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel);
-                break
-            }
-            let (up, uok): (u64, bool) = std.rt.atomic_cas_at<u64>(round_a, u, u - WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire);
-            if uok { break }
-            continue(up)
-        }
-    }
+    if prev == CONT_SCHED_QUEUED_PINNED { wait_round_unpin_uc(round_a) }
     hdr
 }
 
 @overflow(trap)
 priv fn pool_cont_wake_if_needed(page: u64) {
-    if !pool_need_wake_after_seqcst(page) { return () }
-    if rt_try_run(rt_job_parts_fn(|| -> () {
-        pool_wake_or_spawn_on(page, 0u32, true)
-    })) != 0u8 {
+    if !pool_need_wake_after_seqcst(page) { return }
+    if rt_try_run(rt_job_parts_fn({ => pool_wake_or_spawn_on(page, 0u32, true) })) != 0u8 {
         unwind_recover_self_locks(page, pool_tid())
+        atomic_store_at<u32>(page + POOL_HANDOFF_PENDING_OFF, 1, .SeqCst)
+        pool_rescue_wake_from_peer(page)
     }
 }
 
 /// Enqueues a newly created 0-payload stackless continuation `(code, env)` onto the live global
 /// root pool `page` (ensuring at least one live detached worker exists first so the frame cannot
-/// strand on a workerless pool) and wakes/spawns a carrier if needed. `code` must match
-/// `@blood_rt_run_job`'s `fastcc i8(ptr)` closure ABI. Traps on heap-budget exhaustion / OOM
-/// inside [[cont_frame_alloc]] (matching `pool_fork`).
+/// strand on a workerless pool) and wakes/spawns a carrier if needed.
+///
+/// Ownership contract: `code` must match `@blood_rt_run_job`'s `fastcc i8(ptr)` closure ABI. When
+/// `env != 0`, the caller must keep the referenced memory stationary and valid across worker
+/// migration until the continuation finishes (the driver neither frees `env` nor returns a join
+/// handle). Under `RtMode.Library`, a recoverable trap in a detached continuation recovers self
+/// locks, retires and frees its frame, increments `ST_COMPLETED` (matching `pool_run_on_exec`),
+/// and discards the trap; under `RtMode.Program`, traps abort the process per `@blood_rt_run_job`.
+/// Traps on
+/// heap-budget exhaustion / OOM inside [[cont_frame_alloc]].
 @overflow(trap)
 pub fn pool_cont_spawn_on(page: u64, code: u64, env: u64) -> bool {
-    if std.os.target_os() == 3u8 { return false }
-    if std.perf.steps() != 0u64 || !rt_tls_has_ext512() { return false }
-    if !pool_page_is_real(page) || code == 0u64 { return false }
-    if page != std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) { return false }
-    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) != POOL_RUNNING { return false }
-    let sp0: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.Acquire);
-    if sp0 < 2u64 || pool_any_dead_on(page) {
-        let ok_box = ContParkCtx {};
-        let ok_a: u64 = cont_park_ctx_addr(ok_box);
-        if rt_try_run(rt_job_parts_fn(|| -> () {
-            rt_store_u64(ok_a, 0u64, if pool_ensure_first_worker_on(page) { 1u64 } else { 0u64 })
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0 || !rt_tls_has_ext512() { return false }
+    if !pool_page_is_real(page) || code == 0 { return false }
+    if page != atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire) { return false }
+    if atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) != POOL_RUNNING { return false }
+    let sp0 = atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .Acquire)
+    if sp0 < 2 || pool_any_dead_on(page) {
+        let ok_box = PoolContWord {}
+        let ok_a = pool_cont_word_addr(ok_box)
+        if rt_try_run(rt_job_parts_fn({ =>
+            rt_store_u64(ok_a, 0, if pool_ensure_first_worker_on(page) { 1 } else { 0 })
         })) != 0u8 {
-            unwind_recover_self_locks(page, pool_tid());
+            unwind_recover_self_locks(page, pool_tid())
             return false
         }
-        let ok: bool = rt_load_u64(ok_a, 0u64) != 0u64;
-        let _ = std.u64.black_box(ok_a);
+        let ok = rt_load_u64(ok_a, 0) != 0
+        let _ = std.u64.black_box(ok_a)
         if !ok { return false }
     }
-    let hdr: u64 = cont_frame_alloc(
-        ContFrameInit { root_code: code, root_env: env, arm_count: 1u16, gen: 1u64 },
-        0u64,
-        false,
-    );
-    pool_cont_push_owned_uc(page, hdr);
-    pool_cont_wake_if_needed(page);
+    pool_cont_spawn_push_uc(page, code, env)
+    pool_cont_wake_if_needed(page)
     true
 }
 
 /// Spawns `(code, env)` onto the live global pool's continuation ready queue (starting the pool
 /// if needed). Returns `false` without enqueuing on WASM, VM, pre-512B TLS, null `code`, pool-page
-/// map failure, or a pool that cannot start a detached worker (`width <= 1` / `POOL_NONE`). Traps
-/// on heap-budget exhaustion / OOM in [[cont_frame_alloc]].
+/// map failure, or a pool that cannot start a detached worker (`width <= 1` / `POOL_NONE`).
+/// See [[pool_cont_spawn_on]] for `env` lifetime and trap-accounting contracts.
 @overflow(trap)
 pub fn pool_cont_spawn(code: u64, env: u64) -> bool {
-    if std.os.target_os() == 3u8 { return false }
-    if std.perf.steps() != 0u64 || !rt_tls_has_ext512() || code == 0u64 { return false }
-    let page: u64 = pool_page();
-    if page == 0u64 { return false }
-    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) != POOL_RUNNING {
-        let _ = pool_start();
-    }
-    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) != POOL_RUNNING { return false }
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0 || !rt_tls_has_ext512() || code == 0 { return false }
+    let page = pool_page()
+    if page == 0 { return false }
+    if atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) != POOL_RUNNING { let _ = pool_start() }
+    if atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) != POOL_RUNNING { return false }
     pool_cont_spawn_on(page, code, env)
 }
 
 @inline
-@overflow(wrap)
-priv fn pool_cont_unlink_if_linked(line_a: u64, lock_a: u64, arm_a: u64) {
-    if !wait_arm_is_detached(arm_a) {
-        mutex_lock_raw(lock_a);
-        let _ = wait_line_unlink(line_a, arm_a);
-        mutex_unlock_raw(lock_a)
-    }
-}
-
-@inline
 @overflow(trap)
-priv fn pool_cont_requeue_running(page: u64, hdr: u64) {
-    pool_cont_push_owned_uc(page, hdr);
+priv fn pool_cont_requeue_running(page: u64, hdr: u64, own_slot_a: u64) {
+    pool_cont_push_owned_uc(page, hdr, own_slot_a)
     pool_cont_wake_if_needed(page)
 }
 
-/// Arms `next_hdr` (`CONT_SCHED_RUNNING`, embedded `WaitRound` in `WAIT_STATE_ARMING`) onto its
-/// wait source and commits the 2-phase cooperative park. Returns `true` when `next_hdr` is parked
-/// or requeued (ownership transferred out of caller), or `false` when the wait predicate was
-/// already ready or a concurrent wake raced (caller keeps `CONT_SCHED_RUNNING` ownership).
 @overflow(trap)
-priv fn pool_cont_arm_and_park(page: u64, next_hdr: u64, arm_kind: u64, a: u64, b: u64, c: u64) -> bool {
-    if arm_kind == CONT_ARM_YIELD {
-        pool_cont_requeue_running(page, next_hdr);
-        return true
+priv fn pool_cont_retire_free_slot(own_slot_a: u64) {
+    let hdr = atomic_load_at<u64>(own_slot_a, .Acquire)
+    if hdr != 0 {
+        wait_round_retire(cont_frame_round(hdr))
+        let h2 = atomic_swap_at<u64>(own_slot_a, 0, .AcqRel)
+        if h2 != 0 { cont_frame_free(h2) }
     }
-    let round_a: u64 = cont_frame_round(next_hdr);
-    let arm0: u64 = cont_frame_arm_at(next_hdr, 0u32);
-    if arm_kind == CONT_ARM_WAIT_FLAG {
-        let state_a: u64 = a;
-        let line_a: u64 = b;
-        let lock_a: u64 = c;
-        if state_a == 0u64 || line_a == 0u64 || lock_a == 0u64 {
-            let _ = wait_round_mark_running(round_a);
-            return false
-        }
-        mutex_lock_raw(lock_a);
-        if (std.rt.atomic_load_at<u32>(state_a, std.sync.Ordering.Acquire) & 1u32) != 0u32 {
-            mutex_unlock_raw(lock_a);
-            let _ = wait_round_mark_running(round_a);
-            return false
-        }
-        wait_line_push_back(line_a, arm0);
-        if (std.rt.atomic_load_at<u32>(state_a, std.sync.Ordering.Acquire) & 4u32) == 0u32 {
-            let _ = std.rt.atomic_fetch_or_at<u32>(state_a, 4u32, std.sync.Ordering.SeqCst)
-        }
-        if (std.rt.atomic_load_at<u32>(state_a, std.sync.Ordering.SeqCst) & 1u32) != 0u32 {
-            let _ = wait_line_unlink(line_a, arm0);
-            mutex_unlock_raw(lock_a);
-            let _ = wait_round_mark_running(round_a);
-            return false
-        }
-        mutex_unlock_raw(lock_a);
-        if cont_frame_begin_park(next_hdr) && cont_frame_commit_park(next_hdr) {
-            return true
-        }
-        pool_cont_unlink_if_linked(line_a, lock_a, arm0);
-        if !cont_frame_mark_running(next_hdr) {
-            rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
-        }
-        return false
-    }
-    let _ = wait_round_mark_running(round_a);
-    false
 }
 
-/// Runs or resumes `hdr` (already marked `CONT_SCHED_RUNNING`) under `rt_try_run` with isolated
-/// per-task TLS (`cancel_cell`, `cancel_hub`, `root_tag`, `job_id`, `mask_depth`), materializing
-/// and arming on [[CONT_STATE_PARKING]], bounding raced-wake inline resumes by `ran` against
-/// [[CONT_COOP_BUDGET]] and `pool_p_over(page)` / `pool_slot_holds_p`, and retiring/freeing `hdr`
-/// on completion or trap.
+@overflow(trap)
+priv fn pool_cont_retire_free_all(own_a: u64) {
+    let c = atomic_swap_at<u64>(own_a + CONT_OWN_CUR_OFF, 0, .AcqRel)
+    let n = atomic_swap_at<u64>(own_a + CONT_OWN_NEXT_OFF, 0, .AcqRel)
+    if c != 0 {
+        wait_round_retire(cont_frame_round(c))
+        cont_frame_free(c)
+    }
+    if n != 0 && n != c {
+        wait_round_retire(cont_frame_round(n))
+        cont_frame_free(n)
+    }
+}
+
+/// Runs or resumes `hdr` (already marked `CONT_SCHED_RUNNING` and stored at `own_a +
+/// CONT_OWN_CUR_OFF`) under `rt_try_run` with isolated per-task TLS (`TLS_POOL_RUN_HEAD`,
+/// `cancel_cell`, `cancel_hub`, `root_tag`, `job_id`, `mask_depth`), sanitizer arena teardown when
+/// `top && CACHE_SAN_ACTIVE`, and profiler enter/leave hooks. Under `RtMode.Library`, a
+/// recoverable trap recovers self locks, retires and frees its frame, increments `ST_COMPLETED`
+/// (matching `pool_run_on_exec`), and discards the trap.
 @overflow(trap)
 priv fn pool_cont_run_one(
     page: u64,
@@ -653,149 +746,269 @@ priv fn pool_cont_run_one(
     hdr: u64,
     scratch_a: u64,
     base_exp: u64,
+    own_a: u64,
+    top: bool,
     mut scratch: ContScratch,
     mut ran: u32,
 ) {
-    let ctx = ContParkCtx { scratch_ptr: scratch_a, base_export_depth: base_exp };
-    let ctx_a: u64 = cont_park_ctx_addr(ctx);
-    let prev_ctx: u64 = tls_get(TLS_CONT_CTX);
-    let prev_end: u64 = tls_get(TLS_CONT_END);
-    let prev_cancel_cell: u64 = tls_get(TLS_CANCEL_CELL);
-    let prev_cancel_hub: u64 = tls_get(TLS_CANCEL_HUB);
-    let prev_tag: u64 = tls_get(TLS_POOL_ROOT_TAG);
-    let prev_job_id: u64 = job_id_word();
-    let (prev_mask, prev_cont) = interrupt_save_clear();
+    let ctx = ContParkCtx { scratch_ptr: scratch_a, base_export_depth: base_exp }
+    let ctx_a = cont_park_ctx_addr(ctx)
+    let prev_run_head = tls_get(TLS_POOL_RUN_HEAD)
+    let (prev_ctx, prev_end) = cont_tls_save_clear()
+    let prev_cancel_cell = tls_get(TLS_CANCEL_CELL)
+    let prev_cancel_hub = tls_get(TLS_CANCEL_HUB)
+    let prev_tag = tls_get(TLS_POOL_ROOT_TAG)
+    let prev_job_id = job_id_word()
+    let (prev_mask, prev_cont) = interrupt_save_clear()
+    let wctx = if top { tls_get(TLS_WORKER_CTX) } else { 0 }
+    if prev_run_head != 0 {
+        atomic_store_at<u64>(own_a + CONT_OWN_RUN_HEAD_OFF, prev_run_head, .Relaxed)
+        tls_set(TLS_POOL_RUN_HEAD, 0)
+    }
+    let san = top && (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0
+    let arena_cap = if san { rt_state_get(STATE_ARENA_CAP) } else { 0 }
     loop (cur_hdr: u64 = hdr) {
-        ran = ran + 1u32;
-        let root_code: u64 = rt_load_u64(cur_hdr, CONT_ROOT_CODE);
-        let root_env: u64 = rt_load_u64(cur_hdr, CONT_ROOT_ENV);
-        let is_resume: bool = cont_frame_payload_bytes(cur_hdr) > 0u64
-            || (rt_load_u64(cur_hdr, CONT_OWNER_NEXT) & CONT_OWNER_RESUMED_BIT) != 0u64;
-        cont_scratch_reset(mut scratch);
-        rt_store_u64(ctx_a, 8u64, 0u64);
-        rt_store_u64(ctx_a, 16u64, 0u64);
-        rt_store_u64(ctx_a, 24u64, 0u64);
-        rt_store_u64(ctx_a, 32u64, 0u64);
-        rt_store_u64(ctx_a, 40u64, WAIT_DEADLINE_NONE);
-        tls_set(TLS_CANCEL_CELL, 0u64);
-        tls_set(TLS_CANCEL_HUB, 0u64);
-        tls_set(TLS_POOL_ROOT_TAG, 0u64);
-        let _ = job_id_enter(false);
-        tls_set(TLS_MASK_DEPTH, rt_load_u64(cur_hdr, CONT_MASK_DEPTH));
-        tls_set(TLS_CONT_CTX, ctx_a);
+        ran = ran + 1
+        let root_code = rt_load_u64(cur_hdr, CONT_ROOT_CODE)
+        let root_env = rt_load_u64(cur_hdr, CONT_ROOT_ENV)
+        let is_resume = cont_frame_payload_bytes(cur_hdr) > 0
+            || (rt_load_u64(cur_hdr, CONT_OWNER_NEXT) & CONT_OWNER_RESUMED_BIT) != 0
+        cont_scratch_reset(mut scratch)
+        rt_store_u64(ctx_a, CONT_CTX_ARM_KIND_OFF, 0)
+        rt_store_u64(ctx_a, CONT_CTX_A_OFF, 0)
+        rt_store_u64(ctx_a, CONT_CTX_B_OFF, 0)
+        rt_store_u64(ctx_a, CONT_CTX_C_OFF, 0)
+        rt_store_u64(ctx_a, CONT_CTX_DEADLINE_OFF, WAIT_DEADLINE_NONE)
+        tls_set(TLS_CANCEL_CELL, 0)
+        tls_set(TLS_CANCEL_HUB, 0)
+        tls_set(TLS_POOL_ROOT_TAG, 0)
+        let _ = job_id_enter(false)
+        tls_set(TLS_MASK_DEPTH, rt_load_u64(cur_hdr, CONT_MASK_DEPTH))
+        tls_set(TLS_CONT_CTX, ctx_a)
         if is_resume {
-            tls_set(TLS_CONT_END, cont_frame_payload_ptr(cur_hdr));
+            tls_set(TLS_CONT_END, cont_frame_payload_ptr(cur_hdr))
             tls_set(TLS_CONT_STATE, CONT_STATE_RESUMING)
         } else {
-            tls_set(TLS_CONT_END, 0u64);
+            tls_set(TLS_CONT_END, 0)
             tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
         }
-        let pay_flag: u64 = if root_env == 0u64 { 0u64 } else { 1u64 };
-        let trap: u8 = rt_try_run((root_code, root_env, pay_flag));
-        let st: u64 = tls_get(TLS_CONT_STATE);
-        let saved_mask: u64 = tls_get(TLS_MASK_DEPTH);
-        tls_set(TLS_CONT_CTX, 0u64);
-        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING);
-        tls_set(TLS_CONT_END, 0u64);
+        let prof_job = rt_prof_job_enter()
+        if prof_job {
+            if wctx != 0 { rt_store_u64(wctx, WCTX_PROF, 1) }
+            atomic_store_at<u64>(own_a + CONT_OWN_PROF_WCTX_OFF, wctx, .Relaxed)
+            atomic_store_at<u64>(own_a + CONT_OWN_PROF_ACTIVE_OFF, 1, .Release)
+        }
+        let pay_flag: u64 = if root_env == 0 { 0 } else { 1 }
+        let trap: u8 = if san && !worker_try_enter_cap(arena_cap) {
+            TRAP_ARENA_OUT_OF_MEMORY
+        } else {
+            rt_try_run((root_code, root_env, pay_flag))
+        }
+        let st = tls_get(TLS_CONT_STATE)
+        let saved_mask = tls_get(TLS_MASK_DEPTH)
+        tls_set(TLS_CONT_CTX, 0)
+        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+        tls_set(TLS_CONT_END, 0)
+        if san {
+            let tt = rt_try_run(rt_job_parts_fn({ => worker_teardown(true) }))
+            if tt != 0u8 && trap == 0u8 { trap = tt }
+            if rt_state_get(STATE_ARENA_BASE) != 0 {
+                let _ = rt_try_run(rt_job_parts_fn({ => worker_teardown(false) }))
+            }
+        }
+        if prof_job {
+            rt_prof_flush_thread(false)
+            if atomic_swap_at<u64>(own_a + CONT_OWN_PROF_ACTIVE_OFF, 0, .AcqRel) != 0 {
+                if wctx != 0 { rt_store_u64(wctx, WCTX_PROF, 0) }
+                rt_prof_job_leave()
+            }
+        }
         if trap == 0u8 && st == CONT_STATE_PARKING {
-            let arm_kind: u64 = rt_load_u64(ctx_a, 8u64);
-            let a: u64 = rt_load_u64(ctx_a, 16u64);
-            let b: u64 = rt_load_u64(ctx_a, 24u64);
-            let c: u64 = rt_load_u64(ctx_a, 32u64);
-            let dl: u64 = rt_load_u64(ctx_a, 40u64);
-            let next_hdr: u64 = cont_scratch_materialize(
+            let arm_kind = rt_load_u64(ctx_a, CONT_CTX_ARM_KIND_OFF)
+            let a = rt_load_u64(ctx_a, CONT_CTX_A_OFF)
+            let b = rt_load_u64(ctx_a, CONT_CTX_B_OFF)
+            let c = rt_load_u64(ctx_a, CONT_CTX_C_OFF)
+            let dl = rt_load_u64(ctx_a, CONT_CTX_DEADLINE_OFF)
+            let next_hdr = cont_scratch_materialize(
                 mut scratch,
                 ContFrameInit {
                     root_code, root_env,
                     mask_depth: saved_mask,
                     deadline_ns: dl,
                     home_worker: slot.to_u16(),
-                    arm_count: 1u16,
-                    gen: 1u64,
+                    arm_count: 1,
+                    gen: 1,
                 },
-            );
-            rt_store_u64(next_hdr, CONT_OWNER_NEXT, CONT_OWNER_RESUMED_BIT);
-            wait_round_retire(cont_frame_round(cur_hdr));
-            cont_frame_free(cur_hdr);
-            if pool_cont_arm_and_park(page, next_hdr, arm_kind, a, b, c) { break }
-            if ran >= CONT_COOP_BUDGET || pool_p_over(page) || !pool_slot_holds_p(page, slot) || pool_ioslot_should_yield_on(page, slot) {
-                pool_cont_requeue_running(page, next_hdr);
+            )
+            atomic_store_at<u64>(own_a + CONT_OWN_NEXT_OFF, next_hdr, .Relaxed)
+            atomic_store_at<u64>(next_hdr + CONT_OWNER_NEXT, CONT_OWNER_RESUMED_BIT | CONT_OWNER_POOL_BIT, .Release)
+            pool_cont_retire_free_slot(own_a + CONT_OWN_CUR_OFF)
+            let parked = if arm_kind == CONT_ARM_YIELD {
+                pool_cont_requeue_running(page, next_hdr, own_a + CONT_OWN_NEXT_OFF)
+                true
+            } else if arm_kind == CONT_ARM_WAIT_FLAG {
+                pool_cont_park_wait_flag_uc(next_hdr, a, b, c, own_a + CONT_OWN_NEXT_OFF)
+            } else {
+                let _ = wait_round_mark_running_uc(next_hdr + CONT_HDR_BYTES)
+                false
+            }
+            if parked { break }
+            if ran >= CONT_COOP_BUDGET
+                || pool_p_over(page)
+                || !pool_slot_holds_p(page, slot)
+                || pool_ioslot_should_yield_on(page, slot)
+            {
+                pool_cont_requeue_running(page, next_hdr, own_a + CONT_OWN_NEXT_OFF)
                 break
             }
+            atomic_store_at<u64>(own_a + CONT_OWN_CUR_OFF, next_hdr, .Relaxed)
+            atomic_store_at<u64>(own_a + CONT_OWN_NEXT_OFF, 0, .Relaxed)
             continue(next_hdr)
         }
-        cont_scratch_reset(mut scratch);
-        wait_round_retire(cont_frame_round(cur_hdr));
-        cont_frame_free(cur_hdr);
-        pool_stat_completed_inc(page, slot);
+        cont_scratch_reset(mut scratch)
+        pool_cont_retire_free_slot(own_a + CONT_OWN_CUR_OFF)
+        pool_stat_completed_inc(page, slot)
         if trap != 0u8 { unwind_recover_self_locks(page, pool_tid()) }
         break
-    };
+    }
     // Restore straight-line (not inside `defer`) so compiler-emitted `UnwindEnd` cannot clobber
     // the restored `TLS_MASK_DEPTH` low-32 counter (matching `pool_run_on_exec`).
-    tls_set(TLS_CONT_CTX, prev_ctx);
-    tls_set(TLS_CONT_END, prev_end);
-    tls_set(TLS_CANCEL_CELL, prev_cancel_cell);
-    tls_set(TLS_CANCEL_HUB, prev_cancel_hub);
-    tls_set(TLS_POOL_ROOT_TAG, prev_tag);
-    job_id_restore(prev_job_id);
-    interrupt_restore(prev_mask, prev_cont);
+    if prev_run_head != 0 {
+        atomic_store_at<u64>(own_a + CONT_OWN_RUN_HEAD_OFF, 0, .Relaxed)
+        tls_set(TLS_POOL_RUN_HEAD, prev_run_head)
+    }
+    cont_tls_restore(prev_ctx, prev_end)
+    tls_set(TLS_CANCEL_CELL, prev_cancel_cell)
+    tls_set(TLS_CANCEL_HUB, prev_cancel_hub)
+    tls_set(TLS_POOL_ROOT_TAG, prev_tag)
+    job_id_restore(prev_job_id)
+    interrupt_restore(prev_mask, prev_cont)
     let _ = std.u64.black_box(ctx_a)
 }
 
 /// Runs up to [[CONT_COOP_BUDGET]] continuation steps from `page` on a detached worker
 /// (`1 <= slot < POOL_MAX_SLOTS`), popping strictly one frame at a time so remaining queued frames
-/// stay visible to sibling workers (preventing hoarding deadlocks if a continuation blocks on a
-/// sibling and preventing stranded frames on `_longjmp` traps). Returns `true` if at least one
-/// continuation ran.
+/// stay visible to sibling workers. Checks [[pool_ioslot_should_yield_on]] up front before popping
+/// the first frame, caches the `rt_try_run` `TLS_EXPORT_DEPTH` delta once per pool page, and guards
+/// owned frame/scratch cleanup via [[ContCleanupNode]] when inside a recoverable `@export` frame.
 @overflow(trap)
 priv fn pool_cont_drain_on(page: u64, slot: u64, top: bool) -> bool {
     if std.os.target_os() == 3u8 { return false }
-    if slot == 0u64 || slot >= POOL_MAX_SLOTS || std.perf.steps() != 0u64 || !rt_tls_has_ext512() { return false }
+    if slot == 0 || slot >= POOL_MAX_SLOTS || std.perf.steps() != 0 || !rt_tls_has_ext512() { return false }
     if !top && rt_load_u64(page_deque_at(page, slot), DQ_HELP) > HELP_DEPTH_MAX { return false }
-    if std.rt.atomic_load_at<u64>(page + POOL_CONT_COUNT_OFF, std.sync.Ordering.Relaxed) == 0u64 { return false }
-    let prev_busy: u64 = pool_enter_claim_on(page, slot, top);
+    if pool_ioslot_should_yield_on(page, slot) { return false }
+    if atomic_load_at<u64>(page + POOL_CONT_COUNT_OFF, .Relaxed) == 0 { return false }
+    let prev_busy = pool_enter_claim_on(page, slot, top)
     if prev_busy == CLAIM_DENIED { return false }
-    let first: u64 = pool_cont_pop_one_uc(page);
-    if first == 0u64 {
-        pool_leave_exec_on(page, slot, prev_busy);
+    let own = PoolContOwn {}
+    let own_a = pool_cont_own_addr(own)
+    let cleanup_node = ContCleanupNode {}
+    let cleanup_at = cont_cleanup_node_addr(cleanup_node)
+    let cleanup_keep: u64 = 0
+    let cleanup_pushed = false
+    if tls_get(std.sync.TLS_EXPORT_DEPTH) != 0 {
+        let cleanup = rt_job_parts_fn({ =>
+            if atomic_swap_at<u64>(own_a + CONT_OWN_PROF_ACTIVE_OFF, 0, .AcqRel) != 0 {
+                let wc = atomic_load_at<u64>(own_a + CONT_OWN_PROF_WCTX_OFF, .Acquire)
+                if wc != 0 { rt_store_u64(wc, WCTX_PROF, 0) }
+                rt_prof_job_leave()
+            }
+            let prh = atomic_swap_at<u64>(own_a + CONT_OWN_RUN_HEAD_OFF, 0, .AcqRel)
+            if prh != 0 { tls_set(TLS_POOL_RUN_HEAD, prh) }
+            pool_cont_retire_free_all(own_a)
+            let sp = atomic_swap_at<u64>(own_a + CONT_OWN_SCRATCH_OFF, 0, .AcqRel)
+            if sp != 0 { cont_scratch_free_spill_at(sp) }
+        })
+        if cleanup.0 != 0 {
+            cleanup_keep = if cleanup.2 == 0 { 0 } else { cleanup.1 }
+            unwind_cleanup_push(cleanup_at, cleanup.0, cleanup_keep)
+            cleanup_pushed = true
+        }
+    }
+    defer {
+        if cleanup_pushed {
+            unwind_cleanup_pop(cleanup_at)
+            let _ = std.u64.black_box(cleanup_at)
+            let _ = std.u64.black_box(cleanup_keep)
+        }
+        pool_cont_retire_free_all(own_a)
+        let _ = std.u64.black_box(own_a)
+    }
+    let first = pool_cont_pop_one_uc(page, own_a + CONT_OWN_CUR_OFF)
+    if first == 0 {
+        pool_leave_exec_on(page, slot, prev_busy)
         return false
     }
-    pool_commit_exec_on(page, slot);
-    defer pool_leave_exec_on(page, slot, prev_busy);
-    let _ = pool_search_leave_on(page, slot);
-    if pool_cont_has_work_on(page) {
-        std.sync.fence(std.sync.Ordering.SeqCst);
+    pool_commit_exec_on(page, slot)
+    defer pool_leave_exec_on(page, slot, prev_busy)
+    let (_, was_last) = pool_search_dec_on(page, slot)
+    if was_last {
+        std.sync.fence(.SeqCst)
+        if pool_any_work_on(page) { pool_cont_wake_if_needed(page) }
+    } else if pool_cont_has_work_on(page) {
+        std.sync.fence(.SeqCst)
         pool_cont_wake_if_needed(page)
     }
-    let probe = ContParkCtx {};
-    let probe_a: u64 = cont_park_ctx_addr(probe);
-    let _ = rt_try_run(rt_job_parts_fn(|| -> () {
-        rt_store_u64(probe_a, 0u64, tls_get(std.sync.TLS_EXPORT_DEPTH))
-    }));
-    let base_exp: u64 = rt_load_u64(probe_a, 0u64);
-    let _ = std.u64.black_box(probe_a);
-    let sbuf = ContScratchBuf {};
-    let sbuf_a: u64 = cont_scratch_buf_addr(sbuf);
-    let scratch: ContScratch = cont_scratch_init(sbuf_a, 4096u64);
-    let scratch_a: u64 = cont_scratch_ptr(scratch);
+    let exp_delta_enc = atomic_load_at<u64>(page + POOL_CONT_EXP_DELTA_OFF, .Acquire)
+    let exp_delta: u64 = if exp_delta_enc != 0 {
+        exp_delta_enc - 1
+    } else {
+        let before = tls_get(std.sync.TLS_EXPORT_DEPTH)
+        let probe = PoolContWord {}
+        let probe_a = pool_cont_word_addr(probe)
+        if rt_try_run(rt_job_parts_fn({ =>
+            rt_store_u64(probe_a, 0, tls_get(std.sync.TLS_EXPORT_DEPTH))
+        })) != 0u8 {
+            unwind_recover_self_locks(page, pool_tid())
+            pool_cont_requeue_running(page, first, own_a + CONT_OWN_CUR_OFF)
+            return false
+        }
+        let after = rt_load_u64(probe_a, 0)
+        let _ = std.u64.black_box(probe_a)
+        let d = sub_sat_u64(after, before)
+        atomic_store_at<u64>(page + POOL_CONT_EXP_DELTA_OFF, d + 1, .Release)
+        d
+    }
+    let base_exp = tls_get(std.sync.TLS_EXPORT_DEPTH) + exp_delta
+    let sbuf = ContScratchBuf {}
+    let sbuf_a = cont_scratch_buf_addr(sbuf)
+    let scratch = cont_scratch_init(sbuf_a, CONT_SCRATCH_BYTES)
+    let scratch_a = cont_scratch_ptr(scratch)
+    atomic_store_at<u64>(own_a + CONT_OWN_SCRATCH_OFF, scratch_a, .Relaxed)
     defer {
-        cont_scratch_drop(move scratch);
+        atomic_store_at<u64>(own_a + CONT_OWN_SCRATCH_OFF, 0, .Relaxed)
+        cont_scratch_drop(move scratch)
         let _ = std.u64.black_box(sbuf_a)
-    };
-    let ran: u32 = 0u32;
-    pool_cont_run_one(page, slot, first, scratch_a, base_exp, mut scratch, mut ran);
-    while ran < CONT_COOP_BUDGET && !pool_p_over(page) && pool_slot_holds_p(page, slot) && !pool_ioslot_should_yield_on(page, slot) {
-        if std.rt.atomic_load_at<u64>(page + POOL_CONT_COUNT_OFF, std.sync.Ordering.Relaxed) == 0u64 { break }
-        let hdr: u64 = pool_cont_pop_one_uc(page);
-        if hdr == 0u64 { break }
-        pool_cont_run_one(page, slot, hdr, scratch_a, base_exp, mut scratch, mut ran)
+    }
+    let ran: u32 = 0
+    pool_cont_run_one(page, slot, first, scratch_a, base_exp, own_a, top, mut scratch, mut ran)
+    while ran < CONT_COOP_BUDGET
+        && !pool_p_over(page)
+        && pool_slot_holds_p(page, slot)
+        && !pool_ioslot_should_yield_on(page, slot)
+    {
+        if atomic_load_at<u64>(page + POOL_CONT_COUNT_OFF, .Relaxed) == 0 { break }
+        let hdr = pool_cont_pop_one_uc(page, own_a + CONT_OWN_CUR_OFF)
+        if hdr == 0 { break }
+        pool_cont_run_one(page, slot, hdr, scratch_a, base_exp, own_a, top, mut scratch, mut ran)
     }
     if pool_cont_has_work_on(page) {
-        std.sync.fence(std.sync.Ordering.SeqCst);
+        std.sync.fence(.SeqCst)
         pool_cont_wake_if_needed(page)
     }
     true
+}
+
+/// Claims at most one stranded continuation frame under `POOL_SPAWN_LOCK_OFF` when no live
+/// detached worker exists on `page`, returning `0` otherwise.
+/// Lock order: `POOL_SPAWN_LOCK_OFF -> POOL_CONT_POP_LOCK_OFF`.
+@overflow(trap)
+priv fn pool_retire_cont_one_on(page: u64) -> u64 {
+    pool_spawn_lock_no_hint(page)
+    let sp = atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .Acquire)
+    let hdr = if sp >= 2 && pool_has_live_worker_on(page, sp) { 0 } else { pool_cont_pop_one_uc(page, 0) }
+    pool_spawn_unlock_and_recheck_wake_only(page, true)
+    hdr
 }
 
 /// Advances `POOL_WAKE_EPOCH_OFF` (`SeqCst`) whenever an unwind quiescence scan is active.
@@ -983,7 +1196,9 @@ pub const DQ_PUSH_SEQ: u64 = 80
 pub const DQ_DEEP_EXEC: u64 = 88
 /// Owner-only top-level dispatch counter; polls the global injector once every [[POOL_INJ_POLL_TICK]].
 priv const DQ_TICK: u64 = 96
-// Offset `112..120` is currently unused (reserved) between `DQ_TICK` and `DQ_SEARCHING`.
+/// Owner-only alternation bitmask (`DQ_CONT_TURN_IDLE` / `DQ_CONT_TURN_TICK`) balancing
+/// continuation draining against injector polling and work-stealing.
+priv const DQ_CONT_TURN: u64 = 112
 /// Owner-only flag (`0` or `1`) indicating this detached slot (`slot >= 1`) holds one unit of
 /// [[POOL_SEARCHING_OFF]]. Kept on the owner's 128-byte line (`< DQ_TOP`) to avoid false sharing
 /// with thief `CAS` traffic on `DQ_TOP`.
@@ -4927,6 +5142,7 @@ priv fn pool_init_slot_with(page: u64, slot: u64, keep_jobs: bool) -> bool {
     for k: u64 in 0..HELP_DEPTH_MAX { pool_st(page_exec_live_at(page, slot, k), 0) }
     std.rt.atomic_store_at<u64>(d + DQ_DEEP_EXEC, 0, std.sync.Ordering.SeqCst);
     rt_store_u64(d, DQ_TICK, 0);
+    rt_store_u64(d, DQ_CONT_TURN, 0);
     std.rt.atomic_store_at<u64>(d + DQ_SEARCHING, 0, std.sync.Ordering.Relaxed);
     pool_st(page_tid_at(page, slot), 0);
     if !keep_jobs {
@@ -5276,8 +5492,9 @@ priv fn pool_worker_available(page: u64, slot: u64) -> bool {
     true
 }
 
-/// Stealable jobs queued across deques `0..spawned` and the injector, each deque's top read before
-/// its bottom so a steal racing the read can only inflate the count, never hide a job.
+/// Stealable jobs queued across deques `0..spawned`, the injector, and the continuation queue
+/// (conservative reservation), each deque's top read before its bottom so a steal racing the read
+/// can only inflate the count, never hide a job.
 @overflow(trap)
 priv fn pool_queued(page: u64, spawned: u64) -> u64 {
     let total: u64 = 0u64;
@@ -5675,7 +5892,8 @@ priv fn pool_start_init_body(page: u64, cpus: u64, limit: u64, quota_cpus: u64, 
     std.rt.atomic_store_at<u64>(page + POOL_CONT_READY_OFF, 0u64, std.sync.Ordering.Relaxed);
     std.rt.atomic_store_at<u32>(page + POOL_CONT_POP_LOCK_OFF, 0u32, std.sync.Ordering.Relaxed);
     std.rt.atomic_store_at<u64>(page + POOL_CONT_TAIL_OFF, 0u64, std.sync.Ordering.Relaxed);
-    std.rt.atomic_store_at<u64>(page + POOL_CONT_COUNT_OFF, 0u64, std.sync.Ordering.Relaxed);
+    atomic_store_at<u64>(page + POOL_CONT_COUNT_OFF, 0, .Relaxed)
+    atomic_store_at<u64>(page + POOL_CONT_EXP_DELTA_OFF, 0, .Relaxed)
     pool_st(page + POOL_EXT_COMPLETED_OFF, 0);
     pool_st(page + POOL_RESCUE_SNAP_OFF, 0);
     pool_st(page + POOL_KEEPALIVE_NS_OFF, 0);
@@ -6078,12 +6296,25 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64) {
             let d: u64 = page_deque_at(page, slot);
             let tick: u64 = rt_load_u64(d, DQ_TICK) + 1;
             let local_ran: bool = if tick >= POOL_INJ_POLL_TICK {
-                rt_store_u64(d, DQ_TICK, 0);
-                (!pool_ioslot_should_yield_on(page, slot) && pool_cont_drain_on(page, slot, true)) || pool_top_try_inj_on(page, slot, d, false) || pool_pop_run_on(page, slot, d, true)
+                if pool_cont_take_turn_bit(d, DQ_CONT_TURN_TICK) {
+                    if pool_cont_drain_on(page, slot, true) {
+                        // Keep DQ_TICK saturated so the next iteration still runs the periodic injector poll.
+                        rt_store_u64(d, DQ_TICK, POOL_INJ_POLL_TICK)
+                        true
+                    } else {
+                        rt_store_u64(d, DQ_TICK, 0)
+                        pool_top_try_inj_on(page, slot, d, false) || pool_pop_run_on(page, slot, d, true)
+                    }
+                } else {
+                    rt_store_u64(d, DQ_TICK, 0)
+                    pool_top_try_inj_on(page, slot, d, false)
+                        || pool_cont_drain_on(page, slot, true)
+                        || pool_pop_run_on(page, slot, d, true)
+                }
             } else {
-                rt_store_u64(d, DQ_TICK, tick);
+                rt_store_u64(d, DQ_TICK, tick)
                 pool_pop_run_on(page, slot, d, true)
-            };
+            }
             if local_ran {
                 rt_store_u64(ctx_a, WCTX_CONSEC, 0);
                 let _ = pool_search_leave_on(page, slot);
@@ -6096,9 +6327,11 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64) {
                 pool_help_on(page, slot, true, 0, 0)
             } else if io_yield {
                 false
-            } else {
+            } else if pool_cont_take_turn_bit(d, DQ_CONT_TURN_IDLE) {
                 pool_cont_drain_on(page, slot, true) || pool_top_try_inj_on(page, slot, d, true)
-            };
+            } else {
+                pool_top_try_inj_on(page, slot, d, true) || pool_cont_drain_on(page, slot, true)
+            }
             if ran {
                 rt_store_u64(ctx_a, WCTX_CONSEC, 0);
                 let _ = pool_search_leave_on(page, slot);
@@ -6532,6 +6765,23 @@ priv fn pool_retire_stranded_jobs_with(page: u64, my_tid: u64, ext_slot_a: u64, 
                     unwind_recover_self_locks(page, my_tid)
                 }
             }
+        }
+    }
+    while pool_cont_has_work_on(page) {
+        rt_store_u64(slot_a, 0, 0)
+        if rt_try_run(rt_job_parts_fn({ =>
+            rt_store_u64(slot_a, 0, pool_retire_cont_one_on(page))
+        })) != 0u8 {
+            unwind_recover_self_locks(page, my_tid)
+            break
+        }
+        let hdr = rt_load_u64(slot_a, 0)
+        if hdr == 0 { break }
+        if rt_try_run(rt_job_parts_fn({ =>
+            wait_round_retire(cont_frame_round(hdr))
+            cont_frame_free(hdr)
+        })) != 0u8 {
+            unwind_recover_self_locks(page, my_tid)
         }
     }
     let _ = std.rt.atomic_fetch_sub_at<u64>(page + POOL_RETIRING_OFF, 1, std.sync.Ordering.SeqCst);
@@ -8534,7 +8784,7 @@ priv fn pool_own_work(d: u64) -> bool {
     std.rt.atomic_load_at<u64>(d + DQ_TOP, std.sync.Ordering.Acquire) < std.rt.atomic_load_at<u64>(d + DQ_BOTTOM, std.sync.Ordering.Acquire)
 }
 
-/// Whether any initialized deque or the injector on `page` holds a job.
+/// Whether any initialized deque, the injector, or the continuation queue on `page` holds work.
 @overflow(trap)
 priv fn pool_any_work_on(page: u64) -> bool {
     if pool_cont_has_work_on(page) { return true }
@@ -8707,7 +8957,15 @@ priv fn pool_help_on(page: u64, me: u64, top: bool, live: u64, cell: u64) -> boo
     if !mine && pool_pop_run_on(page, me, d, top) { return true }
     if depth >= HELP_DEPTH_MAX { return false }
     pool_st(d + DQ_HELP, depth + 1);
-    let ran: bool = (me >= 1u64 && pool_cont_drain_on(page, me, top)) || pool_inj_run_on(page, 0, 0, want_tag, me, depth, top) || pool_steal_run_on(page, me, d, depth, want_tag, top)
+    let ran: bool = if me >= 1 && pool_cont_take_turn_bit(d, DQ_CONT_TURN_IDLE) {
+        pool_cont_drain_on(page, me, top)
+            || pool_inj_run_on(page, 0, 0, want_tag, me, depth, top)
+            || pool_steal_run_on(page, me, d, depth, want_tag, top)
+    } else {
+        pool_inj_run_on(page, 0, 0, want_tag, me, depth, top)
+            || pool_steal_run_on(page, me, d, depth, want_tag, top)
+            || (me >= 1 && pool_cont_drain_on(page, me, top))
+    }
     pool_st(d + DQ_HELP, depth);
     ran
 }
@@ -9178,10 +9436,7 @@ priv fn pool_run_on_exec(
     tls_set(TLS_PENDING_BOX, 0u64);
     tls_set(TLS_PENDING_DROP, 0u64);
     let (prev_mask, prev_cont) = interrupt_save_clear();
-    let ext512_r: bool = std.os.target_os() != 3u8 && std.perf.steps() == 0u64 && rt_tls_has_ext512();
-    let prev_cctx: u64 = if ext512_r { tls_get(TLS_CONT_CTX) } else { 0u64 };
-    let prev_cend: u64 = if ext512_r { tls_get(TLS_CONT_END) } else { 0u64 };
-    if ext512_r && (prev_cctx != 0u64 || prev_cend != 0u64) { tls_set(TLS_CONT_CTX, 0u64); tls_set(TLS_CONT_END, 0u64) }
+    let (prev_cctx, prev_cend) = cont_tls_save_clear()
     let _ = job_id_enter(forked_inline);
     if job.tag != 0u32 { tls_set(TLS_POOL_ROOT_TAG, job.tag.to_u64()) }
     let prof_job: bool = rt_prof_job_enter();
@@ -9206,7 +9461,7 @@ priv fn pool_run_on_exec(
     tls_set(TLS_PENDING_DROP, prev_pd);
     tls_set(TLS_CANCEL_CELL, prev_cancel_cell);
     tls_set(TLS_CANCEL_HUB, prev_cancel_hub);
-    if ext512_r { tls_set(TLS_CONT_CTX, prev_cctx); tls_set(TLS_CONT_END, prev_cend) }
+    cont_tls_restore(prev_cctx, prev_cend)
     interrupt_restore(prev_mask, prev_cont);
     job_id_restore(prev_job_id);
     if san {
@@ -9284,10 +9539,7 @@ pub fn pool_run_inline(live: u64, code: u64, env: u64, pay: u64) {
     tls_set(TLS_PENDING_BOX, 0u64);
     tls_set(TLS_PENDING_DROP, 0u64);
     let (prev_mask, prev_cont) = interrupt_save_clear();
-    let ext512_i: bool = std.os.target_os() != 3u8 && std.perf.steps() == 0u64 && rt_tls_has_ext512();
-    let prev_cctx_i: u64 = if ext512_i { tls_get(TLS_CONT_CTX) } else { 0u64 };
-    let prev_cend_i: u64 = if ext512_i { tls_get(TLS_CONT_END) } else { 0u64 };
-    if ext512_i && (prev_cctx_i != 0u64 || prev_cend_i != 0u64) { tls_set(TLS_CONT_CTX, 0u64); tls_set(TLS_CONT_END, 0u64) }
+    let (prev_cctx_i, prev_cend_i) = cont_tls_save_clear()
     let _ = job_id_enter(true);
     let prof_job: bool = rt_prof_job_enter();
     provide { JobSys } { JobSys.run(code, at) };
@@ -9296,7 +9548,7 @@ pub fn pool_run_inline(live: u64, code: u64, env: u64, pay: u64) {
     tls_set(TLS_PENDING_DROP, prev_pd);
     tls_set(TLS_CANCEL_CELL, prev_cancel_cell);
     tls_set(TLS_CANCEL_HUB, prev_cancel_hub);
-    if ext512_i { tls_set(TLS_CONT_CTX, prev_cctx_i); tls_set(TLS_CONT_END, prev_cend_i) }
+    cont_tls_restore(prev_cctx_i, prev_cend_i)
     interrupt_restore(prev_mask, prev_cont);
     job_id_restore(prev_job_id);
     tls_set(TLS_POOL_ROOT_TAG, prev_tag);
@@ -9646,7 +9898,7 @@ priv fn enter_blocking_impl(page: u64, kind: BlockKind) -> BlockToken {
 }
 
 /// Indirect dispatch target installed at `POOL_HOOK_OFF` by [[pool_page]]. Decouples
-/// [[enter_blocking]] and [[exit_blocking]] from `PoolTasks` reachability in binaries that
+/// [[enter_blocking]], [[exit_blocking]], and [[pool_cont_wake]] from `PoolTasks` reachability in binaries that
 /// never map a pool page; emitted bare (no `setjmp` or export frame) by `compiler/llvm/unit/export.blood`.
 @c_fn("blood_rt_pool_hook") @overflow(wrap)
 pub fn pool_hook_entry(op: u64, page: u64, a: u64, b: u64, c: u64) -> u64 {
@@ -9667,8 +9919,8 @@ pub fn pool_hook_entry(op: u64, page: u64, a: u64, b: u64, c: u64) -> u64 {
     } else if op == POOL_HOOK_CONT_WAKE {
         if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) == POOL_RUNNING {
             if a != 0u64 {
-                if !pool_wake_parked_only_on(page, 0u32) {
-                    std.rt.atomic_store_at<u32>(page + POOL_HANDOFF_PENDING_OFF, 1u32, std.sync.Ordering.SeqCst);
+                if !unwind_wake_parked_detached(page, POOL_MAX_SLOTS) {
+                    atomic_store_at<u32>(page + POOL_HANDOFF_PENDING_OFF, 1, .SeqCst)
                     pool_rescue_wake_from_peer(page)
                 }
             } else {
@@ -10292,7 +10544,7 @@ priv fn unwind_drain_inj(page: u64, my_tid: u64, live: u64) {
     std.rt.mutex_unlock_at(lock_a, owner_a)
 }
 
-/// Whether any pool deque or the off-pool injector ring currently holds queued work.
+/// Whether any pool deque, the off-pool injector ring, or the continuation queue currently holds work.
 @overflow(wrap)
 priv fn unwind_queues_have_work(page: u64, width: u64) -> bool {
     for k: u64 in 0u64..width {

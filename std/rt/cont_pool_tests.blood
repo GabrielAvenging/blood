@@ -1,250 +1,673 @@
-/// End-to-end integration tests for stackless continuation scheduling on `PoolTasks` (Track C3d-1):
-/// non-hoarding `ContReadyQueue` pop, detached-worker wake/spawn, `WaitFlag` broadcast wake,
-/// `cont_scratch_reserve_c` double-park/resume, pre-set flag immediate resume, yield requeue,
-/// 0-payload resume (`CONT_OWNER_RESUMED_BIT`), and `cont_park_begin` guard checks.
+/// End-to-end integration tests for stackless continuation scheduling on `PoolTasks`:
+/// non-hoarding single-frame pop, detached-worker wake/spawn, `WaitFlag` broadcast wake,
+/// `cont_scratch_reserve_c` double-park/resume and heap spill, pre-set flag immediate resume,
+/// yield requeue, 0-payload resume (`CONT_OWNER_RESUMED_BIT`), concurrent arm-vs-notify stress,
+/// multi-worker non-hoarding, `CONT_COOP_BUDGET` cap, injector fairness, trap recovery,
+/// stranded continuation retirement, nested TLS isolation, `cont_tls_save_clear`/`restore`,
+/// `pool_cont_spawn_on` rejection paths, single-arm ownership checks, and `cont_park_begin` guards.
 namespace std.rt;
 
 @repr(C) @interior_mut
 priv struct CpTaskEnv {
-    self_ptr: u64 = 0u64,
-    id: u64 = 0u64,
-    flag1_state: u64 = 0u64,
-    flag1_line: u64 = 0u64,
-    flag1_lock: u64 = 0u64,
-    flag2_state: u64 = 0u64,
-    flag2_line: u64 = 0u64,
-    flag2_lock: u64 = 0u64,
-    entered_a: u64 = 0u64,
-    done_a: u64 = 0u64,
-    sum_a: u64 = 0u64,
-    result_a: u64 = 0u64,
-    arm_kind: u64 = 0u64,
+    priv self_ptr: u64 = 0,
+    priv id: u64 = 0,
+    priv flag1_state: u64 = 0,
+    priv flag1_line: u64 = 0,
+    priv flag1_lock: u64 = 0,
+    priv flag2_state: u64 = 0,
+    priv flag2_line: u64 = 0,
+    priv flag2_lock: u64 = 0,
+    priv entered_a: u64 = 0,
+    priv done_a: u64 = 0,
+    priv sum_a: u64 = 0,
+    priv result_a: u64 = 0,
+    priv arm_kind: u64 = 0,
 }
-@inline priv fn cp_env_addr(e: CpTaskEnv) -> u64 = @intrinsic("atomic_addr");
 
 @repr(C) @interior_mut
-priv struct CpWord { v: u64 = 0u64 }
-@inline priv fn cp_word_addr(w: CpWord) -> u64 = @intrinsic("atomic_addr");
-
-@repr(C) @interior_mut
-priv struct CpFlag {
-    state: u32 = 0u32,
-    wake: u32 = 0u32,
-    line: u64 = 0u64,
-    lock: u32 = 0u32,
-    pad: u32 = 0u32,
+priv struct CpWord {
+    priv v: u64 = 0,
 }
-@inline priv fn cp_flag_addr(f: CpFlag) -> u64 = @intrinsic("atomic_addr");
+@inline priv fn cp_word_addr(w: CpWord) -> u64 = @intrinsic("atomic_addr")
+
+/// Heap-backed flag (`state: u32`, `wake: u32`, `line: u64`, `lock: u32`) + counters + env slab
+/// offsets. Tests keep all worker-shared data on the heap and only free the slab once
+/// `done == spawned` so a partial failure or timeout never unwinds stack memory under a live worker.
+priv const CP_ENV_STRIDE: u64 = 104
+priv const CP_ENV_SELF: u64 = 0
+priv const CP_ENV_ID: u64 = 8
+priv const CP_ENV_F1_STATE: u64 = 16
+priv const CP_ENV_F1_LINE: u64 = 24
+priv const CP_ENV_F1_LOCK: u64 = 32
+priv const CP_ENV_F2_STATE: u64 = 40
+priv const CP_ENV_F2_LINE: u64 = 48
+priv const CP_ENV_F2_LOCK: u64 = 56
+priv const CP_ENV_ENTERED: u64 = 64
+priv const CP_ENV_DONE: u64 = 72
+priv const CP_ENV_SUM: u64 = 80
+priv const CP_ENV_RESULT: u64 = 88
+priv const CP_ENV_ARM_KIND: u64 = 96
+
+priv const CP_FLAG_BYTES: u64 = 24
+priv const CP_FLAG_STATE: u64 = 0
+priv const CP_FLAG_WAKE: u64 = 4
+priv const CP_FLAG_LINE: u64 = 8
+priv const CP_FLAG_LOCK: u64 = 16
+
+priv fn cp_alloc_zero(bytes: u64) -> u64 {
+    let p = rt_alloc(bytes)
+    let i: u64 = 0
+    while i < bytes {
+        rt_store_u64(p, i, 0)
+        i = i + 8
+    }
+    p
+}
+
+priv fn cp_wait_u64(addr: u64, want: u64) -> bool {
+    let i: u64 = 0
+    while i < 5_000 {
+        if atomic_load_at<u64>(addr, .Acquire) >= want { return true }
+        let w = CpWord {}
+        park_u32_timeout(cp_word_addr(w), 0u32, 1_000_000)
+        i = i + 1
+    }
+    atomic_load_at<u64>(addr, .Acquire) >= want
+}
+
+priv fn cp_notify_flag(fl_a: u64) {
+    if wait_flag_notify_commit_uc(fl_a + CP_FLAG_STATE, fl_a + CP_FLAG_WAKE, fl_a + CP_FLAG_LINE, fl_a + CP_FLAG_LOCK) {
+        pool_cont_wake()
+    }
+}
+
+priv fn cp_init_env(ea: u64, id: u64, f1: u64, f2: u64, ent: u64, done: u64, sum: u64, res: u64, ak: u64) {
+    rt_store_u64(ea, CP_ENV_SELF, ea)
+    rt_store_u64(ea, CP_ENV_ID, id)
+    rt_store_u64(ea, CP_ENV_F1_STATE, if f1 != 0 { f1 + CP_FLAG_STATE } else { 0 })
+    rt_store_u64(ea, CP_ENV_F1_LINE, if f1 != 0 { f1 + CP_FLAG_LINE } else { 0 })
+    rt_store_u64(ea, CP_ENV_F1_LOCK, if f1 != 0 { f1 + CP_FLAG_LOCK } else { 0 })
+    rt_store_u64(ea, CP_ENV_F2_STATE, if f2 != 0 { f2 + CP_FLAG_STATE } else { 0 })
+    rt_store_u64(ea, CP_ENV_F2_LINE, if f2 != 0 { f2 + CP_FLAG_LINE } else { 0 })
+    rt_store_u64(ea, CP_ENV_F2_LOCK, if f2 != 0 { f2 + CP_FLAG_LOCK } else { 0 })
+    rt_store_u64(ea, CP_ENV_ENTERED, ent)
+    rt_store_u64(ea, CP_ENV_DONE, done)
+    rt_store_u64(ea, CP_ENV_SUM, sum)
+    rt_store_u64(ea, CP_ENV_RESULT, res)
+    rt_store_u64(ea, CP_ENV_ARM_KIND, ak)
+}
 
 @inline(never)
 @overflow(wrap)
 priv fn cp_single_park(env_a: u64) {
-    let st: u64 = tls_get(TLS_CONT_STATE);
-    if st == CONT_STATE_RESUMING {
-        let cur: u64 = tls_get(TLS_CONT_END);
-        let sid: u16 = rt_load_u16_le(cur, 0u64);
-        assert sid == 1u16
-        let saved: u64 = rt_load_u64(cur, 8u64);
-        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING);
-        tls_set(TLS_CONT_END, 0u64);
-        let sum_a: u64 = rt_load_u64(env_a, 80u64);
-        let done_a: u64 = rt_load_u64(env_a, 72u64);
-        let _ = atomic_fetch_add_at<u64>(sum_a, saved, std.sync.Ordering.Relaxed);
-        let _ = atomic_fetch_add_at<u64>(done_a, 1u64, std.sync.Ordering.Release);
-        return ()
+    if tls_get(TLS_CONT_STATE) == CONT_STATE_RESUMING {
+        let cur = tls_get(TLS_CONT_END)
+        assert rt_load_u16_le(cur, 0) == 1u16
+        let saved = rt_load_u64(cur, 8)
+        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+        tls_set(TLS_CONT_END, 0)
+        let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_SUM), saved, .Relaxed)
+        let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_DONE), 1, .Release)
+        return
     }
-    let id: u64 = rt_load_u64(env_a, 8u64);
-    let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, 64u64), 1u64, std.sync.Ordering.Release);
-    // Reject unknown arm_kind and finite deadlines before parking.
-    assert !cont_park_begin(99u64, 0u64, 0u64, 0u64, WAIT_DEADLINE_NONE)
-    assert !cont_park_begin(CONT_ARM_YIELD, 0u64, 0u64, 0u64, 123u64)
-    let ak: u64 = rt_load_u64(env_a, 96u64);
-    let a: u64 = rt_load_u64(env_a, 16u64);
-    let b: u64 = rt_load_u64(env_a, 24u64);
-    let c: u64 = rt_load_u64(env_a, 32u64);
-    assert cont_park_begin(ak, a, b, c, WAIT_DEADLINE_NONE)
-    // Reject re-entrant park while already CONT_STATE_PARKING.
-    assert !cont_park_begin(CONT_ARM_YIELD, 0u64, 0u64, 0u64, WAIT_DEADLINE_NONE)
-    let sp: u64 = tls_get(TLS_CONT_END);
-    let frame: u64 = cont_scratch_reserve_c(sp, 16u64, 8u64, 1u64);
-    rt_store_u64(frame, 8u64, id * 3u64 + 7u64)
+    let id = rt_load_u64(env_a, CP_ENV_ID)
+    let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_ENTERED), 1, .Release)
+    assert !cont_park_begin(99, 0, 0, 0, WAIT_DEADLINE_NONE)
+    assert !cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, 123)
+    assert cont_park_begin(
+        rt_load_u64(env_a, CP_ENV_ARM_KIND),
+        rt_load_u64(env_a, CP_ENV_F1_STATE),
+        rt_load_u64(env_a, CP_ENV_F1_LINE),
+        rt_load_u64(env_a, CP_ENV_F1_LOCK),
+        WAIT_DEADLINE_NONE,
+    )
+    assert !cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
+    let frame = cont_scratch_reserve_c(tls_get(TLS_CONT_END), 16, 8, 1)
+    rt_store_u64(frame, 8, id * 3 + 7)
 }
 
 @inline(never)
 @overflow(wrap)
 priv fn cp_double_park(env_a: u64) {
-    let st: u64 = tls_get(TLS_CONT_STATE);
-    if st == CONT_STATE_RESUMING {
-        let cur: u64 = tls_get(TLS_CONT_END);
-        let sid: u16 = rt_load_u16_le(cur, 0u64);
+    if tls_get(TLS_CONT_STATE) == CONT_STATE_RESUMING {
+        let cur = tls_get(TLS_CONT_END)
+        let sid = rt_load_u16_le(cur, 0)
         if sid == 1u16 {
-            let v1: u64 = rt_load_u64(cur, 8u64);
-            tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING);
-            tls_set(TLS_CONT_END, 0u64);
-            let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, 64u64), 1u64, std.sync.Ordering.Release);
+            let v1 = rt_load_u64(cur, 8)
+            tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+            tls_set(TLS_CONT_END, 0)
+            let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_ENTERED), 1, .Release)
             assert cont_park_begin(
                 CONT_ARM_WAIT_FLAG,
-                rt_load_u64(env_a, 40u64),
-                rt_load_u64(env_a, 48u64),
-                rt_load_u64(env_a, 56u64),
+                rt_load_u64(env_a, CP_ENV_F2_STATE),
+                rt_load_u64(env_a, CP_ENV_F2_LINE),
+                rt_load_u64(env_a, CP_ENV_F2_LOCK),
                 WAIT_DEADLINE_NONE,
             )
-            let sp: u64 = tls_get(TLS_CONT_END);
-            let frame: u64 = cont_scratch_reserve_c(sp, 32u64, 16u64, 2u64);
-            rt_store_u64(frame, 8u64, v1 + 100u64);
-            rt_store_u64(frame, 16u64, 42u64);
-            return ()
+            let frame = cont_scratch_reserve_c(tls_get(TLS_CONT_END), 32, 16, 2)
+            rt_store_u64(frame, 8, v1 + 100)
+            rt_store_u64(frame, 16, 42)
+            return
         }
         assert sid == 2u16
-        let v2: u64 = rt_load_u64(cur, 8u64);
-        let v3: u64 = rt_load_u64(cur, 16u64);
-        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING);
-        tls_set(TLS_CONT_END, 0u64);
-        atomic_store_at<u64>(rt_load_u64(env_a, 88u64), v2 + v3, std.sync.Ordering.Release);
-        let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, 72u64), 1u64, std.sync.Ordering.Release);
-        return ()
+        let v2 = rt_load_u64(cur, 8)
+        let v3 = rt_load_u64(cur, 16)
+        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+        tls_set(TLS_CONT_END, 0)
+        atomic_store_at<u64>(rt_load_u64(env_a, CP_ENV_RESULT), v2 + v3, .Release)
+        let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_DONE), 1, .Release)
+        return
     }
-    let id: u64 = rt_load_u64(env_a, 8u64);
-    let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, 64u64), 1u64, std.sync.Ordering.Release);
+    let id = rt_load_u64(env_a, CP_ENV_ID)
+    let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_ENTERED), 1, .Release)
     assert cont_park_begin(
         CONT_ARM_WAIT_FLAG,
-        rt_load_u64(env_a, 16u64),
-        rt_load_u64(env_a, 24u64),
-        rt_load_u64(env_a, 32u64),
+        rt_load_u64(env_a, CP_ENV_F1_STATE),
+        rt_load_u64(env_a, CP_ENV_F1_LINE),
+        rt_load_u64(env_a, CP_ENV_F1_LOCK),
         WAIT_DEADLINE_NONE,
     )
-    let sp: u64 = tls_get(TLS_CONT_END);
-    let frame: u64 = cont_scratch_reserve_c(sp, 16u64, 8u64, 1u64);
-    rt_store_u64(frame, 8u64, id + 25u64)
+    let frame = cont_scratch_reserve_c(tls_get(TLS_CONT_END), 16, 8, 1)
+    rt_store_u64(frame, 8, id + 25)
 }
 
 @inline(never)
 @overflow(wrap)
 priv fn cp_zero_payload_yield(env_a: u64) {
     if tls_get(TLS_CONT_STATE) == CONT_STATE_RESUMING {
-        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING);
-        tls_set(TLS_CONT_END, 0u64);
-        let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, 72u64), 1u64, std.sync.Ordering.Release);
-        return ()
+        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+        tls_set(TLS_CONT_END, 0)
+        let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_DONE), 1, .Release)
+        return
     }
-    assert cont_park_begin(CONT_ARM_YIELD, 0u64, 0u64, 0u64, WAIT_DEADLINE_NONE)
+    assert cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
 }
 
-priv fn cp_wait_u64(addr: u64, want: u64) -> bool {
-    let i: u64 = 0u64;
-    while i < 5_000u64 {
-        if atomic_load_at<u64>(addr, std.sync.Ordering.Acquire) >= want { return true }
-        let w = CpWord {};
-        park_u32_timeout(cp_word_addr(w), 0u32, 1_000_000u64);
-        i = i + 1u64
+@inline(never)
+@overflow(wrap)
+priv fn cp_spill_park(env_a: u64) {
+    let bytes: u64 = 8192
+    if tls_get(TLS_CONT_STATE) == CONT_STATE_RESUMING {
+        let cur = tls_get(TLS_CONT_END)
+        let ok = rt_load_u16_le(cur, 0) == 7u16
+            && rt_load_u64(cur, 8) == 0xCAFE_BABE_1234_5678
+            && rt_load_u64(cur, bytes - 8) == 0xDEAD_BEEF_8765_4321
+        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+        tls_set(TLS_CONT_END, 0)
+        atomic_store_at<u64>(rt_load_u64(env_a, CP_ENV_RESULT), if ok { 1 } else { 0 }, .Release)
+        let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_DONE), 1, .Release)
+        return
     }
-    atomic_load_at<u64>(addr, std.sync.Ordering.Acquire) >= want
+    assert cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
+    let frame = cont_scratch_reserve_c(tls_get(TLS_CONT_END), bytes, 16, 7)
+    rt_store_u64(frame, 8, 0xCAFE_BABE_1234_5678)
+    rt_store_u64(frame, bytes - 8, 0xDEAD_BEEF_8765_4321)
+}
+
+@inline(never)
+@overflow(wrap)
+/// Simulates a caught `RtMode.Library` trap on `RtMode.Program` native tests via
+/// `TLS_JOB_TRAP_CODE` (matching `std/rt/det/runtime_tests.blood` `drt_trap_locked`).
+priv fn cp_trap_task(env_a: u64) {
+    let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_ENTERED), 1, .Release)
+    tls_set(TLS_JOB_TRAP_CODE, TRAP_ASSERTION_FAILED.to_u64())
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cp_yield_until_stop(env_a: u64) {
+    if tls_get(TLS_CONT_STATE) == CONT_STATE_RESUMING {
+        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+        tls_set(TLS_CONT_END, 0)
+    }
+    let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_ENTERED), 1, .Relaxed)
+    if atomic_load_at<u64>(rt_load_u64(env_a, CP_ENV_SUM), .Acquire) != 0 {
+        let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_DONE), 1, .Release)
+        return
+    }
+    assert cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cp_guard_and_inline_task(env_a: u64) {
+    if tls_get(TLS_CONT_STATE) == CONT_STATE_RESUMING {
+        tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+        tls_set(TLS_CONT_END, 0)
+        atomic_store_at<u64>(rt_load_u64(env_a, CP_ENV_RESULT), 1, .Release)
+        let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_DONE), 1, .Release)
+        return
+    }
+    let ok = cont_active() && tls_get(TLS_POOL_RUN_HEAD) == 0
+    // CONT_STATE_INTERRUPTED must never be overwritten.
+    let saved_end = tls_get(TLS_CONT_END)
+    tls_set(TLS_CONT_STATE, CONT_STATE_INTERRUPTED)
+    ok = ok && !cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
+    ok = ok && tls_get(TLS_CONT_STATE) == CONT_STATE_INTERRUPTED && tls_get(TLS_CONT_END) == saved_end
+    tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+    // Masked (defer/errdefer).
+    let pm = tls_get(TLS_MASK_DEPTH)
+    tls_set(TLS_MASK_DEPTH, pm + 1)
+    ok = ok && !cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
+    tls_set(TLS_MASK_DEPTH, pm)
+    // Nested @export depth.
+    let pe = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, pe + 1)
+    ok = ok && !cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, pe)
+    // Held Mutex.
+    let px = tls_get(std.sync.TLS_HELD_MUTEX)
+    tls_set(std.sync.TLS_HELD_MUTEX, 1)
+    ok = ok && !cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
+    tls_set(std.sync.TLS_HELD_MUTEX, px)
+    // Held hot lease.
+    let ph = tls_get(std.hot.TLS_HELD_HOT_LEASE)
+    tls_set(std.hot.TLS_HELD_HOT_LEASE, 1)
+    ok = ok && !cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
+    tls_set(std.hot.TLS_HELD_HOT_LEASE, ph)
+    // Active tracked scope.
+    let ps = rt_state_get(STATE_ACTIVE_SCOPE)
+    rt_state_set(STATE_ACTIVE_SCOPE, 1)
+    ok = ok && !cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
+    rt_state_set(STATE_ACTIVE_SCOPE, ps)
+    // Nested pool_run_inline sees cleared TLS_CONT_CTX/TLS_CONT_END and restores them on exit.
+    let inner_ok = CpWord {}
+    let inner_a = cp_word_addr(inner_ok)
+    let saved_ctx = tls_get(TLS_CONT_CTX)
+    let ip = rt_job_parts_fn({ =>
+        let clean = !cont_active() && tls_get(TLS_CONT_CTX) == 0 && tls_get(TLS_CONT_END) == 0
+        atomic_store_at<u64>(inner_a, if clean { 1 } else { 0 }, .Release)
+    })
+    let live_w = CpWord { v: 1 }
+    pool_run_inline(cp_word_addr(live_w), ip.0, ip.1, ip.2)
+    let _ = std.u64.black_box(ip.1)
+    ok = ok && atomic_load_at<u64>(inner_a, .Acquire) == 1 && tls_get(TLS_CONT_CTX) == saved_ctx
+    let _ = std.u64.black_box(inner_a)
+    if !ok {
+        atomic_store_at<u64>(rt_load_u64(env_a, CP_ENV_RESULT), 2, .Release)
+        let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_DONE), 1, .Release)
+        return
+    }
+    assert cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
 }
 
 test "cont_pool: 1024 parked stackless continuations wake on one broadcast with exact sum" {
-    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 || !rt_tls_has_ext512() { return () }
-    assert !cont_active() && !cont_park_begin(CONT_ARM_YIELD, 0u64, 0u64, 0u64, WAIT_DEADLINE_NONE)
-    if pool_width() < 2u64 { return () }
-    let cap_s: u64 = std.u64.black_box(0u64);
-    let parts_s = rt_job_parts_fn(|| -> () { cp_single_park(cap_s) });
-    assert parts_s.2 == 8u64
-    let code: u64 = parts_s.0;
-    let fl = CpFlag {};
-    let fl_a: u64 = cp_flag_addr(fl);
-    let entered = CpWord {};
-    let done = CpWord {};
-    let sum_w = CpWord {};
-    let n: u64 = 1024u64;
-    let stride: u64 = 104u64;
-    let envs_base: u64 = rt_alloc(n * stride);
-    defer rt_free(envs_base);
-    let want_sum: u64 = 0u64;
-    let i: u64 = 0u64;
-    while i < n {
-        let ea: u64 = envs_base + i * stride;
-        rt_store_u64(ea, 0u64, ea);
-        rt_store_u64(ea, 8u64, i);
-        rt_store_u64(ea, 16u64, fl_a);
-        rt_store_u64(ea, 24u64, fl_a + 8u64);
-        rt_store_u64(ea, 32u64, fl_a + 16u64);
-        rt_store_u64(ea, 64u64, cp_word_addr(entered));
-        rt_store_u64(ea, 72u64, cp_word_addr(done));
-        rt_store_u64(ea, 80u64, cp_word_addr(sum_w));
-        rt_store_u64(ea, 96u64, CONT_ARM_WAIT_FLAG);
-        want_sum = want_sum + (i * 3u64 + 7u64);
-        i = i + 1u64
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0 || !rt_tls_has_ext512() { return }
+    assert !cont_active() && !cont_park_begin(CONT_ARM_YIELD, 0, 0, 0, WAIT_DEADLINE_NONE)
+    if pool_width() < 2 { return }
+    let cap_s: u64 = std.u64.black_box(0)
+    let parts_s = rt_job_parts_fn({ => cp_single_park(cap_s) })
+    assert parts_s.2 == 8
+    let n: u64 = 1024
+    let hdr_bytes: u64 = CP_FLAG_BYTES + 24
+    let slab = cp_alloc_zero(hdr_bytes + n * CP_ENV_STRIDE)
+    let fl_a = slab
+    let ent_a = slab + CP_FLAG_BYTES
+    let done_a = ent_a + 8
+    let sum_a = done_a + 8
+    let envs_base = slab + hdr_bytes
+    let spawned: u64 = 0
+    defer {
+        if spawned > 0 && atomic_load_at<u64>(done_a, .Acquire) < spawned {
+            cp_notify_flag(fl_a)
+            let _ = cp_wait_u64(done_a, spawned)
+        }
+        if atomic_load_at<u64>(done_a, .Acquire) >= spawned { rt_free(slab) }
+        let _ = std.u64.black_box(parts_s.1)
     }
-    let j: u64 = 0u64;
-    while j < n {
-        assert pool_cont_spawn(code, envs_base + j * stride)
-        j = j + 1u64
+    let want_sum: u64 = 0
+    for i in 0..n {
+        cp_init_env(envs_base + i * CP_ENV_STRIDE, i, fl_a, 0, ent_a, done_a, sum_a, 0, CONT_ARM_WAIT_FLAG)
+        want_sum = want_sum + (i * 3 + 7)
     }
-    assert cp_wait_u64(cp_word_addr(entered), n)
-    assert atomic_load_at<u64>(cp_word_addr(done), std.sync.Ordering.Acquire) == 0u64
-    let woke_cont: bool = wait_flag_notify_commit_uc(fl_a, fl_a + 4u64, fl_a + 8u64, fl_a + 16u64);
-    if woke_cont { pool_cont_wake() }
-    assert cp_wait_u64(cp_word_addr(done), n)
-    assert atomic_load_at<u64>(cp_word_addr(sum_w), std.sync.Ordering.Acquire) == want_sum
-    let _ = std.u64.black_box(fl_a);
-    let _ = std.u64.black_box(parts_s.1)
+    for j in 0..n {
+        if !pool_cont_spawn(parts_s.0, envs_base + j * CP_ENV_STRIDE) { assert false; return }
+        spawned = spawned + 1
+    }
+    assert cp_wait_u64(ent_a, n)
+    assert atomic_load_at<u64>(done_a, .Acquire) == 0
+    cp_notify_flag(fl_a)
+    assert cp_wait_u64(done_a, n)
+    assert atomic_load_at<u64>(sum_a, .Acquire) == want_sum
 }
 
-test "cont_pool: double-park, pre-set flag immediate resume, yield requeue, and 0-payload resume" {
-    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 || !rt_tls_has_ext512() { return () }
-    if pool_width() < 2u64 { return () }
-    let cap_s: u64 = std.u64.black_box(0u64);
-    let cap_d: u64 = std.u64.black_box(0u64);
-    let cap_z: u64 = std.u64.black_box(0u64);
-    let parts_s = rt_job_parts_fn(|| -> () { cp_single_park(cap_s) });
-    let parts_d = rt_job_parts_fn(|| -> () { cp_double_park(cap_d) });
-    let parts_z = rt_job_parts_fn(|| -> () { cp_zero_payload_yield(cap_z) });
-    assert parts_s.2 == 8u64 && parts_d.2 == 8u64 && parts_z.2 == 8u64
+test "cont_pool: double-park, pre-set flag, yield, 0-payload resume, heap spill, guards, and trap recovery" {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0 || !rt_tls_has_ext512() { return }
+    if pool_width() < 2 { return }
+    let cap_s: u64 = std.u64.black_box(0)
+    let cap_d: u64 = std.u64.black_box(0)
+    let cap_z: u64 = std.u64.black_box(0)
+    let cap_sp: u64 = std.u64.black_box(0)
+    let cap_g: u64 = std.u64.black_box(0)
+    let cap_t: u64 = std.u64.black_box(0)
+    let ps = rt_job_parts_fn({ => cp_single_park(cap_s) })
+    let pd = rt_job_parts_fn({ => cp_double_park(cap_d) })
+    let pz = rt_job_parts_fn({ => cp_zero_payload_yield(cap_z) })
+    let psp = rt_job_parts_fn({ => cp_spill_park(cap_sp) })
+    let pg = rt_job_parts_fn({ => cp_guard_and_inline_task(cap_g) })
+    let pt = rt_job_parts_fn({ => cp_trap_task(cap_t) })
 
-    // 1. Pre-set flag: must resume immediately without blocking.
-    let f_set = CpFlag { state: 1u32 };
-    let fs_a: u64 = cp_flag_addr(f_set);
-    let e_ent = CpWord {}; let e_done = CpWord {}; let e_sum = CpWord {};
-    let env_pre = CpTaskEnv {
-        id: 10u64, flag1_state: fs_a, flag1_line: fs_a + 8u64, flag1_lock: fs_a + 16u64,
-        entered_a: cp_word_addr(e_ent), done_a: cp_word_addr(e_done), sum_a: cp_word_addr(e_sum),
-        arm_kind: CONT_ARM_WAIT_FLAG,
-    };
-    let ep_a: u64 = cp_env_addr(env_pre);
-    rt_store_u64(ep_a, 0u64, ep_a);
-    assert pool_cont_spawn(parts_s.0, ep_a)
-    assert cp_wait_u64(cp_word_addr(e_done), 1u64)
-    assert atomic_load_at<u64>(cp_word_addr(e_sum), std.sync.Ordering.Acquire) == 37u64
+    // 1. Pre-set flag + double-park + zero-payload yield + heap spill + guard/TLS isolation + trap.
+    let slab = cp_alloc_zero(CP_FLAG_BYTES * 3 + 16 * 8 + CP_ENV_STRIDE * 6)
+    let f_set = slab
+    let f1 = f_set + CP_FLAG_BYTES
+    let f2 = f1 + CP_FLAG_BYTES
+    let w_base = f2 + CP_FLAG_BYTES
+    let e_base = w_base + 16 * 8
+    atomic_store_at<u32>(f_set + CP_FLAG_STATE, WAIT_FLAG_STATE_SET, .Release)
+    let done_total = w_base
+    let spawned: u64 = 0
+    defer {
+        cp_notify_flag(f1)
+        cp_notify_flag(f2)
+        if spawned > 0 { let _ = cp_wait_u64(done_total, spawned) }
+        if atomic_load_at<u64>(done_total, .Acquire) >= spawned { rt_free(slab) }
+        let _ = std.u64.black_box(ps.1)
+        let _ = std.u64.black_box(pd.1)
+        let _ = std.u64.black_box(pz.1)
+        let _ = std.u64.black_box(psp.1)
+        let _ = std.u64.black_box(pg.1)
+        let _ = std.u64.black_box(pt.1)
+    }
 
-    // 2. Cooperative yield requeue + 0-payload resume (CONT_OWNER_RESUMED_BIT).
-    let z_done = CpWord {};
-    let env_z = CpTaskEnv { done_a: cp_word_addr(z_done) };
-    let ez_a: u64 = cp_env_addr(env_z);
-    rt_store_u64(ez_a, 0u64, ez_a);
-    assert pool_cont_spawn(parts_z.0, ez_a)
-    assert cp_wait_u64(cp_word_addr(z_done), 1u64)
+    let e0 = e_base
+    cp_init_env(e0, 10, f_set, 0, w_base + 8, done_total, w_base + 16, 0, CONT_ARM_WAIT_FLAG)
+    assert pool_cont_spawn(ps.0, e0)
+    spawned = spawned + 1
+    assert cp_wait_u64(done_total, 1)
+    assert atomic_load_at<u64>(w_base + 16, .Acquire) == 37
 
-    // 3. Double park: state 1 (flag1) -> state 2 (flag2) -> result (5 + 25 + 100 + 42 = 172).
-    let f1 = CpFlag {}; let f2 = CpFlag {};
-    let f1_a: u64 = cp_flag_addr(f1); let f2_a: u64 = cp_flag_addr(f2);
-    let d_steps = CpWord {}; let d_done = CpWord {}; let d_res = CpWord {};
-    let env_d = CpTaskEnv {
-        id: 5u64,
-        flag1_state: f1_a, flag1_line: f1_a + 8u64, flag1_lock: f1_a + 16u64,
-        flag2_state: f2_a, flag2_line: f2_a + 8u64, flag2_lock: f2_a + 16u64,
-        entered_a: cp_word_addr(d_steps), done_a: cp_word_addr(d_done), result_a: cp_word_addr(d_res),
-    };
-    let ed_a: u64 = cp_env_addr(env_d);
-    rt_store_u64(ed_a, 0u64, ed_a);
-    assert pool_cont_spawn(parts_d.0, ed_a)
-    assert cp_wait_u64(cp_word_addr(d_steps), 1u64)
-    if wait_flag_notify_commit_uc(f1_a, f1_a + 4u64, f1_a + 8u64, f1_a + 16u64) { pool_cont_wake() }
-    assert cp_wait_u64(cp_word_addr(d_steps), 2u64)
-    assert atomic_load_at<u64>(cp_word_addr(d_done), std.sync.Ordering.Acquire) == 0u64
-    if wait_flag_notify_commit_uc(f2_a, f2_a + 4u64, f2_a + 8u64, f2_a + 16u64) { pool_cont_wake() }
-    assert cp_wait_u64(cp_word_addr(d_done), 1u64)
-    assert atomic_load_at<u64>(cp_word_addr(d_res), std.sync.Ordering.Acquire) == 172u64
-    let _ = std.u64.black_box(fs_a); let _ = std.u64.black_box(ep_a);
-    let _ = std.u64.black_box(ez_a); let _ = std.u64.black_box(f1_a);
-    let _ = std.u64.black_box(f2_a); let _ = std.u64.black_box(ed_a);
-    let _ = std.u64.black_box(parts_s.1); let _ = std.u64.black_box(parts_d.1); let _ = std.u64.black_box(parts_z.1)
+    let e1 = e_base + CP_ENV_STRIDE
+    cp_init_env(e1, 0, 0, 0, 0, done_total, 0, 0, CONT_ARM_YIELD)
+    assert pool_cont_spawn(pz.0, e1)
+    spawned = spawned + 1
+    assert cp_wait_u64(done_total, 2)
+
+    let e2 = e_base + CP_ENV_STRIDE * 2
+    cp_init_env(e2, 5, f1, f2, w_base + 24, done_total, 0, w_base + 32, CONT_ARM_WAIT_FLAG)
+    assert pool_cont_spawn(pd.0, e2)
+    spawned = spawned + 1
+    assert cp_wait_u64(w_base + 24, 1)
+    cp_notify_flag(f1)
+    assert cp_wait_u64(w_base + 24, 2)
+    assert atomic_load_at<u64>(done_total, .Acquire) == 2
+    cp_notify_flag(f2)
+    assert cp_wait_u64(done_total, 3)
+    assert atomic_load_at<u64>(w_base + 32, .Acquire) == 172
+
+    let e3 = e_base + CP_ENV_STRIDE * 3
+    cp_init_env(e3, 0, 0, 0, 0, done_total, 0, w_base + 40, CONT_ARM_YIELD)
+    assert pool_cont_spawn(psp.0, e3)
+    spawned = spawned + 1
+    assert cp_wait_u64(done_total, 4)
+    assert atomic_load_at<u64>(w_base + 40, .Acquire) == 1
+
+    let e4 = e_base + CP_ENV_STRIDE * 4
+    cp_init_env(e4, 0, 0, 0, 0, done_total, 0, w_base + 48, CONT_ARM_YIELD)
+    assert pool_cont_spawn(pg.0, e4)
+    spawned = spawned + 1
+    assert cp_wait_u64(done_total, 5)
+    assert atomic_load_at<u64>(w_base + 48, .Acquire) == 1
+
+    // Trap recovery: detached trap increments ST_COMPLETED, recovers cleanly, and leaves pool usable.
+    let page = pool_page()
+    let comp_before = pool_stats_completed_total(page)
+    let e5 = e_base + CP_ENV_STRIDE * 5
+    cp_init_env(e5, 0, 0, 0, done_total, 0, 0, 0, CONT_ARM_YIELD)
+    assert pool_cont_spawn(pt.0, e5)
+    spawned = spawned + 1
+    assert cp_wait_u64(done_total, 6)
+    // Follow-up zero-payload continuation proves the worker stayed healthy and completion advanced.
+    assert pool_cont_spawn(pz.0, e1)
+    spawned = spawned + 1
+    assert cp_wait_u64(done_total, 7)
+    let waited_comp = false
+    for _ in 0..5_000u64 {
+        if pool_stats_completed_total(page) >= comp_before + 2 { waited_comp = true; break }
+        let w = CpWord {}
+        park_u32_timeout(cp_word_addr(w), 0u32, 1_000_000)
+    }
+    assert waited_comp
+}
+
+test "cont_pool: concurrent arm-vs-notify stress and injector fairness under yielding hogs" {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0 || !rt_tls_has_ext512() { return }
+    if pool_width() < 2 { return }
+    let cap_s: u64 = std.u64.black_box(0)
+    let cap_y: u64 = std.u64.black_box(0)
+    let ps = rt_job_parts_fn({ => cp_single_park(cap_s) })
+    let py = rt_job_parts_fn({ => cp_yield_until_stop(cap_y) })
+
+    // 1. Concurrent arm-vs-notify stress: 32 rounds x 4 continuations racing immediate notify.
+    let rounds: u64 = 32
+    let per: u64 = 4
+    let s_slab = cp_alloc_zero(rounds * CP_FLAG_BYTES + 24 + rounds * per * CP_ENV_STRIDE)
+    let s_flags = s_slab
+    let s_ent = s_flags + rounds * CP_FLAG_BYTES
+    let s_done = s_ent + 8
+    let s_sum = s_done + 8
+    let s_envs = s_sum + 8
+    let s_spawned: u64 = 0
+    defer {
+        for r in 0..rounds { cp_notify_flag(s_flags + r * CP_FLAG_BYTES) }
+        if s_spawned > 0 { let _ = cp_wait_u64(s_done, s_spawned) }
+        if atomic_load_at<u64>(s_done, .Acquire) >= s_spawned { rt_free(s_slab) }
+        let _ = std.u64.black_box(ps.1)
+    }
+    for r in 0..rounds {
+        let fl = s_flags + r * CP_FLAG_BYTES
+        for k in 0..per {
+            let ea = s_envs + (r * per + k) * CP_ENV_STRIDE
+            cp_init_env(ea, k, fl, 0, s_ent, s_done, s_sum, 0, CONT_ARM_WAIT_FLAG)
+            assert pool_cont_spawn(ps.0, ea)
+            s_spawned = s_spawned + 1
+        }
+        cp_notify_flag(fl)
+    }
+    assert cp_wait_u64(s_done, rounds * per)
+
+    // 2. Fairness: continuously yielding continuations must not starve an injected PoolTasks job.
+    let hogs = std.num.max<u64>(pool_width(), 2)
+    let y_slab = cp_alloc_zero(24 + hogs * CP_ENV_STRIDE)
+    let y_ent = y_slab
+    let y_done = y_ent + 8
+    let y_stop = y_done + 8
+    let y_envs = y_stop + 8
+    let y_spawned: u64 = 0
+    defer {
+        atomic_store_at<u64>(y_stop, 1, .Release)
+        if y_spawned > 0 { let _ = cp_wait_u64(y_done, y_spawned) }
+        if atomic_load_at<u64>(y_done, .Acquire) >= y_spawned { rt_free(y_slab) }
+        let _ = std.u64.black_box(py.1)
+    }
+    for h in 0..hogs {
+        let ea = y_envs + h * CP_ENV_STRIDE
+        cp_init_env(ea, h, 0, 0, y_ent, y_done, y_stop, 0, CONT_ARM_YIELD)
+        assert pool_cont_spawn(py.0, ea)
+        y_spawned = y_spawned + 1
+    }
+    assert cp_wait_u64(y_ent, CONT_COOP_BUDGET.to_u64() + 1)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ran_inj: bool = scope {
+            let t = fork {
+                atomic_store_at<u64>(y_stop, 1, .Release)
+            }
+            let ok = cp_wait_u64(y_stop, 1)
+            let _ = std.tasks.Task.join(move t)
+            ok
+        }
+        assert ran_inj
+    }
+    assert cp_wait_u64(y_done, hogs)
+}
+
+test "cont_pool: spawn rejections, TLS save/clear/restore, two-arm separation, and stranded retirement" {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0 || !rt_tls_has_ext512() { return }
+    let cap_z: u64 = std.u64.black_box(0)
+    let pz = rt_job_parts_fn({ => cp_zero_payload_yield(cap_z) })
+    defer { let _ = std.u64.black_box(pz.1) }
+
+    // 1. pool_cont_spawn / pool_cont_spawn_on rejection paths.
+    assert !pool_cont_spawn(0, 0)
+    assert !pool_cont_spawn_on(0, pz.0, 0)
+    let synth = cp_alloc_zero(POOL_PAGE_BYTES)
+    defer rt_free(synth)
+    assert !pool_cont_spawn_on(synth, pz.0, 0)
+    atomic_store_at<u64>(synth + POOL_PAGE_GEN_OFF, 1, .Release)
+    atomic_store_at<u32>(synth + POOL_STATE_OFF, POOL_RUNNING, .Release)
+    assert !pool_cont_spawn_on(synth, pz.0, 0) // non-root page rejected
+
+    // 2. cont_tls_save_clear / cont_tls_restore round-trip and zero-to-zero no-op.
+    let (z_ctx, z_end) = cont_tls_save_clear()
+    assert z_ctx == 0 && z_end == 0
+    cont_tls_restore(0, 0)
+    tls_set(TLS_CONT_CTX, 0x1111)
+    tls_set(TLS_CONT_END, 0x2222)
+    let (s_ctx, s_end) = cont_tls_save_clear()
+    assert s_ctx == 0x1111 && s_end == 0x2222 && tls_get(TLS_CONT_CTX) == 0 && tls_get(TLS_CONT_END) == 0
+    cont_tls_restore(s_ctx, s_end)
+    assert tls_get(TLS_CONT_CTX) == 0x1111 && tls_get(TLS_CONT_END) == 0x2222
+    tls_set(TLS_CONT_CTX, 0)
+    tls_set(TLS_CONT_END, 0)
+
+    // 3. Stranded continuation retirement on a workerless page drops POOL_CONT_COUNT_OFF to 0.
+    let h1 = cont_frame_alloc(ContFrameInit { root_code: pz.0, arm_count: 1, gen: 1 }, 0, false)
+    let h2 = cont_frame_alloc(ContFrameInit { root_code: pz.0, arm_count: 1, gen: 1 }, 0, false)
+    atomic_store_at<u64>(h1 + CONT_OWNER_NEXT, CONT_OWNER_POOL_BIT, .Release)
+    atomic_store_at<u64>(h2 + CONT_OWNER_NEXT, CONT_OWNER_POOL_BIT, .Release)
+    pool_cont_push_owned_uc(synth, h1)
+    pool_cont_push_owned_uc(synth, h2)
+    assert pool_cont_count_on(synth) == 2 && pool_any_work_on(synth)
+    pool_retire_stranded_jobs_on(synth)
+    assert pool_cont_count_on(synth) == 0 && !pool_any_work_on(synth)
+
+    // 4. Two-arm continuation parked on two wait lines must unlink both arms before retire
+    //    and carries arm_count == 2 (and foreign frames lack CONT_OWNER_POOL_BIT).
+    let two_h = cont_frame_alloc(ContFrameInit { root_code: pz.0, arm_count: 2, gen: 1 }, 0, false)
+    let two_r = cont_frame_round(two_h)
+    assert cont_frame_arm_count(two_h) == 2
+    assert (atomic_load_at<u64>(two_h + CONT_OWNER_NEXT, .Acquire) & CONT_OWNER_POOL_BIT) == 0
+    let l_slab = cp_alloc_zero(CP_FLAG_BYTES * 2)
+    defer rt_free(l_slab)
+    let l1 = l_slab
+    let l2 = l_slab + CP_FLAG_BYTES
+    let arm0 = wait_round_arm_at(two_r, 0)
+    let arm1 = wait_round_arm_at(two_r, 1)
+    assert wait_flag_arm_uc(l1 + CP_FLAG_STATE, l1 + CP_FLAG_LINE, l1 + CP_FLAG_LOCK, arm0)
+    assert wait_flag_arm_uc(l2 + CP_FLAG_STATE, l2 + CP_FLAG_LINE, l2 + CP_FLAG_LOCK, arm1)
+    wait_flag_unlink_uc(l1 + CP_FLAG_LINE, l1 + CP_FLAG_LOCK, arm0)
+    wait_flag_unlink_uc(l2 + CP_FLAG_LINE, l2 + CP_FLAG_LOCK, arm1)
+    assert wait_round_mark_running_uc(two_r)
+    wait_round_retire(two_r)
+    cont_frame_free(two_h)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cp_spin_for_peer(env_a: u64) {
+    let b_ran_a = rt_load_u64(env_a, CP_ENV_SUM)
+    let ok = cp_wait_u64(b_ran_a, 1)
+    atomic_store_at<u64>(rt_load_u64(env_a, CP_ENV_RESULT), if ok { 1 } else { 0 }, .Release)
+    let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_DONE), 1, .Release)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cp_signal_peer(env_a: u64) {
+    atomic_store_at<u64>(rt_load_u64(env_a, CP_ENV_SUM), 1, .Release)
+    let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_DONE), 1, .Release)
+}
+
+test "cont_pool: multi-worker non-hoarding runs peer continuation concurrently" {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0 || !rt_tls_has_ext512() { return }
+    if pool_width() < 3 { return }
+    let cap_a: u64 = std.u64.black_box(0)
+    let cap_b: u64 = std.u64.black_box(0)
+    let pa = rt_job_parts_fn({ => cp_spin_for_peer(cap_a) })
+    let pb = rt_job_parts_fn({ => cp_signal_peer(cap_b) })
+    let slab = cp_alloc_zero(24 + CP_ENV_STRIDE * 2)
+    let b_ran_a = slab
+    let res_a = slab + 8
+    let done_a = slab + 16
+    let ea = slab + 24
+    let eb = ea + CP_ENV_STRIDE
+    cp_init_env(ea, 0, 0, 0, 0, done_a, b_ran_a, res_a, CONT_ARM_YIELD)
+    cp_init_env(eb, 1, 0, 0, 0, done_a, b_ran_a, 0, CONT_ARM_YIELD)
+    let spawned: u64 = 0
+    defer {
+        atomic_store_at<u64>(b_ran_a, 1, .Release)
+        if spawned > 0 { let _ = cp_wait_u64(done_a, spawned) }
+        if atomic_load_at<u64>(done_a, .Acquire) >= spawned { rt_free(slab) }
+        let _ = std.u64.black_box(pa.1)
+        let _ = std.u64.black_box(pb.1)
+    }
+    assert pool_cont_spawn(pa.0, ea)
+    spawned = spawned + 1
+    assert pool_cont_spawn(pb.0, eb)
+    spawned = spawned + 1
+    assert cp_wait_u64(done_a, 2)
+    assert atomic_load_at<u64>(res_a, .Acquire) == 1
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cp_mark_done(env_a: u64) {
+    let _ = atomic_fetch_add_at<u64>(rt_load_u64(env_a, CP_ENV_DONE), 1, .Release)
+}
+
+priv fn cp_fire_parked_frame(arm_count: u16, set_pool_bit: bool, code: u64, env: u64) -> bool {
+    let _ = pool_page()
+    let hdr = cont_frame_alloc(ContFrameInit { root_code: code, root_env: env, arm_count, gen: 1 }, 0, false)
+    if set_pool_bit { atomic_store_at<u64>(hdr + CONT_OWNER_NEXT, CONT_OWNER_POOL_BIT, .Release) }
+    let r = cont_frame_round(hdr)
+    let fl = cp_alloc_zero(CP_FLAG_BYTES * 2)
+    let arm0 = wait_round_arm_at(r, 0)
+    assert wait_flag_arm_uc(fl + CP_FLAG_STATE, fl + CP_FLAG_LINE, fl + CP_FLAG_LOCK, arm0)
+    if arm_count == 2u16 {
+        let fl2 = fl + CP_FLAG_BYTES
+        assert wait_flag_arm_uc(fl2 + CP_FLAG_STATE, fl2 + CP_FLAG_LINE, fl2 + CP_FLAG_LOCK, wait_round_arm_at(r, 1))
+    }
+    let (_, ok) = atomic_cas_at<u64>(hdr + CONT_SCHED_STATE, CONT_SCHED_RUNNING, CONT_SCHED_PARKED, .AcqRel, .Acquire)
+    assert ok
+    assert wait_round_begin_park_coop(r)
+    assert wait_round_commit_park_coop(r)
+    let woke = wait_flag_notify_commit_uc(fl + CP_FLAG_STATE, fl + CP_FLAG_WAKE, fl + CP_FLAG_LINE, fl + CP_FLAG_LOCK)
+    rt_free(fl)
+    woke
+}
+
+priv fn cp_fire_standalone_sentinel() {
+    let _ = pool_page()
+    let rbuf = cp_alloc_zero(WAIT_ROUND_BYTES + WAIT_ARM_BYTES)
+    wait_round_init_at(rbuf, 1u32, WAIT_BACKEND_CONT, 0xCAFE0u64, 1u64, WAIT_DEADLINE_NONE)
+    let fl = cp_alloc_zero(CP_FLAG_BYTES)
+    assert wait_flag_arm_uc(fl + CP_FLAG_STATE, fl + CP_FLAG_LINE, fl + CP_FLAG_LOCK, wait_round_arm_at(rbuf, 0))
+    assert wait_round_begin_park_coop(rbuf) && wait_round_commit_park_coop(rbuf)
+    let _ = wait_flag_notify_commit_uc(fl + CP_FLAG_STATE, fl + CP_FLAG_WAKE, fl + CP_FLAG_LINE, fl + CP_FLAG_LOCK)
+}
+
+test "cont_pool: wait_line_fire_chain_uc fatally rejects foreign, multi-arm, and unaligned-target continuations" {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0 || !rt_tls_has_ext512() { return }
+    let cap_m: u64 = std.u64.black_box(0)
+    let pm = rt_job_parts_fn({ => cp_mark_done(cap_m) })
+    defer { let _ = std.u64.black_box(pm.1) }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_kind(.RequiresViolation, || -> () { let _ = cp_fire_parked_frame(1u16, false, pm.0, 0) })
+        std.test.expect_trap_kind(.RequiresViolation, || -> () { let _ = cp_fire_parked_frame(2u16, true, pm.0, 0) })
+        std.test.expect_trap_kind(.RequiresViolation, || -> () { cp_fire_standalone_sentinel() })
+    }
+    // Positive control in the parent (1-arm owned frame on a live pool) schedules without trapping.
+    if pool_width() >= 2 {
+        let slab = cp_alloc_zero(8 + CP_ENV_STRIDE)
+        let done_a = slab
+        let ea = slab + 8
+        cp_init_env(ea, 0, 0, 0, 0, done_a, 0, 0, CONT_ARM_YIELD)
+        assert pool_cont_spawn(pm.0, ea)
+        assert cp_wait_u64(done_a, 1)
+        assert cp_fire_parked_frame(1u16, true, pm.0, ea)
+        pool_cont_wake()
+        let ok = cp_wait_u64(done_a, 2)
+        if ok { rt_free(slab) }
+        assert ok
+    }
 }

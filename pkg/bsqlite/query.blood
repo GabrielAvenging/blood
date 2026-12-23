@@ -22,6 +22,10 @@ priv struct Relation {
     rows: Vec<OutRow>,
     row_errs: Vec<RowErr> = [],
     poison_errs: Vec<KeyErr> = [],
+    /// First deferrable scan-stopping error (e.g. leading predicate or key
+    /// evaluation) for a decorrelated `SelfIn` child; probes without an earlier
+    /// per-key error fail with this error.
+    priv stop_err: Option<Error> = .None,
     ordered: OrderRows = OrderRows {},
     order_keys: Vec<CompoundOrderKey> = [],
     order_wrapped_values: bool = false,
@@ -60,38 +64,64 @@ priv struct Run {
 }
 
 @derive(Copy)
-priv struct SplitFilter {
-    priv before: Option<ExprId> = .None,
-    priv after: Option<ExprId> = .None,
-    priv past_pivot: bool = false,
+priv enum PivotSplit {
+    Miss,
+    Hit { before: Option<ExprId>, after: Option<ExprId> },
 }
 
 priv fn append_and(mut q: Query, t: TableRef, prev: Option<ExprId>, rhs: ExprId) -> ExprId fails { Error } {
     let .Some(lhs) = prev else { return rhs }
-    let node = ExprNode { kind: ExprKind.And(lhs, rhs) }
+    let node = ExprNode { kind: .And(lhs, rhs) }
     let id = push_node(mut q, node.kind)
     q.facts.push(expression_facts(q, t, node)?)
     id
 }
 
-/// Partition top-level `AND` conjuncts strictly before and strictly after `pivot`
-/// (omitting `pivot` itself, already rewritten to `1`), preserving left-to-right order.
-priv fn collect_split_and(mut q: Query, t: TableRef, e: ExprId, pivot: ExprId, depth: u32,
-                          mut out: SplitFilter) fails { Error } {
-    if e == pivot {
-        out.past_pivot = true
+/// Split `e` around top-level `AND` conjunct `pivot` (omitting `pivot`, already
+/// rewritten to `1`), keeping non-straddling subtrees intact so expression depth
+/// never exceeds the input depth.
+priv fn split_and_at_pivot(mut q: Query, t: TableRef, e: ExprId, pivot: ExprId, depth: u32) -> PivotSplit fails { Error } {
+    if e == pivot { return .Hit { before: .None, after: .None } }
+    if depth >= MAX_EXPR_DEPTH { return .Miss }
+    let .And(a, b) = q.exprs[e.raw].kind else { return .Miss }
+    match split_and_at_pivot(mut q, t, a, pivot, depth + 1)? {
+        .Hit { before, after } => .Hit { before, after: .Some(append_and(mut q, t, after, b)?) },
+        .Miss => match split_and_at_pivot(mut q, t, b, pivot, depth + 1)? {
+            .Hit { before, after } => {
+                let lhs: ExprId = match before {
+                    .Some(be) => append_and(mut q, t, .Some(a), be)?,
+                    .None => a,
+                }
+                .Hit { before: .Some(lhs), after }
+            }
+            .Miss => .Miss,
+        },
+    }
+}
+
+/// Drop non-error buffered rows after a decorrelated `SelfIn` scan stops on a
+/// deferrable leading-predicate or key error, keeping only rows in `r.row_errs`.
+priv fn compact_err_rows(mut r: Results) {
+    if r.row_errs.len() == 0 {
+        r.rows.clear()
+        r.retained = 0
         return
     }
-    if depth < MAX_EXPR_DEPTH && q.exprs[e.raw].kind is .And(a, b) {
-        collect_split_and(mut q, t, a, pivot, depth + 1, mut out)?
-        collect_split_and(mut q, t, b, pivot, depth + 1, mut out)?
-        return
+    let old = std.mem.replace(mut r.rows, [])
+    let kept: Vec<OutRow> = Vec.with_capacity(r.row_errs.len())
+    let retained: u64 = 0
+    let ei: u64 = r.row_errs.len()
+    while old.len() > 0 && ei > 0 {
+        let .Some(row) = (try old.pop()).ok() else { break }
+        if row.ord == r.row_errs[ei - 1].ord {
+            retained += row.bytes
+            kept.push(move row)
+            ei -= 1
+        }
     }
-    if out.past_pivot {
-        out.after = .Some(append_and(mut q, t, out.after, e)?)
-    } else {
-        out.before = .Some(append_and(mut q, t, out.before, e)?)
-    }
+    kept.reverse()
+    r.rows = move kept
+    r.retained = retained
 }
 
 priv fn column_label(c: ProjCol) -> str {
@@ -383,14 +413,19 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         match mode.lifted_cmp {
             .Some(pivot) => {
                 let saved: u64 = q.exprs.len()
-                let split = SplitFilter {}
-                collect_split_and(mut q, t, fe, pivot, 0, mut split)?
-                if split.after is .Some(ae) && expr_may_fail_mode(q, ae, t.cols, 0, false) {
-                    q.filter = split.before
-                    q.defer_filter = .Some(ae)
-                } else {
-                    q.exprs.truncate(saved)
-                    q.facts.truncate(saved)
+                let key_may_fail: bool = match mode.key_proj {
+                    .Replace(ke) | .Append(ke) => expr_may_fail_mode(q, ke, t.cols, 0, false),
+                    .None => false,
+                }
+                match split_and_at_pivot(mut q, t, fe, pivot, 0)? {
+                    .Hit { before, after: .Some(ae) } if key_may_fail || expr_may_fail_mode(q, ae, t.cols, 0, false) => {
+                        q.filter = before
+                        q.defer_filter = .Some(ae)
+                    }
+                    _ => {
+                        q.exprs.truncate(saved)
+                        q.facts.truncate(saved)
+                    }
                 }
             }
             .None => {
@@ -401,7 +436,7 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             }
         }
     }
-    let index: Option<IndexPlan> = choose_index_for(s, q, t, access_filter)?
+    let index: Option<IndexPlan> = choose_index(s, q, t, access_filter)?
     let last_vr: u64 = q.value_rows.len()
     let tail_row: u64 = 0
     if mode.destination is .Typed {
@@ -565,62 +600,73 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
     }
     let acc: Acc = accumulator_with_key(q, mode.header, env.hash_key)
-    let plan: Plan = if t.without_rowid && index is .Some(ix) {
-        scan_secondary(mut p, q, t, s, ix, mut acc, mut out)?
-    } else if t.without_rowid {
-        let trimmed_primary = false
-        if t.root >= 2 && q.filter is .None && q.sources.len() == 1 && !(q.sources[0].hint is .Table) {
-            if s.table_index(q.sources[0].name) is .Some(ti) {
-                if s.tables[ti].cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
-                    let cplan = IndexPlan {
-                        tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
-                        access: .All, all_stripped: true,
-                    }
-                    if trim_index_order(s, q, t, cplan, std.u64.MAX) is .Some {
-                        let _ = scan_clustered(mut p, q, t, s, cplan, mut acc, mut out)?
-                        trimmed_primary = true
+    let scan_res = try {
+        if t.without_rowid && index is .Some(ix) {
+            scan_secondary(mut p, q, t, s, ix, mut acc, mut out)?
+        } else if t.without_rowid {
+            let trimmed_primary = false
+            if t.root >= 2 && q.filter is .None && q.sources.len() == 1 && !(q.sources[0].hint is .Table) {
+                if s.table_index(q.sources[0].name) is .Some(ti) {
+                    if s.tables[ti].cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
+                        let cplan = IndexPlan {
+                            tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
+                            access: .All, all_stripped: true,
+                        }
+                        if trim_index_order(s, q, t, cplan, std.u64.MAX) is .Some {
+                            let _ = scan_clustered(mut p, q, t, s, cplan, mut acc, mut out)?
+                            trimmed_primary = true
+                        }
                     }
                 }
             }
-        }
-        if !trimmed_primary {
-            scan_primary(mut p, q, t, mut acc, mut out)?
-        }
-        Plan.PrimaryIndex
-    } else if t.root != 0 {
-        if p.fast_paths && !q.defer_key_err && q.has_agg && index is .Some {
-            match scan_physical_probe(mut p, q, t, s, index, mut acc, mut out)? {
-                .Done(done) => done,
-                .Fallback(range) => {
-                    if range.lo == std.i64.MIN && range.hi == std.i64.MAX && q.group_by.len() == 0 && !q.needs_sample && q.row_order is .None {
-                        if try_fast_agg(mut p, q, t, mode, env.hash_key, mut rel, mut out)? is .Some(done) { return done }
-                    }
-                    scan_physical_table(mut p, q, t, range, mut acc, mut out)?
-                }
+            if !trimmed_primary {
+                scan_primary(mut p, q, t, mut acc, mut out)?
             }
+            Plan.PrimaryIndex
+        } else if t.root != 0 {
+            if p.fast_paths && !q.defer_key_err && q.has_agg && index is .Some {
+                match scan_physical_probe(mut p, q, t, s, index, mut acc, mut out)? {
+                    .Done(done) => done,
+                    .Fallback(range) => {
+                        if range.lo == std.i64.MIN && range.hi == std.i64.MAX && q.group_by.len() == 0 && !q.needs_sample && q.row_order is .None {
+                            if try_fast_agg(mut p, q, t, mode, env.hash_key, mut rel, mut out)? is .Some(done) { return done }
+                        }
+                        scan_physical_table(mut p, q, t, range, mut acc, mut out)?
+                    }
+                }
+            } else {
+                scan_physical(mut p, q, t, s, index, mut acc, mut out)?
+            }
+        } else if ids.len > 0 {
+            fts_guard_missing(mut q, env.tables.view_of(), ids)?
+            scan_relations(mut p, mut q, t, s, mut env, ids, mut acc, mut out)?
         } else {
-            scan_physical(mut p, q, t, s, index, mut acc, mut out)?
-        }
-    } else if ids.len > 0 {
-        fts_guard_missing(mut q, env.tables.view_of(), ids)?
-        scan_relations(mut p, mut q, t, s, mut env, ids, mut acc, mut out)?
-    } else {
-        let row: RowView = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql: live_sql(p) }
-        if q.value_rows.len() > 0 {
-            let base_skip: u64 = q.skip_proj
-            for i in 0..q.value_rows.len() {
-                if acc.stopped { break }
-                q.skip_proj = if i < rel.values_merged_rows.len() && rel.values_merged_rows[i] { 0 } else { base_skip }
-                if !mode.exists_only || q.value_rows.len() != 1 {
-                    for k in 0..q.cols.len() { q.cols[k].expr = q.value_rows[i][k] }
+            let row: RowView = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql: live_sql(p) }
+            if q.value_rows.len() > 0 {
+                let base_skip: u64 = q.skip_proj
+                for i in 0..q.value_rows.len() {
+                    if acc.stopped { break }
+                    q.skip_proj = if i < rel.values_merged_rows.len() && rel.values_merged_rows[i] { 0 } else { base_skip }
+                    if !mode.exists_only || q.value_rows.len() != 1 {
+                        for k in 0..q.cols.len() { q.cols[k].expr = q.value_rows[i][k] }
+                    }
+                    emit(mut p, q, row, no_tail(), mut acc, mut out)?
                 }
+                q.skip_proj = base_skip
+            } else {
                 emit(mut p, q, row, no_tail(), mut acc, mut out)?
             }
-            q.skip_proj = base_skip
-        } else {
-            emit(mut p, q, row, no_tail(), mut acc, mut out)?
+            Plan.NoTable
         }
-        Plan.NoTable
+    }
+    let plan: Plan = match scan_res {
+        .Ok(done) => done,
+        .Err(err) if q.defer_key_err && mode.lifted_cmp is .Some(_) && is_deferrable_sub_err(err) => {
+            rel.stop_err = .Some(err)
+            compact_err_rows(mut acc.results)
+            Plan.TableScan
+        }
+        .Err(err) => fail err,
     }
     finish(q, t, plan, mode, move acc, mut rel, mut out)?
 }

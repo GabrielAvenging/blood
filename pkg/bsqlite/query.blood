@@ -25,7 +25,7 @@ priv struct Relation {
     /// First deferrable scan-stopping error (e.g. leading predicate or key
     /// evaluation) for a decorrelated `SelfIn` child; probes without an earlier
     /// per-key error fail with this error.
-    priv stop_err: Option<Error> = .None,
+    priv stop_err: ScanStop = .None,
     ordered: OrderRows = OrderRows {},
     order_keys: Vec<CompoundOrderKey> = [],
     order_wrapped_values: bool = false,
@@ -36,6 +36,22 @@ priv struct Relation {
 
 @inline
 priv fn relation() -> Relation { Relation { cols: [], set_coll: [], in_coll: [], rows: [] } }
+
+/// Deferrable scan-stopping error for a decorrelated `SelfIn` child, recording
+/// whether the scan stopped before the outer correlation operand was evaluated.
+@derive(Copy)
+priv enum ScanStop { None, BeforeProbe(Error), AfterProbe(Error) }
+
+/// Lifted `SelfIn` correlation metadata carried from `prepare_nested_mode` into
+/// `run_bound` (for seek detection and pivot splitting) and `run_plan` (for
+/// `ScanStop` probe-ordering on first-row key failures).
+@derive(Copy)
+priv struct LiftedSelfIn {
+    priv comparison: ExprId,
+    priv inner_first: bool,
+    priv outer_aff: Affinity,
+    priv outer_coll: Collation,
+}
 
 @derive(Copy)
 enum Destination { Tsv, Typed, Discard }
@@ -58,7 +74,7 @@ priv struct Run {
     /// For decorrelated `SelfIn`, the lifted equi-correlation `ExprId` (replaced
     /// with `1` by `decorrelate`) so `run_bound` splits `WHERE` into eager leading
     /// conjuncts and deferred trailing conjuncts without losing predicate order.
-    priv lifted_cmp: Option<ExprId> = .None,
+    priv lifted_self_in: Option<LiftedSelfIn> = .None,
     /// Caller-vouched secondary-index consistency (only from trusted writer sessions).
     priv trusted_indexes: bool = false,
 }
@@ -103,25 +119,24 @@ priv fn split_and_at_pivot(mut q: Query, t: TableRef, e: ExprId, pivot: ExprId, 
 /// deferrable leading-predicate or key error, keeping only rows in `r.row_errs`.
 priv fn compact_err_rows(mut r: Results) {
     if r.row_errs.len() == 0 {
+        for row in r.rows { r.retained -= row.bytes }
         r.rows.clear()
-        r.retained = 0
         return
     }
     let old = std.mem.replace(mut r.rows, [])
     let kept: Vec<OutRow> = Vec.with_capacity(r.row_errs.len())
-    let retained: u64 = 0
     let ei: u64 = r.row_errs.len()
-    while old.len() > 0 && ei > 0 {
+    while old.len() > 0 {
         let .Some(row) = (try old.pop()).ok() else { break }
-        if row.ord == r.row_errs[ei - 1].ord {
-            retained += row.bytes
+        if ei > 0 && row.ord == r.row_errs[ei - 1].ord {
             kept.push(move row)
             ei -= 1
+        } else {
+            r.retained -= row.bytes
         }
     }
     kept.reverse()
     r.rows = move kept
-    r.retained = retained
 }
 
 priv fn column_label(c: ProjCol) -> str {
@@ -410,19 +425,42 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     reject_indexed_between(t, q)?
     let access_filter: Option<ExprId> = q.filter
     if q.defer_key_err && q.filter is .Some(fe) {
-        match mode.lifted_cmp {
-            .Some(pivot) => {
-                let saved: u64 = q.exprs.len()
+        match mode.lifted_self_in {
+            .Some(lifted) => {
                 let key_may_fail: bool = match mode.key_proj {
                     .Replace(ke) | .Append(ke) => expr_may_fail_mode(q, ke, t.cols, 0, false),
                     .None => false,
                 }
-                match split_and_at_pivot(mut q, t, fe, pivot, 0)? {
-                    .Hit { before, after: .Some(ae) } if key_may_fail || expr_may_fail_mode(q, ae, t.cols, 0, false) => {
-                        q.filter = before
-                        q.defer_filter = .Some(ae)
+                let seeks_key: bool = match mode.key_proj {
+                    .Replace(ke) | .Append(ke) => can_seek_lifted_key(s, mut q, t, access_filter, ke, lifted),
+                    .None => false,
+                }
+                if seeks_key {
+                    if key_may_fail || expr_may_fail_mode(q, fe, t.cols, 0, false) {
+                        q.defer_filter = .Some(fe)
+                        q.filter = .None
                     }
-                    _ => {
+                } else {
+                    let saved: u64 = q.exprs.len()
+                    let split = split_and_at_pivot(mut q, t, fe, lifted.comparison, 0)?
+                    let kept_split: bool = match split {
+                        .Hit { before, after: .Some(ae) } => {
+                            let before_may_fail: bool = match before {
+                                .Some(be) => expr_may_fail_mode(q, be, t.cols, 0, false),
+                                .None => false,
+                            }
+                            // Also keep the split when `before` may fail so a false infallible
+                            // trailing conjunct on an earlier row still advances `acc.key_done`
+                            // before a later row's leading error sets `ScanStop`.
+                            if before_may_fail || key_may_fail || expr_may_fail_mode(q, ae, t.cols, 0, false) {
+                                q.filter = before
+                                q.defer_filter = .Some(ae)
+                                true
+                            } else { false }
+                        }
+                        _ => false,
+                    }
+                    if !kept_split {
                         q.exprs.truncate(saved)
                         q.facts.truncate(saved)
                     }
@@ -612,7 +650,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
                             tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
                             access: .All, all_stripped: true,
                         }
-                        if trim_index_order(s, q, t, cplan, std.u64.MAX) is .Some {
+                        if trim_index_order(s, q, t, cplan, std.u64.MAX) is .Some(_) {
                             let _ = scan_clustered(mut p, q, t, s, cplan, mut acc, mut out)?
                             trimmed_primary = true
                         }
@@ -624,7 +662,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
             }
             Plan.PrimaryIndex
         } else if t.root != 0 {
-            if p.fast_paths && !q.defer_key_err && q.has_agg && index is .Some {
+            if p.fast_paths && !q.defer_key_err && q.has_agg && index is .Some(_) {
                 match scan_physical_probe(mut p, q, t, s, index, mut acc, mut out)? {
                     .Done(done) => done,
                     .Fallback(range) => {
@@ -661,10 +699,12 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
     }
     let plan: Plan = match scan_res {
         .Ok(done) => done,
-        .Err(err) if q.defer_key_err && mode.lifted_cmp is .Some(_) && is_deferrable_sub_err(err) => {
-            rel.stop_err = .Some(err)
+        .Err(err) if q.defer_key_err && is_deferrable_sub_err(err) => {
+            let .Some(lifted) = mode.lifted_self_in else { fail err }
+            let before_probe: bool = acc.seen == 0 || (!acc.key_done && lifted.inner_first)
+            rel.stop_err = if before_probe { .BeforeProbe(err) } else { .AfterProbe(err) }
             compact_err_rows(mut acc.results)
-            Plan.TableScan
+            .TableScan
         }
         .Err(err) => fail err,
     }

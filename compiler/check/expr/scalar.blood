@@ -226,7 +226,19 @@ pub fn scalar_untyped(env: Env, e: std.meta.Expr) -> bool {
             let f = scalar_family(op)
             (f is OpFamily.Numeric || f is OpFamily.Integer) && scalar_untyped(env, lhs) && scalar_untyped(env, rhs)
         }
+        std.meta.ExprNode.Unary { op: std.meta.UnOp.Neg | std.meta.UnOp.BitNot, operand } => scalar_untyped(env, operand)
         _ => false
+    }
+}
+
+/// Folded children still need their expression IDs accounted for, even though no operand nodes
+/// are emitted. The successful exact walk has already bounded this tree to depth 16.
+priv fn scalar_visit_folded(env: Env, mut s: State, e: std.meta.Expr) fails { blood.Rejected } {
+    visit_expr(mut s, e)?
+    match env.d.exprs[e.id] {
+        std.meta.ExprNode.Binary { lhs, rhs, .. } => { scalar_visit_folded(env, mut s, lhs)?; scalar_visit_folded(env, mut s, rhs)? }
+        std.meta.ExprNode.Unary { operand, .. } => scalar_visit_folded(env, mut s, operand)?
+        _ => ()
     }
 }
 
@@ -300,57 +312,189 @@ priv fn reject_div_zero(op: std.meta.BinOp, at: blood.Site) -> blood.Rejected {
     reject(at, blood.Code.InvalidOperator, [blood.DiagArg.Word { text: int_div_zero_msg(op) }])
 }
 
-/// Evaluate a pure compile-time integer literal expression (`0`, `0u64`, `-0`, `1 - 1`, `0 * 4`, ...)
-/// without touching runtime locals, parameters, calls, or IEEE-754 float literals (`0.0`).
+/// A signed 128-bit integer in the same two's-complement pair as `std.meta.Literal.Int`.
+/// Folding stays in `check`: no evaluator, runtime local, parameter, call, or float participates.
+@derive(Copy, Eq)
+priv struct ExactInt { high: i64, low: u64 }
+
+priv fn exact_u64(value: u64) -> ExactInt { ExactInt { high: 0, low: value } }
+
+priv fn exact_i64(value: i64) -> ExactInt { ExactInt { high: if value < 0 { -1 } else { 0 }, low: value.to_u64() } }
+
+priv fn exact_is_zero(value: ExactInt) -> bool { value.high == 0 && value.low == 0 }
+
 @overflow(wrap)
-priv fn expr_const_int(d: blood.Def, e: std.meta.Expr, depth: u32) -> Option<u64> {
-    if depth > 16u32 || e.id >= d.exprs.len() { return Option<u64>.None }
+priv fn exact_add_raw(a: ExactInt, b: ExactInt) -> ExactInt {
+    let (low, carry) = std.u64.add_carry(a.low, b.low, 0)
+    ExactInt { high: a.high + b.high + carry.to_i64(), low }
+}
+
+priv fn exact_add(a: ExactInt, b: ExactInt) -> Option<ExactInt> {
+    let out = exact_add_raw(a, b)
+    if (a.high < 0) == (b.high < 0) && (out.high < 0) != (a.high < 0) { Option.None } else { Option.Some(out) }
+}
+
+@overflow(wrap)
+priv fn exact_sub_raw(a: ExactInt, b: ExactInt) -> ExactInt {
+    let (low, borrow) = std.u64.sub_borrow(a.low, b.low, 0)
+    ExactInt { high: a.high - b.high - borrow.to_i64(), low }
+}
+
+priv fn exact_sub(a: ExactInt, b: ExactInt) -> Option<ExactInt> {
+    let out = exact_sub_raw(a, b)
+    if (a.high < 0) != (b.high < 0) && (out.high < 0) != (a.high < 0) { Option.None } else { Option.Some(out) }
+}
+
+priv fn exact_neg(value: ExactInt) -> Option<ExactInt> { exact_sub(exact_u64(0), value) }
+
+@overflow(wrap)
+priv fn exact_abs(value: ExactInt) -> std.u64.Wide {
+    if value.high >= 0 { return std.u64.Wide { hi: value.high.to_u64(), lo: value.low } }
+    let (low, borrow) = std.u64.sub_borrow(0, value.low, 0)
+    std.u64.Wide { hi: 0u64 - value.high.to_u64() - borrow, lo: low }
+}
+
+@overflow(wrap)
+priv fn exact_from_mag(negative: bool, mag: std.u64.Wide) -> Option<ExactInt> {
+    if mag.hi == 0 && mag.lo == 0 { return Option.Some(exact_u64(0)) }
+    let sign_edge: u64 = 1u64 << 63
+    if negative {
+        if mag.hi > sign_edge || (mag.hi == sign_edge && mag.lo != 0) { return Option.None }
+        let (low, borrow) = std.u64.sub_borrow(0, mag.lo, 0)
+        Option.Some(ExactInt { high: (0u64 - mag.hi - borrow).to_i64(), low })
+    } else {
+        if mag.hi >= sign_edge { return Option.None }
+        Option.Some(ExactInt { high: mag.hi.to_i64(), low: mag.lo })
+    }
+}
+
+priv fn exact_mul(a: ExactInt, b: ExactInt) -> Option<ExactInt> {
+    let am = exact_abs(a)
+    let bm = exact_abs(b)
+    if am.hi != 0 && bm.hi != 0 { return Option.None }
+    let p00 = std.u64.mul_wide(am.lo, bm.lo)
+    let p01 = std.u64.mul_wide(am.lo, bm.hi)
+    let p10 = std.u64.mul_wide(am.hi, bm.lo)
+    if p01.hi != 0 || p10.hi != 0 { return Option.None }
+    let (high, carry_a) = std.u64.add_carry(p00.hi, p01.lo, 0)
+    let (high_out, carry_b) = std.u64.add_carry(high, p10.lo, 0)
+    if carry_a != 0 || carry_b != 0 { return Option.None }
+    exact_from_mag((a.high < 0) != (b.high < 0), std.u64.Wide { hi: high_out, lo: p00.lo })
+}
+
+priv fn exact_shl(value: ExactInt, amount: u64) -> Option<ExactInt> {
+    let mag = exact_abs(value)
+    let shifted = if amount < 64u64 {
+        if amount == 0 { return Option.Some(value) }
+        if mag.hi >> (64u64 - amount) != 0 { return Option.None }
+        std.u64.Wide { hi: (mag.hi << amount) | (mag.lo >> (64u64 - amount)), lo: mag.lo << amount }
+    } else {
+        let n = amount - 64u64
+        if mag.hi != 0 || (n != 0 && mag.lo >> (64u64 - n) != 0) { return Option.None }
+        std.u64.Wide { hi: mag.lo << n, lo: 0 }
+    }
+    exact_from_mag(value.high < 0, shifted)
+}
+
+priv fn exact_shr(value: ExactInt, amount: u64) -> ExactInt {
+    if amount == 0 { return value }
+    let sign: i64 = if value.high < 0 { -1 } else { 0 }
+    if amount < 64u64 {
+        ExactInt { high: value.high >> amount.to_i64(), low: (value.low >> amount) | (value.high.to_u64() << (64u64 - amount)) }
+    } else if amount == 64u64 {
+        ExactInt { high: sign, low: value.high.to_u64() }
+    } else {
+        ExactInt { high: sign, low: (value.high >> (amount - 64u64).to_i64()).to_u64() }
+    }
+}
+
+priv fn exact_mag_ge(a: std.u64.Wide, b: std.u64.Wide) -> bool { a.hi > b.hi || (a.hi == b.hi && a.lo >= b.lo) }
+
+priv fn exact_mag_shl_one(value: std.u64.Wide) -> std.u64.Wide {
+    std.u64.Wide { hi: (value.hi << 1) | (value.lo >> 63), lo: value.lo << 1 }
+}
+
+@overflow(wrap)
+priv fn exact_mag_sub(a: std.u64.Wide, b: std.u64.Wide) -> std.u64.Wide {
+    let (low, borrow) = std.u64.sub_borrow(a.lo, b.lo, 0)
+    std.u64.Wide { hi: a.hi - b.hi - borrow, lo: low }
+}
+
+/// Unsigned 128-bit long division, with the carry above bit 127 held separately. The signed
+/// wrapper then applies truncation toward zero and gives the remainder the dividend's sign.
+priv fn exact_div_rem(a: ExactInt, b: ExactInt, remainder: bool) -> Option<ExactInt> {
+    if exact_is_zero(b) { return Option.None }
+    let dividend = exact_abs(a)
+    let divisor = exact_abs(b)
+    let quotient = std.u64.Wide { hi: 0, lo: 0 }
+    let rem = std.u64.Wide { hi: 0, lo: 0 }
+    for i in 0u64..128u64 {
+        let bit: u64 = if i < 64u64 { (dividend.hi >> (63u64 - i)) & 1 } else { (dividend.lo >> (127u64 - i)) & 1 }
+        let top = rem.hi >> 63
+        let shifted = exact_mag_shl_one(rem)
+        rem = std.u64.Wide { hi: shifted.hi, lo: shifted.lo | bit }
+        quotient = exact_mag_shl_one(quotient)
+        if top != 0 || exact_mag_ge(rem, divisor) {
+            rem = exact_mag_sub(rem, divisor)
+            quotient = std.u64.Wide { hi: quotient.hi, lo: quotient.lo | 1 }
+        }
+    }
+    if remainder { exact_from_mag(a.high < 0, rem) } else { exact_from_mag((a.high < 0) != (b.high < 0), quotient) }
+}
+
+priv fn expr_const_exact(d: blood.Def, e: std.meta.Expr, depth: u32) -> Option<ExactInt> {
+    if depth > 16u32 || e.id >= d.exprs.len() { return Option.None }
     match d.exprs[e.id] {
-        std.meta.ExprNode.Int { value } => Option<u64>.Some(value.to_u64())
-        std.meta.ExprNode.Uint { value } | std.meta.ExprNode.LitU64 { value } => Option<u64>.Some(value)
-        std.meta.ExprNode.LitI64 { value } => Option<u64>.Some(value.to_u64())
+        std.meta.ExprNode.Int { value } => Option.Some(exact_i64(value))
+        std.meta.ExprNode.Uint { value } | std.meta.ExprNode.LitU64 { value } => Option.Some(exact_u64(value))
+        std.meta.ExprNode.LitI64 { value } => Option.Some(exact_i64(value))
         std.meta.ExprNode.Lit { lit } => match lit {
-            std.meta.Literal.Int { high, low } if high == 0 || high == -1 => Option<u64>.Some(low)
-            std.meta.Literal.Char { code } if code <= 0x10ffffu32 && !(code >= 0xd800u32 && code <= 0xdfffu32) => Option<u64>.Some(code.to_u64())
-            std.meta.Literal.U8 { value } => Option<u64>.Some(value.to_u64())
-            std.meta.Literal.U16 { value } => Option<u64>.Some(value.to_u64())
-            std.meta.Literal.U32 { value } => Option<u64>.Some(value.to_u64())
-            std.meta.Literal.U64 { value } => Option<u64>.Some(value)
-            std.meta.Literal.I8 { value } => Option<u64>.Some(value.to_i64().to_u64())
-            std.meta.Literal.I16 { value } => Option<u64>.Some(value.to_i64().to_u64())
-            std.meta.Literal.I32 { value } => Option<u64>.Some(value.to_i64().to_u64())
-            std.meta.Literal.I64 { value } => Option<u64>.Some(value.to_u64())
-            _ => Option<u64>.None
+            std.meta.Literal.Int { high, low } => Option.Some(ExactInt { high, low })
+            std.meta.Literal.Char { code } if code <= 0x10ffffu32 && !(code >= 0xd800u32 && code <= 0xdfffu32) => Option.Some(exact_u64(code.to_u64()))
+            std.meta.Literal.U8 { value } => Option.Some(exact_u64(value.to_u64()))
+            std.meta.Literal.U16 { value } => Option.Some(exact_u64(value.to_u64()))
+            std.meta.Literal.U32 { value } => Option.Some(exact_u64(value.to_u64()))
+            std.meta.Literal.U64 { value } => Option.Some(exact_u64(value))
+            std.meta.Literal.I8 { value } => Option.Some(exact_i64(value.to_i64()))
+            std.meta.Literal.I16 { value } => Option.Some(exact_i64(value.to_i64()))
+            std.meta.Literal.I32 { value } => Option.Some(exact_i64(value.to_i64()))
+            std.meta.Literal.I64 { value } => Option.Some(exact_i64(value))
+            _ => Option.None
         }
-        std.meta.ExprNode.Unary { op: std.meta.UnOp.Neg, operand } => match expr_const_int(d, operand, depth + 1u32) {
-            Option.Some(v) => Option<u64>.Some(0u64 - v)
-            Option.None => Option<u64>.None
+        std.meta.ExprNode.Unary { op: std.meta.UnOp.Neg, operand } => match expr_const_exact(d, operand, depth + 1u32) {
+            Option.Some(value) => exact_neg(value)
+            Option.None => Option.None
         }
-        std.meta.ExprNode.Unary { op: std.meta.UnOp.BitNot, operand } => match expr_const_int(d, operand, depth + 1u32) {
-            Option.Some(v) => Option<u64>.Some(~v)
-            Option.None => Option<u64>.None
+        std.meta.ExprNode.Unary { op: std.meta.UnOp.BitNot, operand } => match expr_const_exact(d, operand, depth + 1u32) {
+            Option.Some(value) => Option.Some(ExactInt { high: ~value.high, low: ~value.low })
+            Option.None => Option.None
         }
         std.meta.ExprNode.Binary { op, lhs, rhs } => {
-            let Option.Some(a) = expr_const_int(d, lhs, depth + 1u32) else { return Option<u64>.None }
-            let Option.Some(b) = expr_const_int(d, rhs, depth + 1u32) else { return Option<u64>.None }
+            let Option.Some(a) = expr_const_exact(d, lhs, depth + 1u32) else { return Option.None }
+            let Option.Some(b) = expr_const_exact(d, rhs, depth + 1u32) else { return Option.None }
             match op {
-                std.meta.BinOp.Add => Option<u64>.Some(a + b)
-                std.meta.BinOp.Sub => Option<u64>.Some(a - b)
-                std.meta.BinOp.Mul => Option<u64>.Some(a * b)
-                std.meta.BinOp.BitAnd => Option<u64>.Some(a & b)
-                std.meta.BinOp.BitOr => Option<u64>.Some(a | b)
-                std.meta.BinOp.BitXor => Option<u64>.Some(a ^ b)
-                std.meta.BinOp.Shl if b < 64u64 => Option<u64>.Some(a << b)
-                std.meta.BinOp.Shr if a == 0u64 && b < 64u64 => Option<u64>.Some(0u64)
-                _ => Option<u64>.None
+                std.meta.BinOp.Add => exact_add(a, b)
+                std.meta.BinOp.Sub => exact_sub(a, b)
+                std.meta.BinOp.Mul => exact_mul(a, b)
+                std.meta.BinOp.Div => exact_div_rem(a, b, false)
+                std.meta.BinOp.Rem => exact_div_rem(a, b, true)
+                std.meta.BinOp.BitAnd => Option.Some(ExactInt { high: a.high & b.high, low: a.low & b.low })
+                std.meta.BinOp.BitOr => Option.Some(ExactInt { high: a.high | b.high, low: a.low | b.low })
+                std.meta.BinOp.BitXor => Option.Some(ExactInt { high: a.high ^ b.high, low: a.low ^ b.low })
+                std.meta.BinOp.Shl if b.high == 0 && b.low < 128u64 => exact_shl(a, b.low)
+                std.meta.BinOp.Shr if b.high == 0 && b.low < 128u64 => Option.Some(exact_shr(a, b.low))
+                _ => Option.None
             }
         }
-        _ => Option<u64>.None
+        _ => Option.None
     }
 }
 
 priv fn expr_is_const_int_zero(d: blood.Def, e: std.meta.Expr) -> bool {
-    expr_const_int(d, e, 0u32) is Option.Some(0u64)
+    match expr_const_exact(d, e, 0u32) {
+        Option.Some(value) => exact_is_zero(value)
+        Option.None => false
+    }
 }
 
 priv fn val_is_const_int_zero(env: Env, s: State, node: u32) -> bool {
@@ -361,9 +505,17 @@ priv fn val_is_const_int_zero(env: Env, s: State, node: u32) -> bool {
 
 pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs: std.meta.Expr, rhs: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     if op is std.meta.BinOp.And || op is std.meta.BinOp.Or { fail missing(site(r.expr), blood.Construct.Malformed) }
-    if (op is std.meta.BinOp.Div || op is std.meta.BinOp.Rem) && expr_is_const_int_zero(env.d, rhs) && expr_const_int(env.d, lhs, 0u32) is Option.Some {
+    if (op is std.meta.BinOp.Div || op is std.meta.BinOp.Rem) && expr_is_const_int_zero(env.d, rhs) && expr_const_exact(env.d, lhs, 0u32) is Option.Some {
         fail reject_div_zero(op, site(r.expr))
     }
+    if r.fold_literals && scalar_untyped(env, r.expr) {
+        if expr_const_exact(env.d, r.expr, 0u32) is Option.Some(value) {
+            scalar_visit_folded(env, mut s, lhs)?
+            scalar_visit_folded(env, mut s, rhs)?
+            return scalar_bare_lit(env, mut s, std.meta.Literal.Int { high: value.high, low: value.low }, r)?
+        }
+    }
+    let child_r = Request { fold_literals: r.fold_literals && scalar_untyped(env, r.expr), ..r.clone() }
     let f = scalar_family(op)
     let compares: bool = f is OpFamily.Order || f is OpFamily.Equality
     let hint: Option<blood.TyId> = if compares { Option.None } else {
@@ -388,7 +540,7 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
     let first_peer: Option<std.meta.Expr> = if same_peer { Option.Some(two) } else { Option.None }
     let open_check = !compares && hint is .None && scalar_open_slot_check(mut s, r.ctx.elab)
     let one_mode = if open_check { r.ctx.elab } else { Mode.from_hint(hint, .Slot { site: site(one) }) }
-    let first = scalar_expr_in_ctx_mode(env, mut s, r, one, hint, one_mode, first_peer, op_ctx)?
+    let first = scalar_expr_in_ctx_mode(env, mut s, child_r, one, hint, one_mode, first_peer, op_ctx)?
     let first_ty = node_ty(mut s, first)?
     let first_open = ty_open(mut s, first_ty)
     if !first_open { first = refine_operand(env, mut s, first, one)?; first_ty = node_ty(mut s, first)? }
@@ -409,13 +561,13 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
             let saved_at = s.b.at
             let saved_span = s.b.span
             s.b.enter(entry)?
-            let out = scalar_expr_in_ctx_mode(env, mut s, r, two, two_hint, two_mode, second_peer, op_ctx)?
+            let out = scalar_expr_in_ctx_mode(env, mut s, child_r, two, two_hint, two_mode, second_peer, op_ctx)?
             if !s.b.is_dead() { s.b.end(blood.cfg.Term.Goto { to: cont })? }
             s.b.at = saved_at
             s.b.span = saved_span
             out
         }
-        .None => scalar_expr_in_ctx_mode(env, mut s, r, two, two_hint, two_mode, second_peer, op_ctx)?
+        .None => scalar_expr_in_ctx_mode(env, mut s, child_r, two, two_hint, two_mode, second_peer, op_ctx)?
     }
     v_settle_args(env, mut s, [a1, v_carg_at(m2, second, blood.Binder.View)])?
     if !node_open(mut s, second)? { second = refine_operand(env, mut s, second, two)? }
@@ -3023,6 +3175,12 @@ pub fn scalar(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected,
             v_typed(mut s, n, t)
         }
         std.meta.ExprNode.Unary { op, operand } => {
+            if r.fold_literals && scalar_untyped(env, r.expr) {
+                if expr_const_exact(env.d, r.expr, 0u32) is Option.Some(value) {
+                    scalar_visit_folded(env, mut s, operand)?
+                    return scalar_bare_lit(env, mut s, std.meta.Literal.Int { high: value.high, low: value.low }, r)?
+                }
+            }
             let expected = Mode.closed(mut s, r.ctx.elab)?
             let hint = refine_hint(env, mut s, expected, at)?
             let op_mode = if hint is .None && !(op is .Not) && scalar_open_slot_check(mut s, r.ctx.elab) {
@@ -3035,7 +3193,8 @@ pub fn scalar(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected,
                 need_int: op is .BitNot,
                 need_bool: op is .Not,
             }
-            let x = scalar_expr_in_ctx_mode(env, mut s, r, operand, hint, op_mode, .None, op_ctx)?
+            let child_r = Request { fold_literals: r.fold_literals && scalar_untyped(env, r.expr), ..r.clone() }
+            let x = scalar_expr_in_ctx_mode(env, mut s, child_r, operand, hint, op_mode, .None, op_ctx)?
             let xt = node_ty(mut s, x)?
             if ty_open(mut s, xt) {
                 let (n, gap) = v_pending_gap(mut s, xt, r.expr)?

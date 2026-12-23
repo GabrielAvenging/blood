@@ -1,0 +1,949 @@
+/// `blood rewrite (-e EXPR | FILE.blood | -) [--apply] [--in DIR]... [--allow-manifest]`:
+/// compile a plain Blood rewrite script against the pinned `std-store`, verify its reachable BIR
+/// against the closed sandbox allowlist, run it in the VM backed by a bounded two-op `std.code`
+/// host bridge, render a unified diff via `pkg/diff`, and commit only when `--apply` is passed.
+namespace blood.drive
+
+priv const REWRITE_DRIVER_NS: str = "blood_rewrite_driver"
+priv const REWRITE_DRIVER_ENTRY: str = "blood_rewrite_driver.run"
+priv const REWRITE_DEFAULT_SCRIPT_NS: str = "rewrite_script"
+priv const REWRITE_SCRIPT_ENTRY: str = "blood_rewrite_script_entry"
+priv const REWRITE_TEMP_PREFIX: str = ".blood-rewrite"
+
+priv const REWRITE_DEFAULT_STEPS: u64 = 200_000_000
+priv const REWRITE_DEFAULT_ALLOCS: u64 = 2_000_000
+priv const REWRITE_DEFAULT_VM_BYTES: u64 = 67_108_864
+priv const REWRITE_DEFAULT_COPIES: u64 = 268_435_456
+
+priv const REWRITE_DEFAULT_BYTES_READ: u64 = 67_108_864
+priv const REWRITE_DEFAULT_FILE_BYTES: u64 = 16_777_216
+priv const REWRITE_DEFAULT_EDITS: u64 = 100_000
+priv const REWRITE_DEFAULT_REPL_BYTES: u64 = 67_108_864
+priv const REWRITE_DEFAULT_NOTES: u64 = 10_000
+priv const REWRITE_DEFAULT_NOTE_BYTES: u64 = 4_194_304
+priv const REWRITE_DEFAULT_FILES: u64 = 50_000
+
+/// Host-side caps protecting compiler memory alongside the VM's guest `Budget`.
+@derive(Copy)
+priv struct RewriteHostBudget {
+    priv max_bytes_read: u64 = REWRITE_DEFAULT_BYTES_READ
+    priv max_file_bytes: u64 = REWRITE_DEFAULT_FILE_BYTES
+    priv max_edits: u64 = REWRITE_DEFAULT_EDITS
+    priv max_replacement_bytes: u64 = REWRITE_DEFAULT_REPL_BYTES
+    priv max_notes: u64 = REWRITE_DEFAULT_NOTES
+    priv max_note_bytes: u64 = REWRITE_DEFAULT_NOTE_BYTES
+    priv max_files: u64 = REWRITE_DEFAULT_FILES
+}
+
+/// Paired guest VM and host-bridge resource limits for one `blood rewrite` run.
+priv struct RewriteLimits {
+    priv guest: blood.eval.Budget
+    priv host: RewriteHostBudget = RewriteHostBudget {}
+}
+
+priv fn rewrite_default_limits() -> RewriteLimits {
+    RewriteLimits {
+        guest: blood.eval.Budget {
+            max_steps: REWRITE_DEFAULT_STEPS,
+            max_allocs: REWRITE_DEFAULT_ALLOCS,
+            max_bytes: REWRITE_DEFAULT_VM_BYTES,
+            max_copies: REWRITE_DEFAULT_COPIES,
+        },
+        host: RewriteHostBudget {},
+    }
+}
+
+priv struct RewriteFile {
+    priv path: str
+    priv snap: Option<FileSnapshot> = .None
+    priv edits: Vec<blood.rewrite.SpanEdit> = []
+}
+
+priv struct RewriteHost {
+    priv disk: blood.drive_core.Disk
+    priv root: str
+    priv manifest: ManifestPolicy
+    priv budget: RewriteHostBudget
+    priv files: Vec<RewriteFile>
+    priv bytes_read: u64 = 0
+    priv edit_count: u64 = 0
+    priv replacement_bytes: u64 = 0
+    priv notes: Vec<RewriteNoteJson> = []
+    priv note_bytes: u64 = 0
+    priv last_err: str = ""
+    priv script_failure: Option<str> = .None
+    priv budget_exceeded: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RewriteNoteJson {
+    pub path: str
+    pub lo: u64
+    pub hi: u64
+    pub line: u64
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct RewriteFileJson {
+    pub path: str
+    pub edits: u64
+    pub diff: str
+}
+
+@derive(std.Json)
+priv struct RewriteOkJson {
+    pub ok: bool
+    pub applied: bool
+    pub files: Vec<RewriteFileJson>
+    pub notes: Vec<RewriteNoteJson>
+}
+
+priv fn rewrite_err(
+    kind: str,
+    message: str,
+    fmt: blood.diag.RenderFormat,
+    code: u8,
+) -> blood.diag.Rendered {
+    match fmt {
+        .Tty | .Compact => blood.diag.Rendered { text: "rewrite: $message\n", code }
+        .Json => blood.diag.Rendered.json(
+            blood.diag.ErrorJson { ok: false, error: kind.clone(), message: message.clone() },
+            code,
+        )
+    }
+}
+
+priv fn rewrite_plural(n: u64, singular: str, plural: str) -> str {
+    if n == 1 { "1 $singular" } else { "$n $plural" }
+}
+
+priv fn rewrite_host_status(mut host: RewriteHost, tag: u8, msg: str) -> Result<Vec<u8>, str> {
+    host.last_err = msg.clone()
+    .Ok([tag])
+}
+
+priv fn rewrite_host_abort_budget(mut host: RewriteHost, msg: str) -> Result<Vec<u8>, str> {
+    host.budget_exceeded = .Some(msg.clone())
+    host.last_err = msg.clone()
+    .Err(msg.clone())
+}
+
+priv fn rewrite_line_at(text: str, pos: u64) -> u64 {
+    let line: u64 = 1
+    let end = if pos < text.len() { pos } else { text.len() }
+    for i in 0..end {
+        if text.byte(i) == '\n' { line += 1 }
+    }
+    line
+}
+
+priv fn rewrite_host_ensure_loaded(
+    mut host: RewriteHost,
+    idx: u64,
+) -> Result<(), (u8, str)> needs { std.os.Libc, std.sys.Fs } {
+    if host.files[idx].snap is .Some(_) { return .Ok(()) }
+    let rem = if host.budget.max_bytes_read >= host.bytes_read {
+        host.budget.max_bytes_read - host.bytes_read
+    } else {
+        0
+    }
+    let cap = if rem < host.budget.max_file_bytes { rem } else { host.budget.max_file_bytes }
+    let path = host.files[idx].path.clone()
+    match read_checkout_snapshot_with(mut host.disk, host.root, path, host.manifest, .Some(cap)) {
+        .Ready { snap } => {
+            host.bytes_read += snap.text.len()
+            host.files[idx].snap = .Some(move snap)
+            .Ok(())
+        }
+        .TooBig => {
+            let msg = "reading `$path` exceeds host read budget ($cap bytes remaining)"
+            host.budget_exceeded = .Some(msg.clone())
+            .Err((std.rt.CODE_STATUS_BUDGET, move msg))
+        }
+        .PathDenied { reason } => {
+            .Err((std.rt.CODE_STATUS_PATH_DENIED, "$path ${edit_path_error_text(reason)}"))
+        }
+        .Unreadable => {
+            .Err((std.rt.CODE_STATUS_IO, "cannot read `$path` as a regular UTF-8 file"))
+        }
+    }
+}
+
+priv fn rewrite_host_decode_span(
+    payload: [u8],
+) -> Result<(u64, u64, u64, u64, str), str> {
+    if payload.len() < 32 {
+        return .Err("malformed span payload (${payload.len()} bytes)")
+    }
+    let file_id = std.rt.code_wire_u64_le(payload, 0)
+    let gen = std.rt.code_wire_u64_le(payload, 8)
+    let lo = std.rt.code_wire_u64_le(payload, 16)
+    let hi = std.rt.code_wire_u64_le(payload, 24)
+    let body = try {
+        std.bytes.to_str(payload[32..payload.len()])?.clone()
+    } catch {
+        std.Malformed { .. } => return .Err("span payload contains invalid UTF-8")
+    }
+    .Ok((file_id, gen, lo, hi, move body))
+}
+
+priv fn rewrite_host_check_span(
+    mut host: RewriteHost,
+    file_id: u64,
+    gen: u64,
+    lo: u64,
+    hi: u64,
+) -> Result<u64, Result<Vec<u8>, str>> needs { std.os.Libc, std.sys.Fs } {
+    if file_id >= host.files.len() {
+        return .Err(rewrite_host_status(
+            mut host, std.rt.CODE_STATUS_NOT_FOUND, "unknown file id $file_id",
+        ))
+    }
+    if gen != 0 {
+        return .Err(rewrite_host_status(
+            mut host, std.rt.CODE_STATUS_STALE_SPAN, "stale span generation $gen",
+        ))
+    }
+    if rewrite_host_ensure_loaded(mut host, file_id) is .Err((tag, msg)) {
+        if tag == std.rt.CODE_STATUS_BUDGET {
+            return .Err(rewrite_host_abort_budget(mut host, msg))
+        }
+        return .Err(rewrite_host_status(mut host, tag, msg))
+    }
+    let .Some(snap) = host.files[file_id].snap else {
+        return .Err(rewrite_host_status(mut host, std.rt.CODE_STATUS_IO, "missing snapshot"))
+    }
+    if lo > hi || !blood.rewrite.is_edit_boundary(snap.text, lo)
+        || !blood.rewrite.is_edit_boundary(snap.text, hi)
+    {
+        return .Err(rewrite_host_status(
+            mut host,
+            std.rt.CODE_STATUS_INVALID_SPAN,
+            "span [$lo, $hi) is out of bounds or splits a UTF-8/CRLF sequence",
+        ))
+    }
+    .Ok(file_id)
+}
+
+priv fn rewrite_host_spans_conflict(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> bool {
+    if blood.rewrite.compare_spans(a_lo, a_hi, b_lo, b_hi) is .Greater {
+        blood.rewrite.spans_overlap(b_lo, b_hi, a_lo, a_hi)
+    } else {
+        blood.rewrite.spans_overlap(a_lo, a_hi, b_lo, b_hi)
+    }
+}
+
+priv fn rewrite_host_handle(
+    mut host: RewriteHost,
+    kind: blood.eval.CodeHostKind,
+    payload: [u8],
+) -> Result<Vec<u8>, str> needs { std.os.Libc, std.sys.Fs } {
+    let op = match kind {
+        .LastError => return .Ok(std.bytes.of_str(host.last_err))
+        .Call(op) => op
+    }
+    if op == std.rt.CODE_OP_FILES {
+        if payload.len() != 0 { return .Err("files request must be empty") }
+        let n = host.files.len()
+        let out = std.bytes.Bytes.with_capacity(9 + n * 8)
+        out.push_byte(std.rt.CODE_STATUS_OK)
+        out.push_u64_le(n)
+        for i in 0..n { out.push_u64_le(i) }
+        return .Ok(std.bytes.Bytes.into_vec(move out))
+    }
+    if op == std.rt.CODE_OP_PATH || op == std.rt.CODE_OP_TEXT {
+        if payload.len() != 8 { return .Err("file request expects 8-byte id") }
+        let id = std.rt.code_wire_u64_le(payload, 0)
+        if id >= host.files.len() {
+            return rewrite_host_status(
+                mut host, std.rt.CODE_STATUS_NOT_FOUND, "unknown file id $id",
+            )
+        }
+        let body: str = if op == std.rt.CODE_OP_PATH {
+            host.files[id].path.clone()
+        } else {
+            if rewrite_host_ensure_loaded(mut host, id) is .Err((tag, msg)) {
+                if tag == std.rt.CODE_STATUS_BUDGET {
+                    return rewrite_host_abort_budget(mut host, msg)
+                }
+                return rewrite_host_status(mut host, tag, msg)
+            }
+            let .Some(snap) = host.files[id].snap else { return .Err("missing snapshot") }
+            snap.text.clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(1 + body.len())
+        out.push_byte(std.rt.CODE_STATUS_OK)
+        out.push_str(body)
+        return .Ok(std.bytes.Bytes.into_vec(move out))
+    }
+    if op == std.rt.CODE_OP_REPLACE {
+        let (file_id, gen, lo, hi, after) = match move rewrite_host_decode_span(payload) {
+            .Ok(v) => move v
+            .Err(msg) => return .Err(msg)
+        }
+        let idx = match rewrite_host_check_span(mut host, file_id, gen, lo, hi) {
+            .Ok(i) => i
+            .Err(reply) => return move reply
+        }
+        if host.edit_count >= host.budget.max_edits {
+            return rewrite_host_abort_budget(
+                mut host,
+                "exceeded host budget of ${host.budget.max_edits} staged edits",
+            )
+        }
+        if after.len() > host.budget.max_replacement_bytes - host.replacement_bytes {
+            return rewrite_host_abort_budget(
+                mut host,
+                "exceeded host budget of ${host.budget.max_replacement_bytes} replacement bytes",
+            )
+        }
+        for prev in host.files[idx].edits {
+            if rewrite_host_spans_conflict(prev.lo, prev.hi, lo, hi) {
+                return rewrite_host_status(
+                    mut host,
+                    std.rt.CODE_STATUS_OVERLAP,
+                    "edit [$lo, $hi) overlaps [${prev.lo}, ${prev.hi})",
+                )
+            }
+        }
+        host.edit_count += 1
+        host.replacement_bytes += after.len()
+        host.files[idx].edits.push(blood.rewrite.SpanEdit { lo, hi, after: move after })
+        return .Ok([std.rt.CODE_STATUS_OK])
+    }
+    if op == std.rt.CODE_OP_NOTE {
+        let (file_id, gen, lo, hi, message) = match move rewrite_host_decode_span(payload) {
+            .Ok(v) => move v
+            .Err(msg) => return .Err(msg)
+        }
+        let idx = match rewrite_host_check_span(mut host, file_id, gen, lo, hi) {
+            .Ok(i) => i
+            .Err(reply) => return move reply
+        }
+        if host.notes.len() >= host.budget.max_notes {
+            return rewrite_host_abort_budget(
+                mut host,
+                "exceeded host budget of ${host.budget.max_notes} notes",
+            )
+        }
+        if message.len() > host.budget.max_note_bytes - host.note_bytes {
+            return rewrite_host_abort_budget(
+                mut host,
+                "exceeded host budget of ${host.budget.max_note_bytes} note bytes",
+            )
+        }
+        let .Some(snap) = host.files[idx].snap else { return .Err("missing snapshot") }
+        let line = rewrite_line_at(snap.text, lo)
+        host.note_bytes += message.len()
+        host.notes.push(RewriteNoteJson {
+            path: host.files[idx].path.clone(),
+            lo,
+            hi,
+            line,
+            message: move message,
+        })
+        return .Ok([std.rt.CODE_STATUS_OK])
+    }
+    if op == std.rt.CODE_OP_FAIL {
+        let msg = std.text.from_utf8_lossy(payload)
+        host.script_failure = .Some(move msg)
+        return .Err(blood.eval.CODE_SCRIPT_FAILED_GAP)
+    }
+    .Err("unknown code host op $op")
+}
+
+priv fn rewrite_norm_in_dirs(
+    root: str,
+    raw_dirs: Vec<str>,
+) -> Result<Vec<str>, str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    for raw in raw_dirs {
+        let rebased = match cli_climbed_rel(root, raw) {
+            .Some(r) => r
+            .None => raw.clone()
+        }
+        let norm = map_norm_path(rebased)
+        if norm == "" || norm == "." {
+            out.push(".")
+            continue
+        }
+        if norm.starts_with("/") || norm.contains("\\") || norm.contains(":") {
+            return .Err("--in path `$raw` must stay inside the workspace root")
+        }
+        let segs = norm.split("/")
+        for i in 0..segs.len() {
+            let s = segs[i]
+            if s == "" || s == "." || s == ".." {
+                return .Err("--in path `$raw` contains an invalid path segment")
+            }
+            if blood.drive_core.is_dot_segment(s) {
+                return .Err("--in path `$raw` enters a hidden directory")
+            }
+            if i == 0 && s == "target" {
+                return .Err("--in path `$raw` enters the build output directory `target/`")
+            }
+        }
+        out.push(move norm)
+    }
+    .Ok(move out)
+}
+
+priv fn rewrite_matches_filters(rel: str, filters: [str]) -> bool {
+    if filters.len() == 0 { return true }
+    for f in filters {
+        if f == "." || rel == f || rel.starts_with("$f/") { return true }
+    }
+    false
+}
+
+priv fn rewrite_should_descend(rel_dir: str, filters: [str]) -> bool {
+    if filters.len() == 0 { return true }
+    for f in filters {
+        if f == "." || rel_dir == f || rel_dir.starts_with("$f/") || f.starts_with("$rel_dir/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rewrite_discover_files(
+    root: str,
+    filters: [str],
+    manifest: ManifestPolicy,
+    max_files: u64,
+) -> Result<Vec<str>, str> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm {
+        return .Err("`blood rewrite` workspace discovery requires POSIX DirFd support")
+    }
+    let found: Vec<str> = []
+    let stack: Vec<Vec<str>> = [[]]
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let segs = stack[top].clone()
+        stack.truncate(top)
+        let dir_fd = match move checkout_open_dir(root, segs.view_of()) {
+            .Ok(fd) => move fd
+            .Err(_) => {
+                if segs.len() == 0 { return .Err("cannot open workspace directory `$root`") }
+                continue
+            }
+        }
+        let entries = match move (try dir_fd.list_dir()) {
+            .Ok(es) => move es
+            .Err(_) => {
+                std.os.DirFd.close_quiet(move dir_fd)
+                continue
+            }
+        }
+        let prefix = std.text.join(segs, "/")
+        for entry in entries {
+            let name = entry.name
+            if name == "." || name == ".." || blood.drive_core.is_dot_segment(name) { continue }
+            if segs.len() == 0 && name == "target" { continue }
+            let kind: std.sys.FileKind = match entry.kind {
+                .Other => match (try dir_fd.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)) {
+                    .Ok(st) => std.sys.stat_meta(st).kind
+                    .Err(_) => .Other
+                }
+                k => k
+            }
+            let rel = if prefix == "" { name.clone() } else { "$prefix/$name" }
+            match kind {
+                .Dir => {
+                    if rewrite_should_descend(rel, filters) {
+                        let child = segs.clone()
+                        child.push(name.clone())
+                        stack.push(move child)
+                    }
+                }
+                .File => {
+                    if check_edit_path_with(rel, manifest) is .Ok(_)
+                        && rewrite_matches_filters(rel, filters)
+                    {
+                        if found.len() >= max_files {
+                            std.os.DirFd.close_quiet(move dir_fd)
+                            return .Err("workspace exceeds limit of $max_files `.blood` files")
+                        }
+                        found.push(move rel)
+                    }
+                }
+                _ => ()
+            }
+        }
+        std.os.DirFd.close_quiet(move dir_fd)
+    }
+    let ord = blood.sort_order<str>(found)
+    .Ok([found[i].clone() for i in ord])
+}
+
+priv fn rewrite_has_nul(bytes: [u8]) -> bool {
+    for b in bytes { if b == 0 { return true } }
+    false
+}
+
+priv fn rewrite_decode_script(
+    raw: [u8],
+    label: str,
+    fmt: blood.diag.RenderFormat,
+) -> Result<str, blood.diag.Rendered> {
+    if rewrite_has_nul(raw) {
+        return .Err(rewrite_err("script_io", "script contains a NUL byte: $label", fmt, 2))
+    }
+    try { .Ok(std.bytes.to_str(raw)?.clone()) } catch {
+        std.Malformed { .. } => {
+            .Err(rewrite_err("invalid_utf8", "script is not valid UTF-8: $label", fmt, 2))
+        }
+    }
+}
+
+priv fn rewrite_read_source(
+    source: RewriteSource,
+    fmt: blood.diag.RenderFormat,
+) -> Result<str, blood.diag.Rendered> needs { std.os.Libc } {
+    match source {
+        .File(path) => {
+            let raw = match move run_read_script_with_cap(path, RUN_SCRIPT_MAX_BYTES) {
+                .Ok(b) => move b
+                .Err(err) => return .Err(rewrite_err("script_io", err.text.trim().clone(), fmt, 2))
+            }
+            rewrite_decode_script(raw.view_of(), path, fmt)
+        }
+        .Stdin => {
+            let read_res = provide { std.sys.SystemStdio } {
+                try std.sys.Stdio.read_all_bytes(RUN_SCRIPT_MAX_BYTES)
+            }
+            let bytes = match move read_res {
+                .Ok(b) => move b
+                .Err(std.sys.IoError { kind, .. }) => return .Err(rewrite_err(
+                    "script_io", "cannot read script from stdin: ${kind.message()}", fmt, 2,
+                ))
+            }
+            let raw = std.bytes.Bytes.into_vec(move bytes)
+            rewrite_decode_script(raw.view_of(), "<stdin>", fmt)
+        }
+        .Inline(expr) => {
+            if expr.len() > RUN_SCRIPT_MAX_BYTES {
+                return .Err(rewrite_err(
+                    "script_io", "inline script exceeds $RUN_SCRIPT_MAX_BYTES bytes", fmt, 2,
+                ))
+            }
+            let raw = std.bytes.of_str(expr)
+            if rewrite_decode_script(raw.view_of(), "<inline>", fmt) is .Err(err) {
+                return .Err(err)
+            }
+            let wrapped = "namespace $REWRITE_DEFAULT_SCRIPT_NS\n"
+            wrapped.push("pub fn $REWRITE_SCRIPT_ENTRY() needs { std.code.Code } ")
+            wrapped.push("fails { std.code.Error } {\n$expr\n}\n")
+            .Ok(move wrapped)
+        }
+    }
+}
+
+priv fn rewrite_insert_default_ns(src: str, ns: str) -> str {
+    let at: u64 = 0
+    if src.len() >= 3 && src.byte(0) == 239 && src.byte(1) == 187 && src.byte(2) == 191 {
+        at = 3
+    }
+    if at + 1 < src.len() && src.byte(at) == '#' && src.byte(at + 1) == '!' {
+        while at < src.len() && src.byte(at) != '\n' { at += 1 }
+        if at < src.len() { at += 1 }
+    }
+    let out = std.text.with_capacity(src.len() + ns.len() + 14)
+    if at > 0 { out.push(src[0..at]) }
+    out.push("namespace $ns\n")
+    if at < src.len() { out.push(src[at..src.len()]) }
+    out
+}
+
+/// Inspect the script's entry function and rename top-level `fn main` to `REWRITE_SCRIPT_ENTRY`
+/// when staging so the synthetic driver can call it under `provide { std.code.Code.Host }`
+/// without tripping Law S1's ban on calling a program-root `main` (and without granting the
+/// script root-only platform authority).
+priv fn rewrite_prepare_entry(src: str) -> (str, bool) {
+    let surf = match (try blood.parse(src)).ok() {
+        .Some(s) => s
+        .None => return (src.clone(), false)
+    }
+    for item in surf.items {
+        if item.name != "main" && item.name != REWRITE_SCRIPT_ENTRY { continue }
+        let .Fn { fails_row, .. } = item.kind else { continue }
+        let has_fails = match fails_row {
+            .Declared { errors } | .Forwarded { errors } => errors.len() > 0
+            .None => false
+        }
+        if item.name == "main" {
+            let lo = item.name_span.lo.to_u64()
+            let hi = item.name_span.hi.to_u64()
+            if lo < hi && hi <= src.len()
+                && blood.rewrite.is_edit_boundary(src, lo)
+                && blood.rewrite.is_edit_boundary(src, hi)
+                && src[lo..hi] == "main"
+            {
+                let sp = blood.rewrite.SpanSplicer.with_capacity(
+                    src.len() + REWRITE_SCRIPT_ENTRY.len(),
+                )
+                sp.push(src, blood.rewrite.SpanEdit { lo, hi, after: REWRITE_SCRIPT_ENTRY })
+                return (sp.finish(src), has_fails)
+            }
+        }
+        return (src.clone(), has_fails)
+    }
+    (src.clone(), false)
+}
+
+priv fn rewrite_link_bundle(
+    prog: blood.query.ClosedBundle,
+) -> Result<compiler.BirModule, str> {
+    let units: Vec<blood.link.LinkUnit> = [cu.unit.clone() for cu in prog.units]
+    let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
+    let rt: Vec<blood.link.RtBinding> = Vec.with_capacity(prog.runtime.len())
+    for r in prog.runtime {
+        if r.unit_index >= prog.units.len() {
+            return .Err("runtime binding unit index out of bounds")
+        }
+        rt.push(blood.link.RtBinding { name: r.name.clone(), id: prog.units[r.unit_index].content })
+    }
+    let entry = match prog.entry {
+        .Main { entry_unit, .. } => prog.units[entry_unit].unit.id
+        _ => return .Err("rewrite driver must have a function entry")
+    }
+    try {
+        .Ok(blood.link.link_bir_named(
+            units,
+            prog.sigs,
+            consts,
+            [],
+            rt,
+            prog.target,
+            compiler.EntryAbi.Report,
+            .Some(entry),
+            blood.link.LinearPolicy.AllowWithProof,
+            blood.link.UnitFaults.Refuse,
+        )?.wire.module)
+    } catch {
+        compiler.BodyGap { reason } => .Err("cannot link rewrite script: $reason")
+        compiler.InvalidBir { .. } => .Err("rewrite script produced invalid BIR")
+        blood.link.RtMissing { .. } => .Err("rewrite script is missing a runtime symbol")
+        _ => .Err("rewrite script BIR link refused")
+    }
+}
+
+priv fn rewrite_compile_script(
+    mut tel: blood.diag.CallTelemetry,
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    script_src: str,
+    std_source: RunStdSource,
+) -> Result<compiler.BirModule, blood.diag.Rendered> needs { std.os.Libc } {
+    let fmt = inv.format
+    let (ns, staged_src) = match blood.parse_leading_namespace(script_src) {
+        .Some(found) => {
+            if found == REWRITE_DRIVER_NS {
+                return .Err(rewrite_err(
+                    "reserved_namespace",
+                    "rewrite script cannot declare reserved namespace `$REWRITE_DRIVER_NS`",
+                    fmt,
+                    2,
+                ))
+            }
+            (found, script_src.clone())
+        }
+        .None => (
+            REWRITE_DEFAULT_SCRIPT_NS,
+            rewrite_insert_default_ns(script_src, REWRITE_DEFAULT_SCRIPT_NS),
+        )
+    }
+    let (entry_src, entry_fails) = rewrite_prepare_entry(staged_src)
+    let call_target = "$ns.$REWRITE_SCRIPT_ENTRY"
+    let call_line = if entry_fails {
+        let c = "try { $call_target()? } catch { "
+        c.push("std.code.Error { message, .. } => std.code.Code.fail(message) }")
+        c
+    } else {
+        "$call_target()"
+    }
+    let driver_src = "namespace $REWRITE_DRIVER_NS\n"
+    driver_src.push("pub fn run() {\n")
+    driver_src.push("    provide { std.code.Code.Host } {\n")
+    driver_src.push("        $call_line\n")
+    driver_src.push("    }\n}\n")
+    let (stage_dir, _) = match run_make_scratch_stage() {
+        .Ok(pair) => move pair
+        .Err(err) => return .Err(rewrite_err("scratch_failed", err.text.trim().clone(), fmt, 2))
+    }
+    defer { run_remove_tree_quiet(stage_dir) }
+    let ws_dir = blood.drive_core.path_join_sep(stage_dir, "ws")
+    let stage_db = blood.drive_core.path_join_sep(stage_dir, "db")
+    let manifest_src = "Package {\n    name: \"$REWRITE_DEFAULT_SCRIPT_NS\"\n"
+    manifest_src.push("    version: \"0.1.0\"\n    entry: \"$REWRITE_DRIVER_ENTRY\"\n")
+    manifest_src.push("    caps: []\n}\n")
+    let write_err: Option<blood.diag.Rendered> = provide { std.sys.SystemFs } {
+        try {
+            std.sys.Fs.make_dir_all(ws_dir)?
+            for (leaf, body) in [
+                ("package.blood", manifest_src),
+                ("main.blood", entry_src),
+                ("driver.blood", driver_src),
+            ] {
+                let dst = blood.drive_core.path_join_sep(ws_dir, leaf)
+                std.sys.Fs.write(dst, std.bytes.of_str(body))?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(rewrite_err(
+                "scratch_failed", "cannot write `$path`: ${kind.message()}", fmt, 2,
+            ))
+        }
+    }
+    if write_err is .Some(err) { return .Err(err) }
+    let check_cmd = Command.Check { names: [] }
+    let stage_inv = CliInvocation {
+        db: stage_db,
+        branch: DRIVE_DEFAULT_BRANCH,
+        frozen: false,
+        db_explicit: true,
+        branch_explicit: false,
+        cmd: check_cmd.clone(),
+        verb: "check",
+        ..inv.clone()
+    }
+    let prof = blood.drive_core.RunProfile.off()
+    let prep = try {
+        let std_disk = blood.drive_core.system_disk()
+        let lib = run_load_std(mut std_disk, inv, identity.image, std_source, inv.frozen, true)?
+        provide { std.sys.SystemFs, std.sys.SystemProcess } {
+            qv2_b2b_prepare(
+                stage_inv, ws_dir, mut lib, identity, check_cmd, [REWRITE_DRIVER_ENTRY], .None, [],
+                mut prof,
+            )?
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, fault } => {
+            return .Err(blood.diag.CallTelemetry.fail_store(
+                mut tel,
+                .StdStoreRefused { refused: blood.drive_core.BackingRefused { dir, fault } },
+                fmt,
+            ))
+        }
+        blood.drive_core.IoFailed { path, code } => {
+            return .Err(blood.diag.CallTelemetry.fail_store(mut tel, .Io { path, code }, fmt))
+        }
+    }
+    let built = match move prep {
+        .Ok(v) => move v
+        .Err(err) => return .Err(err)
+    }
+    defer built.cs.close()
+    if !built.cs.is_clean() {
+        return .Err(provide { std.sys.SystemFs } { qv2_b2b_verdict(mut built, fmt, "rewrite") })
+    }
+    if built.roots.len() != 1 {
+        return .Err(rewrite_err("build_failed", "rewrite driver entry is missing", fmt, 1))
+    }
+    let prod = built.roots[0].product
+    let prog = try { provide { std.sys.SystemFs } { built.cs.closed(prod)? } } catch {
+        fault => return .Err(qv2_b2b_qfault(fault, fmt))
+    }
+    match move rewrite_link_bundle(prog) {
+        .Ok(m) => .Ok(move m)
+        .Err(msg) => .Err(rewrite_err("link_failed", msg, fmt, 1))
+    }
+}
+
+priv fn rewrite_trap_text(trap: blood.eval.Trap) -> (str, str) {
+    let is_budget = trap.kind is .StepBudgetExceeded
+        | .HeapBudgetExceeded
+        | .ArenaOutOfMemory
+        | .HostMemoryLimit
+        | .HostDepthLimit
+    let label = compiler.trap_name(trap.kind)
+    let msg = if trap.detail != "" { "$label: ${trap.detail}" } else { label }
+    (if is_budget { "budget_exceeded" } else { "script_trapped" }, move msg)
+}
+
+priv fn rewrite_build_plans(
+    files: Vec<RewriteFile>,
+) -> (Vec<FileEditPlan>, Vec<RewriteFileJson>) {
+    let plans: Vec<FileEditPlan> = []
+    let items: Vec<RewriteFileJson> = []
+    for f in files {
+        if f.edits.len() == 0 { continue }
+        let .Some(snap) = f.snap else { continue }
+        let edits = f.edits.clone()
+        edits.sort_by { a, b => blood.rewrite.compare_spans(a.lo, a.hi, b.lo, b.hi) }
+        let splicer = blood.rewrite.SpanSplicer.with_capacity(snap.text.len())
+        for e in edits { splicer.push(snap.text, e) }
+        let next = splicer.finish(snap.text)
+        if next == snap.text { continue }
+        let base_bytes = std.bytes.of_str(snap.text)
+        let next_bytes = std.bytes.of_str(next)
+        let patch = diff.format_unified(
+            base_bytes.view_of(), next_bytes.view_of(), f.path, f.path, 3,
+        )
+        let patch_str = std.text.from_utf8_lossy(patch.view_of())
+        items.push(RewriteFileJson {
+            path: f.path.clone(),
+            edits: edits.len(),
+            diff: move patch_str,
+        })
+        plans.push(FileEditPlan {
+            path: f.path.clone(),
+            base: snap.text.clone(),
+            next: move next,
+            identity: snap.identity,
+        })
+    }
+    (move plans, move items)
+}
+
+priv fn rewrite_run_with(
+    mut disk: blood.drive_core.Disk,
+    mut tel: blood.diag.CallTelemetry,
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    source: RewriteSource,
+    apply: Apply,
+    in_dirs: Vec<str>,
+    manifest: ManifestPolicy,
+    root_override: Option<str>,
+    std_source: RunStdSource,
+    limits: RewriteLimits,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let fmt = inv.format
+    if !disk.is_system() {
+        return cli_usage_refusal("`blood rewrite` requires a real filesystem checkout", fmt)
+    }
+    if inv.frozen && apply is .Commit {
+        return cli_usage_refusal("--frozen cannot be used with `rewrite --apply`", fmt)
+    }
+    let root = match root_override {
+        .Some(r) => r.clone()
+        .None => cli_find_manifest_root(mut disk, []) ?? "."
+    }
+    let filters = match rewrite_norm_in_dirs(root, in_dirs) {
+        .Ok(fs) => move fs
+        .Err(msg) => return cli_usage_refusal(msg, fmt)
+    }
+    let script_src = match move rewrite_read_source(source, fmt) {
+        .Ok(src) => move src
+        .Err(err) => return err
+    }
+    let rel_paths = match rewrite_discover_files(
+        root, filters.view_of(), manifest, limits.host.max_files,
+    ) {
+        .Ok(ps) => move ps
+        .Err(msg) => return rewrite_err("discover_failed", msg, fmt, 1)
+    }
+    let module = match move rewrite_compile_script(
+        mut tel, inv, identity, script_src, std_source,
+    ) {
+        .Ok(m) => move m
+        .Err(err) => return err
+    }
+    let host_files: Vec<RewriteFile> = [RewriteFile { path: path.clone() } for path in rel_paths]
+    let host = RewriteHost {
+        disk: blood.drive_core.system_disk(),
+        root: root.clone(),
+        manifest,
+        budget: limits.host,
+        files: move host_files,
+    }
+    let run_err: Option<blood.diag.Rendered> = provide { std.sys.SystemFs } {
+        try {
+            let _ = blood.eval.eval_run_code(module, limits.guest) { kind, payload =>
+                rewrite_host_handle(mut host, kind, payload)
+            }?
+            .None
+        } catch {
+            blood.eval.Gap { what } => {
+                if host.script_failure is .Some(msg) {
+                    .Some(rewrite_err("script_failed", msg, fmt, 1))
+                } else if host.budget_exceeded is .Some(msg) {
+                    .Some(rewrite_err("budget_exceeded", msg, fmt, 1))
+                } else if what.starts_with("sandbox: ") {
+                    .Some(rewrite_err("sandbox_denied", what, fmt, 1))
+                } else {
+                    .Some(rewrite_err("vm_error", what, fmt, 1))
+                }
+            }
+            trap => {
+                let (kind, msg) = rewrite_trap_text(trap)
+                .Some(rewrite_err(kind, msg, fmt, 1))
+            }
+        }
+    }
+    if run_err is .Some(err) { return err }
+    if host.script_failure is .Some(msg) {
+        return rewrite_err("script_failed", msg, fmt, 1)
+    }
+    let (plans, file_items) = rewrite_build_plans(host.files)
+    let eff_apply = if inv.frozen { Apply.DryRun } else { apply }
+    let applied = false
+    if eff_apply is .Commit && plans.len() > 0 {
+        let outcome = provide { std.sys.SystemFs, NoFileReplaceHook } {
+            commit_file_edits_with(mut disk, root, plans.view_of(), REWRITE_TEMP_PREFIX, manifest)
+        }
+        match outcome {
+            .Applied { .. } => { applied = true }
+            .Aborted { abort, unrestored } => {
+                let (kind, msg) = format_commit_abort(abort, unrestored, AbortCopy {
+                    stale_cause: "changed during rewrite",
+                    stale_hint: "re-run `blood rewrite`",
+                    result_adj: "rewritten",
+                })
+                return rewrite_err(kind, msg, fmt, 1)
+            }
+        }
+    }
+    if fmt is .Json {
+        return blood.diag.Rendered.json(
+            RewriteOkJson { ok: true, applied, files: move file_items, notes: move host.notes },
+            0,
+        )
+    }
+    let out = std.text.with_capacity(256)
+    for item in file_items {
+        out.push(item.diff)
+        if item.diff.len() > 0 && item.diff.byte(item.diff.len() - 1) != '\n' {
+            out.push("\n")
+        }
+    }
+    if host.notes.len() > 0 {
+        if out.len() > 0 { out.push("\n") }
+        out.push("notes (not edited automatically):\n")
+        for n in host.notes {
+            out.push("  ${n.path}:${n.line}: ${n.message}\n")
+        }
+    }
+    let fc = rewrite_plural(file_items.len(), "file", "files")
+    let nc = rewrite_plural(host.notes.len(), "note", "notes")
+    if out.len() > 0 { out.push("\n") }
+    if applied {
+        out.push("$fc changed, $nc.\n")
+    } else if file_items.len() > 0 {
+        out.push("$fc would change, $nc. Nothing written (re-run with --apply).\n")
+    } else if eff_apply is .Commit {
+        out.push("0 files changed, $nc.\n")
+    } else {
+        out.push("0 files would change, $nc.\n")
+    }
+    blood.diag.Rendered { text: move out, code: 0 }
+}
+
+/// Execute `blood rewrite` (`StorePolicy.NoStore`).
+priv fn exec_rewrite(
+    mut disk: blood.drive_core.Disk,
+    mut tel: blood.diag.CallTelemetry,
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    source: RewriteSource,
+    apply: Apply,
+    in_dirs: Vec<str>,
+    manifest: ManifestPolicy,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    rewrite_run_with(
+        mut disk, mut tel, inv, identity, source, apply, in_dirs, manifest, .None,
+        RunStdSource.Default, rewrite_default_limits(),
+    )
+}

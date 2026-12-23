@@ -2607,12 +2607,12 @@ test "Net.Live net_sock_timeout_end_ns parses SO_RCVTIMEO and net_poll_wait_slic
         }
         provide { std.os.Libc } {
             assert net_sock_timeout_end_ns(raw, false) is Option.None
-            assert !net_posix_is_waitable(probe_raw, 0u8)
-            assert net_posix_is_waitable(raw, 0u8)
-            assert !net_posix_is_waitable(bound_raw, 0u8)
-            assert !net_posix_is_waitable(udp_raw, 0u8)
+            assert !net_posix_is_listening(probe_raw)
+            assert net_posix_is_listening(raw)
+            assert !net_posix_is_listening(bound_raw)
+            assert !net_posix_is_listening(udp_raw)
             match v6_raw {
-                Option.Some(v6_fd_raw) => assert net_posix_is_waitable(v6_fd_raw, 0u8),
+                Option.Some(v6_fd_raw) => assert net_posix_is_listening(v6_fd_raw),
                 Option.None => (),
             }
 
@@ -2631,8 +2631,7 @@ test "Net.Live net_sock_timeout_end_ns parses SO_RCVTIMEO and net_poll_wait_slic
 
             let tok = std.rt.enter_blocking(.Syscall);
             defer std.rt.exit_blocking(tok);
-            let rc: i32 = net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, true, true)?;
-            assert rc == 0i32;
+            assert !net_poll_wait_sliced(raw, std.os.POLLIN, .Some(end_ns), .Some(before))?
 
             let zero: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] };
             let _ = provide { NetTestSockOptSys } {
@@ -2642,7 +2641,7 @@ test "Net.Live net_sock_timeout_end_ns parses SO_RCVTIMEO and net_poll_wait_slic
         }
         assert WIN_SLICED_SEND_CAP == 65536u64
         let sliced_err: Option<i32> = try {
-            let _ = win_send_sliced_once(raw, b"x")?;
+            let _ = win_send_sliced_once(raw, b"x", 0)?
             Option.None
         } catch {
             std.os.Errno { code } => Option.Some(code),
@@ -2670,8 +2669,8 @@ test "Net.Live POSIX connected TCPv4 is not waitable, connect_fd_at preserves no
         provide { std.os.Libc } {
             let client_raw: i32 = client.borrow().raw_fd();
             let accepted_raw: i32 = accepted.borrow().raw_fd();
-            assert !net_posix_is_waitable(client_raw, 0u8)
-            assert !net_posix_is_waitable(accepted_raw, 0u8)
+            assert !net_posix_is_listening(client_raw)
+            assert !net_posix_is_listening(accepted_raw)
             let fl: i32 = std.os.Libc.fcntl(client_raw, std.os.F_GETFL, 0)?;
             assert (fl & std.os.O_NONBLOCK) != 0
             let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall);
@@ -2711,99 +2710,503 @@ test "Net.Live POSIX connected TCPv4 is not waitable, connect_fd_at preserves no
     }
 }
 
-priv fn net_b2184_wait_result(raw: i32, kind: u8, slice_ns: u64, os: std.os.Os) -> Result<Option<SockDeadline>, i32> needs { std.os.Libc } {
-    let tok = std.rt.enter_blocking(.Syscall);
-    defer std.rt.exit_blocking(tok);
+// ---- a cancelled task stops waiting on a socket ----
+
+/// A call that waits when its peer does nothing.
+@derive(Copy)
+priv enum NetWaitCall { Recv, RecvFrom, Accept, AcceptNonblocking, Connect, ConnectFd, Send, SendFrom, SendVectored }
+
+/// Makes `call` on `fd` (`Connect` dials `port` instead) and answers the `errno` it failed with, `0`
+/// when it succeeded.
+priv fn net_wait_call(call: NetWaitCall, fd: std.os.Fd, port: u16) -> i32 needs { std.sys.Net } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     try {
-        Result.Ok(net_wait_slice_if_needed_with(raw, std.os.POLLIN, kind, false, slice_ns, os)?)
-    } catch {
-        std.os.Errno { code } => Result.Err(code),
+        match call {
+            .Recv => { let _ = std.sys.Net.recv(fd, mut rx)?; () },
+            .RecvFrom => { let _ = std.sys.Net.recv_from(fd, mut rx, 16)?; () },
+            .Accept => std.sys.Net.close(std.sys.Net.accept(fd)?)?,
+            .AcceptNonblocking => std.sys.Net.close(std.sys.Net.accept_nonblocking(fd)?)?,
+            .Connect => std.sys.Net.close(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)?,
+            .ConnectFd => std.sys.Net.connect_fd(fd, std.sys.SocketAddr.localhost(port))?,
+            .Send => std.sys.Net.send(fd, net_wait_bulk().view_of())?,
+            .SendFrom => { let tx = net_wait_bulk(); while std.sys.Net.send_from(fd, tx, 0)? > 0 {} },
+            .SendVectored => { let tx = net_wait_bulk(); while std.sys.Net.send_vectored2(fd, tx.view_of(), b"end")? > 0 {} },
+        }
+        0
+    } catch { e => v6_io_errno(e) }
+}
+
+/// More than the send and receive buffers of a loopback connection hold together.
+priv fn net_wait_bulk() -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_777_216)
+    for _ in 0..262_144u64 { out.push_bytes(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+    out
+}
+
+/// Whether `call` ends with `ECANCELED` when a 50 ms timeout runs out, and leaves `fd` blocking.
+priv fn net_wait_ends(call: NetWaitCall, fd: std.os.Fd, port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let code: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(-1)
+    let late: bool = try {
+        with_timeout(std.time.millis(50)) { code.store(net_wait_call(call, fd, port), .Release) }
+        false
+    } catch { std.tasks.Timeout {} => true }
+    let (state, _) = net_fd_block_state(fd.borrow().raw_fd())
+    std.sync.Atomic.into_inner<i32>(move code) == std.os.ECANCELED && late && state is .Blocking
+}
+
+/// A blocking client and server on one loopback connection.
+priv fn net_wait_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    let server: std.os.Fd = std.sys.Net.accept(listener)?
+    (move client, move server)
+}
+
+/// Sets the receive timeout of `fd` to `ms`.
+priv fn net_wait_set_rcvtimeo(fd: std.os.Fd, ms: u64) fails { std.os.Errno } {
+    let val: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    std.os.SockValue.put_u32_le(mut val, 0, (ms / 1_000).to_u32())
+    std.os.SockValue.put_u32_le(mut val, 8, (ms % 1_000 * 1_000).to_u32())
+    let _ = provide { NetTestSockOptSys } {
+        NetTestSockOptSys.setsockopt(fd.borrow().raw_fd(), std.os.SOL_SOCKET, NET_SO_RCVTIMEO, val, 16)?
     }
 }
 
-priv fn net_b2184_set_rcvtimeo_50ms(raw: i32) fails { std.os.Errno } {
-    let val: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] };
-    std.os.SockValue.put_u32_le(mut val, 8u64, 50_000u32);
-    provide { NetTestSockOptSys } {
-        let _ = NetTestSockOptSys.setsockopt(raw, std.os.SOL_SOCKET, NET_SO_RCVTIMEO, val, 16u32)?
-    }
+/// Waits for `begun`, and then long enough for the call that follows it to be waiting in the kernel.
+priv fn net_wait_until_under_way(begun: std.sync.WaitFlag) {
+    let _ = begun.wait_timeout(4_000_000_000)
+    let gate: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let _ = gate.wait_timeout(60_000_000)
+    gate.close()
 }
 
-// Preconnect before `net_wait_slice_if_needed_with` so a `connect` failure can never leave
-// the listener waiting in an unbounded `poll`: on macOS XNU, `shutdown`, `close` and
-// `dup2` cannot wake `poll` on a listening socket.
-// Keep `(kind == 0, MacOs)` on the preconnected socket: when `has_deadline == false`
-// (`SockDeadline.None`), `std.net_poll_wait_sliced` loops until `poll` returns `> 0` or an
-// error regardless of `pool_host_wait_slice_ns()`.
-priv fn net_b2184_check_preconnected(listener: std.os.Fd, raw: i32, port: u16, nonblocking: bool) needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
-    let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.Some(std.os.Timespec { sec: 2, nsec: 0 }))?;
-    let client_raw: i32 = client.borrow().raw_fd();
-    let client_rcv_ok: bool = (try net_b2184_set_rcvtimeo_50ms(client_raw)) is Result.Ok(_);
-    let mac_none: bool = match net_b2184_wait_result(raw, 0u8, 10_000_000u64, std.os.Os.MacOs) {
-        Result.Ok(Option.Some(dl)) => dl is SockDeadline.None,
-        _ => false,
-    };
-    let lin_at: bool = match net_b2184_wait_result(raw, 0u8, 10_000_000u64, std.os.Os.Linux) {
-        Result.Ok(Option.Some(dl)) => dl is SockDeadline.At { .. },
-        _ => false,
-    };
-    let mac_recv_at: bool = match net_b2184_wait_result(raw, 5u8, 10_000_000u64, std.os.Os.MacOs) {
-        Result.Ok(Option.Some(dl)) => dl is SockDeadline.At { .. },
-        _ => false,
-    };
-    let zero_skip: bool = net_b2184_wait_result(raw, 0u8, 0u64, std.os.Os.MacOs) is Result.Ok(Option.None);
-    let unwaitable_skip: bool = client_rcv_ok && (net_b2184_wait_result(client_raw, 0u8, 10_000_000u64, std.os.Os.Linux) is Result.Ok(Option.None));
-    let wrapper_ok: bool = {
-        let tok = std.rt.enter_blocking(.Syscall);
-        defer std.rt.exit_blocking(tok);
-        (try net_wait_slice_if_needed(raw, std.os.POLLIN, 0u8, false)) is Result.Ok(_)
-    };
-    let res: Result<(), std.sys.IoError> = try {
-        let conn: std.os.Fd = if nonblocking {
-            std.sys.Net.accept_nonblocking(listener)?
-        } else {
-            std.sys.Net.accept(listener)?
-        };
-        std.sys.Net.close_quiet(move conn);
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    };
-    std.sys.Net.close_quiet(move client);
-    assert mac_none && lin_at && mac_recv_at && zero_skip && unwaitable_skip && wrapper_ok;
-    match move res {
-        Result.Ok(_) => (),
-        Result.Err(e) => fail e,
-    }
+/// Whether this run has the threads and the sockets these tests are about.
+priv fn net_wait_testable() -> bool {
+    (std.os.target() is .Linux | .MacOs) && !std.rt.fibers_active()
 }
 
-test "net_wait_slice_deadline skips SO_RCVTIMEO only for macOS accept (b2184)" {
-    assert net_wait_slice_deadline(0u8, std.os.Os.MacOs) is SockDeadline.None
-    assert net_wait_slice_deadline(0u8, std.os.Os.Linux) is SockDeadline.Unchecked
-    assert net_wait_slice_deadline(0u8, std.os.Os.Windows) is SockDeadline.Unchecked
-    assert net_wait_slice_deadline(0u8, std.os.Os.Wasm) is SockDeadline.Unchecked
-    assert net_wait_slice_deadline(5u8, std.os.Os.MacOs) is SockDeadline.Unchecked
-    assert net_wait_slice_deadline(5u8, std.os.Os.Linux) is SockDeadline.Unchecked
-    assert net_wait_slice_deadline(5u8, std.os.Os.Windows) is SockDeadline.Unchecked
-    assert net_wait_slice_deadline(5u8, std.os.Os.Wasm) is SockDeadline.Unchecked
-    if std.os.target() is .Windows | .Wasm { return }
-    provide { std.os.Libc, std.sys.Net.Live } {
-        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?;
+@timeout(ms: 5000)
+test "Net.Live: a timeout ends recv, recv_from and accept, and the socket works afterwards" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        assert net_wait_ends(.Recv, client, 0)
+        std.sys.Net.send(server, b"ping")?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(client, mut rx)? == 4 && rx.view_of().eq(b"ping")
+
+        let udp: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp)
+        assert net_wait_ends(.RecvFrom, udp, 0)
+        let _ = std.sys.Net.send_to(udp, std.sys.SocketAddr.localhost(std.sys.Net.local_port(udp)?), b"pong")?
+        assert std.sys.Net.recv_from(udp, mut rx, 16)?.len == 4
+
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
-        let port: u16 = std.sys.Net.local_port(listener)?;
-        let raw: i32 = listener.borrow().raw_fd();
-        net_b2184_set_rcvtimeo_50ms(raw)?;
-        assert net_sock_timeout_end_ns(raw, false) is Option.Some(_);
-        assert net_b2184_wait_result(raw, 0u8, 0u64, std.os.Os.Linux) is Result.Ok(Option.None);
-        match net_b2184_wait_result(raw, 5u8, 10_000_000u64, std.os.Os.MacOs) {
-            Result.Err(code) => assert code == std.os.EAGAIN,
-            Result.Ok(_) => assert false,
+        assert net_wait_ends(.Accept, listener, 0)
+        assert net_wait_ends(.AcceptNonblocking, listener, 0)
+        // A socket that does not listen is not waited for.
+        assert (scope { net_wait_call(.Accept, client, 0) }) == std.os.EINVAL
+        let dialed: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move dialed)
+        assert net_wait_call(.Accept, listener, 0) == 0
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.Live: a timeout ends connect and connect_fd to a listener with a full backlog" {
+    // Linux leaves the dial of a full listener unanswered, macOS refuses it.
+    if !net_wait_testable() || !(std.os.target() is .Linux) { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let to: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let first: std.os.Fd = std.sys.Net.connect(to, .None)?
+        defer std.sys.Net.close_quiet(move first)
+        let second: std.os.Fd = std.sys.Net.connect(to, .None)?
+        defer std.sys.Net.close_quiet(move second)
+        let fresh: std.os.Fd = std.sys.Net.socket(.V4, .Stream)?
+        defer std.sys.Net.close_quiet(move fresh)
+        assert net_wait_ends(.Connect, listener, to.port())
+        assert net_wait_ends(.ConnectFd, fresh, to.port())
+
+        // A dial's own timeout still comes first when it is the shorter one.
+        let kind: Option<std.sys.IoKind> = try {
+            with_timeout(std.time.seconds(4)) {
+                std.sys.Net.close(std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }))?)?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind),
+            std.tasks.Timeout {} => .None,
         }
-        match net_b2184_wait_result(raw, 0u8, 10_000_000u64, std.os.Os.Linux) {
-            Result.Err(code) => assert code == std.os.EAGAIN,
-            Result.Ok(_) => assert false,
+        assert kind == .Some(std.sys.IoKind.TimedOut)
+    }
+}
+
+/// Dials `to` and says whether the new socket is blocking.
+priv fn net_dials_blocking_socket(to: std.sys.SocketAddr) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(to, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let (state, _) = net_fd_block_state(fd.borrow().raw_fd())
+    state is .Blocking
+}
+
+@timeout(ms: 5000)
+test "Net.Live: a dial in a scope leaves a blocking socket, at once or after a wait" {
+    if !net_wait_testable() || !(std.os.target() is .Linux) { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let to: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let at_once: bool = with_timeout(std.time.seconds(4)) { net_dials_blocking_socket(to)? }
+        let filler: std.os.Fd = std.sys.Net.connect(to, .None)?
+        defer std.sys.Net.close_quiet(move filler)
+        // The backlog is full now, so this dial gets its answer only after a connection was taken.
+        let begun: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        defer begun.close()
+        let after_wait: bool = scope {
+            let dial = fork { begun.notify_all(); net_dials_blocking_socket(to)? }
+            net_wait_until_under_way(begun)
+            let took: bool = net_wait_call(.Accept, listener, 0) == 0 && net_wait_call(.Accept, listener, 0) == 0
+            dial.join() is .Ok(true) && took
         }
-        net_b2184_check_preconnected(listener, raw, port, false)?;
-        net_b2184_check_preconnected(listener, raw, port, true)?;
+        assert at_once && after_wait
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.Live: a timeout ends every send to a peer that does not read" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        for call in [NetWaitCall.Send, .SendFrom, .SendVectored] {
+            let (client, server) = net_wait_pair()?
+            defer std.sys.Net.close_quiet(move client)
+            defer std.sys.Net.close_quiet(move server)
+            assert net_wait_ends(call, client, 0)
+        }
+    }
+}
+
+/// Reads `fd` a little at a time until its peer closes, and answers how much came.
+priv fn net_wait_sip(fd: std.os.Fd) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let gate: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer gate.close()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop (total: u64 = 0) {
+        rx.clear()
+        let n: u64 = std.sys.Net.recv_upto(fd, mut rx, 65_536)?
+        if n == 0 { break total }
+        let _ = gate.wait_timeout(2_000_000)
+        continue(total + n)
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.Live: a timeout ends a send whose peer keeps reading" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let client_raw: i32 = std.os.into_raw(move client)
+        let (ended, got): (bool, u64) = scope {
+            let reader = fork { net_wait_sip(server)? }
+            let ended: bool = {
+                let sender: std.os.Fd = std.os.from_raw(client_raw)
+                defer std.sys.Net.close_quiet(move sender)
+                net_wait_ends(.Send, sender, 0)
+            }
+            (ended, match reader.join() { .Ok(n) => n, .Err(_) => 0 })
+        }
+        assert ended && got > 0 && got < 16_777_216
+    }
+}
+
+/// Receives in a task of a scope of its own, after notifying `begun`, and stores what the `recv`
+/// answered.
+priv fn net_wait_recv_in_scope(fd: std.os.Fd, begun: std.sync.WaitFlag, code: std.sync.Atomic<i32>) needs { std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let inner = fork {
+            begun.notify_all()
+            code.store(net_wait_call(.Recv, fd, 0), .Release)
+        }
+        let _ = inner.join()
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.Live: cancelling an outer scope ends a recv in a scope inside it" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let begun: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        defer begun.close()
+        let code: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(-1)
+        scope {
+            let outer = std.tasks.scope_token()
+            let waiter = fork { net_wait_recv_in_scope(client, begun, code) }
+            net_wait_until_under_way(begun)
+            outer.cancel()
+            let _ = waiter.join()
+        }
+        assert std.sync.Atomic.into_inner<i32>(move code) == std.os.ECANCELED
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.Live: a cancelled task still takes what is there, and waits a moment before each failure" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let to: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let dialed: std.os.Fd = std.sys.Net.connect(to, .None)?
+        defer std.sys.Net.close_quiet(move dialed)
+        std.sys.Net.send(server, b"ping")?
+        let (ready, dry, spent): (bool, bool, u64) = scope {
+            std.tasks.scope_token().cancel()
+            let sent: bool = (try std.sys.Net.send(server, b"more")) is .Ok(_)
+            let ready: bool = sent && net_wait_call(.Recv, client, 0) == 0 && net_wait_call(.Accept, listener, 0) == 0
+                && net_wait_call(.Connect, client, to.port()) == 0
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            while (std.sys.Net.readable(client) ?? 0) > 0 { let _ = try std.sys.Net.recv(client, mut rx) }
+            let start: u64 = std.rt.monotonic_ns()
+            let dry: bool = true
+            for _ in 0..5u64 { if net_wait_call(.Recv, client, 0) != std.os.ECANCELED { dry = false } }
+            (ready, dry, std.rt.monotonic_ns() - start)
+        }
+        assert ready
+        assert dry
+        assert spent >= 75_000_000 && spent < 2_000_000_000
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.Live: the shorter of SO_RCVTIMEO and the task's timeout ends a recv" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        net_wait_set_rcvtimeo(client, 60)?
+        let start: u64 = std.rt.monotonic_ns()
+        let code: Option<i32> = try { .Some(with_timeout(std.time.seconds(4)) { net_wait_call(.Recv, client, 0) }) } catch { std.tasks.Timeout {} => .None }
+        assert code == .Some(std.os.EAGAIN)
+        assert std.rt.monotonic_ns() - start >= 50_000_000
+        net_wait_set_rcvtimeo(client, 4_000)?
+        assert net_wait_ends(.Recv, client, 0)
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.Live: an accept in a scope keeps to the listener's SO_RCVTIMEO, except on macOS (b2184)" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        net_wait_set_rcvtimeo(listener, 60)?
+        provide { std.os.Libc } {
+            let raw: i32 = listener.borrow().raw_fd()
+            assert net_accept_end_ns(raw, .MacOs) is .None && net_accept_end_ns(raw, .Linux) is .Some(_)
+        }
+        if std.os.target() is .MacOs {
+            assert net_wait_ends(.Accept, listener, 0)
+        } else {
+            assert (scope { net_wait_call(.Accept, listener, 0) }) == std.os.EAGAIN
+        }
+    }
+}
+
+test "net_wait_slice_ns: a slice grows with the wait, and a cancelled scope ends it 20 ms after its start" {
+    assert net_wait_slice_ns(0, 7)? == 7 && net_wait_slice_ns(0, 0)? == 0
+    if !net_wait_testable() { return }
+    provide { std.tasks.PoolTasks } {
+        let (fresh, long, longest, capped, late, ended): (u64, u64, u64, u64, u64, bool) = scope {
+            let now: u64 = std.rt.monotonic_ns()
+            let fresh: u64 = net_wait_slice_ns(now, 0) ?? 0
+            let long: u64 = net_wait_slice_ns(now - 800_000_000, 0) ?? 0
+            let longest: u64 = net_wait_slice_ns(now - 60_000_000_000, 0) ?? 0
+            let capped: u64 = net_wait_slice_ns(now, 1_000) ?? 0
+            std.tasks.scope_token().cancel()
+            let late: u64 = net_wait_slice_ns(std.rt.monotonic_ns(), 0) ?? 0
+            let ended: bool = match (try net_wait_slice_ns(now - 20_000_000, 0)) { .Ok(_) => false, .Err(e) => e.code == std.os.ECANCELED }
+            (fresh, long, longest, capped, late, ended)
+        }
+        assert fresh > 0 && fresh <= 20_000_000 && late > 0 && late <= 20_000_000
+        assert long >= 100_000_000 && long < 250_000_000 && longest == 250_000_000
+        assert capped == 1_000 && ended
+    }
+}
+
+/// Waits out its scope's cancel, then receives in a `defer` and stores what the `recv` answered.
+priv fn net_wait_recv_in_defer(fd: std.os.Fd, begun: std.sync.WaitFlag, code: std.sync.Atomic<i32>) needs { std.sys.Net, std.tasks.Tasks } {
+    defer code.store(net_wait_call(.Recv, fd, 0), .Release)
+    defer begun.notify_all()
+    let _ = try std.tasks.sleep(std.time.seconds(4))
+}
+
+@timeout(ms: 5000)
+test "Net.Live: a recv in a defer of a cancelled task still waits for its peer" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let begun: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        defer begun.close()
+        let code: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(-1)
+        scope {
+            let peer = fork {
+                net_wait_until_under_way(begun)
+                std.sys.Net.send(server, b"late")?
+            }
+            let late: bool = try {
+                with_timeout(std.time.millis(20)) { net_wait_recv_in_defer(client, begun, code) }
+                false
+            } catch { std.tasks.Timeout {} => true }
+            let sent: bool = peer.join() is .Ok(_)
+            assert late && sent
+        }
+        assert std.sync.Atomic.into_inner<i32>(move code) == 0
+    }
+}
+
+/// Accepts on `listener` until that fails, counting each connection in `taken`, and counts itself in
+/// `ended` when the failure is `ECANCELED`.
+priv fn net_wait_accept_all(listener: std.os.Fd, taken: std.sync.Atomic<u64>, ended: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    let why: i32 = loop {
+        let code: i32 = net_wait_call(.Accept, listener, 0)
+        if code != 0 { break code }
+        let _ = taken.fetch_add(1, .AcqRel)
+    }
+    if why == std.os.ECANCELED { let _ = ended.fetch_add(1, .AcqRel) }
+}
+
+/// [[net_wait_accept_all]] under a timeout of `ms`, and whether that ran out.
+priv fn net_wait_accept_for(ms: i64, listener: std.os.Fd, taken: std.sync.Atomic<u64>, ended: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.millis(ms)) { net_wait_accept_all(listener, taken, ended) }
+        false
+    } catch { std.tasks.Timeout {} => true }
+}
+
+/// Connects to `port` `count` times, a few at a time, closes each connection, and answers how many
+/// were made.
+priv fn net_wait_dial(port: u16, count: u64) -> u64 needs { std.sys.Net } {
+    let gate: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer gate.close()
+    loop (made: u64 = 0) {
+        if made == count { break made }
+        let ok: bool = try { std.sys.Net.close(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { break made }
+        if made % 4 == 3 { let _ = gate.wait_timeout(1_000_000) }
+        continue(made + 1)
+    }
+}
+
+/// Waits up to 3 s for `count` to reach `want`, and answers what it reached.
+priv fn net_wait_reaches(count: std.sync.Atomic<u64>, want: u64) -> u64 {
+    let gate: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer gate.close()
+    for _ in 0..1_500u64 {
+        if count.load(.Acquire) >= want { break }
+        let _ = gate.wait_timeout(2_000_000)
+    }
+    count.load(.Acquire)
+}
+
+@timeout(ms: 5000)
+test "Net.Live: a cancel ends every task accepting on one listener after they raced for connections" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let taken: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let ended: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let (made, got): (u64, u64) = scope {
+            let takers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..8 { takers.push_linear(fork { net_wait_accept_all(listener, taken, ended) }) }
+            let made: u64 = net_wait_dial(port, 100)
+            let got: u64 = net_wait_reaches(taken, 100)
+            std.tasks.scope_token().cancel()
+            takers.drain_with { move t => let _ = t.join() }
+            (made, got)
+        }
+        let _ = std.sync.Atomic.into_inner<u64>(move taken)
+        assert made == 100 && got == 100
+        assert std.sync.Atomic.into_inner<u64>(move ended) == 8
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.Live: no connection is lost when some of the tasks accepting on one listener are cancelled" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let taken: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let ended: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let (made, early, got): (u64, u64, u64) = scope {
+            let takers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..4i64 {
+                takers.push_linear(fork { net_wait_accept_all(listener, taken, ended) })
+                takers.push_linear(fork { let _ = net_wait_accept_for(10 + 20 * i, listener, taken, ended) })
+            }
+            let made: u64 = net_wait_dial(port, 300)
+            let early: u64 = net_wait_reaches(ended, 4)
+            made = made + net_wait_dial(port, 20)
+            let got: u64 = net_wait_reaches(taken, 320)
+            std.tasks.scope_token().cancel()
+            takers.drain_with { move t => let _ = t.join() }
+            (made, early, got)
+        }
+        let _ = std.sync.Atomic.into_inner<u64>(move taken)
+        assert made == 320 && early == 4 && got == 320
+        assert std.sync.Atomic.into_inner<u64>(move ended) == 8
+    }
+}
+
+/// Counts itself in `hits` when a `recv_from` on `fd` answers `errno` `want`.
+priv fn net_wait_receive(fd: std.os.Fd, want: i32, hits: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    if net_wait_call(.RecvFrom, fd, 0) == want { let _ = hits.fetch_add(1, .AcqRel) }
+}
+
+/// How many of four tasks receiving from `fd` at once get `errno` `want`, while `sends` messages arrive.
+priv fn net_wait_receive_all(fd: std.os.Fd, want: i32, sends: u64) -> u64 needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let to: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+    let hits: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    scope {
+        let takers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4 { takers.push_linear(fork { net_wait_receive(fd, want, hits) }) }
+        for _ in 0..sends { let _ = try std.sys.Net.send_to(fd, to, b"pong") }
+        takers.drain_with { move t => let _ = t.join() }
+    }
+    std.sync.Atomic.into_inner<u64>(move hits)
+}
+
+@timeout(ms: 5000)
+test "Net.Live: tasks receiving from one datagram socket each keep its receive timeout, and each take a message" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let udp: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp)
+        net_wait_set_rcvtimeo(udp, 500)?
+        let start: u64 = std.rt.monotonic_ns()
+        assert net_wait_receive_all(udp, std.os.EAGAIN, 0)? == 4
+        // One after the other they would take 2 s.
+        assert std.rt.monotonic_ns() - start < 1_500_000_000
+        net_wait_set_rcvtimeo(udp, 0)?
+        assert net_wait_receive_all(udp, 0, 4)? == 4
     }
 }

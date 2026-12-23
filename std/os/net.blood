@@ -303,8 +303,20 @@ priv fn std.net_sock_timeout_end_ns(raw: i32, is_send: bool) -> Option<u64> need
     Option.Some(std.rt.add_sat_u64(std.rt.monotonic_ns(), std.rt.add_sat_u64(sec_ns, usec_ns)))
 }
 
+/// Sets the Linux `SO_SNDTIMEO` of socket `raw`, which its `connect` keeps to as well, to `ns` rounded up
+/// to whole microseconds; `0` is none.
+priv fn net_linux_set_send_timeout(raw: i32, ns: u64) fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let usec: u64 = if ns == 0 { 0 } else { (ns - 1) / 1_000 + 1 }
+    let value: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    std.os.SockValue.put_u64_le(mut value, 0, usec / 1_000_000)
+    std.os.SockValue.put_u64_le(mut value, 8, usec % 1_000_000)
+    let _ = provide { NetSys } { NetSys.setsockopt_timeval(raw, std.os.SOL_SOCKET, std.NET_SO_SNDTIMEO, value, 16)? }
+}
+
 /// Private libc seam for Linux `accept4(2)` (via `syscall(2)` so Darwin `-O0` links carry zero
-/// undefined `_accept4` symbol) and POSIX `send(2)` (present on Linux and Darwin).
+/// undefined `_accept4` symbol), Linux `setsockopt(2)` with a `struct timeval`, and POSIX `send(2)`
+/// (present on Linux and Darwin).
 @target(os: "linux", os: "macos", os: "wasm")
 priv shareable extern service NetSys {
     @target(os: "linux")
@@ -315,6 +327,8 @@ priv shareable extern service NetSys {
         mut len: std.os.SockLen,
         flags: i64,
     ) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux")
+    fn setsockopt_timeval(fd: i32, level: i32, name: i32, value: std.os.SockValue, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
     fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
     @target(os: "linux", os: "macos")
     fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
@@ -324,30 +338,65 @@ priv shareable extern service NetSys {
     fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut addr: std.os.SockAddrIn, mut addrlen: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom";
 }
 
-/// Waits for `events` on POSIX descriptor `raw`, retrying `EINTR` and, when `sliced`, clamping
-/// each `poll(2)` step to `std.rt.pool_host_wait_slice_ns()` when non-zero (calling
-/// `std.rt.pool_block_hint()` after each empty slice so rescue-less pools never strand). Callers
-/// must only pass `sliced == true` while holding an active `std.rt.enter_blocking` bracket (so
-/// `std.rt.pool_block_hint()` cannot release `P` without a matching `std.rt.exit_blocking`).
-/// Returns `> 0` when ready or `0` once `end_ns` expires (`has_deadline == true`).
-priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: u64, has_deadline: bool, sliced: bool) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+/// The shortest and the longest a socket wait in a task scope stays in the kernel before it looks at
+/// its scope again.
+priv const NET_WAIT_SLICE_MIN_NS: u64 = 20_000_000
+priv const NET_WAIT_SLICE_MAX_NS: u64 = 250_000_000
+
+/// Whether a socket wait has to come back from the kernel now and then: the pool needs this thread's
+/// next `std.rt.pool_block_hint()` (`std.rt.pool_host_wait_slice_ns()`), or the calling task runs in
+/// a scope, which may be cancelled meanwhile.
+priv fn std.net_wait_is_sliced() -> bool {
+    std.rt.pool_host_wait_slice_ns() != 0 || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE
+}
+
+/// How long the next kernel wait of a call that began to wait at `began_ns` may last, `0` for as long
+/// as it takes: the shorter of the pool's slice `pool_ns` and, in a scope, an eighth of the time waited
+/// so far, which is how late a cancel may be noticed. Fails `ECANCELED` in a cancelled scope, but not
+/// before [[NET_WAIT_SLICE_MIN_NS]] have passed: a loop that ignores the failure and calls again is
+/// throttled, never spun.
+priv fn std.net_wait_slice_ns(began_ns: u64, pool_ns: u64) -> u64 fails { std.os.Errno } {
+    let state: u8 = std.rt.cancel_scope_state()
+    if state == std.rt.CANCEL_SCOPE_NONE { return pool_ns }
+    let now: u64 = std.rt.monotonic_ns()
+    let waited: u64 = if now > began_ns { now - began_ns } else { 0 }
+    let scope_ns: u64 = if waited < NET_WAIT_SLICE_MIN_NS {
+        NET_WAIT_SLICE_MIN_NS - waited
+    } else if state == std.rt.CANCEL_SCOPE_CANCELLED {
+        fail std.os.Errno { code: std.os.ECANCELED }
+    } else {
+        std.num.clamp<u64>(waited / 8, NET_WAIT_SLICE_MIN_NS, NET_WAIT_SLICE_MAX_NS)
+    }
+    if pool_ns == 0 { scope_ns } else { std.num.min<u64>(pool_ns, scope_ns) }
+}
+
+/// Waits for `events` on POSIX descriptor `raw`, retrying `EINTR`, and answers whether it is ready:
+/// `false` once the monotonic instant `end_ns` has passed. With `began_ns`, the instant the call began to
+/// wait, the wait is cut into `poll(2)` steps of [[std.net_wait_slice_ns]]: it fails `ECANCELED` when the
+/// calling task's scope is cancelled, and calls `std.rt.pool_block_hint()` after each empty slice the pool
+/// asked for, so rescue-less pools never strand. Callers must only pass `began_ns` while holding an active
+/// `std.rt.enter_blocking` bracket (so `std.rt.pool_block_hint()` cannot release `P` without a matching
+/// `std.rt.exit_blocking`).
+priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: Option<u64>, began_ns: Option<u64>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
     loop {
-        let s: u64 = if sliced { std.rt.pool_host_wait_slice_ns() } else { 0u64 }
-        let left: i32 = if has_deadline {
-            let l: i32 = std.os.remaining_ms(end_ns, std.rt.monotonic_ns())
-            if l <= 0i32 { return 0i32 }
-            l
-        } else {
-            -1i32
+        let left: i32 = match end_ns {
+            .Some(end) => std.os.remaining_ms(end, std.rt.monotonic_ns()),
+            .None => -1,
         }
-        let step: i32 = if s == 0u64 {
+        if left == 0 { return false }
+        let pool_ns: u64 = if began_ns is .Some(_) { std.rt.pool_host_wait_slice_ns() } else { 0 }
+        let slice_ns: u64 = match began_ns {
+            .Some(began) => std.net_wait_slice_ns(began, pool_ns)?,
+            .None => 0,
+        }
+        let step: i32 = if slice_ns == 0 {
             left
         } else {
-            let cap: i32 = std.sys.poll_timeout_ms(Option.Some(s))
-            if !has_deadline || left > cap { cap } else { left }
+            let cap: i32 = std.sys.poll_timeout_ms(.Some(slice_ns))
+            if left < 0 || left > cap { cap } else { left }
         }
         let got: std.os.Attempt<i32> = {
             let pfd: std.os.PollBatch = std.os.poll_batch(raw, events)
@@ -358,60 +407,58 @@ priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: u64, has_deadlin
             }
         }
         if std.os.settle(got)? is .Some(rc) {
-            if rc > 0i32 { return rc }
-            if has_deadline && std.os.remaining_ms(end_ns, std.rt.monotonic_ns()) <= 0i32 {
-                return 0i32
-            }
-            if s != 0u64 {
-                std.rt.pool_block_hint()
-            }
+            if rc > 0 { return true }
+            if pool_ns != 0 { std.rt.pool_block_hint() }
         }
     }
 }
 
-/// Whether POSIX descriptor `raw` is in a state its next blocking socket call can wait on:
-/// `0` (`accept` / `accept_nonblocking`) needs a listening socket (`SO_ACCEPTCONN` on
-/// Linux, `TCP_CONNECTION_INFO` `TCPS_LISTEN` on macOS) and any other kind returns `true`.
-/// Unwaitable sockets skip `poll` so the caller's syscall fails immediately instead of hanging.
-priv fn std.net_posix_is_waitable(raw: i32, kind: u8) -> bool needs { std.os.Libc } {
-    if !(std.os.target() is .Linux | .MacOs) { return false }
-    if kind == 0u8 {
-        match std.os.target() {
-            .MacOs => {
-                let (value, len): (std.os.SockValue, std.os.SockLen) = loop {
-                    let value: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
-                    let len: std.os.SockLen = std.os.SockLen { len: 4u32 }
-                    let got: std.os.Attempt<(std.os.SockValue, std.os.SockLen)> = {
-                        try {
-                            std.os.Libc.getsockopt(raw, std.os.IPPROTO_TCP, std.os.TCP_CONNECTION_INFO, mut value, mut len)?
-                            std.os.Attempt.Done { value: (value, len) }
-                        } catch {
-                            std.os.Errno { code } => if code == std.os.EINTR {
-                                std.os.Attempt.Again
-                            } else {
-                                std.os.Attempt.Err { code }
-                            },
-                        }
-                    }
-                    match got {
-                        .Done { value: pair } => break pair,
-                        .Again => continue,
-                        .Err { .. } => return false,
+/// Whether POSIX socket `raw` listens, so its next `accept` can be waited for: `SO_ACCEPTCONN` on Linux,
+/// the `TCPS_LISTEN` state in `TCP_CONNECTION_INFO` on macOS. A caller goes straight to `accept` on any
+/// other socket, which fails at once. macOS cannot say whether a local (Unix) socket listens
+/// (`EOPNOTSUPP`), so there one without a peer counts as listening.
+priv fn std.net_posix_is_listening(raw: i32) -> bool needs { std.os.Libc } {
+    match std.os.target() {
+        .MacOs => {
+            let (value, len): (std.os.SockValue, std.os.SockLen) = loop {
+                let value: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+                let len: std.os.SockLen = std.os.SockLen { len: 4u32 }
+                let got: std.os.Attempt<(std.os.SockValue, std.os.SockLen)> = {
+                    try {
+                        std.os.Libc.getsockopt(raw, std.os.IPPROTO_TCP, std.os.TCP_CONNECTION_INFO, mut value, mut len)?
+                        std.os.Attempt.Done { value: (value, len) }
+                    } catch {
+                        std.os.Errno { code } => if code == std.os.EINTR {
+                            std.os.Attempt.Again
+                        } else {
+                            std.os.Attempt.Err { code }
+                        },
                     }
                 }
-                return len.len >= 1u32 && value.bytes[0] == NET_DARWIN_TCPS_LISTEN
-            },
-            .Linux => {
-                let r: Result<i32, std.os.Errno> = try { Result.Ok<i32, std.os.Errno>(get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_ACCEPTCONN)?) } catch { e => Result.Err<i32, std.os.Errno>(e) }
-                return match r {
-                    .Ok(v) => v != 0i32,
-                    .Err(_) => false,
+                match got {
+                    .Done { value: pair } => break pair,
+                    .Again => continue,
+                    .Err { code } => return code == std.rt.TH_EOPNOTSUPP && net_has_no_peer(raw),
                 }
-            },
-            _ => return false,
-        }
+            }
+            len.len >= 1u32 && value.bytes[0] == NET_DARWIN_TCPS_LISTEN
+        },
+        .Linux => match (try get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_ACCEPTCONN)) {
+            .Ok(v) => v != 0,
+            .Err(_) => false,
+        },
+        .Windows | .Wasm => false,
     }
-    true
+}
+
+/// Whether `getpeername` finds POSIX socket `raw` unconnected.
+priv fn net_has_no_peer(raw: i32) -> bool needs { std.os.Libc } {
+    let addr: std.os.SockAddrIn = std.os.sockaddr_in(0, 0)
+    let len: std.os.SockLen = std.os.SockLen { len: SOCKADDR_STORAGE_LEN }
+    match (try std.os.Libc.getpeername(raw, mut addr, mut len)) {
+        .Ok(_) => false,
+        .Err(e) => e.code == std.os.ENOTCONN,
+    }
 }
 
 /// Two `struct iovec` entries in one `@repr(C)` record (`{ base, len, base, len }` on 64-bit
@@ -1728,10 +1775,9 @@ pub fn std.os.tcp_connect_addr(
 }
 
 /// Dials IPv4 or IPv6 `addr` with an optional monotonic deadline instant `deadline_end_ns`:
-/// `Some` uses [[connect_deadline_sa_at]]; `None` completes a blocking dial, sliced through
-/// `std.rt.pool_host_wait_slice_ns()` only when `sliced` holds an active
-/// `std.rt.enter_blocking` bracket and the pool asks for bounded waits, and blocking otherwise.
-/// Closes the socket before returning on any error.
+/// `Some` uses [[connect_deadline_sa_at]]; `None` completes a blocking dial, sliced only when
+/// `sliced` holds an active `std.rt.enter_blocking` bracket and [[std.net_wait_is_sliced]], and
+/// blocking otherwise. Closes the socket before returning on any error.
 priv fn std.tcp_connect_addr_at(addr: std.sys.SocketAddr, deadline_end_ns: Option<u64>, sliced: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Wasm {
         fail std.os.Errno { code: std.os.ENOSYS }
@@ -1743,12 +1789,12 @@ priv fn std.tcp_connect_addr_at(addr: std.sys.SocketAddr, deadline_end_ns: Optio
         match deadline_end_ns {
             .Some(end_ns) => connect_deadline_sa_at(raw, sin, namelen, end_ns, sliced)?,
             .None => {
-                if sliced && std.rt.pool_host_wait_slice_ns() != 0u64 {
+                if sliced && std.net_wait_is_sliced() {
                     if std.os.target() is .Windows {
                         win_net_connect_blocking_sliced(raw, sin, namelen.to_i32())?
                     } else if std.os.target() is .Linux | .MacOs {
                         if !connect_start_nonblocking_sa(raw, sin, namelen, false)? {
-                            let _ = std.net_poll_wait_sliced(raw, std.os.POLLOUT, 0u64, false, true)?
+                            let _ = std.net_poll_wait_sliced(raw, std.os.POLLOUT, .None, .Some(std.rt.monotonic_ns()))?
                             check_so_error_raw(raw)?
                         }
                         std.os.fcntl_nonblocking(raw, false)?
@@ -1803,18 +1849,19 @@ priv fn net_posix_is_confirmed_blocking(raw: i32) -> bool needs { std.os.Libc } 
 
 /// Connects existing socket `fd` to `addr` with the body of [[std.os.connect_fd]]. `sliced == true`
 /// requires an active `std.rt.enter_blocking` bracket so `EINTR` completion may slice waits and
-/// call `std.rt.pool_block_hint()`; `sliced == false` waits unsliced. When sliced with
-/// `pool_host_wait_slice_ns() != 0`, an unconnected blocking stream `connect` is sliced too:
+/// call `std.rt.pool_block_hint()`; `sliced == false` waits unsliced. When sliced and
+/// [[std.net_wait_is_sliced]], an unconnected blocking stream `connect` is sliced too:
 /// POSIX only slices confirmed-blocking sockets (temporarily toggling non-blocking mode and
 /// restoring it via `defer`), honoring Linux `SO_SNDTIMEO` with `EINPROGRESS`; Windows only wraps
-/// confirmed-blocking sockets.
+/// confirmed-blocking sockets. A wait that ends early (`ECANCELED`, `EINPROGRESS`) leaves the
+/// handshake under way, as an interrupted `connect(2)` does.
 priv fn std.connect_fd_at(fd: std.os.Fd, addr: std.sys.SocketAddr, sliced: bool) -> () needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Wasm {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
     let raw: i32 = fd.borrow().raw_fd()
     let (sin, namelen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
-    if sliced && std.rt.pool_host_wait_slice_ns() != 0u64 {
+    if sliced && std.net_wait_is_sliced() {
         let stream: bool = get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_TYPE)? == std.os.SOCK_STREAM
         if stream {
             if std.os.target() is .Windows {
@@ -1829,8 +1876,7 @@ priv fn std.connect_fd_at(fd: std.os.Fd, addr: std.sys.SocketAddr, sliced: bool)
                     let restored: bool = false
                     defer { if !restored { let _ = try std.os.fcntl_nonblocking(raw, false) } }
                     if !connect_start_nonblocking_sa(raw, sin, namelen, true)? {
-                        let (end_ns, has_dl): (u64, bool) = match snd_end { .Some(e) => (e, true), .None => (0u64, false) };
-                        if std.net_poll_wait_sliced(raw, std.os.POLLOUT, end_ns, has_dl, true)? == 0i32 { fail std.os.Errno { code: std.os.EINPROGRESS } }
+                        if !std.net_poll_wait_sliced(raw, std.os.POLLOUT, snd_end, .Some(std.rt.monotonic_ns()))? { fail std.os.Errno { code: std.os.EINPROGRESS } }
                         check_so_error_raw(raw)?
                     }
                     std.os.fcntl_nonblocking(raw, false)?
@@ -1875,7 +1921,7 @@ priv fn connect_blocking_sa(raw: i32, sin: std.os.SockAddrIn, namelen: u32, slic
         },
     }
     if !connected {
-        let _ = std.net_poll_wait_sliced(raw, std.os.POLLOUT, 0u64, false, sliced)?
+        let _ = std.net_poll_wait_sliced(raw, std.os.POLLOUT, .None, if sliced { .Some(std.rt.monotonic_ns()) } else { .None })?
         check_so_error_raw(raw)?
     }
 }
@@ -1926,8 +1972,7 @@ priv fn connect_deadline_sa_at(raw: i32, sin: std.os.SockAddrIn, namelen: u32, e
     }
     let started: bool = connect_start_nonblocking_sa(raw, sin, namelen, false)?
     if !started {
-        let ready: i32 = std.net_poll_wait_sliced(raw, std.os.POLLOUT, end_ns, true, sliced)?
-        if ready == 0 {
+        if !std.net_poll_wait_sliced(raw, std.os.POLLOUT, .Some(end_ns), if sliced { .Some(std.rt.monotonic_ns()) } else { .None })? {
             fail std.os.Errno { code: std.os.ETIMEDOUT }
         }
         check_so_error_raw(raw)?

@@ -43,6 +43,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 ## Networking
 
+- `envoy.auth` (early): Envoy `ext_authz` v3 protobuf codec
 - `grpc`: gRPC clients and servers
 - `http`: HTTP/1.1 and HTTP/2 clients and servers, routing, SSE and WebSockets
 - `http.h3` (early): HTTP/3 over `quic`

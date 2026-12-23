@@ -1,0 +1,240 @@
+/// Pure HTTP/2 keepalive timers and server ping-strike enforcement (gRFC A8).
+namespace grpc
+
+pub const CLIENT_MIN_KEEPALIVE_MS: u64 = 10_000
+pub const SERVER_MIN_KEEPALIVE_MS: u64 = 1_000
+pub const DEFAULT_KEEPALIVE_TIMEOUT_MS: u64 = 20_000
+pub const DEFAULT_SERVER_KEEPALIVE_MS: u64 = 7_200_000
+pub const DEFAULT_ENFORCEMENT_MIN_TIME_MS: u64 = 300_000
+pub const SERVER_PING_WITHOUT_STREAM_MIN_MS: u64 = 20_000
+
+@derive(Copy, Eq, Show)
+pub struct ClientKeepaliveConfig {
+    pub time_ms: u64 = 0u64,
+    pub timeout_ms: u64 = DEFAULT_KEEPALIVE_TIMEOUT_MS,
+    pub permit_without_stream: bool = false,
+}
+
+pub fn ClientKeepaliveConfig.default() -> ClientKeepaliveConfig {
+    ClientKeepaliveConfig {}
+}
+
+pub fn ClientKeepaliveConfig.effective_time_ms(c: ClientKeepaliveConfig) -> u64 {
+    if c.time_ms == 0u64 { return 0 }
+    if c.time_ms < CLIENT_MIN_KEEPALIVE_MS { CLIENT_MIN_KEEPALIVE_MS } else { c.time_ms }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServerKeepaliveConfig {
+    pub max_connection_idle_ms: Option<u64> = .None,
+    pub max_connection_age_ms: Option<u64> = .None,
+    pub max_connection_age_grace_ms: Option<u64> = .None,
+    pub time_ms: u64 = DEFAULT_SERVER_KEEPALIVE_MS,
+    pub timeout_ms: u64 = DEFAULT_KEEPALIVE_TIMEOUT_MS,
+}
+
+pub fn ServerKeepaliveConfig.default() -> ServerKeepaliveConfig {
+    ServerKeepaliveConfig {}
+}
+
+pub fn ServerKeepaliveConfig.effective_time_ms(c: ServerKeepaliveConfig) -> u64 {
+    if c.time_ms < SERVER_MIN_KEEPALIVE_MS { SERVER_MIN_KEEPALIVE_MS } else { c.time_ms }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServerEnforcementPolicy {
+    pub min_time_ms: u64 = DEFAULT_ENFORCEMENT_MIN_TIME_MS,
+    pub permit_without_stream: bool = false,
+    /// Maximum tolerated ping strikes. The next violating ping emits GOAWAY;
+    /// grpc-go's default is two.
+    pub max_pings_without_data: u64 = 2u64,
+}
+
+pub fn ServerEnforcementPolicy.default() -> ServerEnforcementPolicy {
+    ServerEnforcementPolicy {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeepaliveAction {
+    SendPing,
+    CloseTimeout,
+    SendGoawayEnhanceYourCalm,
+}
+
+@derive(Copy, Eq, Show)
+priv enum KeepaliveRole {
+    Client,
+    Server,
+}
+
+/// Timer state for one connection. The embedding transport owns all frame I/O:
+/// call `tick`, emit the returned action, and report every inbound frame as activity.
+pub struct KeepaliveTracker {
+    priv role: KeepaliveRole,
+    priv client: ClientKeepaliveConfig,
+    priv server: ServerKeepaliveConfig,
+    priv enforcement: ServerEnforcementPolicy,
+    priv effective_client_time_ms: u64,
+    priv last_activity_ms: u64,
+    priv next_ping_ms: u64,
+    priv ping_deadline_ms: u64,
+    priv awaiting_ack: bool,
+    priv closed: bool,
+    priv last_peer_ping_ms: Option<u64>,
+    priv ping_strikes: u64,
+}
+
+priv fn KeepaliveTracker.interval_ms(t: KeepaliveTracker) -> u64 {
+    match t.role {
+        .Client => t.effective_client_time_ms,
+        .Server => t.server.effective_time_ms(),
+    }
+}
+
+priv fn KeepaliveTracker.timeout_ms(t: KeepaliveTracker) -> u64 {
+    match t.role {
+        .Client => t.client.timeout_ms,
+        .Server => t.server.timeout_ms,
+    }
+}
+
+pub fn KeepaliveTracker.client(config: ClientKeepaliveConfig, now_ms: u64) -> KeepaliveTracker {
+    let interval_ms = config.effective_time_ms()
+    KeepaliveTracker {
+        role: .Client,
+        client: config,
+        server: ServerKeepaliveConfig.default(),
+        enforcement: ServerEnforcementPolicy.default(),
+        effective_client_time_ms: interval_ms,
+        last_activity_ms: now_ms,
+        next_ping_ms: now_ms.saturating_add(interval_ms),
+        ping_deadline_ms: 0,
+        awaiting_ack: false,
+        closed: false,
+        last_peer_ping_ms: .None,
+        ping_strikes: 0,
+    }
+}
+
+pub fn KeepaliveTracker.server(
+    config: ServerKeepaliveConfig,
+    enforcement: ServerEnforcementPolicy,
+    now_ms: u64,
+) -> KeepaliveTracker {
+    KeepaliveTracker {
+        role: .Server,
+        client: ClientKeepaliveConfig.default(),
+        server: config,
+        enforcement,
+        effective_client_time_ms: 0,
+        last_activity_ms: now_ms,
+        next_ping_ms: now_ms.saturating_add(config.effective_time_ms()),
+        ping_deadline_ms: 0,
+        awaiting_ack: false,
+        closed: false,
+        last_peer_ping_ms: .None,
+        ping_strikes: 0,
+    }
+}
+
+/// Any inbound data or PING ACK proves liveness and restarts the idle timer.
+pub fn KeepaliveTracker.activity(mut t: KeepaliveTracker, now_ms: u64) {
+    if t.closed { return }
+    t.last_activity_ms = now_ms
+    t.awaiting_ack = false
+    t.ping_deadline_ms = 0
+    t.next_ping_ms = now_ms.saturating_add(t.interval_ms())
+}
+
+pub fn KeepaliveTracker.ping_ack(mut t: KeepaliveTracker, now_ms: u64) {
+    t.activity(now_ms)
+}
+
+/// Produces at most one transport action. Client pings are suppressed with no active
+/// streams unless explicitly permitted. A pending PING ACK takes priority over new pings.
+pub fn KeepaliveTracker.tick(
+    mut t: KeepaliveTracker,
+    now_ms: u64,
+    active_streams: u64,
+) -> Option<KeepaliveAction> {
+    if t.closed { return .None }
+    if t.awaiting_ack {
+        if now_ms >= t.ping_deadline_ms {
+            t.closed = true
+            return .Some(.CloseTimeout)
+        }
+        return .None
+    }
+    let interval_ms = t.interval_ms()
+    if interval_ms == 0u64 { return .None }
+    if t.role is .Client && active_streams == 0u64 && !t.client.permit_without_stream {
+        return .None
+    }
+    if now_ms < t.next_ping_ms { return .None }
+    t.awaiting_ack = true
+    t.ping_deadline_ms = now_ms.saturating_add(t.timeout_ms())
+    t.next_ping_ms = std.u64.MAX
+    .Some(.SendPing)
+}
+
+/// Server-side client-PING validation. With no active streams and no permit, the
+/// reference 20-second minimum applies; otherwise `min_time_ms` applies. The first
+/// ping establishes a baseline and is never itself a strike.
+pub fn KeepaliveTracker.on_ping(
+    mut t: KeepaliveTracker,
+    now_ms: u64,
+    active_streams: u64,
+) -> Option<KeepaliveAction> {
+    if t.closed || !(t.role is .Server) { return .None }
+    let previous = t.last_peer_ping_ms
+    t.last_peer_ping_ms = .Some(now_ms)
+    if previous is .Some(last_ms) && now_ms >= last_ms {
+        let elapsed_ms = now_ms - last_ms
+        let violation = if active_streams == 0u64 && !t.enforcement.permit_without_stream {
+            elapsed_ms < SERVER_PING_WITHOUT_STREAM_MIN_MS
+        } else {
+            elapsed_ms < t.enforcement.min_time_ms
+        }
+        if violation { t.ping_strikes = t.ping_strikes.saturating_add(1u64) }
+    }
+    if t.ping_strikes > t.enforcement.max_pings_without_data {
+        t.closed = true
+        return .Some(.SendGoawayEnhanceYourCalm)
+    }
+    .None
+}
+
+pub fn KeepaliveTracker.ping_strikes(t: KeepaliveTracker) -> u64 {
+    t.ping_strikes
+}
+
+pub fn KeepaliveTracker.is_closed(t: KeepaliveTracker) -> bool {
+    t.closed
+}
+
+pub fn KeepaliveTracker.effective_time_ms(t: KeepaliveTracker) -> u64 {
+    t.interval_ms()
+}
+
+/// A8 enforcement disconnect handling: double the client interval for the next connect.
+pub fn KeepaliveTracker.on_goaway_enhance_your_calm(mut t: KeepaliveTracker) {
+    if !(t.role is .Client) { return }
+    let doubled = t.effective_client_time_ms.saturating_mul(2u64)
+    t.effective_client_time_ms = if doubled < CLIENT_MIN_KEEPALIVE_MS && t.client.time_ms != 0u64 {
+        CLIENT_MIN_KEEPALIVE_MS
+    } else {
+        doubled
+    }
+    t.next_ping_ms = t.last_activity_ms.saturating_add(t.effective_client_time_ms)
+}
+
+/// Reinitializes timer state on a fresh transport while retaining the A8 doubled interval.
+pub fn KeepaliveTracker.reconnect(mut t: KeepaliveTracker, now_ms: u64) {
+    t.last_activity_ms = now_ms
+    t.next_ping_ms = now_ms.saturating_add(t.interval_ms())
+    t.ping_deadline_ms = 0
+    t.awaiting_ack = false
+    t.closed = false
+    t.last_peer_ping_ms = .None
+    t.ping_strikes = 0
+}

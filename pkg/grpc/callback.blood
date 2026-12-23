@@ -1,0 +1,865 @@
+/// Official gRPC C++ callback-style reactors in pure Blood.
+///
+/// Blood closures are second-class, so reactors are traits with static dispatch. Drivers own
+/// serialized callback FIFOs: no reaction is reentrant, client `on_done` waits for wire finish,
+/// zero holds, and no running reaction, and server `on_done` follows finish and every earlier
+/// read/write reaction. No closures, unsafe code, FFI, or transport changes are involved.
+namespace grpc;
+
+pub trait ClientUnaryReactor {
+    fn on_read_initial_metadata(mut r: Self, ok: bool, metadata: Metadata);
+    fn on_done(mut r: Self, status: Status, response: Option<Vec<u8>>, trailers: Metadata);
+}
+
+pub trait ClientBidiReactor {
+    fn on_read_initial_metadata(mut r: Self, ok: bool, metadata: Metadata);
+    fn on_read_done(mut r: Self, ok: bool, payload: Option<Vec<u8>>);
+    fn on_write_done(mut r: Self, ok: bool);
+    fn on_writes_done_done(mut r: Self, ok: bool);
+    fn on_done(mut r: Self, status: Status, trailers: Metadata);
+}
+
+pub trait ClientReadReactor {
+    fn on_read_initial_metadata(mut r: Self, ok: bool, metadata: Metadata);
+    fn on_read_done(mut r: Self, ok: bool, payload: Option<Vec<u8>>);
+    fn on_done(mut r: Self, status: Status, trailers: Metadata);
+}
+
+pub trait ClientWriteReactor {
+    fn on_read_initial_metadata(mut r: Self, ok: bool, metadata: Metadata);
+    fn on_write_done(mut r: Self, ok: bool);
+    fn on_writes_done_done(mut r: Self, ok: bool);
+    fn on_done(mut r: Self, status: Status, response: Option<Vec<u8>>, trailers: Metadata);
+}
+
+/// A read-only lifecycle snapshot suitable for application bookkeeping. Operations remain on
+/// `ClientReactorState` / `ServerReactorState`, avoiding stored closures and borrowed self pointers.
+@derive(Copy, Eq, Show)
+pub struct CallbackContext {
+    pub holds: u64,
+    pub rpc_finished: bool,
+    pub callback_running: bool,
+    pub done: bool,
+}
+
+pub fn CallbackContext.can_finish(c: CallbackContext) -> bool {
+    c.rpc_finished && c.holds == 0 && !c.callback_running && !c.done
+}
+pub fn CallbackContext.is_done(c: CallbackContext) -> bool { c.done }
+
+priv enum ClientCallbackEvent {
+    InitialMetadata { ok: bool, metadata: Metadata },
+    ReadDone { ok: bool, payload: Option<Vec<u8>> },
+    WriteDone { ok: bool },
+    WritesDoneDone { ok: bool },
+    Done { status: Status, response: Option<Vec<u8>>, trailers: Metadata },
+}
+
+/// Client callback lifecycle and one-in-flight-read/write operation state.
+pub struct ClientReactorState {
+    priv started: bool = false,
+    priv holds: u64 = 0,
+    priv rpc_finished: bool = false,
+    priv callback_running: bool = false,
+    priv done_enqueued: bool = false,
+    priv done_delivered: bool = false,
+    priv request_open: bool = true,
+    priv metadata_pending: bool = false,
+    priv read_pending: bool = false,
+    priv write_pending: bool = false,
+    priv writes_done_pending: bool = false,
+    priv pending_write: Option<Vec<u8>> = .None,
+    priv response: Option<Vec<u8>> = .None,
+    priv status: Option<Status> = .None,
+    priv trailers: Metadata = Metadata.new(),
+    priv callbacks: Vec<ClientCallbackEvent> = [],
+}
+
+pub fn ClientReactorState.new() -> ClientReactorState { ClientReactorState {} }
+
+pub fn ClientReactorState.context(s: ClientReactorState) -> CallbackContext {
+    CallbackContext {
+        holds: s.holds,
+        rpc_finished: s.rpc_finished,
+        callback_running: s.callback_running,
+        done: s.done_delivered,
+    }
+}
+
+pub fn ClientReactorState.holds(s: ClientReactorState) -> u64 { s.holds }
+pub fn ClientReactorState.is_finished(s: ClientReactorState) -> bool { s.rpc_finished }
+pub fn ClientReactorState.is_done(s: ClientReactorState) -> bool { s.done_delivered }
+pub fn ClientReactorState.is_callback_running(s: ClientReactorState) -> bool { s.callback_running }
+pub fn ClientReactorState.has_read_pending(s: ClientReactorState) -> bool { s.read_pending }
+pub fn ClientReactorState.has_write_pending(s: ClientReactorState) -> bool { s.write_pending || s.writes_done_pending }
+pub fn ClientReactorState.pending_callbacks(s: ClientReactorState) -> u64 { s.callbacks.len() }
+
+priv fn ClientReactorState.ensure_active(s: ClientReactorState) fails { Status } {
+    if !s.started { fail Status.failed_precondition("StartCall must precede this operation") }
+    if s.rpc_finished || s.done_enqueued { fail Status.failed_precondition("client reactor is finished") }
+}
+
+pub fn ClientReactorState.start_call(mut s: ClientReactorState) fails { Status } {
+    if s.started { fail Status.failed_precondition("StartCall called twice") }
+    s.started = true
+}
+
+/// Adds one external-operation hold. Holds added before StartCall are supported, as in C++.
+pub fn ClientReactorState.add_hold(mut s: ClientReactorState) {
+    if !s.done_enqueued { s.holds += 1 }
+}
+
+pub fn ClientReactorState.add_holds(mut s: ClientReactorState, count: u64) fails { Status } {
+    if count == 0 { fail Status.invalid_argument("AddMultipleHolds requires a positive count") }
+    if s.done_enqueued { fail Status.failed_precondition("cannot add a hold after on_done was scheduled") }
+    if count > std.u64.MAX - s.holds { fail Status.resource_exhausted("client reactor hold count overflow") }
+    s.holds += count
+}
+
+pub fn ClientReactorState.remove_hold(mut s: ClientReactorState) fails { Status } {
+    if s.holds == 0 { fail Status.failed_precondition("RemoveHold without a matching AddHold") }
+    s.holds -= 1
+    s.maybe_done()
+}
+
+priv fn ClientReactorState.maybe_done(mut s: ClientReactorState) {
+    if !s.rpc_finished || s.holds != 0 || s.callback_running || s.done_enqueued { return }
+    let status: Status = s.status.clone() ?? Status.internal("client reactor finished without status")
+    s.callbacks.push(.Done {
+        status,
+        response: s.response.clone(),
+        trailers: s.trailers.clone(),
+    })
+    s.done_enqueued = true
+}
+
+pub fn ClientReactorState.start_read_initial_metadata(mut s: ClientReactorState) fails { Status } {
+    s.ensure_active()?
+    if s.metadata_pending || s.read_pending {
+        fail Status.failed_precondition("initial metadata read conflicts with another read")
+    }
+    s.metadata_pending = true
+}
+
+pub fn ClientReactorState.start_read(mut s: ClientReactorState) fails { Status } {
+    s.ensure_active()?
+    if s.read_pending || s.metadata_pending {
+        fail Status.failed_precondition("another client reactor read is already in flight")
+    }
+    s.read_pending = true
+}
+
+pub fn ClientReactorState.start_write(mut s: ClientReactorState, move payload: Vec<u8>) fails { Status } {
+    s.ensure_active()?
+    if !s.request_open { fail Status.failed_precondition("client request side is closed") }
+    if s.write_pending || s.writes_done_pending {
+        fail Status.failed_precondition("another client reactor write is already in flight")
+    }
+    s.pending_write = .Some(move payload)
+    s.write_pending = true
+}
+
+pub fn ClientReactorState.start_write_and_close(mut s: ClientReactorState, move payload: Vec<u8>) fails { Status } {
+    s.start_write(move payload)?
+    s.request_open = false
+}
+
+pub fn ClientReactorState.start_writes_done(mut s: ClientReactorState) fails { Status } {
+    s.ensure_active()?
+    if !s.request_open { fail Status.failed_precondition("WritesDone was already initiated") }
+    if s.write_pending || s.writes_done_pending {
+        fail Status.failed_precondition("another client reactor write is already in flight")
+    }
+    s.request_open = false
+    s.writes_done_pending = true
+}
+
+pub fn ClientReactorState.on_wire_initial_metadata(mut s: ClientReactorState, ok: bool, move metadata: Metadata) {
+    if !s.metadata_pending { return }
+    s.metadata_pending = false
+    s.callbacks.push(.InitialMetadata { ok, metadata })
+}
+
+pub fn ClientReactorState.on_wire_message(mut s: ClientReactorState, move payload: Vec<u8>) {
+    if !s.read_pending { return }
+    s.read_pending = false
+    s.response = .Some(payload.clone())
+    s.callbacks.push(.ReadDone { ok: true, payload: .Some(move payload) })
+}
+
+pub fn ClientReactorState.on_wire_read_closed(mut s: ClientReactorState) {
+    if !s.read_pending { return }
+    s.read_pending = false
+    s.callbacks.push(.ReadDone { ok: false, payload: .None })
+}
+
+pub fn ClientReactorState.on_wire_write_done(mut s: ClientReactorState, ok: bool) {
+    if s.write_pending {
+        s.write_pending = false
+        s.pending_write = .None
+        s.callbacks.push(.WriteDone { ok })
+    } else if s.writes_done_pending {
+        s.writes_done_pending = false
+        s.callbacks.push(.WritesDoneDone { ok })
+    }
+}
+
+pub fn ClientReactorState.on_wire_finish(
+    mut s: ClientReactorState,
+    status: Status,
+    move trailers: Metadata,
+    move response: Option<Vec<u8>>,
+) {
+    if s.rpc_finished { return }
+    if s.metadata_pending {
+        s.metadata_pending = false
+        s.callbacks.push(.InitialMetadata { ok: false, metadata: Metadata.new() })
+    }
+    if s.read_pending {
+        s.read_pending = false
+        s.callbacks.push(.ReadDone { ok: false, payload: .None })
+    }
+    s.on_wire_write_done(false)
+    if response is .Some(_) { s.response = move response }
+    s.status = .Some(status.clone())
+    s.trailers = move trailers
+    s.rpc_finished = true
+    s.request_open = false
+    s.maybe_done()
+}
+
+priv fn ClientReactorState.pop_callback(mut s: ClientReactorState) -> Option<ClientCallbackEvent> {
+    let .Some(event) = s.callbacks.try_remove(0) else { return .None }
+    .Some(event)
+}
+
+/// Static-dispatch driver for all four client reactor shapes.
+pub struct ClientReactorDriver { priv state: ClientReactorState = ClientReactorState.new() }
+
+pub fn ClientReactorDriver.new() -> ClientReactorDriver { ClientReactorDriver {} }
+pub fn ClientReactorDriver.context(d: ClientReactorDriver) -> CallbackContext { d.state.context() }
+pub fn ClientReactorDriver.is_done(d: ClientReactorDriver) -> bool { d.state.done_delivered }
+pub fn ClientReactorDriver.pending_callbacks(d: ClientReactorDriver) -> u64 { d.state.pending_callbacks() }
+pub fn ClientReactorDriver.start_call(mut d: ClientReactorDriver) fails { Status } { d.state.start_call()? }
+pub fn ClientReactorDriver.add_hold(mut d: ClientReactorDriver) { d.state.add_hold() }
+pub fn ClientReactorDriver.add_holds(mut d: ClientReactorDriver, count: u64) fails { Status } { d.state.add_holds(count)? }
+pub fn ClientReactorDriver.remove_hold(mut d: ClientReactorDriver) fails { Status } { d.state.remove_hold()? }
+pub fn ClientReactorDriver.start_read_initial_metadata(mut d: ClientReactorDriver) fails { Status } {
+    d.state.start_read_initial_metadata()?
+}
+pub fn ClientReactorDriver.start_read(mut d: ClientReactorDriver) fails { Status } { d.state.start_read()? }
+pub fn ClientReactorDriver.start_write(mut d: ClientReactorDriver, move payload: Vec<u8>) fails { Status } {
+    d.state.start_write(move payload)?
+}
+pub fn ClientReactorDriver.start_write_and_close(mut d: ClientReactorDriver, move payload: Vec<u8>) fails { Status } {
+    d.state.start_write_and_close(move payload)?
+}
+pub fn ClientReactorDriver.start_writes_done(mut d: ClientReactorDriver) fails { Status } { d.state.start_writes_done()? }
+pub fn ClientReactorDriver.on_wire_initial_metadata(mut d: ClientReactorDriver, ok: bool, move metadata: Metadata) {
+    d.state.on_wire_initial_metadata(ok, move metadata)
+}
+pub fn ClientReactorDriver.on_wire_message(mut d: ClientReactorDriver, move payload: Vec<u8>) {
+    d.state.on_wire_message(move payload)
+}
+pub fn ClientReactorDriver.on_wire_read_closed(mut d: ClientReactorDriver) { d.state.on_wire_read_closed() }
+pub fn ClientReactorDriver.on_wire_write_done(mut d: ClientReactorDriver, ok: bool) { d.state.on_wire_write_done(ok) }
+pub fn ClientReactorDriver.on_wire_finish(
+    mut d: ClientReactorDriver,
+    status: Status,
+    move trailers: Metadata,
+    move response: Option<Vec<u8>>,
+) {
+    d.state.on_wire_finish(status, move trailers, move response)
+}
+
+priv fn ClientReactorDriver.begin_callback(mut d: ClientReactorDriver) fails { Status } {
+    if d.state.callback_running {
+        fail Status.failed_precondition("reactor callbacks are serialized and non-reentrant")
+    }
+    d.state.callback_running = true
+}
+
+priv fn ClientReactorDriver.end_callback(mut d: ClientReactorDriver) {
+    d.state.callback_running = false
+    d.state.maybe_done()
+}
+
+/// Dispatches at most one unary reaction. Returns false when no callback is queued.
+pub fn ClientReactorDriver.drive_unary<R: ClientUnaryReactor>(mut d: ClientReactorDriver, mut r: R) -> bool fails { Status } {
+    let .Some(event) = d.state.pop_callback() else { return false }
+    d.begin_callback()?
+    match move event {
+        .InitialMetadata { ok, metadata } => ClientUnaryReactor.on_read_initial_metadata(mut r, ok, metadata),
+        .Done { status, response, trailers } => {
+            d.state.done_delivered = true
+            ClientUnaryReactor.on_done(mut r, status, response, trailers)
+        },
+        .ReadDone { .. } | .WriteDone { .. } | .WritesDoneDone { .. } => (),
+    }
+    d.end_callback()
+    true
+}
+
+pub fn ClientReactorDriver.drive_bidi<R: ClientBidiReactor>(mut d: ClientReactorDriver, mut r: R) -> bool fails { Status } {
+    let .Some(event) = d.state.pop_callback() else { return false }
+    d.begin_callback()?
+    match move event {
+        .InitialMetadata { ok, metadata } => ClientBidiReactor.on_read_initial_metadata(mut r, ok, metadata),
+        .ReadDone { ok, payload } => ClientBidiReactor.on_read_done(mut r, ok, payload),
+        .WriteDone { ok } => ClientBidiReactor.on_write_done(mut r, ok),
+        .WritesDoneDone { ok } => ClientBidiReactor.on_writes_done_done(mut r, ok),
+        .Done { status, trailers, .. } => {
+            d.state.done_delivered = true
+            ClientBidiReactor.on_done(mut r, status, trailers)
+        },
+    }
+    d.end_callback()
+    true
+}
+
+pub fn ClientReactorDriver.drive_read<R: ClientReadReactor>(mut d: ClientReactorDriver, mut r: R) -> bool fails { Status } {
+    let .Some(event) = d.state.pop_callback() else { return false }
+    d.begin_callback()?
+    match move event {
+        .InitialMetadata { ok, metadata } => ClientReadReactor.on_read_initial_metadata(mut r, ok, metadata),
+        .ReadDone { ok, payload } => ClientReadReactor.on_read_done(mut r, ok, payload),
+        .Done { status, trailers, .. } => {
+            d.state.done_delivered = true
+            ClientReadReactor.on_done(mut r, status, trailers)
+        },
+        .WriteDone { .. } | .WritesDoneDone { .. } => (),
+    }
+    d.end_callback()
+    true
+}
+
+pub fn ClientReactorDriver.drive_write<R: ClientWriteReactor>(mut d: ClientReactorDriver, mut r: R) -> bool fails { Status } {
+    let .Some(event) = d.state.pop_callback() else { return false }
+    d.begin_callback()?
+    match move event {
+        .InitialMetadata { ok, metadata } => ClientWriteReactor.on_read_initial_metadata(mut r, ok, metadata),
+        .WriteDone { ok } => ClientWriteReactor.on_write_done(mut r, ok),
+        .WritesDoneDone { ok } => ClientWriteReactor.on_writes_done_done(mut r, ok),
+        .Done { status, response, trailers } => {
+            d.state.done_delivered = true
+            ClientWriteReactor.on_done(mut r, status, response, trailers)
+        },
+        .ReadDone { .. } => (),
+    }
+    d.end_callback()
+    true
+}
+
+/// Typed unary helper. Request/response values are owned by the helper; encoding and decoding
+/// closures are passed directly to operations and are never stored.
+pub struct CallbackUnaryCall<Req, Resp> {
+    priv request: Option<Req>,
+    priv response: Option<Resp> = .None,
+    priv driver: ClientReactorDriver = ClientReactorDriver.new(),
+}
+
+pub fn start_unary_callback<Req, Resp>(move request: Req) -> CallbackUnaryCall<Req, Resp> fails { Status } {
+    let driver = ClientReactorDriver.new()
+    driver.start_call()?
+    CallbackUnaryCall { request: .Some(move request), driver }
+}
+
+pub fn CallbackUnaryCall.take_request<Req, Resp>(mut c: CallbackUnaryCall<Req, Resp>) -> Option<Req> {
+    let request = move c.request
+    c.request = .None
+    request
+}
+
+pub fn CallbackUnaryCall.start_read_initial_metadata<Req, Resp>(mut c: CallbackUnaryCall<Req, Resp>) fails { Status } {
+    c.driver.start_read_initial_metadata()?
+}
+
+pub fn CallbackUnaryCall.on_wire_initial_metadata<Req, Resp>(
+    mut c: CallbackUnaryCall<Req, Resp>,
+    ok: bool,
+    move metadata: Metadata,
+) {
+    c.driver.on_wire_initial_metadata(ok, move metadata)
+}
+
+pub fn complete_unary_callback<Req, Resp>(
+    mut c: CallbackUnaryCall<Req, Resp>,
+    status: Status,
+    move trailers: Metadata,
+    move wire_response: Option<Vec<u8>>,
+    decode: |Vec<u8>| -> Resp from { decode },
+) {
+    match move wire_response {
+        .Some(bytes) => {
+            let decoded: Resp = decode(bytes.clone())
+            c.response = .Some(move decoded)
+            c.driver.on_wire_finish(status, move trailers, .Some(move bytes))
+        },
+        .None => c.driver.on_wire_finish(status, move trailers, .None),
+    }
+}
+
+pub fn CallbackUnaryCall.drive<Req, Resp, R: ClientUnaryReactor>(
+    mut c: CallbackUnaryCall<Req, Resp>,
+    mut r: R,
+) -> bool fails { Status } {
+    c.driver.drive_unary(mut r)?
+}
+
+pub fn CallbackUnaryCall.take_response<Req, Resp>(mut c: CallbackUnaryCall<Req, Resp>) -> Option<Resp> {
+    let response = move c.response
+    c.response = .None
+    response
+}
+
+pub fn CallbackUnaryCall.is_done<Req, Resp>(c: CallbackUnaryCall<Req, Resp>) -> bool { c.driver.is_done() }
+
+pub trait ServerUnaryReactor {
+    fn on_done(mut r: Self);
+    fn on_cancel(mut r: Self);
+}
+
+pub trait ServerReadReactor {
+    fn on_read_done(mut r: Self, ok: bool, payload: Option<Vec<u8>>);
+    fn on_done(mut r: Self);
+    fn on_cancel(mut r: Self);
+}
+
+pub trait ServerWriteReactor {
+    fn on_write_done(mut r: Self, ok: bool);
+    fn on_done(mut r: Self);
+    fn on_cancel(mut r: Self);
+}
+
+pub trait ServerBidiReactor {
+    fn on_read_done(mut r: Self, ok: bool, payload: Option<Vec<u8>>);
+    fn on_write_done(mut r: Self, ok: bool);
+    fn on_send_initial_metadata_done(mut r: Self, ok: bool);
+    fn on_done(mut r: Self);
+    fn on_cancel(mut r: Self);
+}
+
+@derive(Copy, Eq, Show)
+priv enum ServerWriteOp { None, InitialMetadata, Write, Finish, WriteAndFinish }
+
+priv enum ServerCallbackEvent {
+    InitialMetadataDone { ok: bool },
+    ReadDone { ok: bool, payload: Option<Vec<u8>> },
+    WriteDone { ok: bool },
+    Done,
+    Cancel,
+}
+
+/// Server callback state wrapping the canonical `ServerCall` action engine.
+pub struct ServerReactorState {
+    priv call: ServerCall,
+    priv callbacks: Vec<ServerCallbackEvent> = [],
+    priv callback_running: bool = false,
+    priv read_pending: bool = false,
+    priv write_op: ServerWriteOp = .None,
+    priv finish_called: bool = false,
+    priv finish_completed: bool = false,
+    priv cancelled: bool = false,
+    priv cancel_enqueued: bool = false,
+    priv cancel_delivered: bool = false,
+    priv done_enqueued: bool = false,
+    priv done_delivered: bool = false,
+}
+
+pub fn ServerReactorState.new(move call: ServerCall) -> ServerReactorState {
+    ServerReactorState { call }
+}
+
+pub fn ServerReactorState.context(s: ServerReactorState) -> CallbackContext {
+    CallbackContext {
+        holds: 0,
+        rpc_finished: s.finish_completed,
+        callback_running: s.callback_running,
+        done: s.done_delivered,
+    }
+}
+
+pub fn ServerReactorState.call_id(s: ServerReactorState) -> u32 { s.call.id() }
+pub fn ServerReactorState.path(s: ServerReactorState) -> str { s.call.path() }
+pub fn ServerReactorState.is_done(s: ServerReactorState) -> bool { s.done_delivered }
+pub fn ServerReactorState.is_cancelled(s: ServerReactorState) -> bool { s.cancelled }
+pub fn ServerReactorState.cancel_count(s: ServerReactorState) -> u64 { if s.cancel_delivered { 1 } else { 0 } }
+pub fn ServerReactorState.pending_callbacks(s: ServerReactorState) -> u64 { s.callbacks.len() }
+pub fn ServerReactorState.has_read_pending(s: ServerReactorState) -> bool { s.read_pending }
+pub fn ServerReactorState.has_write_pending(s: ServerReactorState) -> bool { !(s.write_op is .None) }
+
+priv fn ServerReactorState.maybe_done(mut s: ServerReactorState) {
+    if !s.finish_called || !s.finish_completed || s.callback_running || s.done_enqueued { return }
+    s.callbacks.push(.Done)
+    s.done_enqueued = true
+}
+
+priv fn ServerReactorState.ensure_operation(s: ServerReactorState) fails { Status } {
+    if s.finish_called || s.cancelled || s.finish_completed {
+        fail Status.failed_precondition("server reactor no longer accepts this operation")
+    }
+}
+
+pub fn ServerReactorState.start_send_initial_metadata(mut s: ServerReactorState) fails { Status } {
+    s.start_send_initial_metadata_with(Metadata.new())?
+}
+
+pub fn ServerReactorState.start_send_initial_metadata_with(mut s: ServerReactorState, move metadata: Metadata) fails { Status } {
+    s.ensure_operation()?
+    if !(s.write_op is .None) { fail Status.failed_precondition("another server write-side operation is in flight") }
+    s.call.send_initial_metadata(move metadata)?
+    s.write_op = .InitialMetadata
+}
+
+pub fn ServerReactorState.start_read(mut s: ServerReactorState) fails { Status } {
+    s.ensure_operation()?
+    if s.read_pending { fail Status.failed_precondition("another server reactor read is already in flight") }
+    s.read_pending = true
+}
+
+pub fn ServerReactorState.start_write(mut s: ServerReactorState, move payload: Vec<u8>) fails { Status } {
+    s.ensure_operation()?
+    if !(s.write_op is .None) { fail Status.failed_precondition("another server reactor write is already in flight") }
+    s.call.send_message(move payload)?
+    s.write_op = .Write
+}
+
+pub fn ServerReactorState.start_write_and_finish(
+    mut s: ServerReactorState,
+    move payload: Vec<u8>,
+    status: Status,
+) fails { Status } {
+    s.ensure_operation()?
+    if !(s.write_op is .None) { fail Status.failed_precondition("another server reactor write is already in flight") }
+    if status.code is .Ok { s.call.send_message(move payload)? }
+    s.call.finish(status)
+    s.finish_called = true
+    s.write_op = .WriteAndFinish
+}
+
+pub fn ServerReactorState.start_write_status(mut s: ServerReactorState, status: Status) fails { Status } {
+    s.finish(status)?
+}
+
+/// Finish remains legal after cancellation: C++ requires every callback server RPC to finish.
+pub fn ServerReactorState.finish(mut s: ServerReactorState, status: Status) fails { Status } {
+    if s.finish_called { fail Status.failed_precondition("server reactor Finish called twice") }
+    if !(s.write_op is .None) { fail Status.failed_precondition("another server reactor write is already in flight") }
+    s.call.finish(status)
+    s.finish_called = true
+    s.write_op = .Finish
+}
+
+pub fn ServerReactorState.on_wire_initial_metadata_done(mut s: ServerReactorState, ok: bool) {
+    if !(s.write_op is .InitialMetadata) { return }
+    s.write_op = .None
+    s.callbacks.push(.InitialMetadataDone { ok })
+}
+
+pub fn ServerReactorState.on_wire_message(mut s: ServerReactorState, move payload: Vec<u8>) {
+    if !s.read_pending { return }
+    s.read_pending = false
+    s.callbacks.push(.ReadDone { ok: true, payload: .Some(move payload) })
+}
+
+pub fn ServerReactorState.on_wire_read_closed(mut s: ServerReactorState) {
+    if !s.read_pending { return }
+    s.read_pending = false
+    s.callbacks.push(.ReadDone { ok: false, payload: .None })
+}
+
+pub fn ServerReactorState.on_wire_write_done(mut s: ServerReactorState, ok: bool) {
+    let op: ServerWriteOp = s.write_op
+    match op {
+        .None | .InitialMetadata => return,
+        .Write => {
+            s.write_op = .None
+            s.callbacks.push(.WriteDone { ok })
+        },
+        .Finish | .WriteAndFinish => {
+            s.write_op = .None
+            s.finish_completed = true
+            s.maybe_done()
+        },
+    }
+}
+
+/// Notifies cancellation at most once, and only before the finish operation completes.
+pub fn ServerReactorState.notify_cancel(mut s: ServerReactorState) {
+    if s.cancel_enqueued || s.finish_completed { return }
+    s.cancelled = true
+    s.call.clear_actions()
+    if s.read_pending {
+        s.read_pending = false
+        s.callbacks.push(.ReadDone { ok: false, payload: .None })
+    }
+    match s.write_op {
+        .None => (),
+        .InitialMetadata => {
+            s.write_op = .None
+            s.callbacks.push(.InitialMetadataDone { ok: false })
+        },
+        .Write => {
+            s.write_op = .None
+            s.callbacks.push(.WriteDone { ok: false })
+        },
+        .Finish | .WriteAndFinish => {
+            // Finish still owns a wire completion; OnDone must wait for it.
+            ()
+        },
+    }
+    s.cancel_enqueued = true
+    s.callbacks.push(.Cancel)
+    s.maybe_done()
+}
+
+pub fn ServerReactorState.take_actions(mut s: ServerReactorState) -> Vec<ServerAction> { s.call.take_actions() }
+
+priv fn ServerReactorState.pop_callback(mut s: ServerReactorState) -> Option<ServerCallbackEvent> {
+    let .Some(event) = s.callbacks.try_remove(0) else { return .None }
+    .Some(event)
+}
+
+pub struct ServerReactorDriver { priv state: ServerReactorState }
+
+pub fn ServerReactorDriver.new(move call: ServerCall) -> ServerReactorDriver {
+    ServerReactorDriver { state: ServerReactorState.new(move call) }
+}
+
+pub fn ServerReactorDriver.context(d: ServerReactorDriver) -> CallbackContext { d.state.context() }
+pub fn ServerReactorDriver.call_id(d: ServerReactorDriver) -> u32 { d.state.call_id() }
+pub fn ServerReactorDriver.is_done(d: ServerReactorDriver) -> bool { d.state.done_delivered }
+pub fn ServerReactorDriver.is_cancelled(d: ServerReactorDriver) -> bool { d.state.cancelled }
+pub fn ServerReactorDriver.pending_callbacks(d: ServerReactorDriver) -> u64 { d.state.pending_callbacks() }
+pub fn ServerReactorDriver.start_send_initial_metadata(mut d: ServerReactorDriver) fails { Status } {
+    d.state.start_send_initial_metadata()?
+}
+pub fn ServerReactorDriver.start_send_initial_metadata_with(mut d: ServerReactorDriver, move metadata: Metadata) fails { Status } {
+    d.state.start_send_initial_metadata_with(move metadata)?
+}
+pub fn ServerReactorDriver.start_read(mut d: ServerReactorDriver) fails { Status } { d.state.start_read()? }
+pub fn ServerReactorDriver.start_write(mut d: ServerReactorDriver, move payload: Vec<u8>) fails { Status } {
+    d.state.start_write(move payload)?
+}
+pub fn ServerReactorDriver.start_write_and_finish(mut d: ServerReactorDriver, move payload: Vec<u8>, status: Status) fails { Status } {
+    d.state.start_write_and_finish(move payload, status)?
+}
+pub fn ServerReactorDriver.start_write_status(mut d: ServerReactorDriver, status: Status) fails { Status } {
+    d.state.start_write_status(status)?
+}
+pub fn ServerReactorDriver.finish(mut d: ServerReactorDriver, status: Status) fails { Status } { d.state.finish(status)? }
+pub fn ServerReactorDriver.notify_cancel(mut d: ServerReactorDriver) { d.state.notify_cancel() }
+pub fn ServerReactorDriver.on_wire_initial_metadata_done(mut d: ServerReactorDriver, ok: bool) {
+    d.state.on_wire_initial_metadata_done(ok)
+}
+pub fn ServerReactorDriver.on_wire_message(mut d: ServerReactorDriver, move payload: Vec<u8>) {
+    d.state.on_wire_message(move payload)
+}
+pub fn ServerReactorDriver.on_wire_read_closed(mut d: ServerReactorDriver) { d.state.on_wire_read_closed() }
+pub fn ServerReactorDriver.on_wire_write_done(mut d: ServerReactorDriver, ok: bool) { d.state.on_wire_write_done(ok) }
+pub fn ServerReactorDriver.take_actions(mut d: ServerReactorDriver) -> Vec<ServerAction> { d.state.take_actions() }
+
+priv fn ServerReactorDriver.begin_callback(mut d: ServerReactorDriver) fails { Status } {
+    if d.state.callback_running {
+        fail Status.failed_precondition("server reactor callbacks are serialized and non-reentrant")
+    }
+    d.state.callback_running = true
+}
+
+priv fn ServerReactorDriver.end_callback(mut d: ServerReactorDriver) {
+    d.state.callback_running = false
+    d.state.maybe_done()
+}
+
+pub fn ServerReactorDriver.drive_unary<R: ServerUnaryReactor>(mut d: ServerReactorDriver, mut r: R) -> bool fails { Status } {
+    let .Some(event) = d.state.pop_callback() else { return false }
+    d.begin_callback()?
+    match move event {
+        .Done => {
+            d.state.done_delivered = true
+            ServerUnaryReactor.on_done(mut r)
+        },
+        .Cancel => {
+            d.state.cancel_delivered = true
+            ServerUnaryReactor.on_cancel(mut r)
+        },
+        .InitialMetadataDone { .. } | .ReadDone { .. } | .WriteDone { .. } => (),
+    }
+    d.end_callback()
+    true
+}
+
+pub fn ServerReactorDriver.drive_read<R: ServerReadReactor>(mut d: ServerReactorDriver, mut r: R) -> bool fails { Status } {
+    let .Some(event) = d.state.pop_callback() else { return false }
+    d.begin_callback()?
+    match move event {
+        .ReadDone { ok, payload } => ServerReadReactor.on_read_done(mut r, ok, payload),
+        .Done => {
+            d.state.done_delivered = true
+            ServerReadReactor.on_done(mut r)
+        },
+        .Cancel => {
+            d.state.cancel_delivered = true
+            ServerReadReactor.on_cancel(mut r)
+        },
+        .InitialMetadataDone { .. } | .WriteDone { .. } => (),
+    }
+    d.end_callback()
+    true
+}
+
+pub fn ServerReactorDriver.drive_write<R: ServerWriteReactor>(mut d: ServerReactorDriver, mut r: R) -> bool fails { Status } {
+    let .Some(event) = d.state.pop_callback() else { return false }
+    d.begin_callback()?
+    match move event {
+        .WriteDone { ok } => ServerWriteReactor.on_write_done(mut r, ok),
+        .Done => {
+            d.state.done_delivered = true
+            ServerWriteReactor.on_done(mut r)
+        },
+        .Cancel => {
+            d.state.cancel_delivered = true
+            ServerWriteReactor.on_cancel(mut r)
+        },
+        .InitialMetadataDone { .. } | .ReadDone { .. } => (),
+    }
+    d.end_callback()
+    true
+}
+
+pub fn ServerReactorDriver.drive_bidi<R: ServerBidiReactor>(mut d: ServerReactorDriver, mut r: R) -> bool fails { Status } {
+    let .Some(event) = d.state.pop_callback() else { return false }
+    d.begin_callback()?
+    match move event {
+        .InitialMetadataDone { ok } => ServerBidiReactor.on_send_initial_metadata_done(mut r, ok),
+        .ReadDone { ok, payload } => ServerBidiReactor.on_read_done(mut r, ok, payload),
+        .WriteDone { ok } => ServerBidiReactor.on_write_done(mut r, ok),
+        .Done => {
+            d.state.done_delivered = true
+            ServerBidiReactor.on_done(mut r)
+        },
+        .Cancel => {
+            d.state.cancel_delivered = true
+            ServerBidiReactor.on_cancel(mut r)
+        },
+    }
+    d.end_callback()
+    true
+}
+
+/// Registry for servers that keep callback drivers alongside their connection's call table.
+/// Reactors themselves stay in application code and are passed only to static `drive_*` calls.
+pub struct ServerCallbackDispatcher {
+    priv drivers: Vec<ServerReactorDriver> = [],
+}
+
+pub fn ServerCallbackDispatcher.new() -> ServerCallbackDispatcher { ServerCallbackDispatcher {} }
+
+pub fn ServerCallbackDispatcher.register(mut d: ServerCallbackDispatcher, move call: ServerCall) -> u64 {
+    let id: u64 = d.drivers.len()
+    d.drivers.push(ServerReactorDriver.new(move call))
+    id
+}
+
+priv fn ServerCallbackDispatcher.index(d: ServerCallbackDispatcher, id: u64) -> u64 fails { Status } {
+    if id >= d.drivers.len() { fail Status.failed_precondition("unknown callback server call") }
+    id
+}
+
+pub fn ServerCallbackDispatcher.start_read(mut d: ServerCallbackDispatcher, id: u64) fails { Status } {
+    let index: u64 = d.index(id)?
+    d.drivers[index].start_read()?
+}
+pub fn ServerCallbackDispatcher.start_write(mut d: ServerCallbackDispatcher, id: u64, move payload: Vec<u8>) fails { Status } {
+    let index: u64 = d.index(id)?
+    d.drivers[index].start_write(move payload)?
+}
+pub fn ServerCallbackDispatcher.finish(mut d: ServerCallbackDispatcher, id: u64, status: Status) fails { Status } {
+    let index: u64 = d.index(id)?
+    d.drivers[index].finish(status)?
+}
+pub fn ServerCallbackDispatcher.on_wire_message(mut d: ServerCallbackDispatcher, id: u64, move payload: Vec<u8>) fails { Status } {
+    let index: u64 = d.index(id)?
+    d.drivers[index].on_wire_message(move payload)
+}
+pub fn ServerCallbackDispatcher.on_wire_write_done(mut d: ServerCallbackDispatcher, id: u64, ok: bool) fails { Status } {
+    let index: u64 = d.index(id)?
+    d.drivers[index].on_wire_write_done(ok)
+}
+pub fn ServerCallbackDispatcher.notify_cancel(mut d: ServerCallbackDispatcher, id: u64) fails { Status } {
+    let index: u64 = d.index(id)?
+    d.drivers[index].notify_cancel()
+}
+pub fn ServerCallbackDispatcher.take_actions(mut d: ServerCallbackDispatcher, id: u64) -> Vec<ServerAction> fails { Status } {
+    let index: u64 = d.index(id)?
+    d.drivers[index].take_actions()
+}
+
+/// One bridge step proves both official APIs can consume the same tagged completion stream.
+@derive(Copy)
+pub struct CqCallbackBridge { priv dispatched: u64 = 0 }
+pub fn CqCallbackBridge.new() -> CqCallbackBridge { CqCallbackBridge {} }
+pub fn CqCallbackBridge.dispatched(b: CqCallbackBridge) -> u64 { b.dispatched }
+
+pub fn pump_cq_to_callback<R: ClientBidiReactor>(
+    mut b: CqCallbackBridge,
+    mut cq: CompletionQueue,
+    mut call: AsyncClientCall,
+    mut driver: ClientReactorDriver,
+    mut reactor: R,
+) -> NextResult fails { Status } {
+    let next: NextResult = cq.try_next()
+    if next is .GotEvent { event } {
+        match event.kind {
+            .InitialMetadata => {
+                if call.initial_metadata() is .Some(metadata) {
+                    driver.on_wire_initial_metadata(event.ok, move metadata)
+                }
+            },
+            .Read => {
+                if event.ok {
+                    if call.take_last_read() is .Some(payload) { driver.on_wire_message(move payload) }
+                } else {
+                    driver.on_wire_read_closed()
+                }
+            },
+            .Write | .WritesDone => driver.on_wire_write_done(event.ok),
+            .Finish => {
+                let status: Status = call.status() ?? Status.internal("missing async client finish status")
+                driver.on_wire_finish(status, call.trailing_metadata(), call.take_last_read())
+            },
+            _ => (),
+        }
+        let _ = driver.drive_bidi(mut reactor)?
+        b.dispatched += 1
+    }
+    next
+}
+
+pub fn pump_server_cq_to_callback<R: ServerBidiReactor>(
+    mut b: CqCallbackBridge,
+    mut registry: AsyncCallRegistry,
+    call_id: u64,
+    mut driver: ServerReactorDriver,
+    mut reactor: R,
+) -> NextResult fails { Status } {
+    let next: NextResult = registry.try_next()
+    if next is .GotEvent { event } {
+        match event.kind {
+            .Read => {
+                let payload: Option<Vec<u8>> = registry.take_last_read(call_id)?
+                if event.ok {
+                    if payload is .Some(bytes) { driver.on_wire_message(move bytes) }
+                } else {
+                    driver.on_wire_read_closed()
+                }
+            },
+            .Write | .Finish => driver.on_wire_write_done(event.ok),
+            .InitialMetadata => driver.on_wire_initial_metadata_done(event.ok),
+            _ => (),
+        }
+        let _ = driver.drive_bidi(mut reactor)?
+        b.dispatched += 1
+    }
+    next
+}

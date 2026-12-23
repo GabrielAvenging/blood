@@ -1,0 +1,186 @@
+/// gRFC A6 retry policy, server pushback, replay bounds and retry-token throttling.
+namespace grpc
+
+pub const GRPC_MAX_RETRY_ATTEMPTS: u64 = 5
+pub const DEFAULT_MAX_RETRY_BUFFER_BYTES: u64 = 256u64 * 1024u64
+
+pub fn default_retryable_status_codes() -> Vec<Code> {
+    [
+        .Unavailable,
+        .ResourceExhausted,
+        .Aborted,
+        .Internal,
+        .DeadlineExceeded,
+        .Unknown,
+    ]
+}
+
+/// `attempt` counts completed attempts including the initial RPC. `backoff_multiplier`
+/// is fixed-point with 10_000 = 1.0; retry jitter is always the gRFC A6 ±20%.
+@derive(Eq, Show)
+pub struct RetryPolicy {
+    pub max_attempts: u64 = 5u64,
+    pub initial_backoff_ms: u64 = 1_000u64,
+    pub max_backoff_ms: u64 = 120_000u64,
+    pub backoff_multiplier: u64 = 16_000u64,
+    pub retryable_status_codes: Vec<Code> = default_retryable_status_codes(),
+    pub per_try_timeout_ms: Option<u64> = .None,
+    pub max_retry_buffer_bytes: u64 = DEFAULT_MAX_RETRY_BUFFER_BYTES,
+    priv call_deadline_ms: Option<u64> = .None,
+}
+
+pub fn RetryPolicy.default() -> RetryPolicy {
+    RetryPolicy {}
+}
+
+pub fn RetryPolicy.with_call_deadline_ms(move p: RetryPolicy, deadline_ms: u64) -> RetryPolicy {
+    let out = move p
+    out.call_deadline_ms = .Some(deadline_ms)
+    out
+}
+
+pub fn RetryPolicy.effective_max_attempts(p: RetryPolicy) -> u64 {
+    if p.max_attempts == 0u64 { return 1 }
+    if p.max_attempts > GRPC_MAX_RETRY_ATTEMPTS { GRPC_MAX_RETRY_ATTEMPTS } else { p.max_attempts }
+}
+
+pub fn RetryPolicy.is_retryable_code(p: RetryPolicy, code: Code) -> bool {
+    if code is .Ok { return false }
+    for candidate in p.retryable_status_codes {
+        if candidate == code { return true }
+    }
+    false
+}
+
+/// Whether another configured attempt may start. Negative pushback always vetoes;
+/// nonnegative pushback still requires a retryable status and remaining attempt/deadline budget.
+pub fn RetryPolicy.should_retry(
+    p: RetryPolicy,
+    attempt: u64,
+    code: Code,
+    pushback_ms: Option<i64>,
+    now_ms: u64,
+) -> bool {
+    if attempt == 0u64 || attempt >= p.effective_max_attempts() { return false }
+    if !p.is_retryable_code(code) { return false }
+    if pushback_ms is .Some(ms) && ms < 0 { return false }
+    if p.call_deadline_ms is .Some(deadline) && now_ms >= deadline { return false }
+    true
+}
+
+/// Delay before the next retry. `attempt_since_pushback` is zero for the first retry
+/// after the initial attempt or after explicit server pushback.
+pub fn RetryPolicy.retry_delay_ms(
+    p: RetryPolicy,
+    attempt_since_pushback: u64,
+    pushback_ms: Option<i64>,
+    rand_u64: u64,
+) -> Option<u64> {
+    match pushback_ms {
+        .Some(ms) => if ms < 0 { .None } else { .Some(ms.to_u64()) },
+        .None => {
+            let config = BackoffConfig {
+                base_delay_ms: p.initial_backoff_ms,
+                multiplier_bps: p.backoff_multiplier,
+                jitter_bps: 2_000,
+                max_delay_ms: p.max_backoff_ms,
+            }
+            .Some(backoff_delay_ms(config, attempt_since_pushback, rand_u64))
+        },
+    }
+}
+
+pub fn RetryPolicy.next_retry_at_ms(
+    p: RetryPolicy,
+    attempt_since_pushback: u64,
+    pushback_ms: Option<i64>,
+    now_ms: u64,
+    rand_u64: u64,
+) -> Option<u64> {
+    let delay_ms = p.retry_delay_ms(attempt_since_pushback, pushback_ms, rand_u64)?
+    .Some(now_ms.saturating_add(delay_ms))
+}
+
+/// Absolute per-try deadline, capped by the overall call deadline. A zero result means
+/// no time remains. With neither timeout configured, returns `None`.
+pub fn RetryPolicy.per_try_deadline_ms(
+    p: RetryPolicy,
+    now_ms: u64,
+    call_deadline_ms: Option<u64>,
+) -> Option<u64> {
+    let call_remaining: Option<u64> = match call_deadline_ms {
+        .Some(deadline) => .Some(if deadline > now_ms { deadline - now_ms } else { 0 }),
+        .None => .None,
+    }
+    let remaining: Option<u64> = match (p.per_try_timeout_ms, call_remaining) {
+        (.Some(per_try), .Some(call)) => .Some(if per_try < call { per_try } else { call }),
+        (.Some(per_try), .None) => .Some(per_try),
+        (.None, .Some(call)) => .Some(call),
+        (.None, .None) => .None,
+    }
+    match remaining {
+        .Some(ms) => .Some(now_ms.saturating_add(ms)),
+        .None => .None,
+    }
+}
+
+/// RPCs whose replay buffer exceeded this bound are committed and cannot retry.
+pub fn RetryPolicy.replay_buffer_allows(p: RetryPolicy, buffered_bytes: u64) -> bool {
+    buffered_bytes <= p.max_retry_buffer_bytes
+}
+
+priv const RETRY_TOKEN_SCALE: u64 = 1_000
+
+/// Fixed-point gRFC A6 token bucket. `token_ratio_milli` uses 1_000 = 1.0;
+/// decimal places beyond three are therefore not represented. Max tokens is clamped
+/// to the service-config range 1..=1000 and the bucket starts full.
+@derive(Copy, Eq, Show)
+pub struct RetryThrottler {
+    priv max_tokens: u64,
+    priv token_ratio_milli: u64,
+    priv tokens_milli: u64,
+}
+
+pub fn RetryThrottler.new(max_tokens: u64, token_ratio_milli: u64) -> RetryThrottler {
+    let bounded_max = if max_tokens == 0u64 {
+        1
+    } else if max_tokens > 1_000u64 {
+        1_000
+    } else {
+        max_tokens
+    }
+    RetryThrottler {
+        max_tokens: bounded_max,
+        token_ratio_milli,
+        tokens_milli: bounded_max * RETRY_TOKEN_SCALE,
+    }
+}
+
+pub fn RetryThrottler.default() -> RetryThrottler {
+    RetryThrottler.new(10, 100)
+}
+
+pub fn RetryThrottler.max_tokens(t: RetryThrottler) -> u64 {
+    t.max_tokens
+}
+
+pub fn RetryThrottler.tokens_milli(t: RetryThrottler) -> u64 {
+    t.tokens_milli
+}
+
+pub fn RetryThrottler.allows_retry(t: RetryThrottler) -> bool {
+    t.tokens_milli > t.max_tokens * (RETRY_TOKEN_SCALE / 2u64)
+}
+
+/// Charges one retryable failure, then reports whether it must be throttled.
+/// This is the same post-decrement `tokens <= maxTokens / 2` rule as grpc-go.
+pub fn RetryThrottler.throttle(mut t: RetryThrottler) -> bool {
+    t.tokens_milli = t.tokens_milli.saturating_sub(RETRY_TOKEN_SCALE)
+    !t.allows_retry()
+}
+
+pub fn RetryThrottler.successful_rpc(mut t: RetryThrottler) {
+    t.tokens_milli = t.tokens_milli.saturating_add(t.token_ratio_milli)
+    let cap = t.max_tokens * RETRY_TOKEN_SCALE
+    if t.tokens_milli > cap { t.tokens_milli = cap }
+}

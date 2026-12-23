@@ -1,0 +1,675 @@
+namespace grpc;
+
+priv fn tag(raw: u64) -> Tag { Tag { raw } }
+
+priv fn expect_cq(mut cq: CompletionQueue, want: Tag, ok: bool, kind: CompletionKind) {
+    match cq.try_next() {
+        .GotEvent { event } => {
+            assert event.tag == want
+            assert event.ok == ok
+            assert event.kind == kind
+        },
+        _ => assert false,
+    }
+}
+
+priv fn expect_registry(mut r: AsyncCallRegistry, want: Tag, ok: bool, kind: CompletionKind) {
+    match r.try_next() {
+        .GotEvent { event } => {
+            assert event.tag == want
+            assert event.ok == ok
+            assert event.kind == kind
+        },
+        _ => assert false,
+    }
+}
+
+priv fn new_server_call(stream: u32) -> ServerCall {
+    ServerCall.new(stream, "/callback/Test", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .Open)
+}
+
+test "completion queue FIFO capacity and tracked shutdown drain contract" {
+    let cq = CompletionQueue.with_capacity(2)
+    assert cq.post(tag(1), true, .UnaryResponse)
+    assert cq.post(tag(2), true, .Read)
+    assert !cq.post(tag(3), true, .Write)
+    assert cq.try_post(tag(3), true, .Write) is .QueueFull
+    expect_cq(mut cq, tag(1), true, .UnaryResponse)
+    expect_cq(mut cq, tag(2), true, .Read)
+    assert cq.try_next() is .Timeout
+
+    cq.track_pending()
+    assert cq.post(tag(4), true, .InitialMetadata)
+    cq.shutdown()
+    assert cq.is_shutdown()
+    assert !cq.is_drained()
+    assert !cq.post(tag(5), true, .Custom)
+    assert cq.try_post(tag(5), true, .Custom) is .Shutdown
+    expect_cq(mut cq, tag(4), true, .InitialMetadata)
+    // A queued event was drained, but the tracked RPC still prevents Shutdown.
+    assert cq.try_next() is .Timeout
+    cq.complete_pending(tag(6), false, .Finish)
+    expect_cq(mut cq, tag(6), false, .Finish)
+    assert cq.try_next() is .Shutdown
+    assert cq.is_drained()
+    assert cq.pending_count() == 0
+}
+
+test "completion queue alarms fire cancel and shutdown exactly once" {
+    let cq = CompletionQueue.new()
+    let cancelled = cq.set_alarm(50, tag(10))
+    let fired = cq.set_alarm(100, tag(11))
+    assert cq.poll_alarms(49) == 0
+    assert cq.cancel_alarm(cancelled)
+    assert !cq.cancel_alarm(cancelled)
+    expect_cq(mut cq, tag(10), false, .Alarm)
+    assert cq.async_next(100, 100) is .GotEvent { event: CompletionEvent { tag: Tag { raw: 11 }, ok: true, kind: CompletionKind.Alarm } }
+    assert !cq.cancel_alarm(fired)
+    assert cq.try_next() is .Timeout
+
+    let pending = cq.set_alarm(1_000, tag(12))
+    assert pending.raw > fired.raw
+    cq.shutdown()
+    expect_cq(mut cq, tag(12), false, .Alarm)
+    assert cq.try_next() is .Shutdown
+}
+
+test "shared completion queue shares producers and consumers under mutex" {
+    let shared = SharedCompletionQueue.with_capacity(2)
+    let other = SharedCompletionQueue.share(shared)
+    assert shared.post(tag(20), true, .Custom)
+    match other.try_next() {
+        .GotEvent { event } => assert event.tag == tag(20) && event.ok,
+        _ => assert false,
+    }
+    other.shutdown()
+    assert !shared.post(tag(21), true, .Custom)
+    assert shared.try_next() is .Shutdown
+    SharedCompletionQueue.release(move shared)
+    SharedCompletionQueue.release(move other)
+}
+
+test "async client unary and bidi tags enforce one read and write" {
+    let cq = CompletionQueue.new()
+    let call = AsyncClientCall.new()
+    call.start_call(mut cq, tag(1))?
+    call.on_wire_start_call(mut cq, true)
+    expect_cq(mut cq, tag(1), true, .Custom)
+
+    call.read_initial_metadata(mut cq, tag(2))?
+    let md = Metadata.new()
+    md.append("x-initial", "yes")?
+    call.on_wire_initial_metadata(mut cq, move md)
+    expect_cq(mut cq, tag(2), true, .InitialMetadata)
+    assert (call.initial_metadata() ?? Metadata.new()).get("x-initial") == .Some("yes")
+
+    call.read(mut cq, tag(3))?
+    let double_read = try {
+        call.read(mut cq, tag(30))?
+        false
+    } catch { Status { code, .. } => code is .FailedPrecondition }
+    assert double_read
+    call.on_wire_message(mut cq, b"response")
+    expect_cq(mut cq, tag(3), true, .Read)
+    assert (call.take_last_read() ?? []).len() == 8
+
+    call.write(mut cq, b"request", tag(4))?
+    let double_write = try {
+        call.write(mut cq, b"again", tag(40))?
+        false
+    } catch { Status { code, .. } => code is .FailedPrecondition }
+    assert double_write
+    call.on_wire_write_done(mut cq, true)
+    expect_cq(mut cq, tag(4), true, .Write)
+
+    call.writes_done(mut cq, tag(5))?
+    call.on_wire_write_done(mut cq, true)
+    expect_cq(mut cq, tag(5), true, .WritesDone)
+    call.finish(mut cq, tag(6))?
+    call.on_wire_finish(mut cq, Status.ok(), Metadata.new())
+    expect_cq(mut cq, tag(6), true, .Finish)
+    assert call.is_finished()
+    assert (call.status() ?? Status.internal("missing")).code is .Ok
+    assert cq.try_next() is .Timeout
+}
+
+test "async server request rearming sequential and concurrent calls" {
+    let registry = AsyncCallRegistry.new()
+    for i in 0..2u64 {
+        assert registry.request_call("/svc/Sequential", tag(10 + i)) is .None
+        let id = registry.accept_call("/svc/Sequential", Metadata.new(), .HalfClosed, true)
+        expect_registry(mut registry, tag(10 + i), true, .IncomingCall)
+        registry.write_and_finish(id, b"ok", Status.ok(), tag(20 + i))?
+        registry.on_wire_write_done(id, true)
+        expect_registry(mut registry, tag(20 + i), true, .Finish)
+    }
+
+    assert registry.request_call("/svc/Concurrent", tag(30)) is .None
+    assert registry.request_call("/svc/Concurrent", tag(31)) is .None
+    let first = registry.accept_call("/svc/Concurrent", Metadata.new(), .Open, true)
+    let second = registry.accept_call("/svc/Concurrent", Metadata.new(), .Open, true)
+    assert first != second
+    expect_registry(mut registry, tag(30), true, .IncomingCall)
+    expect_registry(mut registry, tag(31), true, .IncomingCall)
+    assert registry.call_count() == 4
+
+    assert registry.request_call("/svc/Unmatched", tag(99)) is .None
+    registry.shutdown()
+    expect_registry(mut registry, tag(99), false, .IncomingCall)
+    assert registry.try_next() is .Shutdown
+
+    let immediate = AsyncCallRegistry.new()
+    assert immediate.request_call("/svc/Waiting", tag(100)) is .None
+    let queued = immediate.accept_call("/svc/Queued", Metadata.new(), .HalfClosed, true)
+    assert immediate.request_call("/svc/Queued", tag(101)) == .Some(queued)
+    expect_registry(mut immediate, tag(101), true, .IncomingCall)
+    assert immediate.pending_count() == 1
+    immediate.shutdown()
+    expect_registry(mut immediate, tag(100), false, .IncomingCall)
+    assert immediate.try_next() is .Shutdown
+}
+
+test "async server full bidi lifecycle notify finish cancel and unimplemented" {
+    let registry = AsyncCallRegistry.new()
+    assert registry.request_call("/svc/Bidi", tag(1)) is .None
+    let id = registry.accept_call("/svc/Bidi", Metadata.new(), .Open, true)
+    expect_registry(mut registry, tag(1), true, .IncomingCall)
+    registry.notify_when_done(id, tag(2))?
+    registry.send_initial_metadata(id, Metadata.new(), tag(3))?
+    let initial_actions = registry.take_actions(id)?
+    assert initial_actions.len() == 1 && initial_actions[0] is .InitialMetadata { .. }
+    registry.on_wire_initial_metadata_done(id, true)
+    expect_registry(mut registry, tag(3), true, .InitialMetadata)
+
+    registry.read(id, tag(4))?
+    let double_read = try {
+        registry.read(id, tag(40))?
+        false
+    } catch { Status { code, .. } => code is .FailedPrecondition }
+    assert double_read
+    registry.on_wire_message(id, b"ping")
+    expect_registry(mut registry, tag(4), true, .Read)
+    assert (registry.take_last_read(id)? ?? []).len() == 4
+
+    registry.write(id, b"pong", tag(5))?
+    let double_write = try {
+        registry.write(id, b"double", tag(50))?
+        false
+    } catch { Status { code, .. } => code is .FailedPrecondition }
+    assert double_write
+    let writes = registry.take_actions(id)?
+    assert writes.len() == 1 && writes[0] is .Message { .. }
+    registry.on_wire_write_done(id, true)
+    expect_registry(mut registry, tag(5), true, .Write)
+
+    registry.write_and_finish(id, b"last", Status.ok(), tag(6))?
+    let final_actions = registry.take_actions(id)?
+    assert final_actions.len() == 2
+    assert final_actions[0] is .Message { .. }
+    assert final_actions[1] is .Trailers { status: Status { code: Code.Ok, .. }, .. }
+    registry.on_wire_write_done(id, true)
+    expect_registry(mut registry, tag(6), true, .Finish)
+    expect_registry(mut registry, tag(2), true, .NotifyWhenDone)
+    assert !registry.cancel(id)
+
+    assert registry.request_call("/svc/Cancel", tag(7)) is .None
+    let cancelled = registry.accept_call("/svc/Cancel", Metadata.new(), .Open, true)
+    expect_registry(mut registry, tag(7), true, .IncomingCall)
+    registry.notify_when_done(cancelled, tag(8))?
+    registry.read(cancelled, tag(9))?
+    assert registry.cancel(cancelled)
+    assert !registry.cancel(cancelled)
+    expect_registry(mut registry, tag(9), false, .Read)
+    expect_registry(mut registry, tag(8), true, .NotifyWhenDone)
+    assert registry.try_next() is .Timeout
+
+    let missing = registry.accept_call("/svc/Missing", Metadata.new(), .HalfClosed, false)
+    let rejected = registry.take_actions(missing)?
+    assert rejected.len() == 1
+    assert rejected[0] is .Trailers { status: Status { code: Code.Unimplemented, .. }, .. }
+    assert registry.request_call("/svc/Waiting", tag(90)) is .None
+    registry.notify_when_done(missing, tag(91))?
+    expect_registry(mut registry, tag(91), true, .NotifyWhenDone)
+    assert registry.pending_count() == 1
+    registry.shutdown()
+    expect_registry(mut registry, tag(90), false, .IncomingCall)
+    assert registry.try_next() is .Shutdown
+}
+
+test "async client and server actions complete a full roundtrip" {
+    let registry = AsyncCallRegistry.new()
+    assert registry.request_call("/svc/Roundtrip", tag(1)) is .None
+    let server_id = registry.accept_call("/svc/Roundtrip", Metadata.new(), .HalfClosed, true)
+    expect_registry(mut registry, tag(1), true, .IncomingCall)
+    registry.write_and_finish(server_id, b"pong", Status.ok(), tag(2))?
+    let actions = registry.take_actions(server_id)?
+    registry.on_wire_write_done(server_id, true)
+    expect_registry(mut registry, tag(2), true, .Finish)
+
+    let cq = CompletionQueue.new()
+    let client = AsyncClientCall.new()
+    client.start_call(mut cq, tag(10))?
+    client.on_wire_start_call(mut cq, true)
+    expect_cq(mut cq, tag(10), true, .Custom)
+    for action in move actions {
+        match move action {
+            .InitialMetadata { metadata } => {
+                client.read_initial_metadata(mut cq, tag(11))?
+                client.on_wire_initial_metadata(mut cq, move metadata)
+                expect_cq(mut cq, tag(11), true, .InitialMetadata)
+            },
+            .Message { payload } => {
+                client.read(mut cq, tag(12))?
+                client.on_wire_message(mut cq, move payload)
+                expect_cq(mut cq, tag(12), true, .Read)
+            },
+            .Trailers { status, metadata } => {
+                client.finish(mut cq, tag(13))?
+                client.on_wire_finish(mut cq, status, move metadata)
+                expect_cq(mut cq, tag(13), true, .Finish)
+            },
+        }
+    }
+    let response = client.take_last_read() ?? []
+    assert response.len() == 4
+    assert response[0] == 'p' && response[3] == 'g'
+    assert (client.status() ?? Status.internal("missing")).code is .Ok
+}
+
+@derive(Copy)
+priv struct UnaryClientProbe {
+    metadata: u64 = 0,
+    done: u64 = 0,
+    response_len: u64 = 0,
+    code: Code = .Unknown,
+}
+
+impl ClientUnaryReactor for UnaryClientProbe {
+    fn on_read_initial_metadata(mut r: Self, _ok: bool, _metadata: Metadata) { r.metadata += 1 }
+    fn on_done(mut r: Self, status: Status, response: Option<Vec<u8>>, _trailers: Metadata) {
+        r.done += 1
+        r.code = status.code
+        if response is .Some(payload) { r.response_len = payload.len() }
+    }
+}
+
+priv struct BidiClientProbe {
+    log: Vec<u64> = [],
+    done: u64 = 0,
+}
+
+impl ClientBidiReactor for BidiClientProbe {
+    fn on_read_initial_metadata(mut r: Self, _ok: bool, _metadata: Metadata) { r.log.push(1) }
+    fn on_read_done(mut r: Self, _ok: bool, _payload: Option<Vec<u8>>) { r.log.push(2) }
+    fn on_write_done(mut r: Self, _ok: bool) { r.log.push(3) }
+    fn on_writes_done_done(mut r: Self, _ok: bool) { r.log.push(4) }
+    fn on_done(mut r: Self, _status: Status, _trailers: Metadata) {
+        r.log.push(5)
+        r.done += 1
+    }
+}
+
+@derive(Copy)
+priv struct ReadClientProbe { reads: u64 = 0, done: u64 = 0 }
+impl ClientReadReactor for ReadClientProbe {
+    fn on_read_initial_metadata(mut _r: Self, _ok: bool, _metadata: Metadata) {}
+    fn on_read_done(mut r: Self, _ok: bool, _payload: Option<Vec<u8>>) { r.reads += 1 }
+    fn on_done(mut r: Self, _status: Status, _trailers: Metadata) { r.done += 1 }
+}
+
+@derive(Copy)
+priv struct WriteClientProbe {
+    writes: u64 = 0,
+    closes: u64 = 0,
+    done: u64 = 0,
+    response_len: u64 = 0,
+}
+impl ClientWriteReactor for WriteClientProbe {
+    fn on_read_initial_metadata(mut _r: Self, _ok: bool, _metadata: Metadata) {}
+    fn on_write_done(mut r: Self, _ok: bool) { r.writes += 1 }
+    fn on_writes_done_done(mut r: Self, _ok: bool) { r.closes += 1 }
+    fn on_done(mut r: Self, _status: Status, response: Option<Vec<u8>>, _trailers: Metadata) {
+        r.done += 1
+        if response is .Some(payload) { r.response_len = payload.len() }
+    }
+}
+
+test "client unary callback typed helper decodes owned response" {
+    let call = start_unary_callback<str, u64>("request")?
+    assert call.take_request() == .Some("request")
+    call.start_read_initial_metadata()?
+    call.on_wire_initial_metadata(true, Metadata.new())
+    let probe = UnaryClientProbe {}
+    assert call.drive(mut probe)?
+    assert probe.metadata == 1 && probe.done == 0
+    complete_unary_callback<str, u64>(
+        mut call,
+        Status.ok(),
+        Metadata.new(),
+        .Some(b"answer"),
+        |bytes: Vec<u8>| -> u64 { bytes.len() },
+    )
+    assert call.drive(mut probe)?
+    assert probe.done == 1 && probe.code is .Ok && probe.response_len == 6
+    assert !call.drive(mut probe)?
+    assert call.take_response() == .Some(6)
+    assert call.is_done()
+}
+
+test "client bidi AddHold delays done and callbacks stay serialized" {
+    let driver = ClientReactorDriver.new()
+    driver.add_hold()
+    driver.start_call()?
+    driver.start_read_initial_metadata()?
+    driver.on_wire_initial_metadata(true, Metadata.new())
+    driver.start_read()?
+    let double_read = try {
+        driver.start_read()?
+        false
+    } catch { Status { code, .. } => code is .FailedPrecondition }
+    assert double_read
+    driver.on_wire_message(b"one")
+    driver.start_write(b"two")?
+    let double_write = try {
+        driver.start_write(b"double")?
+        false
+    } catch { Status { code, .. } => code is .FailedPrecondition }
+    assert double_write
+    driver.on_wire_write_done(true)
+    driver.start_writes_done()?
+    driver.on_wire_write_done(true)
+    driver.on_wire_finish(Status.ok(), Metadata.new(), .None)
+    assert driver.pending_callbacks() == 4
+    let probe = BidiClientProbe {}
+    for _ in 0..4u64 { assert driver.drive_bidi(mut probe)? }
+    assert probe.done == 0
+    assert !driver.drive_bidi(mut probe)?
+    driver.remove_hold()?
+    assert driver.pending_callbacks() == 1
+    assert driver.drive_bidi(mut probe)?
+    assert probe.done == 1
+    assert probe.log == [1, 2, 3, 4, 5]
+    assert driver.is_done()
+}
+
+test "client read and write reactors cover both streaming shapes" {
+    let reader = ClientReactorDriver.new()
+    reader.start_call()?
+    reader.start_read()?
+    reader.on_wire_message(b"r")
+    reader.on_wire_finish(Status.ok(), Metadata.new(), .None)
+    let read_probe = ReadClientProbe {}
+    assert reader.drive_read(mut read_probe)?
+    assert reader.drive_read(mut read_probe)?
+    assert read_probe.reads == 1 && read_probe.done == 1
+
+    let writer = ClientReactorDriver.new()
+    writer.start_call()?
+    writer.start_write(b"w")?
+    writer.on_wire_write_done(true)
+    writer.start_writes_done()?
+    writer.on_wire_write_done(true)
+    writer.on_wire_finish(Status.ok(), Metadata.new(), .Some(b"reply"))
+    let write_probe = WriteClientProbe {}
+    assert writer.drive_write(mut write_probe)?
+    assert writer.drive_write(mut write_probe)?
+    assert writer.drive_write(mut write_probe)?
+    assert write_probe.writes == 1 && write_probe.closes == 1
+    assert write_probe.done == 1 && write_probe.response_len == 5
+}
+
+@derive(Copy)
+priv struct UnaryServerProbe { done: u64 = 0, cancels: u64 = 0 }
+impl ServerUnaryReactor for UnaryServerProbe {
+    fn on_done(mut r: Self) { r.done += 1 }
+    fn on_cancel(mut r: Self) { r.cancels += 1 }
+}
+@derive(Copy)
+priv struct ReadServerProbe { reads: u64 = 0, done: u64 = 0, cancels: u64 = 0 }
+impl ServerReadReactor for ReadServerProbe {
+    fn on_read_done(mut r: Self, _ok: bool, _payload: Option<Vec<u8>>) { r.reads += 1 }
+    fn on_done(mut r: Self) { r.done += 1 }
+    fn on_cancel(mut r: Self) { r.cancels += 1 }
+}
+@derive(Copy)
+priv struct WriteServerProbe { writes: u64 = 0, done: u64 = 0, cancels: u64 = 0 }
+impl ServerWriteReactor for WriteServerProbe {
+    fn on_write_done(mut r: Self, _ok: bool) { r.writes += 1 }
+    fn on_done(mut r: Self) { r.done += 1 }
+    fn on_cancel(mut r: Self) { r.cancels += 1 }
+}
+priv struct BidiServerProbe {
+    log: Vec<u64> = [],
+    done: u64 = 0,
+    cancels: u64 = 0,
+}
+impl ServerBidiReactor for BidiServerProbe {
+    fn on_read_done(mut r: Self, _ok: bool, _payload: Option<Vec<u8>>) { r.log.push(2) }
+    fn on_write_done(mut r: Self, _ok: bool) { r.log.push(3) }
+    fn on_send_initial_metadata_done(mut r: Self, _ok: bool) { r.log.push(1) }
+    fn on_done(mut r: Self) {
+        r.log.push(5)
+        r.done += 1
+    }
+    fn on_cancel(mut r: Self) {
+        r.log.push(6)
+        r.cancels += 1
+    }
+}
+
+test "server unary reactor finishes once and never cancels after finish" {
+    let driver = ServerReactorDriver.new(new_server_call(1))
+    driver.finish(Status.ok())?
+    assert !driver.drive_unary(mut UnaryServerProbe {})?
+    driver.on_wire_write_done(true)
+    let probe = UnaryServerProbe {}
+    assert driver.drive_unary(mut probe)?
+    driver.notify_cancel()
+    assert !driver.drive_unary(mut probe)?
+    assert probe.done == 1 && probe.cancels == 0
+}
+
+test "server read and write reactors enforce operation ordering" {
+    let reader = ServerReactorDriver.new(new_server_call(3))
+    reader.start_read()?
+    let double_read = try {
+        reader.start_read()?
+        false
+    } catch { Status { code, .. } => code is .FailedPrecondition }
+    assert double_read
+    reader.on_wire_message(b"request")
+    reader.finish(Status.ok())?
+    reader.on_wire_write_done(true)
+    let read_probe = ReadServerProbe {}
+    assert reader.drive_read(mut read_probe)?
+    assert reader.drive_read(mut read_probe)?
+    assert read_probe.reads == 1 && read_probe.done == 1
+
+    let writer = ServerReactorDriver.new(new_server_call(5))
+    writer.start_write(b"first")?
+    let double_write = try {
+        writer.start_write(b"second")?
+        false
+    } catch { Status { code, .. } => code is .FailedPrecondition }
+    assert double_write
+    writer.on_wire_write_done(true)
+    writer.start_write_and_finish(b"last", Status.ok())?
+    let probe = WriteServerProbe {}
+    assert writer.drive_write(mut probe)?
+    assert probe.done == 0
+    writer.on_wire_write_done(true)
+    assert writer.drive_write(mut probe)?
+    assert probe.writes == 1 && probe.done == 1
+    let actions = writer.take_actions()
+    assert actions.len() == 3
+    assert actions[0] is .Message { .. } && actions[1] is .Message { .. }
+    assert actions[2] is .Trailers { .. }
+}
+
+test "server bidi cancel is once and done follows all earlier reactions" {
+    let driver = ServerReactorDriver.new(new_server_call(7))
+    driver.start_send_initial_metadata()?
+    driver.on_wire_initial_metadata_done(true)
+    driver.start_read()?
+    driver.on_wire_message(b"read")
+    driver.start_write(b"write")?
+    driver.on_wire_write_done(true)
+    driver.finish(Status.ok())?
+    driver.notify_cancel()
+    driver.notify_cancel()
+    assert driver.pending_callbacks() == 4
+    driver.on_wire_write_done(true)
+    assert driver.pending_callbacks() == 5
+    let probe = BidiServerProbe {}
+    for _ in 0..5u64 { assert driver.drive_bidi(mut probe)? }
+    assert probe.log == [1, 2, 3, 6, 5]
+    assert probe.done == 1 && probe.cancels == 1
+    assert !driver.drive_bidi(mut probe)?
+}
+
+test "callback dispatcher and completion queue bridge share server actions" {
+    let dispatcher = ServerCallbackDispatcher.new()
+    let id = dispatcher.register(new_server_call(9))
+    dispatcher.start_write(id, b"action")?
+    let finish_rejected = try {
+        dispatcher.finish(id, Status.ok())?
+        false
+    } catch { Status { code, .. } => code is .FailedPrecondition }
+    assert finish_rejected
+    let actions = dispatcher.take_actions(id)?
+    assert actions.len() == 1 && actions[0] is .Message { .. }
+    dispatcher.on_wire_write_done(id, true)?
+    dispatcher.finish(id, Status.ok())?
+    dispatcher.on_wire_write_done(id, true)?
+    let final_actions = dispatcher.take_actions(id)?
+    assert final_actions.len() == 1 && final_actions[0] is .Trailers { .. }
+
+    let cq = CompletionQueue.new()
+    let call = AsyncClientCall.new()
+    call.start_call(mut cq, tag(1))?
+    call.on_wire_start_call(mut cq, true)
+    call.read_initial_metadata(mut cq, tag(2))?
+    call.on_wire_initial_metadata(mut cq, Metadata.new())
+    call.read(mut cq, tag(3))?
+    call.on_wire_message(mut cq, b"payload")
+    call.finish(mut cq, tag(4))?
+    call.on_wire_finish(mut cq, Status.ok(), Metadata.new())
+    let driver = ClientReactorDriver.new()
+    driver.start_call()?
+    driver.start_read_initial_metadata()?
+    let bridge = CqCallbackBridge.new()
+    let probe = BidiClientProbe {}
+    let _ = pump_cq_to_callback(mut bridge, mut cq, mut call, mut driver, mut probe)?
+    let _ = pump_cq_to_callback(mut bridge, mut cq, mut call, mut driver, mut probe)?
+    driver.start_read()?
+    let _ = pump_cq_to_callback(mut bridge, mut cq, mut call, mut driver, mut probe)?
+    let _ = pump_cq_to_callback(mut bridge, mut cq, mut call, mut driver, mut probe)?
+    assert bridge.dispatched() == 4
+    assert probe.log == [1, 2, 5]
+    assert probe.done == 1
+}
+
+@overflow(wrap)
+priv fn fuzz_next(x: u64) -> u64 {
+    let y = x ^ (x << 13)
+    let z = y ^ (y >> 7)
+    z ^ (z << 17)
+}
+
+priv fn drain_client_fuzz(mut driver: ClientReactorDriver, mut probe: BidiClientProbe) fails { Status } {
+    while driver.drive_bidi(mut probe)? {}
+}
+
+priv fn drain_server_fuzz(mut driver: ServerReactorDriver, mut probe: BidiServerProbe) fails { Status } {
+    while driver.drive_bidi(mut probe)? {}
+}
+
+priv fn check_cq_fuzz(mut cq: CompletionQueue) {
+    for _ in 0..256u64 {
+        match cq.try_next() {
+            .GotEvent { .. } => (),
+            .Timeout => return,
+            .Shutdown => {
+                assert cq.is_shutdown() && cq.is_drained()
+                return
+            },
+        }
+    }
+    assert false
+}
+
+test "seeded CQ and callback state machine fuzz preserves all lifecycle invariants" (seed: u64) {
+    let sequence_count: u64 = 1024
+    for sequence in 0..sequence_count {
+            let rng: u64 = seed ^ (sequence + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            let cq = CompletionQueue.with_capacity(64)
+            let client = ClientReactorDriver.new()
+            client.start_call()?
+            let client_probe = BidiClientProbe {}
+            let server = ServerReactorDriver.new(new_server_call((sequence + 1).to_u32()))
+            let server_probe = BidiServerProbe {}
+            let tracked: u64 = 0
+            for step in 0..16u64 {
+                rng = fuzz_next(rng)
+                let op: u64 = rng % 16
+                if op == 0 {
+                    let _ = try { client.start_read()?; true } catch { Status { .. } => false }
+                } else if op == 1 {
+                    if rng & 1 == 0 { client.on_wire_message(b"x") } else { client.on_wire_read_closed() }
+                } else if op == 2 {
+                    let _ = try { client.start_write(b"x")?; true } catch { Status { .. } => false }
+                } else if op == 3 {
+                    client.on_wire_write_done(rng & 1 == 0)
+                } else if op == 4 {
+                    client.add_hold()
+                } else if op == 5 {
+                    let _ = try { client.remove_hold()?; true } catch { Status { .. } => false }
+                } else if op == 6 {
+                    client.on_wire_finish(Status.ok(), Metadata.new(), .None)
+                } else if op == 7 {
+                    let _ = try { server.start_read()?; true } catch { Status { .. } => false }
+                } else if op == 8 {
+                    if rng & 1 == 0 { server.on_wire_message(b"x") } else { server.on_wire_read_closed() }
+                } else if op == 9 {
+                    let _ = try { server.start_write(b"x")?; true } catch { Status { .. } => false }
+                } else if op == 10 {
+                    server.on_wire_write_done(rng & 1 == 0)
+                } else if op == 11 {
+                    let _ = try { server.finish(Status.ok())?; true } catch { Status { .. } => false }
+                } else if op == 12 {
+                    server.notify_cancel()
+                } else if op == 13 {
+                    let _ = cq.set_alarm(step % 4, tag(sequence * 32 + step))
+                } else if op == 14 {
+                    let _ = cq.poll_alarms(step % 4)
+                    if cq.try_track_pending() { tracked += 1 }
+                } else {
+                    cq.shutdown()
+                }
+                drain_client_fuzz(mut client, mut client_probe)?
+                drain_server_fuzz(mut server, mut server_probe)?
+                check_cq_fuzz(mut cq)
+                assert client_probe.done <= 1
+                assert server_probe.done <= 1 && server_probe.cancels <= 1
+            }
+
+            client.on_wire_finish(Status.ok(), Metadata.new(), .None)
+            while client.context().holds > 0 { client.remove_hold()? }
+            drain_client_fuzz(mut client, mut client_probe)?
+            assert client_probe.done == 1
+
+            // Complete any pending server write, then idempotently attempt the required Finish.
+            server.on_wire_write_done(true)
+            let _ = try { server.finish(Status.ok())?; true } catch { Status { .. } => false }
+            server.on_wire_write_done(true)
+            drain_server_fuzz(mut server, mut server_probe)?
+            assert server_probe.done == 1
+            assert server_probe.cancels <= 1
+
+            cq.shutdown()
+            for i in 0..tracked { cq.complete_pending(tag(sequence * 32 + 16 + i), false, .Custom) }
+            check_cq_fuzz(mut cq)
+            assert cq.is_drained()
+            assert !cq.post(tag(999), true, .Custom)
+    }
+}

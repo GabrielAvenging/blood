@@ -1,0 +1,402 @@
+namespace grpc
+
+priv fn resilience_endpoints() -> Vec<EndpointAddr> {
+    [
+        EndpointAddr.new("a.example", 443),
+        EndpointAddr.new("b.example", 443),
+        EndpointAddr.new("c.example", 443),
+    ]
+}
+
+priv fn resilience_ready_balancer(policy: LbPolicy) -> Balancer {
+    let b = Balancer.new(resilience_endpoints(), policy)
+    for i in 0..3u64 { b.set_state(i, .Ready) }
+    b
+}
+
+priv fn resilience_request() -> InterceptedRequest {
+    InterceptedRequest.new("/example.Service/Call", Metadata.new(), 9_999)
+}
+
+// Reference: grpc-go/internal/backoff/backoff.go and doc/connection-backoff.md.
+test "grpc-go backoff matches exact exponential vectors before jitter" {
+    let config = BackoffConfig { jitter_bps: 0 }
+    let attempts = [0u64, 1, 2, 3, 5, 10, 64]
+    let expected_ns = [
+        1_000_000_000u64,
+        1_600_000_000,
+        2_560_000_000,
+        4_096_000_000,
+        10_485_760_000,
+        120_000_000_000,
+        120_000_000_000,
+    ]
+    for i in 0..attempts.len() {
+        assert backoff_delay_ns(config, attempts[i], 0) == expected_ns[i]
+    }
+}
+
+test "grpc-go backoff jitter reaches exact lower and upper bounds" {
+    let backoff = ExponentialBackoff.new()
+    assert backoff.next_delay_ms(0, 0) == 800
+    assert backoff.next_delay_ms(0, std.u64.MAX) == 1_200
+    assert backoff.next_delay_ms(10, 0) == 96_000
+    assert backoff.next_delay_ms(10, std.u64.MAX) == 144_000
+}
+
+test "backoff state advances and reset restores the first failure" {
+    let backoff = ExponentialBackoff.with_config(BackoffConfig { jitter_bps: 0 })
+    assert backoff.record_failure(123) == 1_000
+    assert backoff.record_failure(123) == 1_600
+    assert backoff.attempt() == 2
+    backoff.reset()
+    assert backoff.attempt() == 0
+    assert backoff.record_failure(123) == 1_000
+}
+
+test "seeded backoff fuzz respects jitter bounds caps and huge attempts" {
+    let config = BackoffConfig {}
+    let exact_config = BackoffConfig { jitter_bps: 0 }
+    for i in 0..256u64 {
+        let entropy = std.rand.splitmix_word(0x6a09e667f3bcc909, i)
+        let attempt = if i == 0u64 { std.u64.MAX } else { i }
+        let exact_ns = backoff_delay_ns(exact_config, attempt, entropy)
+        let delay_ns = backoff_delay_ns(config, attempt, entropy)
+        let lower_ns = std.sys.telemetry_mul_div(exact_ns, 8_000, 10_000)
+        let upper_ns = std.sys.telemetry_mul_div(exact_ns, 12_000, 10_000)
+        assert delay_ns >= lower_ns && delay_ns <= upper_ns
+        assert delay_ns <= 144_000_000_000u64
+    }
+}
+
+test "pick-first is sticky and advances only after the selected endpoint fails" {
+    let b = resilience_ready_balancer(.PickFirst)
+    assert b.pick() == .Some(0)
+    b.set_state(0, .TransientFailure)
+    assert b.pick() == .Some(1)
+    assert b.pick() == .Some(1)
+    assert b.pick() == .Some(1)
+    b.set_state(1, .Shutdown)
+    assert b.pick() == .Some(2)
+    b.set_state(2, .TransientFailure)
+    assert b.pick() == .None
+}
+
+test "round-robin rotates ready endpoints and skips failed subchannels" {
+    let b = resilience_ready_balancer(.RoundRobin)
+    for expected in [0u64, 1, 2, 0, 1, 2] { assert b.pick() == .Some(expected) }
+    b.set_state(0, .TransientFailure)
+    for expected in [1u64, 2, 1, 2] { assert b.pick() == .Some(expected) }
+    b.set_state(1, .Connecting)
+    b.set_state(2, .Idle)
+    assert b.pick() == .None
+    assert b.pick() == .None
+}
+
+test "aggregate connectivity prioritizes ready connecting idle failure and shutdown" {
+    let b = Balancer.new(resilience_endpoints(), .PickFirst)
+    assert b.aggregate_state() is .Idle
+    b.set_state(0, .TransientFailure)
+    b.set_state(1, .TransientFailure)
+    assert b.aggregate_state() is .Idle
+    b.set_state(2, .Shutdown)
+    b.set_state(1, .Connecting)
+    assert b.aggregate_state() is .Connecting
+    b.set_state(1, .Ready)
+    assert b.aggregate_state() is .Ready
+    b.set_state(0, .Shutdown)
+    b.set_state(1, .Shutdown)
+    assert b.aggregate_state() is .Shutdown
+    b.set_state(0, .TransientFailure)
+    assert b.aggregate_state() is .TransientFailure
+    let empty = Balancer.new([], .RoundRobin)
+    assert empty.aggregate_state() is .Idle
+}
+
+test "endpoint reconnect uses backoff and readiness resets the schedule" {
+    let b = Balancer.new(resilience_endpoints(), .PickFirst)
+    b.with_backoff(BackoffConfig { jitter_bps: 0 })
+    b.record_connect_failure(1, 100, 0)
+    assert b.state(1) == .Some(.TransientFailure)
+    assert !b.reconnect_due(1, 1_099)
+    assert b.reconnect_due(1, 1_100)
+    b.set_state(1, .Connecting)
+    b.set_state(1, .Ready)
+    assert !b.reconnect_due(1, std.u64.MAX)
+    b.record_connect_failure(1, 2_000, 0)
+    assert !b.reconnect_due(1, 2_999)
+    assert b.reconnect_due(1, 3_000)
+}
+
+test "seeded balancer fuzz never picks an invalid or non-ready endpoint" {
+    let b = Balancer.new(resilience_endpoints(), .RoundRobin)
+    for i in 0..128u64 {
+        let random = std.rand.splitmix_word(0xbb67ae8584caa73b, i)
+        let index = random % 8u64
+        let state: ConnectivityState = match (random >> 32u8) % 5u64 {
+            0 => ConnectivityState.Idle,
+            1 => .Connecting,
+            2 => .Ready,
+            3 => .TransientFailure,
+            _ => .Shutdown,
+        }
+        b.set_state(index, state)
+        b.record_connect_failure(index, i, random)
+        let picked = b.pick()
+        if picked is .Some(chosen) {
+            assert chosen < 3
+            assert b.state(chosen) == .Some(.Ready)
+        } else {
+            assert b.ready_count() == 0
+        }
+        assert b.ready_count() <= 3
+    }
+}
+
+test "retry policy caps attempts and filters status codes" {
+    let policy = RetryPolicy { max_attempts: 99 }
+    assert policy.effective_max_attempts() == 5
+    assert policy.should_retry(1, .Unavailable, .None, 0)
+    assert policy.should_retry(4, .Unavailable, .None, 0)
+    assert !policy.should_retry(5, .Unavailable, .None, 0)
+    assert !policy.should_retry(0, .Unavailable, .None, 0)
+    assert !policy.should_retry(1, .NotFound, .None, 0)
+    assert !policy.should_retry(1, .Ok, .None, 0)
+    let one = RetryPolicy { max_attempts: 1 }
+    assert !one.should_retry(1, .Unavailable, .None, 0)
+}
+
+test "retry pushback vetoes negative values and overrides backoff when nonnegative" {
+    let policy = RetryPolicy {}
+    assert !policy.should_retry(1, .Unavailable, .Some(-1), 0)
+    assert policy.retry_delay_ms(0, .Some(-1), 0) == .None
+    assert policy.retry_delay_ms(0, .Some(0), 0) == .Some(0)
+    assert policy.retry_delay_ms(0, .Some(250), 0) == .Some(250)
+    assert policy.retry_delay_ms(0, .None, 0) == .Some(800)
+    assert policy.retry_delay_ms(1, .None, 0) == .Some(1_280)
+    assert policy.next_retry_at_ms(0, .Some(20), std.u64.MAX - 10, 0) == .Some(std.u64.MAX)
+}
+
+test "retry deadlines per-try caps and replay buffer limits are enforced" {
+    let policy = RetryPolicy { per_try_timeout_ms: .Some(100) }
+        .with_call_deadline_ms(250)
+    assert policy.should_retry(1, .DeadlineExceeded, .None, 249)
+    assert !policy.should_retry(1, .DeadlineExceeded, .None, 250)
+    assert policy.per_try_deadline_ms(0, .Some(250)) == .Some(100)
+    assert policy.per_try_deadline_ms(100, .Some(250)) == .Some(200)
+    assert policy.per_try_deadline_ms(200, .Some(250)) == .Some(250)
+    assert policy.per_try_deadline_ms(250, .Some(250)) == .Some(250)
+    assert policy.per_try_deadline_ms(0, .None) == .Some(100)
+    assert policy.replay_buffer_allows(DEFAULT_MAX_RETRY_BUFFER_BYTES)
+    assert !policy.replay_buffer_allows(DEFAULT_MAX_RETRY_BUFFER_BYTES + 1)
+}
+
+// Reference: gRFC A6 throttling and grpc-go/clientconn.go retryThrottler.throttle.
+test "gRFC A6 throttler starts full and blocks at half capacity after charging" {
+    let throttler = RetryThrottler.default()
+    assert throttler.max_tokens() == 10
+    assert throttler.tokens_milli() == 10_000
+    for _ in 0..4u64 { assert !throttler.throttle() }
+    assert throttler.tokens_milli() == 6_000
+    assert throttler.throttle()
+    assert throttler.tokens_milli() == 5_000
+    assert !throttler.allows_retry()
+}
+
+test "gRFC A6 successful RPCs refill proportionally and never exceed the cap" {
+    let throttler = RetryThrottler.new(10, 100)
+    for _ in 0..10u64 { let _ = throttler.throttle() }
+    assert throttler.tokens_milli() == 0
+    for _ in 0..49u64 { throttler.successful_rpc() }
+    assert throttler.tokens_milli() == 4_900
+    assert !throttler.allows_retry()
+    for _ in 0..2u64 { throttler.successful_rpc() }
+    assert throttler.tokens_milli() == 5_100
+    assert throttler.allows_retry()
+    for _ in 0..100u64 { throttler.successful_rpc() }
+    assert throttler.tokens_milli() == 10_000
+}
+
+test "retry throttler clamps service config bounds and floors at zero" {
+    let throttler = RetryThrottler.new(std.u64.MAX, std.u64.MAX)
+    assert throttler.max_tokens() == 1_000
+    for _ in 0..1_100u64 { let _ = throttler.throttle() }
+    assert throttler.tokens_milli() == 0
+    throttler.successful_rpc()
+    assert throttler.tokens_milli() == 1_000_000
+}
+
+test "client keepalive clamps time emits ping and closes on ack timeout" {
+    let config = ClientKeepaliveConfig { time_ms: 5_000, permit_without_stream: true }
+    assert config.effective_time_ms() == 10_000
+    let tracker = KeepaliveTracker.client(config, 0)
+    assert tracker.tick(9_999, 0) == .None
+    assert tracker.tick(10_000, 0) == .Some(.SendPing)
+    assert tracker.tick(29_999, 0) == .None
+    assert tracker.tick(30_000, 0) == .Some(.CloseTimeout)
+    assert tracker.is_closed()
+    assert tracker.tick(60_000, 1) == .None
+}
+
+test "client keepalive suppresses idle pings and ack restarts the timer" {
+    let tracker = KeepaliveTracker.client(ClientKeepaliveConfig { time_ms: 10_000 }, 0)
+    assert tracker.tick(60_000, 0) == .None
+    assert tracker.tick(10_000, 1) == .Some(.SendPing)
+    tracker.ping_ack(11_000)
+    assert !tracker.is_closed()
+    assert tracker.tick(20_999, 1) == .None
+    assert tracker.tick(21_000, 1) == .Some(.SendPing)
+    tracker.activity(21_100)
+    assert tracker.tick(31_099, 1) == .None
+    assert tracker.tick(31_100, 1) == .Some(.SendPing)
+}
+
+test "enhance-your-calm doubles client keepalive across reconnect" {
+    let tracker = KeepaliveTracker.client(
+        ClientKeepaliveConfig { time_ms: 30_000, permit_without_stream: true },
+        0,
+    )
+    tracker.on_goaway_enhance_your_calm()
+    assert tracker.effective_time_ms() == 60_000
+    tracker.on_goaway_enhance_your_calm()
+    assert tracker.effective_time_ms() == 120_000
+    tracker.reconnect(1_000)
+    assert !tracker.is_closed()
+    assert tracker.tick(120_999, 0) == .None
+    assert tracker.tick(121_000, 0) == .Some(.SendPing)
+}
+
+// Reference: grpc-go/internal/transport/http2_server.go ping strike handling.
+test "server emits enhance-your-calm on the third rapid-ping strike" {
+    let tracker = KeepaliveTracker.server(
+        ServerKeepaliveConfig.default(),
+        ServerEnforcementPolicy.default(),
+        0,
+    )
+    assert tracker.on_ping(0, 1) == .None
+    assert tracker.on_ping(1_000, 1) == .None
+    assert tracker.ping_strikes() == 1
+    assert tracker.on_ping(2_000, 1) == .None
+    assert tracker.ping_strikes() == 2
+    assert tracker.on_ping(3_000, 1) == .Some(.SendGoawayEnhanceYourCalm)
+    assert tracker.ping_strikes() == 3
+    assert tracker.is_closed()
+    assert tracker.on_ping(400_000, 1) == .None
+}
+
+test "server enforces no-stream ping timing and explicit permits" {
+    let tracker = KeepaliveTracker.server(
+        ServerKeepaliveConfig.default(),
+        ServerEnforcementPolicy { min_time_ms: 0, max_pings_without_data: 0 },
+        0,
+    )
+    assert tracker.on_ping(0, 0) == .None
+    assert tracker.on_ping(19_999, 0) == .Some(.SendGoawayEnhanceYourCalm)
+    let permitted = KeepaliveTracker.server(
+        ServerKeepaliveConfig.default(),
+        ServerEnforcementPolicy { min_time_ms: 0, permit_without_stream: true },
+        0,
+    )
+    assert permitted.on_ping(0, 0) == .None
+    assert permitted.on_ping(1, 0) == .None
+    assert permitted.ping_strikes() == 0
+}
+
+test "server keepalive uses its one-second floor and timeout state machine" {
+    let config = ServerKeepaliveConfig { time_ms: 1, timeout_ms: 5 }
+    assert config.effective_time_ms() == 1_000
+    let tracker = KeepaliveTracker.server(config, ServerEnforcementPolicy.default(), 0)
+    assert tracker.tick(999, 0) == .None
+    assert tracker.tick(1_000, 0) == .Some(.SendPing)
+    assert tracker.tick(1_005, 0) == .Some(.CloseTimeout)
+}
+
+test "header and bearer interceptors continue after metadata injection" {
+    let request = resilience_request()
+    let header = HeaderInjector.new("x-request-id", "abc123")
+    assert header.intercept(mut request)? == .Continue
+    assert (request.metadata.get("x-request-id") ?? "") == "abc123"
+    let auth = AuthBearer.new("token-value")
+    assert auth.intercept(mut request)? == .Continue
+    assert (request.metadata.get("authorization") ?? "") == "Bearer token-value"
+    assert request.path == "/example.Service/Call" && request.deadline_ms == 9_999
+    let response = InterceptedResponse.new(.Ok, "", request.metadata.clone())
+    assert response.status_code is .Ok
+    assert (response.metadata.get("x-request-id") ?? "") == "abc123"
+}
+
+priv struct ResilienceRejector {
+    priv code: Code,
+}
+
+impl Interceptor for ResilienceRejector {
+    fn intercept(mut i: Self, mut _request: InterceptedRequest) -> InterceptAction fails { Status } {
+        .Reject { status: Status.new(i.code, "rejected by test interceptor") }
+    }
+}
+
+test "interceptor reject carries status without requiring transport io" {
+    let request = resilience_request()
+    let rejector = ResilienceRejector { code: .Unauthenticated }
+    let action = rejector.intercept(mut request)?
+    match action {
+        .Continue => assert false,
+        .Reject { status } => {
+            assert status.code is .Unauthenticated
+            assert status.message == "rejected by test interceptor"
+        },
+    }
+    assert request.metadata.is_empty()
+}
+
+test "interceptor metadata validation failures propagate" {
+    let request = resilience_request()
+    let injector = HeaderInjector.new("Invalid-Key", "value")
+    let result: Result<InterceptAction, Status> = try injector.intercept(mut request)
+    assert result is .Err(status) && status.code is .InvalidArgument
+}
+
+test "seeded retry and throttler fuzz preserves budgets and token invariants" {
+    let throttler = RetryThrottler.default()
+    for i in 0..256u64 {
+        let random = std.rand.splitmix_word(0x3c6ef372fe94f82b, i)
+        if random & 1u64 == 0u64 {
+            throttler.successful_rpc()
+        } else {
+            let _ = throttler.throttle()
+        }
+        assert throttler.tokens_milli() <= 10_000
+        assert throttler.allows_retry() == (throttler.tokens_milli() > 5_000)
+        let code = Code.from_u8((random % 17u64).to_u8()) ?? .Unknown
+        let attempt = (random >> 32u8) % 9u64
+        let pushback = if random & 2u64 == 0 { Option<i64>.Some(-1) } else { Option<i64>.None }
+        let retry = RetryPolicy { max_attempts: random % 10u64 }
+        let allowed = retry.should_retry(attempt, code, pushback, 0)
+        assert !allowed || (attempt > 0 && attempt < retry.effective_max_attempts())
+        assert !allowed || retry.is_retryable_code(code)
+    }
+}
+
+test "seeded keepalive fuzz never repeats timeout or emits after close" {
+    let tracker = KeepaliveTracker.client(
+        ClientKeepaliveConfig { time_ms: 1, timeout_ms: 7, permit_without_stream: true },
+        0,
+    )
+    for i in 0..128u64 {
+        let now_ms = i * 13u64
+        let random = std.rand.splitmix_word(0xa54ff53a5f1d36f1, i)
+        let action = tracker.tick(now_ms, random % 3u64)
+        if action == .Some(.CloseTimeout) {
+            assert tracker.is_closed()
+            assert tracker.tick(now_ms, 1) == .None
+            tracker.reconnect(now_ms)
+        } else if action == .Some(.SendPing) {
+            assert !tracker.is_closed()
+            assert tracker.tick(now_ms, 1) == .None
+            if random & 1u64 == 0 { tracker.ping_ack(now_ms) }
+        } else {
+            assert action == .None
+        }
+        if tracker.is_closed() { assert tracker.tick(std.u64.MAX, 1) == .None }
+    }
+}

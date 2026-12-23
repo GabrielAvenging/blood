@@ -1,0 +1,280 @@
+/// Step-based and closure-based unary gRPC-over-HTTP/2 server dispatch for callers holding linear
+/// (`?Discard`) state and arbitrary ambient effects (`needs { std.sys.Fs, ... }`).
+///
+/// Reuses `http.H2Socket` (buffered mode), `parse_request_headers`, `Deframer`, `frame_message`,
+/// `response_headers`, `response_trailers`, and `trailers_only_headers` directly.
+namespace grpc
+
+/// One validated inbound unary gRPC request extracted from an HTTP/2 stream.
+pub struct UnaryRequest {
+    pub stream_id: u32,
+    pub path: str,
+    pub encoding: Compression,
+    pub timeout_ns: Option<u64>,
+    pub metadata: Metadata,
+    pub payload: Vec<u8>,
+}
+
+/// Linear step-based unary gRPC server over one accepted `http.H2Socket`.
+/// Call `poll_request`, execute arbitrary effectful/linear handler logic in the caller's own scope,
+/// then reply with `send_reply` / `send_reply_with` / `send_status`, and finish with `close`.
+pub linear struct UnaryServer {
+    priv socket: http.H2Socket,
+    priv limits: EnvelopeLimits,
+    priv closed: bool,
+    priv flush_timeout_ns: u64,
+}
+
+priv fn decode_single_unary_body(encoding: Compression, body: [u8], limits: EnvelopeLimits) -> Vec<u8> fails { Status } {
+    let df: Deframer = Deframer.new(encoding, limits)
+    let msgs: Vec<Vec<u8>> = []
+    let exceeded: bool = false
+    try {
+        deframer_feed_bounded(
+            mut df, body, mut msgs, true,
+            1u64, limits.max_recv_message_bytes, 1u64, limits.max_recv_message_bytes,
+            false, mut exceeded,
+        )?
+    } catch {
+        st => {
+            if exceeded && msgs.len() >= 1u64 {
+                fail Status.invalid_argument("expected exactly one unary request message")
+            }
+            fail st
+        },
+    }
+    if exceeded {
+        if msgs.len() >= 1u64 {
+            fail Status.invalid_argument("expected exactly one unary request message")
+        }
+        fail Status.resource_exhausted("per-call receive queue limit exceeded")
+    }
+    df.finish()?
+    if msgs.len() != 1u64 {
+        fail Status.invalid_argument("expected exactly one unary request message")
+    }
+    match (try msgs.pop()) {
+        .Ok(v) => move v,
+        .Err(_) => [],
+    }
+}
+
+priv fn unary_send_and_flush(
+    mut sock: http.H2Socket,
+    stream: u32,
+    move reply: http.H2Message,
+    flush_timeout_ns: u64,
+    mut connection_failed: bool,
+) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    match (try sock.respond(stream, move reply)) {
+        .Ok(_) => (),
+        .Err(err) => {
+            if err.stream == 0u32 { connection_failed = true }
+            return false
+        },
+    }
+    let deadline: u64 = std.sys.Clock.now().saturating_add(flush_timeout_ns)
+    let flushed: bool = (try sock.flush(deadline)) is .Ok(_)
+    if !flushed { connection_failed = true }
+    flushed
+}
+
+/// Wraps an already-accepted buffered `http.H2Socket`.
+pub fn UnaryServer.from_socket(move socket: http.H2Socket, limits: EnvelopeLimits) -> UnaryServer {
+    UnaryServer { socket: move socket, limits, closed: false, flush_timeout_ns: 5_000_000_000u64 }
+}
+
+/// Accepts an HTTP/2 connection on `fd` sized for `limits` and returns a `UnaryServer`.
+pub fn UnaryServer.accept(move fd: std.os.Fd, limits: EnvelopeLimits) -> Option<UnaryServer>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let max_body: u64 = limits.max_recv_message_bytes.saturating_add(1_048_576u64)
+    let cfg: http.H2Config = http.H2Config { max_body, max_buffered: max_body.saturating_mul(2u64) }
+    match (try http.H2Socket.accept(move fd, cfg)) {
+        .Ok(sock) => .Some(UnaryServer.from_socket(move sock, limits)),
+        .Err(_) => .None,
+    }
+}
+
+pub fn UnaryServer.is_closed(s: UnaryServer) -> bool { s.closed }
+
+/// Polls up to `timeout_ms` for the next complete unary request. Returns `.None` on timeout or
+/// EOF/GOAWAY (check `is_closed`). Malformed headers, corrupt/oversized envelopes, and non-unary
+/// message counts automatically receive a trailers-only error response and are skipped.
+pub fn UnaryServer.poll_request(mut s: UnaryServer, timeout_ms: u64) -> Option<UnaryRequest>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    if s.closed { return .None }
+    let deadline: u64 = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    let rejected: u64 = 0u64
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if rejected >= 16u64 || now >= deadline { return .None }
+        let ev: Option<http.H2Event> = try {
+            s.socket.next(deadline)?
+        } catch {
+            http.FetchError.Timeout { .. } => return .None,
+            err => {
+                let _ = err
+                s.closed = true
+                return .None
+            },
+        }
+        match move ev {
+            .None => {
+                s.closed = true
+                return .None
+            },
+            .Some(.GoAway { .. }) => {
+                s.closed = true
+                return .None
+            },
+            .Some(.Reset { .. }) | .Some(.Informational { .. }) => continue,
+            .Some(.Message { stream, message }) => {
+                let parsed: Result<RequestHead, Status> = try parse_request_headers(message.headers)
+                let head: RequestHead = match move parsed {
+                    .Ok(h) => move h,
+                    .Err(st) => {
+                        let _ = s.send_status(stream, move st)
+                        rejected += 1u64
+                        if rejected >= 16u64 || std.sys.Clock.now() >= deadline { return .None }
+                        continue
+                    },
+                }
+                let body_res: Result<Vec<u8>, Status> = try decode_single_unary_body(head.encoding, message.body.view_of(), s.limits)
+                match move body_res {
+                    .Ok(payload) => return .Some(UnaryRequest {
+                        stream_id: stream,
+                        path: head.path,
+                        encoding: head.encoding,
+                        timeout_ns: head.timeout_ns,
+                        metadata: head.metadata,
+                        payload: move payload,
+                    }),
+                    .Err(st) => {
+                        let _ = s.send_status(stream, move st)
+                        rejected += 1u64
+                        if rejected >= 16u64 || std.sys.Clock.now() >= deadline { return .None }
+                        continue
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Sends a unary OK response encoded with `encoding` and optional `headers` / `trailers`.
+pub fn UnaryServer.send_reply_with(
+    mut s: UnaryServer,
+    stream_id: u32,
+    payload: [u8],
+    encoding: Compression,
+    move headers: Metadata,
+    move trailers: Metadata,
+) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if s.closed { return false }
+    let framed_res: Result<Vec<u8>, Status> = try frame_message(payload, encoding, s.limits)
+    let connection_failed: bool = false
+    let ok: bool = match move framed_res {
+        .Ok(framed) => unary_send_and_flush(mut s.socket, stream_id, http.H2Message {
+            headers: response_headers(encoding, move headers),
+            body: move framed,
+            trailers: response_trailers(Status.ok(), move trailers),
+        }, s.flush_timeout_ns, mut connection_failed),
+        .Err(st) => unary_send_and_flush(mut s.socket, stream_id, http.H2Message {
+            headers: trailers_only_headers(st, Metadata.new()),
+        }, s.flush_timeout_ns, mut connection_failed),
+    }
+    if connection_failed { s.closed = true }
+    ok
+}
+
+/// Sends an uncompressed unary OK response with empty metadata.
+pub fn UnaryServer.send_reply(mut s: UnaryServer, stream_id: u32, payload: [u8]) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    s.send_reply_with(stream_id, payload, .Identity, Metadata.new(), Metadata.new())
+}
+
+/// Sends a trailers-only gRPC status response on `stream_id`.
+pub fn UnaryServer.send_status(mut s: UnaryServer, stream_id: u32, move status: Status) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    if s.closed { return false }
+    let connection_failed: bool = false
+    let ok: bool = unary_send_and_flush(mut s.socket, stream_id, http.H2Message {
+        headers: trailers_only_headers(status, Metadata.new()),
+    }, s.flush_timeout_ns, mut connection_failed)
+    if connection_failed { s.closed = true }
+    ok
+}
+
+/// Sends GOAWAY drain, flushes briefly, and closes the underlying HTTP/2 socket.
+pub fn UnaryServer.close(move s: UnaryServer) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let UnaryServer { socket, .. } = move s
+    socket.drain()
+    let _ = (try socket.flush(std.sys.Clock.now().saturating_add(1_000_000_000u64))) is .Ok(_)
+    http.H2Socket.close(move socket)
+}
+
+/// Serves unary gRPC RPCs on `fd` up to `max_requests` (`0` = unlimited) or until idle for
+/// `idle_timeout_ns` (`0` = no idle limit), passing linear `state` (`?Discard`) into `dispatch`.
+pub fn serve_unary_h2_bounded<S: ?Discard>(
+    mut state: S,
+    move fd: std.os.Fd,
+    max_requests: u64,
+    idle_timeout_ns: u64,
+    dispatch: |mut S, move UnaryRequest| -> Result<Vec<u8>, Status>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 16_777_216u64, max_send_message_bytes: 16_777_216u64 }
+    let .Some(srv) = UnaryServer.accept(move fd, limits) else { return }
+    defer srv.close()
+    let served: u64 = 0u64
+    let last_activity: u64 = std.sys.Clock.now()
+    while !srv.is_closed() {
+        let now: u64 = std.sys.Clock.now()
+        if idle_timeout_ns > 0u64 && now.saturating_sub(last_activity) >= idle_timeout_ns { break }
+        let poll_ms: u64 = if idle_timeout_ns > 0u64 {
+            let remaining_ns: u64 = idle_timeout_ns.saturating_sub(now.saturating_sub(last_activity))
+            let rem_ms: u64 = remaining_ns / 1_000_000u64
+            std.num.min<u64>(200u64, std.num.max<u64>(rem_ms, 1u64))
+        } else {
+            200u64
+        }
+        if srv.poll_request(poll_ms) is .Some(req) {
+            let sid: u32 = req.stream_id
+            let sent: bool = match dispatch(mut state, move req) {
+                .Ok(body) => srv.send_reply(sid, body.view_of()),
+                .Err(st) => srv.send_status(sid, move st),
+            }
+            if !sent {
+                if srv.is_closed() { break }
+                continue
+            }
+            served += 1u64
+            last_activity = std.sys.Clock.now()
+            if max_requests > 0u64 && served >= max_requests { break }
+        }
+    }
+}
+
+/// Serves at most one inbound unary gRPC RPC from `fd` (up to `idle_timeout_ns`) and closes it.
+pub fn serve_one_unary_h2<S: ?Discard>(
+    mut state: S,
+    move fd: std.os.Fd,
+    idle_timeout_ns: u64,
+    dispatch: |mut S, move UnaryRequest| -> Result<Vec<u8>, Status>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    serve_unary_h2_bounded(mut state, move fd, 1u64, idle_timeout_ns, dispatch)
+}
+
+/// Serves unary gRPC RPCs on `fd` until EOF or protocol error.
+pub fn serve_unary_h2<S: ?Discard>(
+    mut state: S,
+    move fd: std.os.Fd,
+    dispatch: |mut S, move UnaryRequest| -> Result<Vec<u8>, Status>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    serve_unary_h2_bounded(mut state, move fd, 0u64, 0u64, dispatch)
+}

@@ -1,0 +1,947 @@
+/// Pure-Blood asynchronous gRPC completion queues, alarms, and tagged call state machines.
+///
+/// `Tag` replaces C++'s untyped `void*`. `CompletionQueue` is a deterministic sans-I/O
+/// multi-producer/multi-consumer model: transport owners post wire completions, while
+/// `SharedCompletionQueue` puts the same state behind a mutex for actual cross-thread use.
+/// Shutdown never discards an already queued or tracked completion.
+namespace grpc;
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Tag { pub raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum CompletionKind {
+    UnaryResponse,
+    InitialMetadata,
+    Read,
+    Write,
+    WritesDone,
+    Finish,
+    IncomingCall,
+    NotifyWhenDone,
+    Alarm,
+    Shutdown,
+    Custom,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompletionEvent {
+    pub tag: Tag,
+    pub ok: bool,
+    pub kind: CompletionKind,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NextResult {
+    GotEvent { event: CompletionEvent },
+    Timeout,
+    Shutdown,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PostResult { Posted, QueueFull, Shutdown }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AlarmId { pub raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum CallOp {
+    StartCall,
+    ReadInitialMetadata,
+    Read,
+    Write,
+    WritesDone,
+    Finish,
+    SendInitialMetadata,
+    IncomingCall,
+    NotifyWhenDone,
+}
+
+priv const CQ_DEFAULT_MAX_EVENTS: u64 = 1024;
+
+@derive(Copy)
+priv struct AlarmEntry {
+    id: AlarmId,
+    deadline_ns: u64,
+    tag: Tag,
+    live: bool,
+}
+
+/// A bounded FIFO of completed operations plus explicit in-flight operation accounting.
+/// Capacity limits ordinary `post` calls. Completions for already tracked operations and
+/// alarm cancellation are always retained, since dropping one would violate the CQ contract.
+pub struct CompletionQueue {
+    priv events: Vec<CompletionEvent> = [],
+    priv head: u64 = 0,
+    priv max_events: u64 = CQ_DEFAULT_MAX_EVENTS,
+    priv shutting_down: bool = false,
+    priv in_flight: u64 = 0,
+    priv alarms: Vec<AlarmEntry> = [],
+    priv live_alarms: u64 = 0,
+    priv next_alarm: u64 = 1,
+}
+
+pub fn CompletionQueue.new() -> CompletionQueue {
+    CompletionQueue {}
+}
+
+pub fn CompletionQueue.with_capacity(max_events: u64) -> CompletionQueue {
+    CompletionQueue { max_events }
+}
+
+priv fn CompletionQueue.queued(cq: CompletionQueue) -> u64 {
+    cq.events.len() - cq.head
+}
+
+priv fn CompletionQueue.enqueue(mut cq: CompletionQueue, tag: Tag, ok: bool, kind: CompletionKind) {
+    cq.events.push(CompletionEvent { tag, ok, kind })
+}
+
+pub fn CompletionQueue.try_post(mut cq: CompletionQueue, tag: Tag, ok: bool, kind: CompletionKind) -> PostResult {
+    if cq.shutting_down { return .Shutdown }
+    if cq.queued() >= cq.max_events { return .QueueFull }
+    cq.enqueue(tag, ok, kind)
+    .Posted
+}
+
+/// Posts an ordinary completion. Returns false after shutdown or when the bounded FIFO is full.
+pub fn CompletionQueue.post(mut cq: CompletionQueue, tag: Tag, ok: bool, kind: CompletionKind) -> bool {
+    cq.try_post(tag, ok, kind) is .Posted
+}
+
+/// Registers one operation whose completion is already expected before shutdown.
+/// New registrations made after shutdown are ignored; use `try_track_pending` to detect that.
+pub fn CompletionQueue.track_pending(mut cq: CompletionQueue) {
+    let _ = cq.try_track_pending()
+}
+
+pub fn CompletionQueue.try_track_pending(mut cq: CompletionQueue) -> bool {
+    if cq.shutting_down { return false }
+    cq.in_flight += 1
+    true
+}
+
+/// Completes a tracked operation. This remains legal after `shutdown`, which is what lets
+/// already-issued RPC operations drain before `NextResult.Shutdown` is observable.
+pub fn CompletionQueue.complete_pending(mut cq: CompletionQueue, tag: Tag, ok: bool, kind: CompletionKind) {
+    if cq.in_flight > 0 { cq.in_flight -= 1 }
+    cq.enqueue(tag, ok, kind)
+}
+
+priv fn CompletionQueue.untrack_pending(mut cq: CompletionQueue) {
+    cq.in_flight -= 1
+}
+
+priv fn CompletionQueue.pop_event(mut cq: CompletionQueue) -> Option<CompletionEvent> {
+    if cq.head >= cq.events.len() { return .None }
+    let event: CompletionEvent = cq.events[cq.head]
+    cq.head += 1
+    if cq.head == cq.events.len() {
+        cq.events.clear()
+        cq.head = 0
+    } else if cq.head >= 64 && cq.head * 2 >= cq.events.len() {
+        let remaining: u64 = cq.events.len() - cq.head
+        for i in 0..remaining {
+            cq.events[i] = cq.events[cq.head + i]
+        }
+        cq.events.truncate(remaining)
+        cq.head = 0
+    }
+    .Some(event)
+}
+
+pub fn CompletionQueue.try_next(mut cq: CompletionQueue) -> NextResult {
+    if cq.pop_event() is .Some(event) { return .GotEvent { event } }
+    if cq.shutting_down && cq.in_flight == 0 && cq.live_alarms == 0 {
+        return .Shutdown
+    }
+    .Timeout
+}
+
+/// Deterministic sans-I/O AsyncNext: due alarms are advanced before one FIFO poll.
+/// It never sleeps; an empty live queue returns `Timeout` at either deadline.
+pub fn CompletionQueue.async_next(mut cq: CompletionQueue, now_ns: u64, deadline_ns: u64) -> NextResult {
+    let _ = cq.poll_alarms(now_ns)
+    let next: NextResult = cq.try_next()
+    if next is .GotEvent { .. } || next is .Shutdown { return next }
+    let _ = deadline_ns
+    .Timeout
+}
+
+pub fn CompletionQueue.shutdown(mut cq: CompletionQueue) {
+    if cq.shutting_down { return }
+    cq.shutting_down = true
+    // Alarm cancellation caused by CQ shutdown is itself a completion and must drain.
+    for i in 0..cq.alarms.len() {
+        if cq.alarms[i].live {
+            let tag: Tag = cq.alarms[i].tag
+            cq.alarms[i].live = false
+            cq.live_alarms -= 1
+            cq.enqueue(tag, false, .Alarm)
+        }
+    }
+}
+
+pub fn CompletionQueue.is_shutdown(cq: CompletionQueue) -> bool { cq.shutting_down }
+
+pub fn CompletionQueue.is_drained(cq: CompletionQueue) -> bool {
+    cq.queued() == 0 && cq.in_flight == 0 && cq.live_alarms == 0
+}
+
+/// Number of queued events, tracked operations, and unfired alarms.
+pub fn CompletionQueue.pending_count(cq: CompletionQueue) -> u64 {
+    cq.queued() + cq.in_flight + cq.live_alarms
+}
+
+pub fn CompletionQueue.set_alarm(mut cq: CompletionQueue, deadline_ns: u64, tag: Tag) -> AlarmId {
+    let id: AlarmId = AlarmId { raw: cq.next_alarm }
+    cq.next_alarm = cq.next_alarm.wrapping_add(1)
+    if cq.next_alarm == 0 { cq.next_alarm = 1 }
+    if cq.shutting_down {
+        cq.enqueue(tag, false, .Alarm)
+        return id
+    }
+    cq.alarms.push(AlarmEntry { id, deadline_ns, tag, live: true })
+    cq.live_alarms += 1
+    id
+}
+
+/// Removes fired or cancelled alarm tombstones once dead entries dominate, bounding scan cost.
+priv fn CompletionQueue.compact_alarms(mut cq: CompletionQueue) {
+    if cq.alarms.len() == 0 || cq.live_alarms * 2u64 >= cq.alarms.len() { return }
+    let kept: Vec<AlarmEntry> = Vec.with_capacity<AlarmEntry>(cq.live_alarms)
+    for i in 0..cq.alarms.len() {
+        if cq.alarms[i].live { kept.push(cq.alarms[i]) }
+    }
+    cq.alarms = move kept
+}
+
+/// Cancels a live alarm and immediately enqueues `(tag, false, Alarm)`.
+/// Returns false when the id is unknown or has already fired/cancelled.
+pub fn CompletionQueue.cancel_alarm(mut cq: CompletionQueue, id: AlarmId) -> bool {
+    for i in 0..cq.alarms.len() {
+        if cq.alarms[i].id == id && cq.alarms[i].live {
+            let tag: Tag = cq.alarms[i].tag
+            cq.alarms[i].live = false
+            cq.live_alarms -= 1
+            cq.enqueue(tag, false, .Alarm)
+            cq.compact_alarms()
+            return true
+        }
+    }
+    false
+}
+
+/// Fires every live alarm whose deadline is at or before `now_ns`, in registration order.
+pub fn CompletionQueue.poll_alarms(mut cq: CompletionQueue, now_ns: u64) -> u64 {
+    let fired: u64 = 0
+    for i in 0..cq.alarms.len() {
+        if cq.alarms[i].live && cq.alarms[i].deadline_ns <= now_ns {
+            let tag: Tag = cq.alarms[i].tag
+            cq.alarms[i].live = false
+            cq.live_alarms -= 1
+            cq.enqueue(tag, true, .Alarm)
+            fired += 1
+        }
+    }
+    if fired > 0 { cq.compact_alarms() }
+    fired
+}
+
+/// Atomic-RC + mutex variant for concurrent producers and multiple `next` consumers.
+/// Each handle is affine: use `share` for another owner and `release` exactly once per handle.
+pub linear struct SharedCompletionQueue {
+    priv state: std.sync.Shared<std.sync.Mutex<CompletionQueue>>,
+}
+
+pub fn SharedCompletionQueue.new() -> SharedCompletionQueue {
+    SharedCompletionQueue.with_capacity(CQ_DEFAULT_MAX_EVENTS)
+}
+
+pub fn SharedCompletionQueue.with_capacity(max_events: u64) -> SharedCompletionQueue {
+    SharedCompletionQueue {
+        state: std.sync.Shared.new_mutex<CompletionQueue>(CompletionQueue.with_capacity(max_events)),
+    }
+}
+
+pub fn SharedCompletionQueue.share(s: SharedCompletionQueue) -> SharedCompletionQueue {
+    SharedCompletionQueue { state: std.sync.Shared.share(s.state) }
+}
+
+pub fn SharedCompletionQueue.release(move s: SharedCompletionQueue) {
+    let SharedCompletionQueue { state } = move s
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn SharedCompletionQueue.post(s: SharedCompletionQueue, tag: Tag, ok: bool, kind: CompletionKind) -> bool {
+    std.sync.Shared.with_mutex<CompletionQueue, bool>(s.state, |mut cq: CompletionQueue| -> bool {
+        cq.post(tag, ok, kind)
+    })
+}
+
+pub fn SharedCompletionQueue.try_post(s: SharedCompletionQueue, tag: Tag, ok: bool, kind: CompletionKind) -> PostResult {
+    std.sync.Shared.with_mutex<CompletionQueue, PostResult>(s.state, |mut cq: CompletionQueue| -> PostResult {
+        cq.try_post(tag, ok, kind)
+    })
+}
+
+pub fn SharedCompletionQueue.try_next(s: SharedCompletionQueue) -> NextResult {
+    std.sync.Shared.with_mutex<CompletionQueue, NextResult>(s.state, |mut cq: CompletionQueue| -> NextResult {
+        cq.try_next()
+    })
+}
+
+pub fn SharedCompletionQueue.async_next(s: SharedCompletionQueue, now_ns: u64, deadline_ns: u64) -> NextResult {
+    std.sync.Shared.with_mutex<CompletionQueue, NextResult>(s.state, |mut cq: CompletionQueue| -> NextResult {
+        cq.async_next(now_ns, deadline_ns)
+    })
+}
+
+pub fn SharedCompletionQueue.shutdown(s: SharedCompletionQueue) {
+    std.sync.Shared.with_mutex<CompletionQueue, ()>(s.state, |mut cq: CompletionQueue| { cq.shutdown() })
+}
+
+pub fn SharedCompletionQueue.is_shutdown(s: SharedCompletionQueue) -> bool {
+    std.sync.Shared.with_mutex<CompletionQueue, bool>(s.state, |mut cq: CompletionQueue| -> bool { cq.is_shutdown() })
+}
+
+pub fn SharedCompletionQueue.is_drained(s: SharedCompletionQueue) -> bool {
+    std.sync.Shared.with_mutex<CompletionQueue, bool>(s.state, |mut cq: CompletionQueue| -> bool { cq.is_drained() })
+}
+
+pub fn SharedCompletionQueue.pending_count(s: SharedCompletionQueue) -> u64 {
+    std.sync.Shared.with_mutex<CompletionQueue, u64>(s.state, |mut cq: CompletionQueue| -> u64 { cq.pending_count() })
+}
+
+pub fn SharedCompletionQueue.track_pending(s: SharedCompletionQueue) {
+    std.sync.Shared.with_mutex<CompletionQueue, ()>(s.state, |mut cq: CompletionQueue| { cq.track_pending() })
+}
+
+pub fn SharedCompletionQueue.try_track_pending(s: SharedCompletionQueue) -> bool {
+    std.sync.Shared.with_mutex<CompletionQueue, bool>(s.state, |mut cq: CompletionQueue| -> bool { cq.try_track_pending() })
+}
+
+pub fn SharedCompletionQueue.complete_pending(s: SharedCompletionQueue, tag: Tag, ok: bool, kind: CompletionKind) {
+    std.sync.Shared.with_mutex<CompletionQueue, ()>(s.state, |mut cq: CompletionQueue| {
+        cq.complete_pending(tag, ok, kind)
+    })
+}
+
+pub fn SharedCompletionQueue.set_alarm(s: SharedCompletionQueue, deadline_ns: u64, tag: Tag) -> AlarmId {
+    std.sync.Shared.with_mutex<CompletionQueue, AlarmId>(s.state, |mut cq: CompletionQueue| -> AlarmId {
+        cq.set_alarm(deadline_ns, tag)
+    })
+}
+
+pub fn SharedCompletionQueue.cancel_alarm(s: SharedCompletionQueue, id: AlarmId) -> bool {
+    std.sync.Shared.with_mutex<CompletionQueue, bool>(s.state, |mut cq: CompletionQueue| -> bool { cq.cancel_alarm(id) })
+}
+
+pub fn SharedCompletionQueue.poll_alarms(s: SharedCompletionQueue, now_ns: u64) -> u64 {
+    std.sync.Shared.with_mutex<CompletionQueue, u64>(s.state, |mut cq: CompletionQueue| -> u64 { cq.poll_alarms(now_ns) })
+}
+
+/// Tagged async client operation state. At most one read and one write-side operation may
+/// be outstanding. Every accepted operation owns one tracked CQ completion until its wire hook.
+pub struct AsyncClientCall {
+    priv started: bool = false,
+    priv finished: bool = false,
+    priv request_open: bool = true,
+    priv start_pending: bool = false,
+    priv metadata_pending: bool = false,
+    priv read_pending: bool = false,
+    priv write_pending: bool = false,
+    priv writes_done_pending: bool = false,
+    priv finish_pending: bool = false,
+    priv start_tag: Option<Tag> = .None,
+    priv metadata_tag: Option<Tag> = .None,
+    priv read_tag: Option<Tag> = .None,
+    priv write_tag: Option<Tag> = .None,
+    priv writes_done_tag: Option<Tag> = .None,
+    priv finish_tag: Option<Tag> = .None,
+    priv pending_write: Option<Vec<u8>> = .None,
+    priv initial_metadata: Option<Metadata> = .None,
+    priv last_read: Option<Vec<u8>> = .None,
+    priv trailing_metadata: Metadata = Metadata.new(),
+    priv status: Option<Status> = .None,
+}
+
+pub fn AsyncClientCall.new() -> AsyncClientCall { AsyncClientCall {} }
+
+priv fn AsyncClientCall.ensure_live(c: AsyncClientCall) fails { Status } {
+    if !c.started { fail Status.failed_precondition("StartCall must precede this operation") }
+    if c.finished { fail Status.failed_precondition("async client call is finished") }
+}
+
+priv fn AsyncClientCall.begin(mut c: AsyncClientCall, mut cq: CompletionQueue) fails { Status } {
+    if !cq.try_track_pending() { fail Status.cancelled("completion queue is shut down") }
+}
+
+pub fn AsyncClientCall.start_call(mut c: AsyncClientCall, mut cq: CompletionQueue, tag: Tag) fails { Status } {
+    if c.started { fail Status.failed_precondition("StartCall called twice") }
+    c.begin(mut cq)?
+    c.started = true
+    c.start_pending = true
+    c.start_tag = .Some(tag)
+}
+
+pub fn AsyncClientCall.read_initial_metadata(mut c: AsyncClientCall, mut cq: CompletionQueue, tag: Tag) fails { Status } {
+    c.ensure_live()?
+    if c.metadata_pending || c.read_pending || c.finish_pending || c.initial_metadata is .Some(_) {
+        fail Status.failed_precondition("initial metadata read conflicts with another operation")
+    }
+    c.begin(mut cq)?
+    c.metadata_pending = true
+    c.metadata_tag = .Some(tag)
+}
+
+pub fn AsyncClientCall.read(mut c: AsyncClientCall, mut cq: CompletionQueue, tag: Tag) fails { Status } {
+    c.ensure_live()?
+    if c.read_pending || c.metadata_pending {
+        fail Status.failed_precondition("another async read is already in flight")
+    }
+    c.begin(mut cq)?
+    c.read_pending = true
+    c.read_tag = .Some(tag)
+}
+
+pub fn AsyncClientCall.write(mut c: AsyncClientCall, mut cq: CompletionQueue, move payload: Vec<u8>, tag: Tag) fails { Status } {
+    c.ensure_live()?
+    if !c.request_open { fail Status.failed_precondition("client request side is closed") }
+    if c.write_pending || c.writes_done_pending {
+        fail Status.failed_precondition("another async write is already in flight")
+    }
+    c.begin(mut cq)?
+    c.write_pending = true
+    c.write_tag = .Some(tag)
+    c.pending_write = .Some(move payload)
+}
+
+pub fn AsyncClientCall.writes_done(mut c: AsyncClientCall, mut cq: CompletionQueue, tag: Tag) fails { Status } {
+    c.ensure_live()?
+    if !c.request_open { fail Status.failed_precondition("client request side is closed") }
+    if c.write_pending || c.writes_done_pending {
+        fail Status.failed_precondition("another async write is already in flight")
+    }
+    c.begin(mut cq)?
+    c.request_open = false
+    c.writes_done_pending = true
+    c.writes_done_tag = .Some(tag)
+}
+
+pub fn AsyncClientCall.finish(mut c: AsyncClientCall, mut cq: CompletionQueue, tag: Tag) fails { Status } {
+    c.ensure_live()?
+    if c.finish_pending { fail Status.failed_precondition("Finish is already in flight") }
+    c.begin(mut cq)?
+    c.finish_pending = true
+    c.finish_tag = .Some(tag)
+}
+
+priv fn AsyncClientCall.complete_start(mut c: AsyncClientCall, mut cq: CompletionQueue, ok: bool) {
+    if !c.start_pending { return }
+    c.start_pending = false
+    if c.start_tag is .Some(tag) { cq.complete_pending(tag, ok, .Custom) }
+    c.start_tag = .None
+}
+
+pub fn AsyncClientCall.on_wire_start_call(mut c: AsyncClientCall, mut cq: CompletionQueue, ok: bool) {
+    c.complete_start(mut cq, ok)
+}
+
+pub fn AsyncClientCall.on_wire_initial_metadata(mut c: AsyncClientCall, mut cq: CompletionQueue, move metadata: Metadata) {
+    if !c.metadata_pending { return }
+    c.metadata_pending = false
+    c.initial_metadata = .Some(move metadata)
+    if c.metadata_tag is .Some(tag) { cq.complete_pending(tag, true, .InitialMetadata) }
+    c.metadata_tag = .None
+}
+
+pub fn AsyncClientCall.on_wire_message(mut c: AsyncClientCall, mut cq: CompletionQueue, move payload: Vec<u8>) {
+    if !c.read_pending { return }
+    c.read_pending = false
+    c.last_read = .Some(move payload)
+    if c.read_tag is .Some(tag) { cq.complete_pending(tag, true, .Read) }
+    c.read_tag = .None
+}
+
+pub fn AsyncClientCall.on_wire_read_closed(mut c: AsyncClientCall, mut cq: CompletionQueue) {
+    if !c.read_pending { return }
+    c.read_pending = false
+    c.last_read = .None
+    if c.read_tag is .Some(tag) { cq.complete_pending(tag, false, .Read) }
+    c.read_tag = .None
+}
+
+pub fn AsyncClientCall.on_wire_write_done(mut c: AsyncClientCall, mut cq: CompletionQueue, ok: bool) {
+    if c.write_pending {
+        c.write_pending = false
+        c.pending_write = .None
+        if c.write_tag is .Some(tag) { cq.complete_pending(tag, ok, .Write) }
+        c.write_tag = .None
+    } else if c.writes_done_pending {
+        c.writes_done_pending = false
+        if c.writes_done_tag is .Some(tag) { cq.complete_pending(tag, ok, .WritesDone) }
+        c.writes_done_tag = .None
+    }
+}
+
+priv fn AsyncClientCall.fail_operations(mut c: AsyncClientCall, mut cq: CompletionQueue) {
+    c.complete_start(mut cq, false)
+    if c.metadata_pending {
+        c.metadata_pending = false
+        if c.metadata_tag is .Some(tag) { cq.complete_pending(tag, false, .InitialMetadata) }
+        c.metadata_tag = .None
+    }
+    if c.read_pending {
+        c.read_pending = false
+        c.last_read = .None
+        if c.read_tag is .Some(tag) { cq.complete_pending(tag, false, .Read) }
+        c.read_tag = .None
+    }
+    c.on_wire_write_done(mut cq, false)
+}
+
+pub fn AsyncClientCall.on_wire_finish(
+    mut c: AsyncClientCall,
+    mut cq: CompletionQueue,
+    status: Status,
+    move trailers: Metadata,
+) {
+    if c.finished { return }
+    c.fail_operations(mut cq)
+    c.finished = true
+    c.request_open = false
+    c.trailing_metadata = move trailers
+    c.status = .Some(status.clone())
+    if c.finish_pending {
+        c.finish_pending = false
+        if c.finish_tag is .Some(tag) { cq.complete_pending(tag, true, .Finish) }
+        c.finish_tag = .None
+    }
+}
+
+pub fn AsyncClientCall.initial_metadata(c: AsyncClientCall) -> Option<Metadata> { c.initial_metadata.clone() }
+pub fn AsyncClientCall.last_read(c: AsyncClientCall) -> Option<Vec<u8>> { c.last_read.clone() }
+pub fn AsyncClientCall.take_last_read(mut c: AsyncClientCall) -> Option<Vec<u8>> {
+    let out = move c.last_read
+    c.last_read = .None
+    out
+}
+pub fn AsyncClientCall.trailing_metadata(c: AsyncClientCall) -> Metadata { c.trailing_metadata.clone() }
+pub fn AsyncClientCall.status(c: AsyncClientCall) -> Option<Status> { c.status.clone() }
+pub fn AsyncClientCall.is_finished(c: AsyncClientCall) -> bool { c.finished }
+pub fn AsyncClientCall.has_read_pending(c: AsyncClientCall) -> bool { c.read_pending }
+pub fn AsyncClientCall.has_write_pending(c: AsyncClientCall) -> bool { c.write_pending || c.writes_done_pending }
+
+pub fn AsyncClientCall.op_for_tag(c: AsyncClientCall, tag: Tag) -> Option<CallOp> {
+    if c.start_tag == .Some(tag) { return .Some(.StartCall) }
+    if c.metadata_tag == .Some(tag) { return .Some(.ReadInitialMetadata) }
+    if c.read_tag == .Some(tag) { return .Some(.Read) }
+    if c.write_tag == .Some(tag) { return .Some(.Write) }
+    if c.writes_done_tag == .Some(tag) { return .Some(.WritesDone) }
+    if c.finish_tag == .Some(tag) { return .Some(.Finish) }
+    .None
+}
+
+/// Server-specialized completion queue; API mirrors `CompletionQueue`.
+pub struct ServerCompletionQueue { priv inner: CompletionQueue = CompletionQueue.new() }
+
+pub fn ServerCompletionQueue.new() -> ServerCompletionQueue { ServerCompletionQueue {} }
+pub fn ServerCompletionQueue.with_capacity(max_events: u64) -> ServerCompletionQueue {
+    ServerCompletionQueue { inner: CompletionQueue.with_capacity(max_events) }
+}
+pub fn ServerCompletionQueue.post(mut q: ServerCompletionQueue, tag: Tag, ok: bool, kind: CompletionKind) -> bool {
+    q.inner.post(tag, ok, kind)
+}
+pub fn ServerCompletionQueue.try_next(mut q: ServerCompletionQueue) -> NextResult { q.inner.try_next() }
+pub fn ServerCompletionQueue.async_next(mut q: ServerCompletionQueue, now_ns: u64, deadline_ns: u64) -> NextResult {
+    q.inner.async_next(now_ns, deadline_ns)
+}
+pub fn ServerCompletionQueue.shutdown(mut q: ServerCompletionQueue) { q.inner.shutdown() }
+pub fn ServerCompletionQueue.is_shutdown(q: ServerCompletionQueue) -> bool { q.inner.is_shutdown() }
+pub fn ServerCompletionQueue.is_drained(q: ServerCompletionQueue) -> bool { q.inner.is_drained() }
+pub fn ServerCompletionQueue.pending_count(q: ServerCompletionQueue) -> u64 { q.inner.pending_count() }
+pub fn ServerCompletionQueue.track_pending(mut q: ServerCompletionQueue) { q.inner.track_pending() }
+pub fn ServerCompletionQueue.try_track_pending(mut q: ServerCompletionQueue) -> bool { q.inner.try_track_pending() }
+pub fn ServerCompletionQueue.complete_pending(mut q: ServerCompletionQueue, tag: Tag, ok: bool, kind: CompletionKind) {
+    q.inner.complete_pending(tag, ok, kind)
+}
+priv fn ServerCompletionQueue.untrack_pending(mut q: ServerCompletionQueue) { q.inner.untrack_pending() }
+pub fn ServerCompletionQueue.set_alarm(mut q: ServerCompletionQueue, deadline_ns: u64, tag: Tag) -> AlarmId {
+    q.inner.set_alarm(deadline_ns, tag)
+}
+pub fn ServerCompletionQueue.cancel_alarm(mut q: ServerCompletionQueue, id: AlarmId) -> bool { q.inner.cancel_alarm(id) }
+pub fn ServerCompletionQueue.poll_alarms(mut q: ServerCompletionQueue, now_ns: u64) -> u64 { q.inner.poll_alarms(now_ns) }
+
+priv struct PendingRequest {
+    path: str,
+    tag: Tag,
+}
+
+priv struct IncomingAsyncCall {
+    id: u64,
+    path: str,
+    metadata: Metadata,
+    request: RequestState,
+}
+
+/// One server-side async call. Response operations build the exact `ServerAction` values
+/// consumed by `ServerConnection.apply_call_actions`.
+pub struct AsyncServerCall {
+    priv id: u64,
+    priv call: ServerCall,
+    priv read_pending: bool = false,
+    priv write_pending: bool = false,
+    priv metadata_pending: bool = false,
+    priv finish_pending: bool = false,
+    priv read_tag: Option<Tag> = .None,
+    priv write_tag: Option<Tag> = .None,
+    priv metadata_tag: Option<Tag> = .None,
+    priv finish_op: CallOp = .Finish,
+    priv notify_tag: Option<Tag> = .None,
+    priv notify_fired: bool = false,
+    priv last_read: Option<Vec<u8>> = .None,
+    priv cancelled: bool = false,
+    priv finished: bool = false,
+}
+
+priv fn AsyncServerCall.new(id: u64, move path: str, move metadata: Metadata, request: RequestState) -> AsyncServerCall {
+    let call = ServerCall.new(
+        id.to_u32(),
+        move path,
+        move metadata,
+        .Identity,
+        .None,
+        EnvelopeLimits.default(),
+        request,
+    )
+    AsyncServerCall { id, call }
+}
+
+pub fn AsyncServerCall.id(c: AsyncServerCall) -> u64 { c.id }
+pub fn AsyncServerCall.path(c: AsyncServerCall) -> str { c.call.path() }
+pub fn AsyncServerCall.metadata(c: AsyncServerCall) -> Metadata { c.call.metadata() }
+pub fn AsyncServerCall.is_finished(c: AsyncServerCall) -> bool { c.finished }
+pub fn AsyncServerCall.is_cancelled(c: AsyncServerCall) -> bool { c.cancelled }
+pub fn AsyncServerCall.last_read(c: AsyncServerCall) -> Option<Vec<u8>> { c.last_read.clone() }
+pub fn AsyncServerCall.take_last_read(mut c: AsyncServerCall) -> Option<Vec<u8>> {
+    let out = move c.last_read
+    c.last_read = .None
+    out
+}
+pub fn AsyncServerCall.take_actions(mut c: AsyncServerCall) -> Vec<ServerAction> { c.call.take_actions() }
+
+/// Classic C++ `Request<Method>(path, tag)` registry plus its server completion queue.
+pub struct AsyncCallRegistry {
+    priv cq: ServerCompletionQueue = ServerCompletionQueue.new(),
+    priv requests: Vec<PendingRequest> = [],
+    priv incoming: Vec<IncomingAsyncCall> = [],
+    priv calls: Vec<AsyncServerCall> = [],
+    priv next_call_id: u64 = 1,
+}
+
+pub fn AsyncCallRegistry.new() -> AsyncCallRegistry { AsyncCallRegistry {} }
+pub fn AsyncCallRegistry.with_capacity(max_events: u64) -> AsyncCallRegistry {
+    AsyncCallRegistry { cq: ServerCompletionQueue.with_capacity(max_events) }
+}
+
+priv fn AsyncCallRegistry.mint_id(mut r: AsyncCallRegistry) -> u64 {
+    let id: u64 = r.next_call_id
+    r.next_call_id = r.next_call_id.wrapping_add(1)
+    if r.next_call_id == 0 { r.next_call_id = 1 }
+    id
+}
+
+priv fn AsyncCallRegistry.find_call(r: AsyncCallRegistry, call_id: u64) -> Option<u64> {
+    for i in 0..r.calls.len() {
+        if r.calls[i].id == call_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn AsyncCallRegistry.call_index(r: AsyncCallRegistry, call_id: u64) -> u64 fails { Status } {
+    match r.find_call(call_id) {
+        .Some(index) => index,
+        .None => fail Status.failed_precondition("unknown async server call"),
+    }
+}
+
+/// Arms one method request. A queued matching incoming RPC is activated immediately;
+/// otherwise the request remains pending until `accept_call` or `shutdown`.
+pub fn AsyncCallRegistry.request_call(mut r: AsyncCallRegistry, path: str, tag: Tag) -> Option<u64> {
+    if r.cq.is_shutdown() { return .None }
+    if !r.cq.try_track_pending() { return .None }
+    for i in 0..r.incoming.len() {
+        if r.incoming[i].path == path {
+            let .Some(found) = r.incoming.try_remove(i) else { return .None }
+            let IncomingAsyncCall { id, path: found_path, metadata, request } = move found
+            r.calls.push(AsyncServerCall.new(id, move found_path, move metadata, request))
+            r.cq.complete_pending(tag, true, .IncomingCall)
+            return .Some(id)
+        }
+    }
+    r.requests.push(PendingRequest { path: path.clone(), tag })
+    .None
+}
+
+/// Announces one incoming RPC. Matching armed requests are completed in FIFO order.
+/// Without a match, the call is either queued for a later arm or answered UNIMPLEMENTED.
+/// Returns its stable id in all three cases.
+pub fn AsyncCallRegistry.accept_call(
+    mut r: AsyncCallRegistry,
+    move path: str,
+    move metadata: Metadata,
+    request: RequestState,
+    queue_unregistered: bool,
+) -> u64 {
+    let id: u64 = r.mint_id()
+    for i in 0..r.requests.len() {
+        if r.requests[i].path == path {
+            let .Some(found) = r.requests.try_remove(i) else { return id }
+            r.calls.push(AsyncServerCall.new(id, move path, move metadata, request))
+            r.cq.complete_pending(found.tag, true, .IncomingCall)
+            return id
+        }
+    }
+    if queue_unregistered && !r.cq.is_shutdown() {
+        r.incoming.push(IncomingAsyncCall { id, path, metadata, request })
+        return id
+    }
+    let call = AsyncServerCall.new(id, move path, move metadata, request)
+    call.finished = true
+    call.call.finish(Status.unimplemented("unknown gRPC method"))
+    r.calls.push(move call)
+    id
+}
+
+pub fn AsyncCallRegistry.try_next(mut r: AsyncCallRegistry) -> NextResult { r.cq.try_next() }
+pub fn AsyncCallRegistry.async_next(mut r: AsyncCallRegistry, now_ns: u64, deadline_ns: u64) -> NextResult {
+    r.cq.async_next(now_ns, deadline_ns)
+}
+pub fn AsyncCallRegistry.is_shutdown(r: AsyncCallRegistry) -> bool { r.cq.is_shutdown() }
+pub fn AsyncCallRegistry.is_drained(r: AsyncCallRegistry) -> bool { r.cq.is_drained() }
+pub fn AsyncCallRegistry.pending_count(r: AsyncCallRegistry) -> u64 { r.cq.pending_count() }
+pub fn AsyncCallRegistry.pending_request_count(r: AsyncCallRegistry) -> u64 { r.requests.len() }
+pub fn AsyncCallRegistry.queued_incoming_count(r: AsyncCallRegistry) -> u64 { r.incoming.len() }
+pub fn AsyncCallRegistry.call_count(r: AsyncCallRegistry) -> u64 { r.calls.len() }
+pub fn AsyncCallRegistry.set_alarm(mut r: AsyncCallRegistry, deadline_ns: u64, tag: Tag) -> AlarmId {
+    r.cq.set_alarm(deadline_ns, tag)
+}
+pub fn AsyncCallRegistry.cancel_alarm(mut r: AsyncCallRegistry, id: AlarmId) -> bool { r.cq.cancel_alarm(id) }
+
+pub fn AsyncCallRegistry.notify_when_done(mut r: AsyncCallRegistry, call_id: u64, tag: Tag) fails { Status } {
+    let index: u64 = r.call_index(call_id)?
+    if r.calls[index].notify_tag is .Some(_) {
+        fail Status.failed_precondition("AsyncNotifyWhenDone already registered")
+    }
+    if !r.cq.try_track_pending() { fail Status.cancelled("completion queue is shut down") }
+    r.calls[index].notify_tag = .Some(tag)
+    if r.calls[index].finished || r.calls[index].cancelled {
+        r.calls[index].notify_fired = true
+        r.cq.complete_pending(tag, true, .NotifyWhenDone)
+    }
+}
+
+pub fn AsyncCallRegistry.send_initial_metadata(
+    mut r: AsyncCallRegistry,
+    call_id: u64,
+    move metadata: Metadata,
+    tag: Tag,
+) fails { Status } {
+    let index: u64 = r.call_index(call_id)?
+    if r.calls[index].finished || r.calls[index].cancelled {
+        fail Status.failed_precondition("async server call is finished")
+    }
+    if r.calls[index].metadata_pending || r.calls[index].write_pending || r.calls[index].call.has_sent_headers() {
+        fail Status.failed_precondition("initial metadata already in flight or sent")
+    }
+    if !r.cq.try_track_pending() { fail Status.cancelled("completion queue is shut down") }
+    let sent = try r.calls[index].call.send_initial_metadata(move metadata)
+    if sent is .Err(status) {
+        r.cq.untrack_pending()
+        fail status
+    }
+    r.calls[index].metadata_pending = true
+    r.calls[index].metadata_tag = .Some(tag)
+}
+
+pub fn AsyncCallRegistry.read(mut r: AsyncCallRegistry, call_id: u64, tag: Tag) fails { Status } {
+    let index: u64 = r.call_index(call_id)?
+    if r.calls[index].finished || r.calls[index].cancelled {
+        fail Status.failed_precondition("async server call is finished")
+    }
+    if r.calls[index].read_pending {
+        fail Status.failed_precondition("another async server read is already in flight")
+    }
+    if !r.cq.try_track_pending() { fail Status.cancelled("completion queue is shut down") }
+    r.calls[index].read_pending = true
+    r.calls[index].read_tag = .Some(tag)
+}
+
+pub fn AsyncCallRegistry.write(
+    mut r: AsyncCallRegistry,
+    call_id: u64,
+    move payload: Vec<u8>,
+    tag: Tag,
+) fails { Status } {
+    let index: u64 = r.call_index(call_id)?
+    if r.calls[index].finished || r.calls[index].cancelled {
+        fail Status.failed_precondition("async server call is finished")
+    }
+    if r.calls[index].write_pending || r.calls[index].metadata_pending {
+        fail Status.failed_precondition("another async server write is already in flight")
+    }
+    if !r.cq.try_track_pending() { fail Status.cancelled("completion queue is shut down") }
+    let sent = try r.calls[index].call.send_message(move payload)
+    if sent is .Err(status) {
+        r.cq.untrack_pending()
+        fail status
+    }
+    r.calls[index].write_pending = true
+    r.calls[index].write_tag = .Some(tag)
+    r.calls[index].finish_op = .Write
+}
+
+pub fn AsyncCallRegistry.write_and_finish(
+    mut r: AsyncCallRegistry,
+    call_id: u64,
+    move payload: Vec<u8>,
+    status: Status,
+    tag: Tag,
+) fails { Status } {
+    let index: u64 = r.call_index(call_id)?
+    if r.calls[index].finished || r.calls[index].cancelled {
+        fail Status.failed_precondition("async server call is finished")
+    }
+    if r.calls[index].write_pending || r.calls[index].metadata_pending {
+        fail Status.failed_precondition("another async server write is already in flight")
+    }
+    if !r.cq.try_track_pending() { fail Status.cancelled("completion queue is shut down") }
+    if status.code is .Ok {
+        let sent = try r.calls[index].call.send_message(move payload)
+        if sent is .Err(send_status) {
+            r.cq.untrack_pending()
+            fail send_status
+        }
+    }
+    r.calls[index].call.finish(status)
+    r.calls[index].finished = true
+    r.calls[index].write_pending = true
+    r.calls[index].finish_pending = true
+    r.calls[index].write_tag = .Some(tag)
+    r.calls[index].finish_op = .Finish
+}
+
+pub fn AsyncCallRegistry.finish(mut r: AsyncCallRegistry, call_id: u64, status: Status, tag: Tag) fails { Status } {
+    let index: u64 = r.call_index(call_id)?
+    if r.calls[index].finished || r.calls[index].cancelled {
+        fail Status.failed_precondition("async server call is finished")
+    }
+    if r.calls[index].write_pending || r.calls[index].metadata_pending {
+        fail Status.failed_precondition("another async server write is already in flight")
+    }
+    if !r.cq.try_track_pending() { fail Status.cancelled("completion queue is shut down") }
+    r.calls[index].call.finish(status)
+    r.calls[index].finished = true
+    r.calls[index].write_pending = true
+    r.calls[index].finish_pending = true
+    r.calls[index].write_tag = .Some(tag)
+    r.calls[index].finish_op = .Finish
+}
+
+pub fn AsyncCallRegistry.on_wire_initial_metadata_done(mut r: AsyncCallRegistry, call_id: u64, ok: bool) {
+    let .Some(index) = r.find_call(call_id) else { return }
+    if !r.calls[index].metadata_pending { return }
+    r.calls[index].metadata_pending = false
+    if r.calls[index].metadata_tag is .Some(tag) {
+        r.cq.complete_pending(tag, ok, .InitialMetadata)
+    }
+    r.calls[index].metadata_tag = .None
+}
+
+pub fn AsyncCallRegistry.on_wire_message(mut r: AsyncCallRegistry, call_id: u64, move payload: Vec<u8>) {
+    let .Some(index) = r.find_call(call_id) else { return }
+    if !r.calls[index].read_pending { return }
+    r.calls[index].read_pending = false
+    r.calls[index].last_read = .Some(move payload)
+    if r.calls[index].read_tag is .Some(tag) { r.cq.complete_pending(tag, true, .Read) }
+    r.calls[index].read_tag = .None
+}
+
+pub fn AsyncCallRegistry.on_wire_read_closed(mut r: AsyncCallRegistry, call_id: u64) {
+    let .Some(index) = r.find_call(call_id) else { return }
+    if !r.calls[index].read_pending { return }
+    r.calls[index].read_pending = false
+    r.calls[index].last_read = .None
+    if r.calls[index].read_tag is .Some(tag) { r.cq.complete_pending(tag, false, .Read) }
+    r.calls[index].read_tag = .None
+}
+
+priv fn AsyncCallRegistry.fire_notify(mut r: AsyncCallRegistry, index: u64) {
+    if r.calls[index].notify_fired { return }
+    if r.calls[index].notify_tag is .Some(tag) {
+        r.calls[index].notify_fired = true
+        r.calls[index].notify_tag = .None
+        r.cq.complete_pending(tag, true, .NotifyWhenDone)
+    }
+}
+
+pub fn AsyncCallRegistry.on_wire_write_done(mut r: AsyncCallRegistry, call_id: u64, ok: bool) {
+    let .Some(index) = r.find_call(call_id) else { return }
+    if !r.calls[index].write_pending { return }
+    let op: CallOp = r.calls[index].finish_op
+    r.calls[index].write_pending = false
+    if r.calls[index].write_tag is .Some(tag) {
+        let kind: CompletionKind = if op is .Write { .Write } else { .Finish }
+        r.cq.complete_pending(tag, ok, kind)
+    }
+    r.calls[index].write_tag = .None
+    if r.calls[index].finish_pending {
+        r.calls[index].finish_pending = false
+        r.fire_notify(index)
+    }
+}
+
+pub fn AsyncCallRegistry.take_last_read(mut r: AsyncCallRegistry, call_id: u64) -> Option<Vec<u8>> fails { Status } {
+    let index: u64 = r.call_index(call_id)?
+    r.calls[index].take_last_read()
+}
+
+pub fn AsyncCallRegistry.take_actions(mut r: AsyncCallRegistry, call_id: u64) -> Vec<ServerAction> fails { Status } {
+    let index: u64 = r.call_index(call_id)?
+    r.calls[index].take_actions()
+}
+
+/// Cancels one live call. Outstanding operation tags complete false; NotifyWhenDone still
+/// completes exactly once with ok=true, matching gRPC's server-side guarantee.
+pub fn AsyncCallRegistry.cancel(mut r: AsyncCallRegistry, call_id: u64) -> bool {
+    let .Some(index) = r.find_call(call_id) else { return false }
+    if r.calls[index].finished || r.calls[index].cancelled { return false }
+    r.calls[index].cancelled = true
+    r.calls[index].finished = true
+    r.calls[index].call.clear_actions()
+    if r.calls[index].read_pending {
+        r.calls[index].read_pending = false
+        if r.calls[index].read_tag is .Some(tag) { r.cq.complete_pending(tag, false, .Read) }
+        r.calls[index].read_tag = .None
+    }
+    r.on_wire_initial_metadata_done(call_id, false)
+    r.on_wire_write_done(call_id, false)
+    r.fire_notify(index)
+    true
+}
+
+/// Fails unmatched Request tags, cancels live calls, then shuts down the underlying CQ.
+pub fn AsyncCallRegistry.shutdown(mut r: AsyncCallRegistry) {
+    if r.cq.is_shutdown() { return }
+    let requests: Vec<PendingRequest> = std.mem.replace(mut r.requests, [])
+    for request in move requests {
+        r.cq.complete_pending(request.tag, false, .IncomingCall)
+    }
+    r.incoming.clear()
+    for i in 0..r.calls.len() {
+        let id: u64 = r.calls[i].id
+        let _ = r.cancel(id)
+    }
+    r.cq.shutdown()
+}

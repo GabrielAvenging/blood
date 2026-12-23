@@ -23,7 +23,7 @@ Package {
 
 Only `name` is required: up to 128 ASCII letters, digits, `_`, `-` and `.`, such as `app` or `ui.app`. Each part between dots starts with a letter or `_`.
 
-- **Programs:** `entry` is the default. Public, parameterless, non-generic root-package `main`s run by name with `caps`. With `entry`, only it provides `std.Unsafe` among `main`s (`ffi`); tests and needs-free cdylib `@export`s differ.
+- **Programs:** every public `fn main()` in your package is a program: `blood run app.tools.main`. `entry` is the default. If it's set, other `main`s can't `provide { std.Unsafe }`.
 - **Sources:** `.Blood` fetches at your compiler's `vX.Y.Z` tag. `.Path { path: "../shared" }` names a workspace folder relative to this package; without `source`, find the member by name. `.Git { url, tag | branch | rev, path? }` names a repository (`path` picks a subfolder). `package.lock` pins contents.
 - **Capabilities:** without `caps`, `needs` set the ceiling. Otherwise allow only some of `.Fs .Net .Process .Env .Stdio .Tty .Clock .Random .Db .Scheduler`; `[]` allows none. Tests also get `test_caps`. For a workspace dependency, your `caps` and its `Dep.caps` must cover what it declares and passes on (including your `test_caps` for `test_deps`).
 - **External packages get nothing by default.** Direct dependencies get their `Dep { caps }`. Others need a `Grant` for access; `via` starts at the package you added. `blood pkg add http` prints these lines (`--caps` covers only the `Dep`). Run `blood pkg lock`. A `deps` package can't also have a `Grant`.
@@ -37,7 +37,7 @@ Only `name` is required: up to 128 ASCII letters, digits, `_`, `-` and `.`, such
 Workspace { members: ["app", "pkg/*"] }
 ```
 
-`members` is required (`pkg/*` is one level, `pkg/**` all of them). The optional fields are `grants`, `toolchain` (see Compiler version below) and `default`, a list of members that has no effect yet. A command covers every member unless you name what to check or test. Start with `blood new [PATH]` (`--lib`, `--workspace`), then `blood check && blood test && blood build app.main -o ./demo` (Clang 16+).
+`members` is required (`pkg/*` is one level, `pkg/**` all of them). The optional fields are `grants`, `toolchain` (see Compiler version below) and `default` (no effect yet). A command covers every member unless you name what to check or test. Start with `blood new [PATH]` (`--lib`, `--workspace`), then `blood check && blood test && blood build app.main -o ./demo` (Clang 16+).
 
 Put tests in a sibling `foo_tests.blood` (`*_spec.blood`, `tests.blood` and inline `test` also work). Without `batches`, test files go in their own batch that builds skip. With it, say so yourself: `Batch { name: "tests", marks: [.Test, .Leaf], include: [...], exclude: [...] }`. The first batch that matches a file claims it. In a workspace, these paths start at its root (`pkg/app/*.blood`), otherwise at the package. Here `*` matches in subfolders too, and a folder's name covers everything in it.
 

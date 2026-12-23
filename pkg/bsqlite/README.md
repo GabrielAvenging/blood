@@ -49,6 +49,14 @@ Format follows SQLite 3: 100-byte header (page size 1→65536, format 1–2, `us
 
 **Durability:** `PRAGMA foreign_keys` defaults OFF per connection and must be toggled outside transactions (changing it inside one is a no-op); deferred checks run at `COMMIT`, transaction-opening `RELEASE`, or autocommit completion (including `RETURNING` reset/finish), and toggling `defer_foreign_keys` off mid-transaction can forget violations. WAL commits flush every commit by default (and under explicit `FULL`/`EXTRA`). `synchronous=NORMAL` defers the WAL commit flush to checkpoint (**can lose recent commits on power failure**) and in `DELETE` mode omits the pre-arm journal sync and the post-unlink directory sync. `OFF` behaves like `NORMAL` in WAL mode (skips the per-commit drain; checkpoints still drain the log) and performs no syncs in `DELETE` mode. `fullfsync` defaults `OFF` (`fdatasync` on Linux; `F_BARRIERFSYNC` or `fsync` on macOS); when `ON` and a per-commit WAL drain runs (i.e. default/`FULL`/`EXTRA`, not `NORMAL` or `OFF`), it upgrades that drain to `fsync` on Linux or `F_FULLFSYNC` on macOS.
 
+## Expression indexes
+
+An existing expression index blocks writes to the entire database, including writes to unrelated tables and `DROP INDEX` on the index itself. Creating an expression index is also unsupported.
+
+If an expression index blocks the initial writer open, the `bsqlite` CLI names the index in its error. Live `CREATE INDEX`, mid-script refreshes, `PRAGMA integrity_check`, and direct library or C ABI calls still report `unsupported SQLite feature` or `Error.Unsupported`.
+
+Reads still work. Lookups, joins and counts use a table scan or another eligible index. An explicit `INDEXED BY` on a complete expression index scans the whole index on rowid tables and is refused on `WITHOUT ROWID` tables.
+
 ## File access and limits
 
 On POSIX a read-only batch runs while SQLite commits and checkpoints in WAL mode: one snapshot per statement or one pinned snapshot for an explicit read transaction. Idle readers hold only shared presence locks, not a read mark; long transactions delay checkpoints and WAL reuse. Unrecognized rollback journals, unknown WAL versions, mismatched page sizes, or WAL headers disagreeing with a live `-shm` fail closed; contention returns `database is locked` — retry the batch. Without a live index, main plus `-wal` can be read without `-shm` (a zeroed/torn header means an empty log, as in SQLite recovery); an index appearing mid-scan discards the batch.

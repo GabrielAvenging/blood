@@ -432,6 +432,193 @@ test "an exact 65536-byte SELECT followed by a 0-byte DML statement needs no tem
     }
 }
 
+/// Replace every exact match of `pat` with equal-length `rep` in a `MemFs` file.
+priv fn patch_db_bytes(path: str, pat: [u8], rep: [u8], expect_hits: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert pat.len == rep.len
+    let img: Vec<u8> = std.sys.Fs.read(path)?
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i + pat.len <= img.len() {
+        if img[i..i + pat.len].eq(pat) {
+            for k in 0..rep.len { img[i + k] = rep[k] }
+            hits += 1u64
+        }
+        i += 1u64
+    }
+    assert hits == expect_hits
+    std.sys.Fs.write(path, img)?
+}
+
+test "expression index allows reads, refuses writes and DROP with its name, and leaves data unchanged" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let seed: str = "PRAGMA page_size=4096; CREATE TABLE books(id INTEGER PRIMARY KEY, title TEXT); CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO books VALUES (1, 'Emma'), (2, 'Dune'); CREATE INDEX books_lower ON books(title       );"
+        assert exec_words(["/expr.db", seed]) == 0u8
+        patch_db_bytes("/expr.db", b"(title       )", b"(lower(title))", 1u64)?
+        let before: Vec<u8> = std.sys.Fs.read("/expr.db")?
+
+        // Read query works and reports a full table scan (expression index is not used).
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/expr.db", "SELECT id FROM books WHERE lower(title) = 'dune'"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "2\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["--plan", "/expr.db", "SELECT id FROM books WHERE lower(title) = 'dune'"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "2\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "plan: full table scan\n"
+
+        // Indexed-table write, unrelated-table write, DROP INDEX, DROP TABLE, mixed read+write,
+        // and journal-mode upgrade all fail initial writer admission and name the blocking index.
+        let want_blocked: str = "bsqlite: unsupported SQLite feature: expression index \"books_lower\" blocks writes to this database\n"
+        let refused: Vec<str> = [
+            "INSERT INTO books VALUES (3, 'Ulysses')",
+            "INSERT INTO notes VALUES (1, 'unrelated table')",
+            "DROP INDEX books_lower",
+            "DROP TABLE notes",
+            "SELECT 'early'; INSERT INTO notes VALUES (1, 'unrelated table')",
+            "PRAGMA journal_mode = WAL",
+        ]
+        for sql in refused {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert exec_words(["/expr.db", sql.clone()]) == 1u8
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
+            assert std.sys.Stdio.Capture.stderr_text()? == want_blocked
+        }
+
+        // Database bytes, rows, and schema are unchanged after refused writes and DROPs.
+        assert std.sys.Fs.read("/expr.db")?.view_of().eq(before.view_of())
+        assert !std.sys.Fs.exists("/expr.db-wal")?
+        assert !std.sys.Fs.exists("/expr.db-journal")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/expr.db", "SELECT id, title FROM books ORDER BY id; SELECT count(*) FROM notes; SELECT name FROM sqlite_schema WHERE type='index' ORDER BY name;"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\tEmma\n2\tDune\n0\nbooks_lower\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        // Read-only PRAGMA integrity_check stays generic.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/expr.db", "PRAGMA integrity_check"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "bsqlite: unsupported SQLite feature\n"
+
+        // WAL-mode database without a pre-existing -shm still names the blocking index on
+        // initial writer admission (no post-hoc reopen / recovered-flag drop).
+        let wal_img: Vec<u8> = std.sys.Fs.read("/expr.db")?
+        wal_img[18] = 2u8
+        wal_img[19] = 2u8
+        let wal_before: Vec<u8> = wal_img.clone()
+        std.sys.Fs.write("/wal.db", wal_img)?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/wal.db", "SELECT id FROM books WHERE lower(title) = 'dune'"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "2\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/wal.db", "INSERT INTO notes VALUES (1, 'unrelated table')"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == want_blocked
+        assert std.sys.Fs.read("/wal.db")?.view_of().eq(wal_before.view_of())
+    }
+}
+
+test "expression index CLI admission diagnostics escape/truncate safely and do not mislabel other unsupported schema" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let generic: str = "bsqlite: unsupported SQLite feature\n"
+
+        // Control bytes (ESC, LF) in an existing index name are escaped via std.json.push_str_with.
+        assert exec_words(["/esc.db", "PRAGMA page_size=4096; CREATE TABLE t(a TEXT); CREATE INDEX \"ix_bad_12345\" ON t(a       );"]) == 0u8
+        patch_db_bytes("/esc.db", b"ix_bad_12345", b"ix\x1b[31m\nend!", 2u64)?
+        patch_db_bytes("/esc.db", b"(a       )", b"(lower(a))", 1u64)?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/esc.db", "INSERT INTO t VALUES ('x')"]) == 1u8
+        let esc_err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert esc_err == "bsqlite: unsupported SQLite feature: expression index \"ix\\u001b[31m\\nend!\" blocks writes to this database\n"
+        assert !esc_err.contains("\u{001b}")
+
+        // DEL, C1 (U+0085), and BiDi override (U+202E) are escaped.
+        assert exec_words(["/bidi.db", "PRAGMA page_size=4096; CREATE TABLE t(a TEXT); CREATE INDEX \"ix_bidi_123456\" ON t(a       );"]) == 0u8
+        patch_db_bytes("/bidi.db", b"ix_bidi_123456", b"ix_bidi_\x7f\xc2\x85\xe2\x80\xae", 2u64)?
+        patch_db_bytes("/bidi.db", b"(a       )", b"(lower(a))", 1u64)?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/bidi.db", "INSERT INTO t VALUES ('x')"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "bsqlite: unsupported SQLite feature: expression index \"ix_bidi_\\u007f\\u0085\\u202e\" blocks writes to this database\n"
+
+        // Embedded quotes and backslashes are escaped.
+        assert exec_words(["/quote.db", "PRAGMA page_size=4096; CREATE TABLE t(a TEXT); CREATE INDEX \"ix\"\"q\\123\" ON t(a       );"]) == 0u8
+        patch_db_bytes("/quote.db", b"(a       )", b"(lower(a))", 1u64)?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/quote.db", "INSERT INTO t VALUES ('x')"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "bsqlite: unsupported SQLite feature: expression index \"ix\\\"q\\\\123\" blocks writes to this database\n"
+
+        // Overlong index names truncate cleanly on a UTF-8 scalar boundary.
+        let long_name: str = x_run(150u64)?
+        let cap_name: str = x_run(128u64)?
+        assert exec_words(["/long.db", "PRAGMA page_size=4096; CREATE TABLE t(a TEXT); CREATE INDEX $long_name ON t(a       );"]) == 0u8
+        patch_db_bytes("/long.db", b"(a       )", b"(lower(a))", 1u64)?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/long.db", "INSERT INTO t VALUES ('x')"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "bsqlite: unsupported SQLite feature: expression index \"${cap_name}\" (truncated) blocks writes to this database\n"
+
+        let u126: str = x_run(126u64)?
+        assert exec_words(["/utf8.db", "PRAGMA page_size=4096; CREATE TABLE t(a TEXT); CREATE INDEX \"${u126}\u{1F600}\" ON t(a       );"]) == 0u8
+        patch_db_bytes("/utf8.db", b"(a       )", b"(lower(a))", 1u64)?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/utf8.db", "INSERT INTO t VALUES ('x')"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "bsqlite: unsupported SQLite feature: expression index \"${u126}\" (truncated) blocks writes to this database\n"
+
+        // On-disk index with an unknown collation stays generic on write.
+        assert exec_words(["/coll.db", "PRAGMA page_size=4096; CREATE TABLE t(a TEXT); CREATE INDEX t_coll ON t(a COLLATE BINARY); INSERT INTO t VALUES ('ok');"]) == 0u8
+        patch_db_bytes("/coll.db", b"COLLATE BINARY", b"COLLATE FOOBAR", 1u64)?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/coll.db", "SELECT count(*) FROM t"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/coll.db", "INSERT INTO t VALUES ('x')"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == generic
+
+        // Earlier admission refusal (schema_format != 4) is not mislabeled as the expression index.
+        assert exec_words(["/fmt.db", "PRAGMA page_size=4096; CREATE TABLE t(a TEXT); CREATE INDEX t_lower ON t(a       );"]) == 0u8
+        patch_db_bytes("/fmt.db", b"(a       )", b"(lower(a))", 1u64)?
+        let fmt_img: Vec<u8> = std.sys.Fs.read("/fmt.db")?
+        fmt_img[47] = 1u8
+        std.sys.Fs.write("/fmt.db", fmt_img)?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/fmt.db", "INSERT INTO t VALUES ('x')"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == generic
+
+        // Tampered sqlite_schema row whose SQL index name disagrees with `name` stays generic.
+        assert exec_words(["/mis.db", "PRAGMA page_size=4096; CREATE TABLE t(a TEXT); CREATE INDEX books_lower ON t(a       );"]) == 0u8
+        patch_db_bytes("/mis.db", b"CREATE INDEX books_lower", b"CREATE INDEX other_lower", 1u64)?
+        patch_db_bytes("/mis.db", b"(a       )", b"(lower(a))", 1u64)?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["/mis.db", "INSERT INTO t VALUES ('x')"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == generic
+
+        // Live CREATE INDEX and other unsupported DDL remain generic; partial indexes still work.
+        let other_ddl: Vec<str> = [
+            "CREATE TABLE t(a TEXT); CREATE INDEX t_lower ON t(lower(a))",
+            "CREATE TABLE t(a TEXT); CREATE INDEX t_coll ON t(a COLLATE FOO)",
+            "CREATE TABLE t(a TEXT); CREATE INDEX t_nulls ON t(a NULLS FIRST)",
+            "CREATE TABLE t(a TEXT); CREATE TEMP INDEX t_tmp ON t(lower(a))",
+            "CREATE VIRTUAL TABLE vt USING rtree(id, x0, x1)",
+            "CREATE TABLE t(a INT DEFAULT (custom_udf(1)))",
+        ]
+        for sql in other_ddl {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert exec_words([":memory:", sql.clone()]) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()? == generic
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words([":memory:", "CREATE TABLE t(a TEXT); CREATE INDEX t_part ON t(a) WHERE lower(a) = 'dune'; INSERT INTO t VALUES ('Dune'); SELECT a FROM t;"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "Dune\n"
+    }
+}
+
 test "read-only CLI batches allow BEGIN and SAVEPOINT without taking a writer lease" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
         mem_db()?

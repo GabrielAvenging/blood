@@ -2,8 +2,7 @@
 //
 // Shapes single-line `TextRun` entries into normalized textured quads backed by a single
 // square R8 alpha atlas (1 px outer zero-alpha border and 1 px gutter between packed
-// runs, safe for `CLAMP_TO_EDGE` linear filtering). Multi-line wrapping
-// and ellipsis truncation are handled in a later change.
+// runs, safe for `CLAMP_TO_EDGE` linear filtering). Blood wraps and ellipsizes before submission.
 //
 // Threading and lifetime contract:
 // - Instances are NOT internally synchronized; callers must serialize all access on the

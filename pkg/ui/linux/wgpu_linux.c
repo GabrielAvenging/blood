@@ -738,6 +738,10 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
     configure_targets(g);
 }
 
+void ui_gpu_retire_swapchain(UiGpu *g) {
+    if (g) g->surface_ok = false;
+}
+
 bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
     if (!g) return false;
     bool ok = ui_text_register_face(g->text, face, spec, spec_len, weight);
@@ -1707,6 +1711,8 @@ void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)g; (void)width_pt; (void)height_pt; (void)scale;
 }
+
+void ui_gpu_retire_swapchain(UiGpu *g) { (void)g; }
 
 uint64_t ui_gpu_render_scene(
     UiGpu *g,

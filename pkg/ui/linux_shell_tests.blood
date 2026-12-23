@@ -2956,6 +2956,7 @@ static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .wake_fds = { -1, -1 } };
 static WaylandRegistry registry = { .shell = &s };
 static int peer;
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 
 static uint32_t id(void *proxy) { return wl_proxy_get_id(proxy); }
 
@@ -3449,6 +3450,8 @@ uint64_t ui_gpu_render_scene(
     return next_rc;
 }
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+static int retired = 0;
+void ui_gpu_retire_swapchain(UiGpu *) { retired++; }
 void ui_gpu_set_icon_run_prefix(UiGpu *, uint32_t) {}
 UiText *ui_gpu_text(UiGpu *) { return NULL; }
 float ui_text_measure(UiText *, float, const uint8_t *, uint64_t, float, uint32_t, const uint8_t *, uint64_t) { return 0.0f; }
@@ -3461,6 +3464,24 @@ static int send_callback_done(int fd, struct wl_callback *cb) {
     if (!cb) return -1;
     uint32_t done[3] = { wl_proxy_get_id((struct wl_proxy *)cb), 12u << 16, 0u };
     return write(fd, done, sizeof(done)) == (ssize_t)sizeof(done) ? 0 : -1;
+}
+
+typedef struct { int fd; uint32_t done[3]; } LateDone;
+static void *done_soon(void *arg) {
+    LateDone *late = (LateDone *)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+    nanosleep(&ts, NULL);
+    ssize_t wr = write(late->fd, late->done, sizeof(late->done));
+    (void)wr;
+    return NULL;
+}
+
+static bool hide(LinuxShell *s) {
+    ui_shell_core_set_visible(&s->core, false);
+    bool ok = wayland_set_visible(s) == 1uLL && s->frame_cb == NULL && !s->frame_skipped && !s->repaint_pending;
+    s->configured = true;
+    ui_shell_core_set_visible(&s->core, true);
+    return ok;
 }
 
 static void *close_soon(void *arg) {
@@ -3526,14 +3547,22 @@ int main(void) {
     if (blood_linux_poll(host, 0uLL, ev, 4uLL) != 1uLL) return 15;
     if (ev[0].kind != EV_RESIZE || ev[0].a != 1600 || ev[0].b != 800 || s.repaint_pending) return 16;
 
-    // 4. Hiding the window drops the callback and clears the skipped-frame flag.
+    // 4. Hiding waits for the last frame, and only a frame never shown costs the swapchain.
     present(host);
     if (renders != 5 || !s.frame_cb) return 17;
-    s.frame_skipped = true;
-    ui_shell_core_set_visible(&s.core, false);
-    if (wayland_set_visible(&s) != 1uLL || s.frame_cb != NULL || s.frame_skipped) return 18;
-    s.configured = true;
-    ui_shell_core_set_visible(&s.core, true);
+    LateDone late = { sv[1], { wl_proxy_get_id((struct wl_proxy *)s.frame_cb), 12u << 16, 0u } };
+    pthread_t shown;
+    if (pthread_create(&shown, NULL, done_soon, &late) != 0) return 18;
+    bool hid = hide(&s);
+    if (pthread_join(shown, NULL) != 0 || !hid || retired != 0) return 27;
+    if (!hide(&s) || retired != 0) return 28;
+    present(host);
+    if (renders != 6 || !s.frame_cb) return 29;
+    uint64_t hide_ns = mono_ns();
+    if (!hide(&s) || retired != 1 || mono_ns() - hide_ns < WL_FRAME_WAIT_NS) return 30;
+    present(host);
+    present(host);
+    if (renders != 7 || !s.frame_skipped || !hide(&s) || retired != 2) return 31;
 
     // 5. Closing cancels a frame wait promptly (mid-wait wakeup) and blocks later presents.
     if (pipe(s.wake_fds) != 0) return 19;
@@ -3542,14 +3571,14 @@ int main(void) {
         if (fl >= 0) (void)fcntl(s.wake_fds[i], F_SETFL, fl | O_NONBLOCK);
     }
     present(host);
-    if (renders != 6 || !s.frame_cb) return 20;
+    if (renders != 8 || !s.frame_cb) return 20;
     pthread_t th;
     if (pthread_create(&th, NULL, close_soon, &s) != 0) return 21;
     if (wayland_frame_ready(&s)) { pthread_join(th, NULL); return 22; }
     if (pthread_join(th, NULL) != 0 || s.frame_skipped) return 23;
     if (wayland_frame_ready(&s)) return 24;
     present(host);
-    if (renders != 6) return 25;
+    if (renders != 8) return 25;
     wayland_drop_frame(&s);
     close(s.wake_fds[0]);
     close(s.wake_fds[1]);
@@ -3557,7 +3586,284 @@ int main(void) {
     s.wake_fds[1] = -1;
     wl_display_disconnect(s.wl_dpy);
     close(sv[1]);
-    return renders == 6 ? 0 : 26;
+    return renders == 8 ? 0 : 26;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "a Wayland window shown again gets back its title, app id, minimum size, decoration and fullscreen, and never acks a configure from before it hid" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        // A thread answers over a socket pair as the compositor, and logs each toplevel it is asked for.
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+#define STALE 999u
+#define MAPS 11u
+
+UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t, uint32_t, float) { return (UiGpu *)surf->wl_surface; }
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
+
+// How a new toplevel's first commit is answered: with its size and states, without them, or never.
+// REFUSE answers a later fullscreen request with the old state.
+enum { STATES, BARE, SILENT, REFUSE };
+static _Atomic int answer = STATES;
+static _Atomic uint32_t live; // toplevels the compositor still holds
+
+typedef struct { char title[32], app_id[32]; uint32_t min_w, min_h, deco_mode, acks; bool full; } Toplevel;
+static Toplevel tops[MAPS + 1u];
+static uint32_t top_n;
+
+// Every event sent here is its interface's first, opcode 0.
+static void event(int fd, uint32_t id, const uint32_t *args, uint32_t n) {
+    uint32_t msg[16] = { id, ((2u + n) * 4u) << 16 };
+    assert(n <= 14u);
+    memcpy(msg + 2, args, n * 4u);
+    assert(write(fd, msg, (2u + n) * 4u) == (ssize_t)((2u + n) * 4u));
+}
+
+static void global(int fd, uint32_t registry, uint32_t name, const char *iface, uint32_t version) {
+    uint32_t args[14] = { name, (uint32_t)strlen(iface) + 1u };
+    assert(args[1] <= 44u);
+    memcpy(args + 2, iface, args[1]);
+    uint32_t end = 2u + (args[1] + 3u) / 4u;
+    args[end] = version;
+    event(fd, registry, args, end + 1u);
+}
+
+static void copy_string(char *dst, size_t cap, const uint32_t *a, uint32_t size) {
+    assert(size >= 4u && a[0] > 0u && a[0] <= cap && a[0] <= size - 4u);
+    memcpy(dst, a + 1, a[0]);
+    assert(dst[a[0] - 1u] == '\0');
+}
+
+enum TopState { TOP_WINDOWED, TOP_FULLSCREEN };
+
+static void top_states(int fd, uint32_t top, enum TopState state) {
+    if (state == TOP_FULLSCREEN) event(fd, top, (uint32_t[]){ 800, 600, 4, XDG_TOPLEVEL_STATE_FULLSCREEN }, 4);
+    else event(fd, top, (uint32_t[]){ 0, 0, 0 }, 3);
+}
+
+static void *compositor(void *arg) {
+    int fd = *(int *)arg;
+    uint32_t registry = 0, comp = 0, base = 0, decos = 0, surface = 0;
+    uint32_t xdg = 0, top = 0, deco = 0, old_xdg = 0, serial = 0;
+    bool configure = false, mapped = false;
+    uint32_t head[2], a[64];
+    while (recv(fd, head, sizeof(head), MSG_WAITALL) == (ssize_t)sizeof(head)) {
+        assert((head[1] >> 16) >= 8u);
+        uint32_t id = head[0], op = head[1] & 0xffffu, size = (head[1] >> 16) - 8u;
+        assert(size <= sizeof(a) && size % 4u == 0u);
+        memset(a, 0, sizeof(a));
+        assert(size == 0u || recv(fd, a, size, MSG_WAITALL) == (ssize_t)size);
+        assert(id != 0u && id != old_xdg);
+        Toplevel *t = &tops[top_n];
+        if (id == 1u && op == WL_DISPLAY_SYNC) {
+            event(fd, a[0], (uint32_t[]){ 0 }, 1);
+        } else if (id == 1u && op == WL_DISPLAY_GET_REGISTRY) {
+            registry = a[0];
+            global(fd, registry, 1, "wl_compositor", 4);
+            global(fd, registry, 2, "xdg_wm_base", 1);
+            global(fd, registry, 3, "zxdg_decoration_manager_v1", 1);
+        } else if (id == registry && op == WL_REGISTRY_BIND) {
+            assert(size >= 16u && a[0] >= 1u && a[0] <= 3u);
+            *(a[0] == 1u ? &comp : a[0] == 2u ? &base : &decos) = a[size / 4u - 1u];
+        } else if (id == comp && op == WL_COMPOSITOR_CREATE_SURFACE) {
+            surface = a[0];
+        } else if (id == base && op == XDG_WM_BASE_GET_XDG_SURFACE) {
+            assert(xdg == 0u);
+            xdg = a[0];
+        } else if (id == xdg && op == XDG_SURFACE_GET_TOPLEVEL) {
+            assert(top == 0u && top_n < MAPS);
+            top = a[0];
+            top_n++;
+            atomic_fetch_add(&live, 1u);
+            configure = true;
+            mapped = false;
+        } else if (id == xdg && op == XDG_SURFACE_ACK_CONFIGURE) {
+            assert(a[0] == serial);
+            t->acks++;
+        } else if (id == xdg && op == XDG_SURFACE_DESTROY) {
+            assert(top == 0u);
+            old_xdg = xdg;
+            xdg = 0;
+            atomic_fetch_sub(&live, 1u);
+        } else if (id == decos && op == ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION) {
+            assert(deco == 0u && a[1] == top);
+            deco = a[0];
+        } else if (id == deco && op == ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE) {
+            t->deco_mode = a[0];
+        } else if (id == deco && op == ZXDG_TOPLEVEL_DECORATION_V1_DESTROY) {
+            assert(top != 0u);
+            deco = 0;
+        } else if (id == top && op == XDG_TOPLEVEL_DESTROY) {
+            assert(deco == 0u && xdg != 0u);
+            top = 0;
+        } else if (id == top && op == XDG_TOPLEVEL_SET_TITLE) {
+            copy_string(t->title, sizeof(t->title), a, size);
+        } else if (id == top && op == XDG_TOPLEVEL_SET_APP_ID) {
+            copy_string(t->app_id, sizeof(t->app_id), a, size);
+        } else if (id == top && op == XDG_TOPLEVEL_SET_MIN_SIZE) {
+            t->min_w = a[0];
+            t->min_h = a[1];
+        } else if (id == top && (op == XDG_TOPLEVEL_SET_FULLSCREEN || op == XDG_TOPLEVEL_UNSET_FULLSCREEN)) {
+            bool full = op == XDG_TOPLEVEL_SET_FULLSCREEN;
+            if (!mapped) {
+                t->full = full;
+            } else {
+                enum TopState state = full ? TOP_FULLSCREEN : TOP_WINDOWED;
+                if (atomic_load(&answer) == REFUSE) state = full ? TOP_WINDOWED : TOP_FULLSCREEN;
+                top_states(fd, top, state);
+                event(fd, xdg, (uint32_t[]){ ++serial }, 1);
+            }
+        } else if (id == surface && op == WL_SURFACE_ATTACH) {
+            // The toplevel goes first; this configure crossed its destruction on the wire.
+            assert(a[0] == 0u && xdg == 0u);
+            if (old_xdg) event(fd, old_xdg, (uint32_t[]){ STALE }, 1);
+        } else if (id == surface && op == WL_SURFACE_COMMIT && configure) {
+            configure = false;
+            mapped = true;
+            int how = atomic_load(&answer);
+            if (how == SILENT) continue;
+            if (how == STATES) top_states(fd, top, t->full ? TOP_FULLSCREEN : TOP_WINDOWED);
+            event(fd, deco, (uint32_t[]){ ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE }, 1);
+            event(fd, xdg, (uint32_t[]){ ++serial }, 1);
+        }
+    }
+    return NULL;
+}
+
+static LinuxShell s = { .w_pt = 600u, .h_pt = 400u, .title = "My App", .wake_fds = { -1, -1 } };
+
+static void sync_up(void) { assert(wl_display_roundtrip(s.wl_dpy) >= 0 && !s.dead); }
+static void hide(void) {
+    bool full = s.fullscreen;
+    ui_shell_core_set_visible(&s.core, false);
+    assert(wayland_set_visible(&s) == 1 && !s.configured && !s.dead);
+    assert(!s.xdg_top && !s.xdg_surf && !s.deco && s.fullscreen == full);
+    assert(s.pending_w == 0 && s.pending_h == 0 && !s.pending_full && !s.acked_full);
+}
+static void show(int how) {
+    atomic_store(&answer, how);
+    ui_shell_core_set_visible(&s.core, true);
+    assert(wayland_set_visible(&s) == 1 && s.configured && s.xdg_top && s.deco && !s.dead);
+}
+static void show_fails(void) {
+    ui_shell_core_set_visible(&s.core, true);
+    assert(wayland_set_visible(&s) == 0 && !s.configured && !s.dead);
+    assert(!ui_shell_core_is_visible(&s.core) && !s.xdg_top && !s.xdg_surf && !s.deco);
+}
+
+int main(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    char fd[16];
+    snprintf(fd, sizeof(fd), "%d", sv[0]);
+    assert(setenv("WAYLAND_SOCKET", fd, 1) == 0);
+    pthread_t peer;
+    assert(pthread_create(&peer, NULL, compositor, &sv[1]) == 0);
+    pthread_mutex_init(&s.mu, NULL);
+    ui_shell_core_init(&s.core, true);
+    assert(open_wayland(&s) && !s.fullscreen);
+
+    s.min_w_pt = 200.0f;
+    s.min_h_pt = 100.0f;
+    sync_wayland_min_size(&s);
+    strcpy(s.title, "Doc - My App");
+    wayland_set_title(&s);
+
+    // 2: a fullscreen window comes back fullscreen.
+    assert(wayland_toggle_fullscreen(&s) == 1);
+    sync_up();
+    assert(s.fullscreen && s.w_pt == 800u && s.h_pt == 600u);
+    hide();
+    show(STATES);
+    assert(s.fullscreen);
+
+    // 3: a configure that names no size or state applies none left over from before the hide.
+    hide();
+    s.w_pt = 500u;
+    s.h_pt = 300u;
+    show(BARE);
+    assert(s.fullscreen && s.w_pt == 500u && s.h_pt == 300u);
+
+    // 4, 5: toggling while hidden decides how the window comes back.
+    hide();
+    assert(wayland_toggle_fullscreen(&s) == 1 && !s.fullscreen);
+    show(STATES);
+    assert(!s.fullscreen);
+    hide();
+    assert(wayland_toggle_fullscreen(&s) == 1 && s.fullscreen);
+    show(STATES);
+    assert(s.fullscreen && s.w_pt == 800u && s.h_pt == 600u);
+
+    // 6: nor does such a configure bring back a fullscreen state turned off while hidden.
+    hide();
+    assert(wayland_toggle_fullscreen(&s) == 1);
+    show(BARE);
+    assert(!s.fullscreen);
+
+    // 7: leaving fullscreen while shown sticks.
+    assert(wayland_toggle_fullscreen(&s) == 1);
+    sync_up();
+    assert(s.fullscreen);
+    assert(wayland_toggle_fullscreen(&s) == 1);
+    sync_up();
+    assert(!s.fullscreen);
+    hide();
+    show(STATES);
+    assert(!s.fullscreen);
+
+    // 8: a request answered with the old state can be made again, and survives the hide.
+    atomic_store(&answer, REFUSE);
+    for (int i = 0; i < 2; i++) {
+        assert(wayland_toggle_fullscreen(&s) == 1);
+        sync_up();
+        assert(s.fullscreen && !s.acked_full);
+    }
+    hide();
+    show(STATES);
+    assert(s.fullscreen);
+
+    // 9: a show the compositor never answers fails, and takes its toplevel back without another request.
+    hide();
+    atomic_store(&answer, SILENT);
+    show_fails();
+    struct timespec ms = { .tv_nsec = 1000000L };
+    for (int i = 0; i < 2000 && atomic_load(&live) != 0u; i++) nanosleep(&ms, NULL);
+    assert(atomic_load(&live) == 0u);
+
+    // Without registry state there is nothing to show, and nothing is created.
+    void *reg = wl_registry_get_user_data(s.wl_reg);
+    wl_registry_set_user_data(s.wl_reg, NULL);
+    show_fails();
+    wl_registry_set_user_data(s.wl_reg, reg);
+
+    // 10, 11: a failed show can be tried again.
+    show(STATES);
+    assert(s.fullscreen);
+    hide();
+    show(STATES);
+    assert(s.fullscreen);
+
+    sync_up();
+    teardown_wayland(&s);
+    assert(wayland_toggle_fullscreen(&s) == 0);
+    assert(pthread_join(peer, NULL) == 0 && top_n == MAPS);
+    const bool full[MAPS + 1u] = { [2] = true, [3] = true, [5] = true, [8] = true, [9] = true, [10] = true, [11] = true };
+    for (uint32_t i = 1; i <= top_n; i++) {
+        assert(strcmp(tops[i].title, "Doc - My App") == 0 && strcmp(tops[i].app_id, "my-app") == 0);
+        assert(tops[i].min_w == 200u && tops[i].min_h == 100u && tops[i].full == full[i]);
+        assert(tops[i].deco_mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        assert(i == 9u ? tops[i].acks == 0u : tops[i].acks >= 1u);
+    }
+    close(sv[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
 }
 "##
         assert run_wayland_probe(probe)?
@@ -3717,6 +4023,7 @@ test "the Wayland pointer leaving a window, or its mouse being unplugged, moves 
 #include <sys/socket.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 
 static void window(LinuxShell *s, int fd) {
     pthread_mutex_init(&s->mu, NULL);

@@ -60,15 +60,14 @@ priv fn autocorrelation(samples: [i32]) -> [f64; 13] {
     corr
 }
 
-/// One Levinson–Durbin pass gives both predictors. Keep the shorter
-/// filter even if extending it would make the fit unstable.
-priv fn fit(samples: [i32]) -> Filters {
+/// One Levinson–Durbin pass over autocorrelation lags gives both predictors.
+/// Keep the shorter filter even if extending it would make the fit unstable.
+priv fn fit_from_corr(corr: [f64; 13]) -> Filters {
     let filters = Filters {}
-    if samples.len() < LPC_MIN_SAMPLES { return filters }
-    let corr = autocorrelation(samples)
-    // Slightly inflate lag zero to stabilize nearly singular input.
+    // Slightly inflate lag zero to stabilize nearly singular input; skip
+    // non-positive, NaN, or near-overflow energies.
     let energy = corr[0] * 1.00000000001
-    if energy <= 0.0 { return filters }
+    if !(energy > 0.0 && energy < 1.0e300) { return filters }
     let taps: [f64; 12] = [0.0; 12]
     for m in 0..12u64 {
         let err = corr[m + 1]
@@ -86,6 +85,11 @@ priv fn fit(samples: [i32]) -> Filters {
         }
     }
     filters
+}
+
+priv fn fit(samples: [i32]) -> Filters {
+    if samples.len() < LPC_MIN_SAMPLES { return Filters {} }
+    fit_from_corr(autocorrelation(samples))
 }
 
 priv fn quantize(taps: [f64]) -> Option<Filter> {
@@ -142,10 +146,10 @@ priv fn filter_block_depth(filter: Filter, samples: [i32], raw_depth: u64, waste
         }
     }
     if order == 8 {
-        if wasted == 0 { filter_i64_8_0(filter, samples, shift.to_i64(), mut folded[0..n]) }
+        if wasted == 0 && raw_depth >= 1 && raw_depth <= 25 && shift < 32 { filter_split_8_0(filter, samples, shift, norm, mut folded[0..n]) }
         else { filter_i64(8, filter, samples, wasted.to_i64(), shift.to_i64(), mut folded[0..n]) }
-    } else if wasted == 0 {
-        filter_i64_12_0(filter, samples, shift.to_i64(), mut folded[0..n])
+    } else if wasted == 0 && raw_depth >= 1 && raw_depth <= 25 && shift < 32 {
+        filter_split_12_0(filter, samples, shift, norm, mut folded[0..n])
     } else {
         filter_i64(12, filter, samples, wasted.to_i64(), shift.to_i64(), mut folded[0..n])
     }
@@ -208,10 +212,125 @@ priv fn filter_i64(order: u64, filter: Filter, samples: [i32], wasted: i64, shif
     magnitudes < (1u64 << 31)
 }
 
-priv fn filter_i64_8_0(filter: Filter, samples: [i32], shift: i64, mut folded: [u32]) -> bool {
-    filter_i64(8, filter, samples, 0, shift, mut folded)
+/// Exact 32-bit split-radix LPC residual loop for `1 <= raw_depth <= 25`,
+/// `wasted == 0`, and `shift < 32`. Splits each sample `s` in `[-2^24, 2^24)`
+/// into `hi = s >> 12` (`|hi| <= 4096`) and `lo = s & 4095` (`0 <= lo <= 4095`),
+/// so `s == (hi << 12) + lo`. Even for arbitrary `i16` coefficients (`|c| <= 32768`)
+/// and `order <= 12`, both dot products stay within `12 * 32768 * 4096 < i32::MAX`,
+/// enabling AVX2 `vpmulld` without emulated 64x64 multiplies while remaining
+/// bit-identical to `filter_i64`. When `shift >= 12` or `norm << (24 - shift) < 2^30`,
+/// shifting and subtracting `pred` also stays strictly inside `(-2^31, 2^31)`.
+@inline(always)
+@overflow(wrap)
+priv fn filter_split_0(order: u64, filter: Filter, samples: [i32], shift: u64, norm: u64, mut folded: [u32]) -> bool {
+    let n = samples.len()
+    assert n <= BLOCK_SAMPLES && folded.len() >= n && (order == 8 || order == 12)
+    if n <= order { return true }
+    let c = [
+        filter.coeffs[0].to_i32(), filter.coeffs[1].to_i32(),
+        filter.coeffs[2].to_i32(), filter.coeffs[3].to_i32(),
+        filter.coeffs[4].to_i32(), filter.coeffs[5].to_i32(),
+        filter.coeffs[6].to_i32(), filter.coeffs[7].to_i32(),
+        filter.coeffs[8].to_i32(), filter.coeffs[9].to_i32(),
+        filter.coeffs[10].to_i32(), filter.coeffs[11].to_i32(),
+    ]
+    let hi: [i32; 268] = [0; 268]
+    let lo: [i32; 268] = [0; 268]
+    let hs: [i32; 256] = [0; 256]
+    let ls: [i32; 256] = [0; 256]
+    for j in 0..order {
+        let v = samples[j]
+        hi[j] = v >> 12
+        lo[j] = v & 4095
+    }
+    let sh64 = shift.to_i64()
+    let i32_merge = shift >= 12 || (norm << (24 - shift)) < (1u64 << 30)
+    let magnitudes = 0u64
+    let start = order
+    while start < n {
+        let take = std.num.min<u64>(256, n - start)
+        let s_chunk = samples[start..start + take]
+        if take == 256 {
+            for j in 0..256u64 {
+                let v = s_chunk[j]
+                hi[order + j] = v >> 12
+                lo[order + j] = v & 4095
+            }
+            for k in 0..256u64 {
+                let a = 0i32
+                for j in 0..order { a += c[order - 1 - j] * hi[k + j] }
+                hs[k] = a
+            }
+            for k in 0..256u64 {
+                let a = 0i32
+                for j in 0..order { a += c[order - 1 - j] * lo[k + j] }
+                ls[k] = a
+            }
+            // Both `i32_merge` branches guarantee `|r| < 2^31`, so `magnitudes`
+            // need not be updated: with `raw_depth <= 25` (`|s| <= 2^24`) and
+            // `order <= 12` (`norm <= 12 * 32,768 = 393,216`), `shift >= 12` gives
+            // `|r| <= 2^24 + norm * 4096 = 1,627,389,952 < 2^31`, and `shift < 12`
+            // enforces `norm << (24 - shift) < 2^30`, giving `|r| < 2^30 + 2^24`.
+            if i32_merge {
+                if shift >= 12 {
+                    let d = (shift - 12).to_i32()
+                    for k in 0..256u64 {
+                        let r = s_chunk[k] - ((hs[k] + (ls[k] >> 12)) >> d)
+                        folded[start + k] = (r.to_u32() << 1) ^ (r >> 31).to_u32()
+                    }
+                } else {
+                    let up = (12 - shift).to_i32()
+                    let dn = shift.to_i32()
+                    for k in 0..256u64 {
+                        let r = s_chunk[k] - ((hs[k] << up) + (ls[k] >> dn))
+                        folded[start + k] = (r.to_u32() << 1) ^ (r >> 31).to_u32()
+                    }
+                }
+            } else {
+                for k in 0..256u64 {
+                    let sum = (hs[k].to_i64() << 12) + ls[k].to_i64()
+                    let r = s_chunk[k].to_i64() - (sum >> sh64)
+                    if order == 12 { magnitudes |= r.unsigned_abs() }
+                    folded[start + k] = fold_residual(r).to_u32()
+                }
+            }
+        } else {
+            for j in 0..take {
+                let v = s_chunk[j]
+                hi[order + j] = v >> 12
+                lo[order + j] = v & 4095
+            }
+            for k in 0..take {
+                let ah = 0i32
+                let al = 0i32
+                for j in 0..order {
+                    let cj = c[order - 1 - j]
+                    ah += cj * hi[k + j]
+                    al += cj * lo[k + j]
+                }
+                let sum = (ah.to_i64() << 12) + al.to_i64()
+                let r = s_chunk[k].to_i64() - (sum >> sh64)
+                if order == 12 { magnitudes |= r.unsigned_abs() }
+                folded[start + k] = fold_residual(r).to_u32()
+            }
+        }
+        if start + take < n {
+            for j in 0..order {
+                hi[j] = hi[256 + j]
+                lo[j] = lo[256 + j]
+            }
+        }
+        start += take
+    }
+    magnitudes < (1u64 << 31)
 }
 
-priv fn filter_i64_12_0(filter: Filter, samples: [i32], shift: i64, mut folded: [u32]) -> bool {
-    filter_i64(12, filter, samples, 0, shift, mut folded)
+@inline(never)
+priv fn filter_split_8_0(filter: Filter, samples: [i32], shift: u64, norm: u64, mut folded: [u32]) -> bool {
+    filter_split_0(8, filter, samples, shift, norm, mut folded)
+}
+
+@inline(never)
+priv fn filter_split_12_0(filter: Filter, samples: [i32], shift: u64, norm: u64, mut folded: [u32]) -> bool {
+    filter_split_0(12, filter, samples, shift, norm, mut folded)
 }

@@ -69,7 +69,8 @@ _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT
 #define INBOX_CAP         256u
 #define MAX_HOTKEYS       16u
 #define BENCH_MAX         4096u
-#define TICK_NS           8333333uLL // ~120 Hz pacing while animating
+#define TICK_NS                   8333333uLL // ~120 Hz fallback pacing while animating
+#define FRAME_LATENCY_POLL_CAP_MS 50u        // Bounds waitable-swapchain poll sleep if occluded
 #define WM_APP_WAKE       (WM_APP + 1u)
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -2483,23 +2484,46 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
     if (drive_ticks && s->next_tick_ns == 0uLL) {
         s->next_tick_ns = now;
     }
+    bool frame_ready_woke = false;
     if (empty && !explicit_wake && !ui_shell_core_is_closing(&s->core)) {
         DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
+        HANDLE frame_ev = NULL;
         if (drive_ticks) {
-            DWORD t = ms_until(s->next_tick_ns, now);
-            if (t < timeout) timeout = t;
+            if (!s->hidden && (!s->hwnd || !IsIconic(s->hwnd))) {
+                frame_ev = (HANDLE)ui_gpu_frame_latency_handle(s->gpu);
+            }
+            if (frame_ev) {
+                if (timeout > FRAME_LATENCY_POLL_CAP_MS) timeout = FRAME_LATENCY_POLL_CAP_MS;
+            } else {
+                DWORD t = ms_until(s->next_tick_ns, now);
+                if (t < timeout) timeout = t;
+            }
         }
         if (timeout > 0u) {
-            HANDLE handles[1] = { s->wake_event };
-            DWORD n_handles = s->wake_event ? 1u : 0u;
-            (void)MsgWaitForMultipleObjectsEx(n_handles, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            HANDLE handles[2] = { NULL, NULL };
+            DWORD n_handles = 0u;
+            DWORD frame_idx = 0u;
+            if (s->wake_event) handles[n_handles++] = s->wake_event;
+            if (frame_ev) {
+                frame_idx = n_handles;
+                handles[n_handles++] = frame_ev;
+            }
+            DWORD wr = MsgWaitForMultipleObjectsEx(
+                n_handles, n_handles > 0u ? handles : NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE
+            );
+            // Record the consumed semaphore token before pump_win_messages() so any re-entrant
+            // live-resize present does not wait twice on the waitable swapchain handle.
+            if (frame_ev && wr == WAIT_OBJECT_0 + frame_idx) {
+                ui_gpu_note_frame_latency_ready(s->gpu);
+                frame_ready_woke = true;
+            }
         }
         pump_win_messages();
         if (ui_shell_core_is_closing(&s->core)) return 0uLL;
     }
 
     now = mono_ns();
-    if (drive_ticks && now >= s->next_tick_ns) {
+    if (drive_ticks && (frame_ready_woke || now >= s->next_tick_ns)) {
         (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + TICK_NS;
     }

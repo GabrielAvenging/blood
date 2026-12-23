@@ -1180,7 +1180,7 @@ test "remaining_idle_ms_at keeps one monotonic deadline across retries" {
     assert zero == 0i32 && zero_dl == .Some(dl)
 }
 
-test "normalize_worker_rpath trims trailing slashes and stat_worker_component rejects symlinks and dirs without following" {
+test "normalize_worker_rpath trims trailing slashes and stat_worker_exe follows regular files" {
     assert normalize_worker_rpath("") is .None
     assert normalize_worker_rpath("/") is .None
     assert normalize_worker_rpath("///") is .None
@@ -1197,19 +1197,153 @@ test "normalize_worker_rpath trims trailing slashes and stat_worker_component re
         let target_st = std.sys.Fs.lstat(target)?
         let link = std.path.join(root, "link")
         std.os.symlink(target, link)?
-        let followed = stat_worker_component(link, true)?
-        assert followed.kind is std.sys.FileKind.File && followed.len == 4u64 && followed.inode == target_st.inode
-        assert (try stat_worker_component(link, false)) is .Err(.Io(_))
+        let followed = stat_worker_exe(link)?
+        assert followed.kind is .File
+            && followed.len == 4u64 && followed.inode == target_st.inode
         let dangling = std.path.join(root, "dangling")
         std.os.symlink(std.path.join(root, "missing"), dangling)?
-        assert (try stat_worker_component(dangling, true)) is .Err(.Io(_))
+        assert (try stat_worker_exe(dangling)) is .Err(.Io(_))
         let dir = std.path.join(root, "dir")
         std.sys.Fs.make_dir_all(dir)?
-        assert (try stat_worker_component(dir, false)) is .Err(.Io(_))
-        assert (try stat_worker_component(dir, true)) is .Err(.Io(_))
+        assert (try stat_worker_exe(dir)) is .Err(.Io(_))
         let reg = std.path.join(root, "regular")
         std.sys.Fs.write(reg, [1u8])?
-        let st = stat_worker_component(reg, false)?
-        assert st.kind is std.sys.FileKind.File && st.len == 1u64
+        let st = stat_worker_exe(reg)?
+        assert st.kind is .File && st.len == 1u64
+    }
+}
+
+priv fn assert_jobs_declined(
+    move res: Result<std.os.Fd, RunWorkerResult>,
+    needle: str,
+) needs { std.os.Libc } {
+    match move res {
+        .Err(.Declined(why)) => assert why.contains(needle)
+        .Err(_) => assert false
+        .Ok(fd) => { std.os.close_quiet(move fd); assert false }
+    }
+}
+
+test "rpath validation rejects empty, dot, relative, NUL, and oversize segments in both helpers" {
+    for bad in [
+        "", "/", "///", "relative", "a/b", "/a//b", "/a/.", "/a/..",
+        "/a/./b", "/a/../b", "/a/./", "/a/../", "/bad\0rpath", "/./a", "/../a",
+    ] {
+        assert normalize_worker_rpath(bad) is .None
+        if !bad.is_empty() {
+            assert (try import_plan([], bad)) is .Err(.InvalidIr(_))
+        }
+    }
+    assert (try import_plan([], "/a/b/")) is .Err(.InvalidIr(_))
+    assert normalize_worker_rpath("/a/b/") == .Some("/a/b")
+    assert normalize_worker_rpath("/a/..hidden/b.c") == .Some("/a/..hidden/b.c")
+    assert (try import_plan([], "/a/..hidden/b.c")) is .Ok(_)
+
+    let exact_ok: str = "/"
+    for _ in 0u64..1022u64 { exact_ok.push("a") }
+    assert exact_ok.len() == 1023u64
+    assert normalize_worker_rpath(exact_ok) == .Some(exact_ok.clone())
+    assert (try import_plan([], exact_ok)) is .Ok(_)
+
+    let trailing_over = "$exact_ok/"
+    assert trailing_over.len() == 1024u64
+    assert normalize_worker_rpath(trailing_over) is .None
+    assert (try import_plan([], trailing_over)) is .Err(.InvalidIr(_))
+}
+
+test "acquire_jobs_lock and stat_worker_dylib pin 0700 dirs and reject symlinks and loose modes" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let base = std.os.temp_dir("/tmp", "blood-arm64-rpath")?
+        defer { let _ = (try std.os.remove_all(base)).ok() }
+        let cache = "$base/cache"
+        let rpath = "$cache/prov"
+        std.os.mkdir(cache, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        std.os.mkdir(rpath, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+
+        // Reject malformed, relative, and dot-segment paths without creating files.
+        for bad in [
+            "", "rel.jobs.lock", "/a//b.lock", "$cache/./x.lock",
+            "$cache/../x.lock", "$cache/",
+        ] {
+            assert_jobs_declined(acquire_jobs_lock(bad, 0u64), "invalid worker lock path")
+        }
+        assert !std.sys.Fs.exists("$base/x.lock")?
+        assert !std.sys.Fs.exists("$cache/x.lock")?
+
+        // Clean lock: no group/other/exec bits, at least one owner rw bit; after fchmod
+        // 0o600u32, a contended acquire at 0u64 declines with "worker lock busy".
+        let lock_path = "$rpath.jobs.lock"
+        {
+            let held = match acquire_jobs_lock(lock_path, 0u64) {
+                .Ok(fd) => move fd
+                .Err(_) => { assert false; return }
+            }
+            defer release_jobs_lock(move held)
+            let lst = std.os.lstat(lock_path)?
+            assert (std.sys.stat_mode(lst) & 0xf000u16) == 0x8000u16
+            let perm = std.sys.stat_mode(lst).to_u32() & 0o777u32
+            assert (perm & 0o177u32) == 0u32 && (perm & 0o600u32) != 0u32
+            std.os.fchmod(held.borrow().raw_fd(), 0o600u32)?
+            match acquire_jobs_lock(lock_path, 0u64) {
+                .Err(.Declined(why)) => assert why == "worker lock busy"
+                .Err(_) => assert false
+                .Ok(fd) => { std.os.close_quiet(move fd); assert false }
+            }
+        }
+
+        // Group-writable lock, symlink lock, symlink parent, and 0o750 parent decline.
+        {
+            let lfd = std.os.open(lock_path, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+            defer std.os.close_quiet(move lfd)
+            std.os.fchmod(lfd.borrow().raw_fd(), 0o620u32)?
+            assert_jobs_declined(acquire_jobs_lock(lock_path, 0u64), "not a private worker lock")
+            std.os.fchmod(lfd.borrow().raw_fd(), 0o600u32)?
+        }
+
+        let sym_lock = "$cache/sym.jobs.lock"
+        std.os.symlink(lock_path, sym_lock)?
+        assert_jobs_declined(acquire_jobs_lock(sym_lock, 0u64), "open worker lock")
+
+        let link_cache = "$base/link-cache"
+        std.os.symlink(cache, link_cache)?
+        assert_jobs_declined(acquire_jobs_lock("$link_cache/p.jobs.lock", 0u64), "0700")
+
+        {
+            let cdfd = open_private_dir(cache)?
+            defer std.os.DirFd.close_quiet(move cdfd)
+            std.os.fchmod(cdfd.raw_fd(), 0o750u32)?
+            defer { let _ = try std.os.fchmod(cdfd.raw_fd(), blood.dev.PRIVATE_DIR_CREATE_MODE) }
+            assert_jobs_declined(acquire_jobs_lock(lock_path, 0u64), "0700")
+        }
+
+        // stat_worker_dylib accepts a private regular dylib and rejects loose, dir, or symlink.
+        let dylib = "$rpath/$DEV_DYLIB"
+        std.sys.Fs.write(dylib, std.bytes.of_str("dy"))?
+        let st = stat_worker_dylib(rpath)?
+        assert st.len == 2u64
+        {
+            let dfd = std.os.open(dylib, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+            defer std.os.close_quiet(move dfd)
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o620u32)?
+            assert (try stat_worker_dylib(rpath)) is .Err(.Io(_))
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o600u32)?
+        }
+
+        {
+            let rdfd = open_private_dir(rpath)?
+            defer std.os.DirFd.close_quiet(move rdfd)
+            std.os.fchmod(rdfd.raw_fd(), 0o750u32)?
+            defer { let _ = try std.os.fchmod(rdfd.raw_fd(), blood.dev.PRIVATE_DIR_CREATE_MODE) }
+            assert (try stat_worker_dylib(rpath)) is .Err(.Io(_))
+        }
+
+        let real_dy = "$base/real.dylib"
+        std.sys.Fs.rename(dylib, real_dy)?
+        std.os.symlink(real_dy, dylib)?
+        assert (try stat_worker_dylib(rpath)) is .Err(.Io(_))
+        std.sys.Fs.remove(dylib)?
+        std.os.mkdir(dylib, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        assert (try stat_worker_dylib(rpath)) is .Err(.Io(_))
     }
 }

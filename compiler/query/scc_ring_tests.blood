@@ -1140,7 +1140,7 @@ test "group_loans reports two independent ring type errors with rotation-invaria
     }
 }
 
-test "access_ring blocks reader with secondary ownership error and iterates only failing survivors" {
+test "access_ring blocks reader with secondary ownership error and settles surviving SccRejected directly" {
     // 1. Documented blocked-reader policy: when `b` still calls type-broken `a`, `b` is
     //    marked `Blocked` with `a`'s fault and skips iteration (its secondary ownership
     //    error waits until `a` is fixed). Pre-settle `sink.Access` so the delta measures
@@ -1171,9 +1171,9 @@ test "access_ring blocks reader with secondary ownership error and iterates only
     }
 
     // 2. When `b` reads type-broken `a` (with its own double move) and unrelated survivor `c`
-    //    fails ownership, `access_ring` narrows iteration to `[c]` alone: `b` stays `Blocked`
-    //    with `a`'s fault (never re-iterated or promoted to a root cause), while `c`'s refusal
-    //    is reported in one singleton `.Iterate` pass (plus `1` retry only if `inst_label` loads `Binding`).
+    //    fails ownership, `access_ring` surfaces `c`'s `SccRejected` directly without re-entering
+    //    `.Iterate`: `b` stays `Blocked` with `a`'s fault (never re-iterated or promoted to a root
+    //    cause), and `c` is accepted with `.Rejected` at zero extra `.Access` passes.
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             std.sys.Fs.make_dir_all("/cache")?
@@ -1195,7 +1195,7 @@ test "access_ring blocks reader with secondary ownership error and iterates only
             solve_group(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, QueryGroup { members: group })?
             assert cache.stats.ring_calls == 1 && cache.stats.ring_done == 0
             let delta = cache.stats.passes[phase_code(.Access)] - before
-            assert delta >= 1 && delta <= 2
+            assert delta == 0
             let .Some(fa) = scc_ring_root_fault(wave.issues.view_of(), a_id) else { assert false; return }
             assert scc_ring_root_fault(wave.issues.view_of(), b_id) is .None
             assert scc_ring_root_fault(wave.issues.view_of(), c_id) is .Some(_)
@@ -1204,12 +1204,11 @@ test "access_ring blocks reader with secondary ownership error and iterates only
         }
     }
 
-    // 3. Multi-survivor `.IterateSurvivors` on a warm cache: `[a, b, c, d]` starts as one
-    //    clean ring, then `a` fails type checking, `b` reads `a` with a double move, `c` is
-    //    disconnected with a double move, and `d` calls `c`. Exercises `.IterateLoans` ->
-    //    `.VerifyLoans`, `block_peer_readers` on `[c, d]`, and `prepare_group_ranks` while
-    //    holding `[a, b]` deferred: `a`/`b` stay `Blocked(fa)`, `c` is `.Rejected(fc)`, and
-    //    `d` is `Blocked(fc)`.
+    // 3. Split-ring direct rejection on a warm cache: `[a, b, c, d]` starts as one clean ring,
+    //    then `a` fails type checking, `b` reads `a` with a double move, `c` is disconnected with
+    //    a double move, and `d` calls `c`. `solve_access_outcome` surfaces `c`'s `SccRejected`
+    //    directly and blocks `d` without entering `.IterateLoans`: `a`/`b` stay `Blocked(fa)`,
+    //    `c` is `.Rejected(fc)`, and `d` is `Blocked(fc)`.
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             std.sys.Fs.make_dir_all("/cache")?
@@ -1302,4 +1301,404 @@ test "block_peer_readers uses deterministic shortest-path reverse BFS and preser
         assert chain_b[i].outputs.len() == 1 && chain_b[i].outputs[0].answer == .Blocked([0x7fu8])
     }
     assert chain_b[chain_n - 1].outputs.len() == 1 && chain_b[chain_n - 1].outputs[0].answer == .Rejected([0x7fu8])
+}
+
+priv fn scc_ring_fault_summary(bytes: [u8]) -> str {
+    let .Some(fault) = (try blood_core.unpacked<blood.drive_core.Fault>(bytes)).ok() else { return "unpacked-err" }
+    let st = match fault.stage {
+        .Access => "access"
+        .Check => "check"
+        .Sig => "sig"
+        _ => "other"
+    }
+    match fault.why {
+        blood.drive.Why.Rejected { diags } => {
+            let codes = ""
+            for d in diags {
+                if codes != "" { codes = "$codes," }
+                codes = "$codes${blood.code_name(d.code)}"
+            }
+            "$st:${fault.item}:$codes"
+        }
+        _ => "$st:${fault.item}:non-rejected"
+    }
+}
+
+test "access_ring reports SccRejected on mutually recursive pairs instead of CycleNoConvergence" {
+    // 1. Mutually recursive `view Doc` pair (no explicit `from` clause): `step` passes a local
+    //    `Doc` to `get(local, true)` and returns the resulting view, escaping `local` with
+    //    `ViewEscapes` regardless of pattern-view promotion. Both input orders report `step`'s
+    //    diagnostic directly instead of oscillating to `QueryFault.CycleNoConvergence`, and `get`
+    //    is marked `Blocked` with the exact same fault.
+    let view_src = "pub struct Doc { pub n: u64 }\npub fn get(d: Doc, flag: bool) -> view Doc { if flag { d } else { step(d.n) } }\npriv fn step(x: u64) -> view Doc { let local = Doc { n: x }; get(local, true) }"
+    for reverse in [false, true] {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                std.sys.Fs.make_dir_all("/cache")?
+                let cuts = blood.store_v2.Cuts {}
+                blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+                let owner = real_owner(view_src)?
+                let get_id = scc_ring_find_in_owner(owner, "get", 24)
+                let step_id = scc_ring_find_in_owner(owner, "step", 24)
+                let req = cutoff_request()
+                req.mode = .Cold
+                let cache = engine_fresh(CacheStamp.of(owner), req)
+                let wave = Wave { domains: req.domains, parameters: Map.new() }
+                let group: Vec<blood_core.Product> = if reverse {
+                    [member_product(step_id, .Access), member_product(get_id, .Access)]
+                } else {
+                    [member_product(get_id, .Access), member_product(step_id, .Access)]
+                }
+                solve_group(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, QueryGroup { members: group })?
+                assert cache.stats.ring_calls == 1 && cache.stats.ring_done == 0
+                assert wave.gap is .Some(.UnknownReach)
+                assert wave.issues.len() == 1 && !wave.issues[0].blocked && wave.issues[0].member == step_id
+                let .Some(fs) = scc_ring_root_fault(wave.issues.view_of(), step_id) else { assert false; return }
+                assert scc_ring_fault_summary(fs.view_of()) == "access:main:app.step:view_escapes"
+                assert scc_ring_root_fault(wave.issues.view_of(), get_id) is .None
+                assert scc_ring_blocked_fault(wave, get_id) == .Some(fs)
+            }
+        }
+    }
+
+    // 2. End-to-end `QuerySession.inspect` with a `LiveView` mutation inside a 2-function ring
+    //    (`f` borrowing `c` as `held: view Cell` across `g(mut c, n - 1)` then overwriting `c`)
+    //    reports the `LiveView` diagnostic on `f` and leaves `g` blocked without sealing.
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let live_src = "struct Cell { n: u64 }\nfn f(mut c: Cell, n: u32) -> u64 { let held: view Cell = c; if n > 0 { g(mut c, n - 1) }; let out = held.n; c = Cell { n: 1 }; out }\nfn g(mut c: Cell, n: u32) { if n > 0 { let _ = f(mut c, n - 1) } }"
+            let owner = real_owner(live_src)?
+            let f_id = scc_ring_find_in_owner(owner, "f", 24)
+            let g_id = scc_ring_find_in_owner(owner, "g", 24)
+            let req = cutoff_request()
+            req.mode = .Cold
+            req.scope = .Roots([member_product(f_id, .Access)])
+            let sess = QuerySession.inspect(move owner, req)?
+            defer sess.close()
+            assert !sess.is_clean()
+            let .Some(ff) = scc_ring_root_fault(sess.result.issues.view_of(), f_id) else { assert false; return }
+            assert scc_ring_fault_summary(ff.view_of()) == "access:main:app.f:live_view"
+            assert scc_ring_root_fault(sess.result.issues.view_of(), g_id) is .None
+            assert scc_ring_blocked_fault(sess.reader.wave, g_id) == .Some(ff)
+        }
+    }
+
+    // 3. Split-SCC ring: `[a, b]` rejects with `UseAfterMove`, `e` calls `a` (so `e` is blocked),
+    //    `[c, d]` is an independent clean ring (still accepted cleanly with `ControlFlowLoan`),
+    //    and `[p, q]` is a second independent rejected ring (both root faults reported).
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let split_src = "fn sink(move s: str) -> u64 { 0 }\nfn a(move s: str, n: u64) -> u64 { let _ = sink(move s); let _ = sink(move s); if n == 0 { 0 } else { b(n - 1) } }\nfn b(n: u64) -> u64 { if n == 0 { 0 } else { a(\"x\", n - 1) } }\nfn e() -> u64 { a(\"y\", 0) }\nfn c(n: u64) -> u64 { if n == 0 { 0 } else { d(n - 1) } }\nfn d(n: u64) -> u64 { if n == 0 { 0 } else { c(n - 1) } }\nfn p(move s: str, n: u64) -> u64 { let _ = sink(move s); let _ = sink(move s); if n == 0 { 0 } else { q(n - 1) } }\nfn q(n: u64) -> u64 { if n == 0 { 0 } else { p(\"z\", n - 1) } }"
+            let owner = real_owner(split_src)?
+            let a_id = scc_ring_find_in_owner(owner, "a", 24)
+            let b_id = scc_ring_find_in_owner(owner, "b", 24)
+            let c_id = scc_ring_find_in_owner(owner, "c", 24)
+            let d_id = scc_ring_find_in_owner(owner, "d", 24)
+            let e_id = scc_ring_find_in_owner(owner, "e", 24)
+            let p_id = scc_ring_find_in_owner(owner, "p", 24)
+            let q_id = scc_ring_find_in_owner(owner, "q", 24)
+            let sink_id = scc_ring_find_in_owner(owner, "sink", 24)
+            let req = cutoff_request()
+            req.mode = .Cold
+            let cache = engine_fresh(CacheStamp.of(owner), req)
+            let wave = Wave { domains: req.domains, parameters: Map.new() }
+            solve_group(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, QueryGroup { members: [member_product(sink_id, .Access)] })?
+            let group: Vec<blood_core.Product> = [
+                member_product(a_id, .Access), member_product(b_id, .Access), member_product(e_id, .Access),
+                member_product(c_id, .Access), member_product(d_id, .Access),
+                member_product(p_id, .Access), member_product(q_id, .Access),
+            ]
+            solve_group(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, QueryGroup { members: group })?
+            assert cache.stats.ring_calls == 1 && cache.stats.ring_done == 2
+            let .Some(fa) = scc_ring_root_fault(wave.issues.view_of(), a_id) else { assert false; return }
+            let .Some(fp) = scc_ring_root_fault(wave.issues.view_of(), p_id) else { assert false; return }
+            assert scc_ring_fault_summary(fa.view_of()) == "access:main:app.a:use_after_move"
+            assert scc_ring_fault_summary(fp.view_of()) == "access:main:app.p:use_after_move"
+            assert scc_ring_blocked_fault(wave, b_id) == .Some(fa.clone())
+            assert scc_ring_blocked_fault(wave, e_id) == .Some(fa)
+            assert scc_ring_blocked_fault(wave, q_id) == .Some(fp)
+            assert scc_ring_blocked_fault(wave, c_id) is .None && scc_ring_root_fault(wave.issues.view_of(), c_id) is .None
+            assert scc_ring_blocked_fault(wave, d_id) is .None && scc_ring_root_fault(wave.issues.view_of(), d_id) is .None
+            for cid in [c_id, d_id] {
+                let .Some(rows) = wave.computed.get_view(member_product(cid, .Access)) else { assert false; return }
+                assert rows.any(|r| r.facet is .ControlFlowLoan && r.answer is .Ready)
+            }
+        }
+    }
+
+    // 4. Rotation invariance when every member independently violates ownership: both single-SCC
+    //    `[a, b]` vs `[b, a]` and split-SCC `[a, b, p, q]` vs `[q, p, b, a]` report the canonical
+    //    ascending-`DefId` root(s) in the same order with identical packed fault bytes.
+    let both_src = "fn sink(move s: str) -> u64 { 0 }\nfn a(move s: str, n: u64) -> u64 { let _ = sink(move s); let _ = sink(move s); if n == 0 { 0 } else { b(\"a\", n - 1) } }\nfn b(move s: str, n: u64) -> u64 { let _ = sink(move s); let _ = sink(move s); if n == 0 { 0 } else { a(\"b\", n - 1) } }\nfn p(move s: str, n: u64) -> u64 { let _ = sink(move s); let _ = sink(move s); if n == 0 { 0 } else { q(\"p\", n - 1) } }\nfn q(move s: str, n: u64) -> u64 { let _ = sink(move s); let _ = sink(move s); if n == 0 { 0 } else { p(\"q\", n - 1) } }"
+    let single_fault: Vec<u8> = []
+    let split_fault_0: Vec<u8> = []
+    let split_fault_1: Vec<u8> = []
+    for reverse in [false, true] {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                std.sys.Fs.make_dir_all("/cache")?
+                let cuts = blood.store_v2.Cuts {}
+                blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+                let owner = real_owner(both_src)?
+                let sink_id = scc_ring_find_in_owner(owner, "sink", 24)
+                let a_id = scc_ring_find_in_owner(owner, "a", 24)
+                let b_id = scc_ring_find_in_owner(owner, "b", 24)
+                let p_id = scc_ring_find_in_owner(owner, "p", 24)
+                let q_id = scc_ring_find_in_owner(owner, "q", 24)
+                let (ab_min, ab_max) = if cmp_def_id_order(a_id, b_id) is .Less { (a_id, b_id) } else { (b_id, a_id) }
+                let (pq_min, pq_max) = if cmp_def_id_order(p_id, q_id) is .Less { (p_id, q_id) } else { (q_id, p_id) }
+                let (r0, r1) = if cmp_def_id_order(ab_min, pq_min) is .Less { (ab_min, pq_min) } else { (pq_min, ab_min) }
+
+                let req = cutoff_request()
+                req.mode = .Cold
+                let c1 = engine_fresh(CacheStamp.of(owner), req)
+                let w1 = Wave { domains: req.domains, parameters: Map.new() }
+                solve_group(mut c1, mut owner, mut w1, QueryStage<WaveRecorder> {}, QueryGroup { members: [member_product(sink_id, .Access)] })?
+                let g1: Vec<blood_core.Product> = if reverse {
+                    [member_product(b_id, .Access), member_product(a_id, .Access)]
+                } else {
+                    [member_product(a_id, .Access), member_product(b_id, .Access)]
+                }
+                solve_group(mut c1, mut owner, mut w1, QueryStage<WaveRecorder> {}, QueryGroup { members: g1 })?
+                assert w1.issues.len() == 1 && !w1.issues[0].blocked && w1.issues[0].member == ab_min
+                let .Some(f_ab) = scc_ring_root_fault(w1.issues.view_of(), ab_min) else { assert false; return }
+                assert scc_ring_blocked_fault(w1, ab_max) == .Some(f_ab.clone())
+                if !reverse { single_fault = move f_ab } else { assert f_ab == single_fault }
+
+                let c2 = engine_fresh(CacheStamp.of(owner), req)
+                let w2 = Wave { domains: req.domains, parameters: Map.new() }
+                solve_group(mut c2, mut owner, mut w2, QueryStage<WaveRecorder> {}, QueryGroup { members: [member_product(sink_id, .Access)] })?
+                let g2: Vec<blood_core.Product> = if reverse {
+                    [member_product(q_id, .Access), member_product(p_id, .Access), member_product(b_id, .Access), member_product(a_id, .Access)]
+                } else {
+                    [member_product(a_id, .Access), member_product(b_id, .Access), member_product(p_id, .Access), member_product(q_id, .Access)]
+                }
+                solve_group(mut c2, mut owner, mut w2, QueryStage<WaveRecorder> {}, QueryGroup { members: g2 })?
+                assert w2.issues.len() == 2 && !w2.issues[0].blocked && !w2.issues[1].blocked
+                assert w2.issues[0].member == r0 && w2.issues[1].member == r1
+                let .Some(fr0) = scc_ring_root_fault(w2.issues.view_of(), r0) else { assert false; return }
+                let .Some(fr1) = scc_ring_root_fault(w2.issues.view_of(), r1) else { assert false; return }
+                let .Some(fab2) = scc_ring_root_fault(w2.issues.view_of(), ab_min) else { assert false; return }
+                let .Some(fpq2) = scc_ring_root_fault(w2.issues.view_of(), pq_min) else { assert false; return }
+                assert scc_ring_blocked_fault(w2, ab_max) == .Some(fab2)
+                assert scc_ring_blocked_fault(w2, pq_max) == .Some(fpq2)
+                if !reverse {
+                    split_fault_0 = move fr0
+                    split_fault_1 = move fr1
+                } else {
+                    assert fr0 == split_fault_0 && fr1 == split_fault_1
+                }
+            }
+        }
+    }
+}
+
+test "access_ring defers rejected and blocked entries across IterateSurvivors without premature acceptance" {
+    let src = "fn sink(move s: str) -> u64 { 0 }\nfn bad_ty(x: u64) -> u64 { true }\nfn a(move s: str) -> u64 { let _ = sink(move s); sink(move s) }\nfn b() -> u64 { a(\"x\") }\nfn c() -> u64 { 1 }\nfn ext(x: u64) -> u64 { x }\nfn g(n: u64) -> u64 { if n == 0 { ext(1) } else { h(n - 1) } }\nfn h(n: u64) -> u64 { if n == 0 { 0 } else { g(n - 1) } }\nfn lone(x: u64) -> u64 { ext(x) }"
+    let dummy_group = blood.GroupMember { group_hash: blood.zero_hash(), index: 0u32, count: 1u32 }
+
+    // 1. Single survivor fallback (`header.group`) + `Descend` demand retry during `.Iterate`:
+    //    `access_ring` returns `.IterateSurvivors` with zero premature acceptance, `loan_rejected`
+    //    and `loan_blocked` survive across `Descend`, and `a` (`.Rejected`) enters `wave.issues`
+    //    before `b` (`.Blocked`) once `lone` settles. Also verifies `access_member_label` fails
+    //    closed on an absent binding instead of returning `""`.
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let owner = real_owner(src)?
+            let sink_id = scc_ring_find_in_owner(owner, "sink", 24)
+            let ext_id = scc_ring_find_in_owner(owner, "ext", 24)
+            let a_id = scc_ring_find_in_owner(owner, "a", 24)
+            let b_id = scc_ring_find_in_owner(owner, "b", 24)
+            let lone_id = scc_ring_find_in_owner(owner, "lone", 24)
+            let ext_acc = member_product(ext_id, .Access)
+            let lone_acc = member_product(lone_id, .Access)
+            let req = cutoff_request()
+            req.mode = .Cold
+            let cache = engine_fresh(CacheStamp.of(owner), req)
+            let wave = Wave { domains: req.domains, parameters: Map.new() }
+            let miss_ok = try {
+                let _ = access_member_label(mut owner, wave, owner.view().fence(), blood_core.DefId { hi: 99, lo: 9999 })?
+                false
+            } catch {
+                QueryFault.Read(.Inconsistent) => true
+                _ => false
+            }
+            assert miss_ok
+            solve_group(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, QueryGroup { members: [member_product(sink_id, .Access)] })?
+            solve_group(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, QueryGroup { members: [ext_acc] })?
+
+            let (members, _, _, recs, work) = scc_collect_access_group(mut cache, mut owner, mut wave, [a_id, b_id, lone_id], .None)?
+            work[2].check.cfg.header.group = .Some(dummy_group)
+            let st_dir = SolveState { pass: .Loans, recorders: move recs, work: move work }
+            let step = access_ring(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, members.clone(), Set.new(), mut st_dir, 1)?
+            let .IterateSurvivors(rej, blk, surv) = move step else { assert false; return }
+            assert rej.len() == 1 && rej[0].0 == 0 && blk.len() == 1 && blk[0].0 == 1 && blk[0].1 == rej[0].1
+            assert surv.len() == 1 && surv[0] == lone_acc
+            assert wave.issues.len() == 0
+            for m in members.view_of() { assert !wave.computed.contains(m) }
+
+            let (m2, _, _, recs2, work2) = scc_collect_access_group(mut cache, mut owner, mut wave, [a_id, b_id, lone_id], .None)?
+            work2[2].check.cfg.header.group = .Some(dummy_group)
+            let st = SolveState { pass: .Loans, recorders: move recs2, work: move work2 }
+            let .Some(saved_ext) = wave.computed.remove(ext_acc) else { assert false; return }
+            let _ = wave.memo.loans.remove(ext_id)
+            let _ = wave.shared_front.loans.remove(ext_id)
+            let hit_descend = try {
+                solve_rounds(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, m2.clone(), Set.new(), mut st, 1)?
+                false
+            } catch {
+                Descend { members: dm } => dm.len() == 1 && dm[0] == ext_acc
+                _ => false
+            }
+            assert hit_descend
+            assert st.pass is .Iterate && st.loan_rejected.len() == 1 && st.loan_blocked.len() == 1
+            assert wave.issues.len() == 0
+            for m in m2.view_of() { assert !wave.computed.contains(m) }
+
+            let before = cache.stats.passes[phase_code(.Access)]
+            wave.computed.insert(ext_acc, move saved_ext)
+            solve_rounds(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, m2, Set.new(), mut st, 1)?
+            assert cache.stats.passes[phase_code(.Access)] - before >= 1
+            assert wave.issues.len() == 1 && !wave.issues[0].blocked && wave.issues[0].member == a_id
+            let .Some(fa) = scc_ring_root_fault(wave.issues.view_of(), a_id) else { assert false; return }
+            assert scc_ring_fault_summary(fa.view_of()) == "access:main:app.a:use_after_move"
+            assert scc_ring_blocked_fault(wave, b_id) == .Some(fa)
+            let .Some(lrows) = wave.computed.get_view(lone_acc) else { assert false; return }
+            assert lrows.any(|r| r.facet is .ControlFlowLoan && r.answer is .Ready)
+        }
+    }
+
+    // 2. Multi-survivor lowering-refusal fallback (`hole_at` on `g`, keeping clean singleton `c`
+    //    and ring `[g, h]` as survivors) alongside `prior_blocked` `bad_ty` and rejected `[a, b]`:
+    //    `RingDemand` unwinds `.IterateLoans` with zero premature acceptance; discarding that
+    //    `SolveState` and re-running a fresh enlarged group containing `ext` (matching `settle`)
+    //    converges through `.IterateLoans` -> `.VerifyLoans` and accepts `.Rejected` (`a`) before
+    //    `.Blocked` (`bad_ty` and `b`), plus `.Ready` loans for `c`, `g`, `h`, and `ext`.
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let owner = real_owner(src)?
+            let sink_id = scc_ring_find_in_owner(owner, "sink", 24)
+            let ext_id = scc_ring_find_in_owner(owner, "ext", 24)
+            let bad_id = scc_ring_find_in_owner(owner, "bad_ty", 24)
+            let a_id = scc_ring_find_in_owner(owner, "a", 24)
+            let b_id = scc_ring_find_in_owner(owner, "b", 24)
+            let c_id = scc_ring_find_in_owner(owner, "c", 24)
+            let g_id = scc_ring_find_in_owner(owner, "g", 24)
+            let h_id = scc_ring_find_in_owner(owner, "h", 24)
+            let ext_acc = member_product(ext_id, .Access)
+            let req = cutoff_request()
+            req.mode = .Cold
+            let cache = engine_fresh(CacheStamp.of(owner), req)
+            let wave = Wave { domains: req.domains, parameters: Map.new() }
+            solve_group(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, QueryGroup { members: [member_product(sink_id, .Access)] })?
+            solve_group(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, QueryGroup { members: [ext_acc] })?
+            solve_group(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, QueryGroup { members: [member_product(bad_id, .Check)] })?
+            let .Some(f_bad) = refused_product_fault(wave, member_product(bad_id, .Check)) else { assert false; return }
+            wave.issues.clear()
+
+            let (_, _, _, recs, work) = scc_collect_access_group(mut cache, mut owner, mut wave, [a_id, b_id, c_id, g_id, h_id], .Some(3))?
+            let members: Vec<blood_core.Product> = [
+                member_product(bad_id, .Access),
+                member_product(a_id, .Access),
+                member_product(b_id, .Access),
+                member_product(c_id, .Access),
+                member_product(g_id, .Access),
+                member_product(h_id, .Access),
+            ]
+            let st = SolveState {
+                pass: .Loans,
+                recorders: move recs,
+                work: move work,
+                loan_blocked: [(0, f_bad.clone())],
+            }
+            assert wave.computed.remove(ext_acc) is .Some(_)
+            let _ = wave.memo.loans.remove(ext_id)
+            let _ = wave.shared_front.loans.remove(ext_id)
+            let active = Set.new<blood_core.Product>()
+            let _ = active.insert(ext_acc)
+            let hit_ring = try {
+                solve_rounds(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, members.clone(), active, mut st, 1)?
+                false
+            } catch {
+                RingDemand { head, .. } => head == ext_acc
+                _ => false
+            }
+            assert hit_ring
+            assert st.pass is .IterateLoans && st.loan_rejected.len() == 1 && st.loan_blocked.len() == 2 && st.loan_survivors.len() == 3
+            assert wave.issues.len() == 0
+            for m in members.view_of() { assert !wave.computed.contains(m) }
+
+            // Discard the unwound `st` and recover on a fresh enlarged group containing `ext`,
+            // still triggering the lowering-refusal fallback on `g` so `[c, g, h, ext]` iterate.
+            let (_, _, _, recs2, work2) = scc_collect_access_group(mut cache, mut owner, mut wave, [a_id, b_id, c_id, g_id, h_id, ext_id], .Some(3))?
+            let enlarged: Vec<blood_core.Product> = [
+                member_product(bad_id, .Access),
+                member_product(a_id, .Access),
+                member_product(b_id, .Access),
+                member_product(c_id, .Access),
+                member_product(g_id, .Access),
+                member_product(h_id, .Access),
+                ext_acc,
+            ]
+            let st2 = SolveState {
+                pass: .Loans,
+                recorders: move recs2,
+                work: move work2,
+                loan_blocked: [(0, f_bad.clone())],
+            }
+            let before = cache.stats.passes[phase_code(.Access)]
+            solve_rounds(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, enlarged, Set.new(), mut st2, 1)?
+            assert cache.stats.passes[phase_code(.Access)] - before >= 2
+            assert wave.issues.len() == 1 && !wave.issues[0].blocked && wave.issues[0].member == a_id
+            let .Some(fa) = scc_ring_root_fault(wave.issues.view_of(), a_id) else { assert false; return }
+            assert scc_ring_fault_summary(fa.view_of()) == "access:main:app.a:use_after_move"
+            assert scc_ring_blocked_fault(wave, bad_id) == .Some(f_bad)
+            assert scc_ring_blocked_fault(wave, b_id) == .Some(fa)
+            for cid in [c_id, g_id, h_id, ext_id] {
+                let .Some(rows) = wave.computed.get_view(member_product(cid, .Access)) else { assert false; return }
+                assert rows.any(|r| r.facet is .ControlFlowLoan && r.answer is .Ready)
+            }
+        }
+    }
+
+    // 3. Lowering-refusal fallback (`hole_at` on independent clean component `c`):
+    //    `finish_access_all` produces a non-ready proposal, so `c` is pushed to `fallback` and
+    //    returned in `.IterateSurvivors` with zero premature acceptance until `solve_rounds` finishes.
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let owner = real_owner(src)?
+            let sink_id = scc_ring_find_in_owner(owner, "sink", 24)
+            let a_id = scc_ring_find_in_owner(owner, "a", 24)
+            let b_id = scc_ring_find_in_owner(owner, "b", 24)
+            let c_id = scc_ring_find_in_owner(owner, "c", 24)
+            let req = cutoff_request()
+            req.mode = .Cold
+            let cache = engine_fresh(CacheStamp.of(owner), req)
+            let wave = Wave { domains: req.domains, parameters: Map.new() }
+            solve_group(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, QueryGroup { members: [member_product(sink_id, .Access)] })?
+            let (members, _, _, recs, work) = scc_collect_access_group(mut cache, mut owner, mut wave, [a_id, b_id, c_id], .Some(2))?
+            let st_dir = SolveState { pass: .Loans, recorders: move recs, work: move work }
+            let step = access_ring(mut cache, mut owner, mut wave, QueryStage<WaveRecorder> {}, members.clone(), Set.new(), mut st_dir, 1)?
+            let .IterateSurvivors(rej, blk, surv) = move step else { assert false; return }
+            assert rej.len() == 1 && rej[0].0 == 0 && blk.len() == 1 && blk[0].0 == 1
+            assert surv.len() == 1 && surv[0] == member_product(c_id, .Access)
+            assert wave.issues.len() == 0
+            for m in members.view_of() { assert !wave.computed.contains(m) }
+        }
+    }
 }

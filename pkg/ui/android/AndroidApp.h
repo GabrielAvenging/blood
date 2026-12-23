@@ -43,6 +43,11 @@ extern "C" {
 #define BLOOD_ANDROID_REQ_WANTS_FRAME    1u
 #define BLOOD_ANDROID_REQ_WANTS_KEYBOARD 2u
 #define BLOOD_ANDROID_REQ_SNAPSHOT       4u
+// Read only from the reply to BLOOD_ANDROID_EV_KEY: the app used the key. Back arrives as
+// UI_KEY_ESCAPE; without this bit the host leaves it to Android, which finishes the activity.
+#define BLOOD_ANDROID_REQ_HANDLED        8u
+// Active View.on_drag gesture on the surface (matching ui.ios.REQ_DRAGGING).
+#define BLOOD_ANDROID_REQ_DRAGGING       16u
 #define BLOOD_ANDROID_EDITOR_BYTES_SHIFT 8u
 #define BLOOD_ANDROID_MAX_EDITOR_BYTES   0x00FFFFFFu
 

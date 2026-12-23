@@ -193,7 +193,7 @@ Layers you can stack on any database:
 - `sql.sqlite` groups and joins with a fixed hash key, so crafted data can make queries slow. Take care with values from untrusted users.
 - Adapters exist for SQLite and PostgreSQL only. `Mysql` and `Duckdb` are dialects that queries can render for, with no adapter. `sql.migrate` can't apply migrations on MySQL.
 - `sql.frag` and `sql.unsafe_raw` paste text into SQL. Never pass user input to them.
-- Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement. SQLite `CREATE TRIGGER ... BEGIN ...; END;` bodies are split at their inner semicolons.
+- Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement.
 - Run a nested `sql.tx`, `sql.tx_write` or `sql.tx_retry` inside `provide { sql.InTx(tx.id()) }`, from a separate `needs { sql.Db }` function, not directly in that block. Without `InTx` it starts a second transaction. SQLite then fails with `Busy`, and PostgreSQL runs it on another connection.
 - If a savepoint inside `sql.InTx` fails to roll back, the transaction is marked broken and later calls fail with `Transaction`. Don't catch that error and carry on, because the outer commit can still succeed.
 - `u64` values above `std.i64.MAX` fail with `Usage`.

@@ -167,7 +167,7 @@ To make a variant of a style, write `ui.Style { radius: 10.0, ..base }` or use a
 
 ## Clicks and keys
 
-`v.on_click(msg)` makes the node declared just before it clickable, by pointer and by keyboard. Call it first inside a container to make the whole container clickable. `v.key(key, mods, msg)` adds a shortcut.
+`v.on_click(msg)` makes the preceding leaf or container clickable, by pointer and by keyboard. Call it either first inside a container or immediately after the container closes to make the whole container clickable. `v.key(key, mods, msg)` adds a shortcut.
 
 ```blood
 v.row_ix(i, ui.Box { style: row, gap: 8.0 }) { mut v =>
@@ -216,7 +216,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 
 ## Animation
 
-Set `animate: true` or `transition: .Curve(spring)` with a `ui.motion.Spring` on a style to animate its changes. `fade_enter` and `fade_exit` fade nodes in and out. `v.spring_size()` animates changes to a fixed width or height. Call it right after a leaf such as `v.rect`, or first inside a container. `v.spring(name, target, token)` returns a number that springs toward `target`, for use in `draw`.
+Set `animate: true` or `transition: .Curve(spring)` with a `ui.motion.Spring` on a style to animate its changes. `fade_enter` and `fade_exit` fade nodes in and out. `v.spring_size()` animates changes to a fixed width or height. Call it right after a leaf such as `v.rect`, first inside a container, or immediately after a container closes. `v.spring(name, target, token)` returns a number that springs toward `target`, for use in `draw`.
 
 ## Test without a window
 

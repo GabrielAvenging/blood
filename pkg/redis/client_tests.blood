@@ -58,6 +58,7 @@ test "Client RESP3 HELLO handshake, typed commands, push inbox, and clean close"
         assert hs_str.contains("default")
         assert hs_str.contains("SETNAME")
         assert hs_str.contains("SELECT")
+        assert hs_str == "*7\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n$2\r\npw\r\n$7\r\nSETNAME\r\n$5\r\nbench\r\n*2\r\n$6\r\nSELECT\r\n$1\r\n2\r\n"
 
         // Interleave 3 out-of-band push frames before a GET reply (cap=2 -> 1 dropped)
         srv_send(sfd, ">2\r\n+p\r\n:1\r\n>2\r\n+p\r\n:2\r\n>2\r\n+p\r\n:3\r\n$5\r\nhello\r\n")
@@ -85,6 +86,89 @@ test "Client RESP3 HELLO handshake, typed commands, push inbox, and clean close"
     }
 }
 
+priv fn null_values(n: u64) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(.Null)
+    }
+    out
+}
+
+test "RESP value byte estimation and push inbox cumulative byte cap" {
+    let nested: Value = .Map([MapEntry { key: .SimpleString("k"), value: .Array([.Null, .Bulk([1u8, 2u8, 3u8])]) }])
+    let (_, nested_bytes) = measure_value_bytes(move nested)
+    assert nested_bytes == 228u64
+    let attributed: Value = .Attributed([AttributedValue {
+        attrs: [MapEntry { key: .SimpleString("a"), value: .Int(1) }],
+        value: .Set([.Null]),
+    }])
+    let (_, attributed_bytes) = measure_value_bytes(move attributed)
+    assert attributed_bytes == 225u64
+
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cfd, sfd) = sim_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        let client = Client.connect_with_fd(Config { protocol: .Resp2 }, move cfd)?
+        defer client.close()
+
+        push_inbox_record(mut client, [.SimpleString("keep")])
+        assert client.queued_push_bytes == 68u64
+        push_inbox_record(mut client, [.Bulk(Vec.filled(MAX_QUEUED_PUSH_BYTES, 0u8))])
+        assert client.queued_pushes() == 1
+        assert client.queued_push_bytes == 68u64
+        assert client.dropped_pushes() == 1
+        let .Some(small) = client.pop_push() else { assert false; return }
+        assert small == [.SimpleString("keep")]
+        assert client.queued_push_bytes == 0
+
+        let count: u64 = 262_144u64
+        push_inbox_record(mut client, null_values(count))
+        let entry_bytes: u64 = 32u64 + count * 32u64
+        assert client.queued_push_bytes == entry_bytes
+        push_inbox_record(mut client, null_values(count))
+        assert client.queued_pushes() == 1
+        assert client.queued_push_bytes == entry_bytes
+        assert client.dropped_pushes() == 2
+        let .Some(retained) = client.pop_push() else { assert false; return }
+        assert retained.len() == count
+        assert client.queued_push_bytes == 0
+    }
+}
+
+priv fn large_attributed_value(count: u64) -> Value {
+    let wrapped: Vec<AttributedValue> = Vec.with_capacity(count)
+    for _ in 0..count {
+        wrapped.push(AttributedValue {
+            attrs: [MapEntry { key: .Array([]), value: .Null }],
+            value: .Null,
+        })
+    }
+    .Attributed(wrapped)
+}
+
+test "Client push sizing is single-pass and eviction uses cached byte charges" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cfd, sfd) = sim_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        let client = Client.connect_with_fd(Config { protocol: .Resp2, max_queued_pushes: 1 }, move cfd)?
+        defer client.close()
+
+        let count: u64 = 2_000
+        let entry_bytes: u64 = 64u64 + count * 160u64
+        push_inbox_record(mut client, [large_attributed_value(count)])
+        assert client.queued_push_bytes == entry_bytes
+        assert client.push_bytes.len() == 1
+
+        push_inbox_record(mut client, [large_attributed_value(count)])
+        assert client.queued_pushes() == 1
+        assert client.queued_push_bytes == entry_bytes
+        assert client.dropped_pushes() == 1
+        let .Some(retained) = client.pop_push() else { assert false; return }
+        assert retained == [large_attributed_value(count)]
+        assert client.queued_push_bytes == 0
+        assert client.push_bytes.len() == 0
+    }
+}
 test "Client pipeline executes mixed commands and preserves sync across per-slot ServerError" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let (cfd, sfd) = sim_pair()?
@@ -157,6 +241,30 @@ test "Client marks connection closed on protocol error or EOF and refuses reuse"
         }
     }
 }
+
+test "Client RESP3 HELLO reserves capacity before AUTH and long SETNAME" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cfd, sfd) = sim_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        srv_send(sfd, "%2\r\n$7\r\nversion\r\n$6\r\n8.10.2\r\n$2\r\nid\r\n:42\r\n")
+
+        let client_name: str = std.text.repeat("n", 4096u64)
+        let client = Client.connect_with_fd(Config {
+            password: "secret",
+            protocol: .Resp3,
+            client_name: client_name.clone(),
+        }, move cfd)?
+        defer client.close()
+
+        // The complete 4324-byte upper bound was reserved while tx still held no credentials;
+        // run_handshake also asserts that encoding HELLO through SETNAME keeps that capacity.
+        assert client.tx.cap() >= 4324u64
+        let req = std.bytes.to_str(srv_read_all(sfd)?.view_of())?
+        let expected: str = "*7\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n$6\r\nsecret\r\n$7\r\nSETNAME\r\n$4096\r\n${client_name}\r\n"
+        assert req == expected
+    }
+}
+
 test "Client RESP2 AUTH/SETNAME/SELECT handshake and RESP2 HGETALL/ZRANGE decoding" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let (cfd, sfd) = sim_pair()?
@@ -235,12 +343,18 @@ test "Client handles fragmented 1-byte server responses over SimNet" {
         let client = Client.connect_with_fd(cfg, move cfd)?
         defer client.close()
 
-        // Send a multi-element array split into tiny 1-byte writes
+        // Stage the full reply while healthy, then force 1-byte short I/O so both the request
+        // write and the 22-byte reply read take multiple recv_upto calls instead of one coalesced read.
         let wire: [u8] = "*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n"
-        for i in 0..wire.len() {
-            srv_send(sfd, wire[i..(i + 1)])
-        }
+        srv_send(sfd, wire)
+        let req_wire: [u8] = "*3\r\n$4\r\nMGET\r\n$2\r\nk1\r\n$2\r\nk2\r\n"
+        let expected_draws: u64 = (req_wire.len() - 1u64) + (wire.len() - 1u64)
+        std.sim.TapeCtrl.load_strict(Vec.filled<u64>(expected_draws, 1u64))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
         let res = client.mget_str(["k1", "k2"])?
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert std.sim.TapeCtrl.check_exact() is .None
+        assert srv_read_all(sfd)?.view_of() == req_wire
         assert res == [.Some("foo"), .Some("bar")]
     }
 }
@@ -262,13 +376,22 @@ test "Client exec_pipeline_ok handles fragmented replies across multiple recvs w
 
         // Fragment a multi-slot batch with bulk strings, an array, and a ServerError into 2-byte TCP segments
         let wire: [u8] = "$11\r\nhello_world\r\n-WRONGTYPE wrong kind\r\n*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n$6\r\nsecond\r\n"
+        let req_len: u64 = p.wire_bytes()
         let off: u64 = 0
         while off < wire.len() {
             let end = std.num.min<u64>(off + 2, wire.len())
             srv_send(sfd, wire[off..end])
             off = end
         }
+        // Force deterministic 1-byte short I/O so the request write and reply reads cross many
+        // recv_upto calls; all pre-sent bytes must not collapse into a single read.
+        let expected_draws: u64 = (req_len - 1u64) + (wire.len() - 1u64)
+        std.sim.TapeCtrl.load_strict(Vec.filled<u64>(expected_draws, 1u64))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
         let res: Result<(), Error> = try { client.exec_pipeline_ok(move p)?; .Ok(()) } catch { e => .Err(e) }
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert std.sim.TapeCtrl.check_exact() is .None
+        assert srv_read_all(sfd)?.len() == req_len
         match res {
             .Err(.Server(se)) => assert se.is_wrong_type(),
             _ => assert false,
@@ -281,7 +404,7 @@ test "Client exec_pipeline_ok handles fragmented replies across multiple recvs w
     }
 }
 
-test "Client get_str InvalidUtf8 on fast path preserves stream synchronization" {
+test "Client get_str InvalidUtf8 on fast path fails closed" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let (cfd, sfd) = sim_pair()?
         defer std.sys.Net.close_quiet(move sfd)
@@ -290,7 +413,7 @@ test "Client get_str InvalidUtf8 on fast path preserves stream synchronization" 
         let client = Client.connect_with_fd(cfg, move cfd)?
         defer client.close()
 
-        // Valid RESP bulk frame containing non-UTF-8 bytes followed immediately by +PONG
+        // Valid RESP bulk frame containing non-UTF-8 bytes is a fatal protocol error.
         let wire: [u8] = [
             '$', '2', '\r', '\n', 0xff, 0xfe, '\r', '\n',
             '+', 'P', 'O', 'N', 'G', '\r', '\n',
@@ -298,13 +421,53 @@ test "Client get_str InvalidUtf8 on fast path preserves stream synchronization" 
         srv_send(sfd, wire)
         let r_bad: Result<Option<str>, Error> = try { .Ok(client.get_str("bin")?) } catch { e => .Err(e) }
         assert r_bad == .Err(.Protocol(.InvalidUtf8))
-        assert !client.is_closed()
-
-        // Next command reads the exact +PONG reply without desynchronization
-        assert client.ping()? == "PONG"
+        assert client.is_closed()
+        let r_closed: Result<str, Error> = try { .Ok(client.ping()?) } catch { e => .Err(e) }
+        assert r_closed == .Err(.Closed)
     }
 }
 
+test "Client get_str fragmented InvalidUtf8 fails closed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cfd, sfd) = sim_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        let client = Client.connect_with_fd(Config { protocol: .Resp2 }, move cfd)?
+        defer client.close()
+
+        let wire: [u8] = ['$', '2', '\r', '\n', 0xff, 0xfe, '\r', '\n']
+        let request: [u8] = "*2\r\n$3\r\nGET\r\n$3\r\nbin\r\n"
+        srv_send(sfd, wire)
+        let draws: u64 = (request.len() - 1u64) + (wire.len() - 1u64)
+        std.sim.TapeCtrl.load_strict(Vec.filled<u64>(draws, 1u64))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+        let res: Result<Option<str>, Error> = try { .Ok(client.get_str("bin")?) } catch { e => .Err(e) }
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert std.sim.TapeCtrl.check_exact() is .None
+        assert res == .Err(.Protocol(.InvalidUtf8))
+        assert client.is_closed()
+    }
+}
+
+test "Client nested empty aggregate at the push materialization ceiling fails closed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cfd, sfd) = sim_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        let cfg = Config { protocol: .Resp2, limits: Limits { max_depth: MAX_RESP_DEPTH } }
+        let client = Client.connect_with_fd(cfg, move cfd)?
+        defer client.close()
+
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(">1\r\n")
+        for _ in 1..MAX_RESP_DEPTH {
+            wire.push_bytes("*1\r\n")
+        }
+        wire.push_bytes("*0\r\n")
+        srv_send(sfd, wire.view_of())
+        let res: Result<str, Error> = try { .Ok(client.ping()?) } catch { e => .Err(e) }
+        assert res == .Err(.Protocol(.MaxDepthExceeded))
+        assert client.is_closed()
+    }
+}
 test "Client handles attribute-wrapped RESP3 pushes across commands, pipelines, and next_push" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let (cfd, sfd) = sim_pair()?

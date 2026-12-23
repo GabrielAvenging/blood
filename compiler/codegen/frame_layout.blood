@@ -1,0 +1,2532 @@
+/// Per-suspend-point callee-private frame layout, liveness, and spill validation over BIR.
+///
+/// Computes live-across-suspend registers and slots for `may_suspend` functions
+/// ([[SuspendAnalysis]]), packs each suspend site's snapshot independently with a 4-byte resume
+/// header (`state: u16` at `+0`, `inner_pad: u16` at `+2`) and alignment-hole backfilling, packs
+/// drop-flag bitsets for `SlotState.Maybe` owning/linear slots, and enforces fail-closed
+/// validation for borrows, call-boundary arguments, `MakeStackFn` capture cells, address-taken
+/// slots, thread-local addresses, linear move/drop rules, `ContScratch` alignment (`<= 16`), and
+/// size/pointer-offset bounds.
+///
+/// `size` and `align` remain strictly callee-private inside [[FnFrameLayout]] / [[SiteFrameLayout]]
+/// and are never added to `CalleeAbi` or any wire format. Because downward `ContScratch` unwinding
+/// saves at most one suspend site per active call frame and destroys the frame on resume, sites
+/// within one function never coexist and are packed independently. Zero-sized fields are
+/// addressless (`offset = CONT_FRAME_HEADER_BYTES`, `align = 1`) and do not elevate frame size or
+/// alignment; `Copy`, `Static`, and `Borrowed` ZSTs are omitted while `Linear` / `Owned` ZSTs
+/// remain recorded.
+namespace compiler
+
+/// Fixed per-callee frame header size in bytes: `state: u16` (`+0`) and `inner_pad: u16` (`+2`).
+pub const CONT_FRAME_HEADER_BYTES: u64 = 4u64
+/// Byte offset of the 1-based resume state discriminant (`0` reserved for uninitialized/dead).
+pub const CONT_FRAME_STATE_OFF: u64 = 0u64
+/// Byte offset of the downward-scratch alignment gap (`0..align - 1`) to the inner callee frame,
+/// preserving exact inner-cursor recovery when an outer frame has stricter alignment than its inner.
+pub const CONT_FRAME_PAD_OFF: u64 = 2u64
+/// Minimum alignment of every saved callee frame (from the `u16` header fields).
+pub const CONT_FRAME_HEADER_ALIGN: u64 = 2u64
+/// Maximum number of distinct suspend sites per function (`state_id` occupies `1u16..=65535u16`).
+pub const CONT_FRAME_MAX_STATES: u64 = 65535u64
+/// Default inline `ContScratch` capacity in bytes (mirrors `std.rt.CONT_SCRATCH_BYTES`).
+pub const CONT_SCRATCH_INLINE_CAP: u64 = 4096u64
+/// Hard maximum power-of-two frame alignment accepted directly by `ContScratch`
+/// (mirrors `std.rt.CONT_SCRATCH_MAX_ALIGN`).
+pub const CONT_SCRATCH_ALIGN_MAX: u64 = 16u64
+/// Fixed `ContHdr` (64 B) + `WaitRound` (32 B) prefix in materialized continuation frames.
+pub const CONT_MATERIALIZE_HDR_BYTES: u64 = 96u64
+/// Byte size of one `WaitArm` entry in a materialized continuation frame.
+pub const CONT_MATERIALIZE_ARM_BYTES: u64 = 32u64
+/// Maximum `WaitArm` count supported by `WaitRound` (`WAIT_ROUND_MAX_ARMS`).
+pub const CONT_MATERIALIZE_MAX_ARMS: u16 = 1024u16
+/// Maximum 32-bit `payload_bytes` (including leading alignment pad) in `CONT_LAYOUT`.
+pub const CONT_MATERIALIZE_PAYLOAD_MAX: u64 = 0xFFFF_FFFFu64
+
+/// Limits and strictness flags for [[frame_layout_run]] and [[frame_layouts_for_module]].
+/// `max_scratch_align` and `max_frame_bytes` may only tighten (never exceed) the hard runtime
+/// ceilings [[CONT_SCRATCH_ALIGN_MAX]] and [[CONT_MATERIALIZE_PAYLOAD_MAX]].
+pub struct FrameLayoutConfig {
+    /// Maximum frame alignment accepted (power of two in `2..=CONT_SCRATCH_ALIGN_MAX`).
+    pub max_scratch_align: u64 = CONT_SCRATCH_ALIGN_MAX,
+    /// Inline scratch capacity used to populate `fits_inline_scratch` (spills cleanly on overflow).
+    pub scratch_inline_bytes: u64 = CONT_SCRATCH_INLINE_CAP,
+    /// Hard upper bound on a single site's frame size in bytes (`<= CONT_MATERIALIZE_PAYLOAD_MAX`).
+    pub max_frame_bytes: u64 = CONT_MATERIALIZE_PAYLOAD_MAX,
+    /// Emit-ready layouts require solved `BirFunction.counted` ownership (default `true`).
+    /// Set `false` only for exploratory pre-ownership analysis (which stays fail-closed on loads).
+    pub require_counted: bool = true,
+    /// Fail-closed default `false`: reject live `linear` values (including ZSTs) across suspend
+    /// points until state-machine lowering supplies a verified `Interrupt` consumption path.
+    pub allow_linear_across_suspend: bool = false,
+    /// External callee `def` IDs proved never to return freshly minted stack/TLS raw addresses
+    /// (does *not* suppress conservative side-effect taint on `mem_taint` or `Inout`/`interior_mut`
+    /// arguments; tainted arguments still propagate). Pure intra-module functions are proved
+    /// automatically by [[frame_layouts_for_module]].
+    pub clean_return_defs: Set<u32> = Set.new(),
+    /// Fail-closed default `true`: treat non-`Bool`/non-`Unit` results of calls not in
+    /// `clean_return_defs` as potentially carrying a stack/TLS address.
+    pub unknown_call_taint: bool = true,
+}
+
+/// Kind of suspend instruction at a [[SiteFrameLayout]].
+@derive(std.Eq, Copy)
+pub enum FrameSiteKind {
+    DirectCall,
+    IndirectCall,
+    DirectPark,
+}
+
+/// Item stored in one [[FrameField]] of a saved callee frame.
+@derive(std.Eq, Copy)
+pub enum FrameItemKind {
+    Reg { id: u32 },
+    Slot { id: u32 },
+    /// Pointer-sized code address stored at `BirOp.CallFn` sites when the callee register itself
+    /// is not already spilled as a `Reg` field (for example when its environment is not retained).
+    ResumeTarget,
+    /// Packed `ceil(drop_flag_count / 8)`-byte bitset (align `1`) for `Maybe`-initialized slots.
+    DropFlags,
+    None,
+}
+
+/// Ownership and transfer class of a saved [[FrameField]].
+@derive(std.Eq, Copy)
+pub enum FrameOwnershipKind {
+    Copy,
+    /// Immortal `.rodata` `StrConst` (or borrowed slice thereof) verified via `reg_is_static_str`.
+    Static,
+    /// Definitely-initialized owning value (moved bitwise into frame; dropped on `Interrupt`).
+    Owned,
+    /// `SlotState.Maybe` owning value (drop on `Interrupt` gated on `drop_flag_bit`).
+    OwnedMaybe,
+    /// Definitely-initialized `linear` value (moved once; never silently dropped).
+    Linear,
+    /// `SlotState.Maybe` `linear` value (moved conditionally with `drop_flag_bit`).
+    LinearMaybe,
+    /// Recorded only alongside a borrow/TLS validation issue (omitted for ZSTs).
+    Borrowed,
+}
+
+/// One field inside a [[SiteFrameLayout]], indexed via `field_start..field_start + field_len`.
+@derive(std.Eq, Copy)
+pub struct FrameField {
+    pub kind: FrameItemKind,
+    pub offset: u64,
+    pub size: u64,
+    pub align: u64,
+    pub ty: u32,
+    pub ownership: FrameOwnershipKind,
+    /// True when moving out of the stack slot/reg on park must clear storage (matching
+    /// `RcFlags.needs_zero`) so normal epilogue cleanup cannot double-drop it.
+    pub needs_zero_on_spill: bool,
+    /// True when `Interrupt` while parked must drop this field (never set for `Linear`).
+    pub drop_on_interrupt: bool,
+    /// Bit index (`0..drop_flag_count`) inside this site's `DropFlags` field for `Maybe` items.
+    pub drop_flag_bit: Option<u32>,
+}
+
+/// Mapping from a bit inside a site's `DropFlags` bitset back to its `BirSlot.id`.
+@derive(std.Eq, Copy)
+pub struct FrameDropFlag {
+    pub site_idx: u64,
+    pub bit: u32,
+    pub slot: u32,
+    pub is_linear: bool,
+}
+
+/// Packed layout for a single suspend point inside a function.
+@derive(std.Eq)
+pub struct SiteFrameLayout {
+    pub site: SuspendCallSite,
+    pub state_id: u16,
+    pub kind: FrameSiteKind,
+    /// Total frame size including [[CONT_FRAME_HEADER_BYTES]], rounded up to a multiple of `align`.
+    pub size: u64,
+    /// Frame alignment (power of two `>= CONT_FRAME_HEADER_ALIGN`).
+    pub align: u64,
+    /// `size - CONT_FRAME_HEADER_BYTES` (bytes after the 4-byte header).
+    pub payload_bytes: u64,
+    pub field_start: u64,
+    pub field_len: u64,
+    pub drop_flags_offset: u64,
+    pub drop_flags_bytes: u64,
+    pub drop_flag_count: u32,
+    pub fits_inline_scratch: bool,
+    pub fits_scratch_align: bool,
+}
+
+/// Validation failure reported while laying out a function's or module's continuation frames.
+@derive(std.Eq, Copy)
+pub enum FrameIssueKind {
+    InvalidConfig,
+    InvalidSite,
+    DuplicateSite,
+    TooManySuspendPoints,
+    MissingOwnership,
+    MalformedOwnership,
+    MalformedFunction,
+    MalformedAnalysis,
+    DuplicateFnDef,
+    UnknownTypeLayout,
+    InvalidAlignment,
+    CallBoundaryBorrow,
+    BorrowedRegAcrossSuspend,
+    TlsAddrAcrossSuspend,
+    BorrowedSlotAcrossSuspend,
+    AddressTakenSlotAcrossSuspend,
+    StackCaptureAcrossSuspend,
+    UninitializedSlotAcrossSuspend,
+    LinearLiveAcrossSuspend,
+    LinearUninitAcrossSuspend,
+    LinearDoubleMove,
+    LinearMaybeMove,
+    LinearDropForbidden,
+    LinearOverwrite,
+    LinearLiveOnExit,
+    LinearRegUnconsumed,
+    OverAligned,
+    FrameTooLarge,
+}
+
+/// One diagnostic produced by [[frame_layout_run]] or [[frame_layouts_for_module]].
+@derive(std.Eq, Copy)
+pub struct FrameIssue {
+    pub kind: FrameIssueKind,
+    pub site: SuspendCallSite,
+    pub item: FrameItemKind,
+    /// Auxiliary datum (for example offending alignment, size, or type id; `0` when unused).
+    pub detail: u64,
+}
+
+/// Callee-private frame layouts for all suspend points in one `BirFunction`.
+pub struct FnFrameLayout {
+    pub fn_def: u32,
+    /// `true` iff this layout was computed from a validated `BirFunction.counted` summary.
+    pub emit_ready: bool,
+    /// Maximum `SiteFrameLayout.size` across all sites (`0` when `sites` is empty).
+    pub max_size: u64,
+    /// Maximum `SiteFrameLayout.align` across all sites (`1` when `sites` is empty).
+    pub max_align: u64,
+    pub fits_inline_scratch: bool,
+    pub fits_scratch_align: bool,
+    pub has_errors: bool,
+    pub sites: Vec<SiteFrameLayout>,
+    pub fields: Vec<FrameField>,
+    pub drop_flags: Vec<FrameDropFlag>,
+    pub issues: Vec<FrameIssue>,
+}
+
+/// Module-wide output of [[frame_layouts_for_module]], keeping validation errors explicit.
+pub struct ModuleFrameLayouts {
+    pub layouts: Vec<FnFrameLayout>,
+    pub issues: Vec<FrameIssue>,
+    pub has_errors: bool,
+}
+
+/// Worst-case total byte allocation for `cont_scratch_materialize` given the total stacked byte
+/// count `stacked_frame_bytes` (**full** `SiteFrameLayout.size` values plus any inter-frame
+/// `inner_pad` gaps, *not* `SiteFrameLayout.payload_bytes`), `arm_count` (`0..=1024`), and
+/// power-of-two `max_align` (`1..=16`). Includes the conservative `max_align - 1` leading pad
+/// (actual materialization pad depends on scratch cursor residue). Returns `None` on invalid
+/// inputs or overflow past `CONT_MATERIALIZE_PAYLOAD_MAX`.
+priv fn cont_materialized_bytes(stacked_frame_bytes: u64, arm_count: u16, max_align: u64) -> Option<u64> {
+    if arm_count > CONT_MATERIALIZE_MAX_ARMS || !fl_is_pow2(max_align) || max_align > CONT_SCRATCH_ALIGN_MAX {
+        return Option.None
+    }
+    let pad: u64 = if stacked_frame_bytes == 0u64 { 0u64 } else { max_align - 1u64 }
+    let Option.Some(total_payload) = checked_add(stacked_frame_bytes, pad) else { return Option.None }
+    if total_payload > CONT_MATERIALIZE_PAYLOAD_MAX { return Option.None }
+    let prefix: u64 = CONT_MATERIALIZE_HDR_BYTES + arm_count.to_u64() * CONT_MATERIALIZE_ARM_BYTES
+    checked_add(prefix, total_payload)
+}
+
+@inline
+priv fn fl_is_pow2(x: u64) -> bool {
+    x > 0u64 && (x & (x - 1u64)) == 0u64
+}
+
+@inline
+priv fn fl_bit_words(count: u64) -> u64 {
+    if count == 0u64 { 0u64 } else { (count + 63u64) >> 6u64 }
+}
+
+@inline
+priv fn fl_bit_get(bits: [u64], base: u64, idx: u64) -> bool {
+    ((bits[base + (idx >> 6u64)] >> (idx & 63u64)) & 1u64) != 0u64
+}
+
+@inline
+priv fn fl_bit_set(mut bits: Vec<u64>, base: u64, idx: u64) {
+    let wi: u64 = base + (idx >> 6u64)
+    bits[wi] = bits[wi] | (1u64 << (idx & 63u64))
+}
+
+@inline
+priv fn fl_bit_clear(mut bits: Vec<u64>, base: u64, idx: u64) {
+    let wi: u64 = base + (idx >> 6u64)
+    bits[wi] = bits[wi] & ((1u64 << (idx & 63u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+}
+
+@inline
+priv fn fl_slot_is_param_ref(s: BirSlot) -> bool {
+    s.kind is BirSlotKind.ParamBorrow || s.kind is BirSlotKind.ParamInout
+}
+
+@inline
+priv fn fl_slot_state_code(st: SlotState) -> u8 {
+    match st {
+        SlotState.Uninit => 0u8,
+        SlotState.Init => 1u8,
+        SlotState.Maybe => 2u8,
+    }
+}
+
+@inline
+priv fn fl_state_join(a: u8, b: u8) -> u8 {
+    if a == 255u8 { return b }
+    if b == 255u8 { return a }
+    if a == b { a } else { 2u8 }
+}
+
+@inline
+priv fn fl_combine_taint(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
+}
+
+priv fn fl_place_has_deref(place: BirPlace) -> bool {
+    for p in place.projections {
+        if p is BirProj.Deref { return true }
+    }
+    false
+}
+
+/// Linear-time `O(T + E)` borrow and linearity reachability tables over `m.types` via
+/// [[csr_sccs]] (handles arbitrary shared cyclic type graphs without exponential traversal).
+priv fn fl_compute_type_tables(m: BirModule, memo: AbiMemo) -> (Vec<bool>, Vec<bool>) {
+    let nt: u64 = m.types.len()
+    let has_borrow: Vec<bool> = Vec.filled(nt, false)
+    let is_linear: Vec<bool> = Vec.filled(nt, false)
+    let b_start: Vec<u64> = Vec.with_capacity(nt + 1u64)
+    let b_edges: Vec<u64> = Vec.new()
+    let l_start: Vec<u64> = Vec.with_capacity(nt + 1u64)
+    let l_edges: Vec<u64> = Vec.new()
+    for i in 0u64..nt {
+        b_start.push(b_edges.len())
+        l_start.push(l_edges.len())
+        match m.types[i] {
+            .Unit | .Bool | .Scalar | .Simd | .Str | .Fn => (),
+            .View | .Mut | .Slice | .Closure => { has_borrow[i] = true },
+            .RuntimeCell { kind, elem } => {
+                if kind is RuntimeCellKind.SlabArena { has_borrow[i] = true }
+                let eu: u64 = elem.to_u64()
+                if eu >= nt { has_borrow[i] = true } else { b_edges.push(eu); l_edges.push(eu) }
+            },
+            .Buf { elem } => {
+                let eu: u64 = elem.to_u64()
+                if eu >= nt { has_borrow[i] = true } else { b_edges.push(eu); l_edges.push(eu) }
+            },
+            .Array { elem, len } => {
+                if len > 0u32 {
+                    let eu: u64 = elem.to_u64()
+                    if eu >= nt { has_borrow[i] = true } else { b_edges.push(eu); l_edges.push(eu) }
+                }
+            },
+            .Tuple { items } => {
+                for it in items {
+                    let iu: u64 = it.to_u64()
+                    if iu >= nt { has_borrow[i] = true } else { b_edges.push(iu); l_edges.push(iu) }
+                }
+            },
+            .Struct { def } => {
+                let Option.Some(si) = memo_struct_row(memo, def) else { has_borrow[i] = true; continue }
+                let su: u64 = si.to_u64()
+                if su >= m.structs.len() { has_borrow[i] = true; continue }
+                let s = m.structs[su]
+                if s.linear { is_linear[i] = true }
+                for fd in s.fields {
+                    let fu: u64 = fd.ty.to_u64()
+                    if fu >= nt { has_borrow[i] = true }
+                    else { b_edges.push(fu); if !s.copy { l_edges.push(fu) } }
+                }
+            },
+            .Enum { def } => {
+                let Option.Some(ei) = memo_enum_row(memo, def) else { has_borrow[i] = true; continue }
+                let eu: u64 = ei.to_u64()
+                if eu >= m.enums.len() { has_borrow[i] = true; continue }
+                let e = m.enums[eu]
+                if e.linear { is_linear[i] = true }
+                for v in e.variants {
+                    for fd in v.fields {
+                        let fu: u64 = fd.ty.to_u64()
+                        if fu >= nt { has_borrow[i] = true }
+                        else { b_edges.push(fu); if !e.copy { l_edges.push(fu) } }
+                    }
+                }
+            },
+        }
+    }
+    b_start.push(b_edges.len())
+    l_start.push(l_edges.len())
+    fl_prop_scc_bool(b_start.view_of(), b_edges.view_of(), mut has_borrow)
+    fl_prop_scc_bool(l_start.view_of(), l_edges.view_of(), mut is_linear)
+    (move has_borrow, move is_linear)
+}
+
+priv fn fl_prop_scc_bool(edge_start: [u64], edge_targets: [u64], mut flag: Vec<bool>) {
+    let sccs: CsrScc = csr_sccs(edge_start, edge_targets)
+    let nc: u64 = if sccs.at.len() > 0u64 { sccs.at.len() - 1u64 } else { 0u64 }
+    for ci in 0u64..nc {
+        let lo: u64 = sccs.at[ci]
+        let hi: u64 = sccs.at[ci + 1u64]
+        let any: bool = false
+        for mi in lo..hi {
+            let u: u64 = sccs.members[mi]
+            if flag[u] { any = true; break }
+            for ei in edge_start[u]..edge_start[u + 1u64] {
+                if flag[edge_targets[ei]] { any = true; break }
+            }
+            if any { break }
+        }
+        if any {
+            for mi in lo..hi { flag[sccs.members[mi]] = true }
+        }
+    }
+}
+
+/// Matches `compiler/codegen/ownership.blood` (`value_edges`): `Str`, `Buf`, `Fn` (2-pointer owning
+/// closure), `RuntimeCell`, and recursive-enum cells own heap allocations; `Closure` does not.
+priv fn fl_type_needs_drop(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    let idx: u64 = ty.to_u64()
+    if idx >= m.types.len() { return true }
+    owns_buf_or_unknown(m, ty, mut memo) || type_has_rec_cell_in(m, memo, ty)
+}
+
+priv fn fl_type_is_bool_or_unit(m: BirModule, ty: u32) -> bool {
+    let idx: u64 = ty.to_u64()
+    idx < m.types.len() && (m.types[idx] is BirTypeNode.Bool || m.types[idx] is BirTypeNode.Unit)
+}
+
+priv fn fl_type_is_borrowed_carrier(m: BirModule, ty: u32) -> bool {
+    let idx: u64 = ty.to_u64()
+    if idx >= m.types.len() { return true }
+    match m.types[idx] {
+        .Str | .Fn | .Closure | .View | .Mut | .Slice | .Buf | .Struct | .Enum | .Tuple | .Array | .RuntimeCell => true,
+        .Unit | .Bool | .Scalar | .Simd => false,
+    }
+}
+
+priv fn fl_site_kind_opt(op: BirOp) -> Option<FrameSiteKind> {
+    match op {
+        BirOp.Call { .. } => Option.Some(FrameSiteKind.DirectCall),
+        BirOp.CallFn { .. } => Option.Some(FrameSiteKind.IndirectCall),
+        BirOp.Park { op: ParkOp.Wait, .. } => Option.Some(FrameSiteKind.DirectPark),
+        _ => Option.None,
+    }
+}
+
+priv fn fl_op_is_clean_producer(op: BirOp) -> bool {
+    match op {
+        BirOp.Const
+        | BirOp.StrConst
+        | BirOp.MonotonicNs
+        | BirOp.WallNs
+        | BirOp.PerfCounter
+        | BirOp.TestCheck
+        | BirOp.TargetLinux
+        | BirOp.TargetOs
+        | BirOp.SiteHere
+        | BirOp.TypeSize
+        | BirOp.CurrentTid
+        | BirOp.InterruptTake
+        | BirOp.CpuHas
+        | BirOp.BufNew
+        | BirOp.BufLen
+        | BirOp.SliceLen
+        | BirOp.StrLen
+        | BirOp.StrEq
+        | BirOp.StrFromChar
+        | BirOp.ReadRecTag
+        | BirOp.UnwindBegin
+        | BirOp.Crc32Ieee
+        | BirOp.RtAlloc
+        | BirOp.RtMemcmp => true,
+        BirOp.RtCellAddr { cell, .. } => !(cell is RtCell.Tls),
+        BirOp.Binary { op: bop, .. } => is_comparison(bop),
+        _ => false,
+    }
+}
+
+priv fn fl_op_reads_raw_mem(op: BirOp) -> bool {
+    match op {
+        BirOp.RtLoadU8
+        | BirOp.RtLoadU64
+        | BirOp.RtAtomicLoadU64
+        | BirOp.RtAtomicAddI64
+        | BirOp.CellLoad
+        | BirOp.RtStateGet
+        | BirOp.RtStrFromParts
+        | BirOp.RtBufFromParts
+        | BirOp.CCall => true,
+        BirOp.AtomicLoad { target, .. }
+        | BirOp.AtomicRmw { target, .. }
+        | BirOp.AtomicCmpXchg { target, .. } => target is AtomTarget.Addr,
+        BirOp.LaneOp { kind, .. } => kind is LaneOpKind.Load || kind is LaneOpKind.LoadSlice,
+        _ => false,
+    }
+}
+
+priv fn fl_op_writes_raw_mem(op: BirOp) -> bool {
+    match op {
+        BirOp.RtStoreU8
+        | BirOp.RtStoreU64
+        | BirOp.RtAtomicStoreU64
+        | BirOp.RtAtomicAddI64
+        | BirOp.RtMemcpy
+        | BirOp.RtMemmove
+        | BirOp.CellStore
+        | BirOp.RtStateSet => true,
+        BirOp.AtomicStore { target, .. }
+        | BirOp.AtomicRmw { target, .. }
+        | BirOp.AtomicCmpXchg { target, .. } => target is AtomTarget.Addr,
+        BirOp.LaneOp { kind, .. } => kind is LaneOpKind.Store || kind is LaneOpKind.StoreSlice,
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `f` contains no raw-address/TLS minting ops or raw-memory loads (used to
+/// seed clean intra-module return-provenance summaries).
+priv fn fl_fn_has_direct_addr_source(f: BirFunction) -> bool {
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst.op {
+                BirOp.AtomicAddr
+                | BirOp.RtCellAddr { cell: RtCell.Tls, .. }
+                | BirOp.LendPlace
+                | BirOp.RtBindBorrow
+                | BirOp.RtSliceFromParts
+                | BirOp.RtSlicePtr
+                | BirOp.RtStrParts
+                | BirOp.RtJobParts
+                | BirOp.BufSlice
+                | BirOp.BufStrView
+                | BirOp.MakeStackFn
+                | BirOp.ArenaSave
+                | BirOp.ArenaAllocSlice
+                | BirOp.ArenaEmptySlice
+                | BirOp.CCall
+                | BirOp.AtomicStore
+                | BirOp.AtomicRmw
+                | BirOp.AtomicCmpXchg
+                | BirOp.SwapPlaces => return true,
+                BirOp.StorePlace { place, .. } => {
+                    let su: u64 = place.root.to_u64()
+                    if su >= f.slots.len() || fl_slot_is_param_ref(f.slots[su]) || fl_place_has_deref(place) { return true }
+                },
+                _ => {
+                    if fl_op_reads_raw_mem(inst.op) || fl_op_writes_raw_mem(inst.op) { return true }
+                    let lo = local_operands(inst.op)
+                    for w in lo.writes {
+                        let wu: u64 = w.to_u64()
+                        if wu >= f.slots.len() || fl_slot_is_param_ref(f.slots[wu]) { return true }
+                    }
+                    for pl in lo.places {
+                        if fl_place_has_deref(pl) { return true }
+                    }
+                },
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `r` is definitely consumed by `op`'s `Move` operand and is *not* retained
+/// for caller drop in `push_blood_call` / `drop_call_args_ref` (`compiler/llvm/calls.blood`).
+priv fn fl_reg_transferred_by_call(op: BirOp, single_use_dead: Vec<u32>, r: u32) -> bool {
+    if !has_index(single_use_dead, r) { return false }
+    match op {
+        BirOp.CallFn { callee, args, .. } => {
+            if callee == r { return false }
+            fl_args_transfer_reg(args, r)
+        },
+        BirOp.Call { args, .. } | BirOp.CCall { args, .. } => fl_args_transfer_reg(args, r),
+        _ => false,
+    }
+}
+
+priv fn fl_args_transfer_reg(args: Vec<BirCallArg>, r: u32) -> bool {
+    let saw_move: bool = false
+    for a in args {
+        if a is BirCallArg.ByValue { reg, convention } && reg == r {
+            if convention is ParamConvention.Move { saw_move = true } else { return false }
+        }
+    }
+    saw_move && !only_lent_by_value(args, r)
+}
+
+priv fn fl_count_u32(xs: Vec<u32>, want: u32) -> u64 {
+    let c: u64 = 0u64
+    for x in xs { if x == want { c += 1u64 } }
+    c
+}
+
+/// Counts individual consuming occurrences of linear register `r` inside `op` (so `Call(r, r)`
+/// returns `2` and flags `LinearDoubleMove`).
+priv fn fl_op_count_linear_reg_consumes(op: BirOp, r: u32) -> u64 {
+    match op {
+        BirOp.StorePlace { src, .. }
+        | BirOp.CellStore { val: src, .. }
+        | BirOp.Copy { src, .. }
+        | BirOp.Cast { src, .. }
+        | BirOp.BlackBox { src, .. }
+        | BirOp.BufPush { elem: src, .. }
+        | BirOp.BufSet { elem: src, .. }
+        | BirOp.BufPushWithinCap { elem: src, .. } => if src == r { 1u64 } else { 0u64 },
+        BirOp.BufFilled { elem, .. } => if elem == r { 1u64 } else { 0u64 },
+        BirOp.MakeStruct { fields, .. }
+        | BirOp.MakeEnum { fields, .. }
+        | BirOp.ConstructRec { fields, .. } => fl_count_u32(fields, r),
+        BirOp.MakeTuple { elems, .. } => fl_count_u32(elems, r),
+        BirOp.MakeArrayRepeat { elem, len, .. } => if len > 0u32 && elem == r { 1u64 } else { 0u64 },
+        BirOp.MakeFn { captures, .. } => fl_count_u32(captures, r),
+        BirOp.Call { args, .. }
+        | BirOp.CallFn { args, .. }
+        | BirOp.CCall { args, .. }
+        | BirOp.MakeStackFn { captures: args, .. } => {
+            let c: u64 = 0u64
+            for a in args {
+                if a is BirCallArg.ByValue { reg, convention: ParamConvention.Move } && reg == r { c += 1u64 }
+            }
+            c
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn fl_make_stack_fn_has_owned_cap(
+    captures: Vec<BirCallArg>,
+    nr: u64,
+    reg_needs_drop: [bool],
+    reg_is_linear: [bool],
+    f: BirFunction,
+) -> bool {
+    for a in captures {
+        if a is BirCallArg.ByValue { reg, .. } {
+            let ru: u64 = reg.to_u64()
+            if ru < nr && (reg_needs_drop[ru] || reg_is_linear[ru]) {
+                let borrowed: bool = match f.counted {
+                    Option.Some(own) => own.regs[ru].borrowed,
+                    Option.None => false,
+                }
+                if !borrowed { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn fl_push_borrow_dep(mut deps: Vec<(u32, u32)>, dst: u32, slot: u32) {
+    for d in deps {
+        if d.0 == dst && d.1 == slot { return }
+    }
+    deps.push((dst, slot))
+}
+
+@derive(Copy)
+priv struct FlSortedSite {
+    bi: u64,
+    ii: u64,
+    site: SuspendCallSite,
+    kind: FrameSiteKind,
+}
+
+priv fn fl_site_before(a: FlSortedSite, b: FlSortedSite) -> bool {
+    if a.bi != b.bi { return a.bi < b.bi }
+    a.ii < b.ii
+}
+
+/// Bottom-up `O(n log n)` iterative merge sort for `FlSortedSite`.
+priv fn fl_sort_sites(mut a: Vec<FlSortedSite>) {
+    let n: u64 = a.len()
+    if n <= 1u64 { return }
+    let tmp: Vec<FlSortedSite> = a.clone()
+    let width: u64 = 1u64
+    while width < n {
+        let lo: u64 = 0u64
+        while lo < n {
+            let mid: u64 = if lo + width < n { lo + width } else { n }
+            let hi: u64 = if mid + width < n { mid + width } else { n }
+            let l: u64 = lo
+            let r: u64 = mid
+            let k: u64 = lo
+            while l < mid && r < hi {
+                if fl_site_before(a[l], a[r]) { tmp[k] = a[l]; l += 1u64 }
+                else { tmp[k] = a[r]; r += 1u64 }
+                k += 1u64
+            }
+            while l < mid { tmp[k] = a[l]; l += 1u64; k += 1u64 }
+            while r < hi { tmp[k] = a[r]; r += 1u64; k += 1u64 }
+            for ci in lo..hi { a[ci] = tmp[ci] }
+            lo = hi
+        }
+        width = width << 1u64
+    }
+}
+
+@derive(Copy)
+priv struct FlGap {
+    lo: u64,
+    hi: u64,
+}
+
+priv fn fl_item_rank(k: FrameItemKind) -> (u8, u32) {
+    match k {
+        FrameItemKind.ResumeTarget => (0u8, 0u32),
+        FrameItemKind.Slot { id } => (1u8, id),
+        FrameItemKind.Reg { id } => (2u8, id),
+        FrameItemKind.DropFlags => (3u8, 0u32),
+        FrameItemKind.None => (4u8, 0u32),
+    }
+}
+
+priv fn fl_field_before(a: FrameField, b: FrameField) -> bool {
+    if a.align != b.align { return a.align > b.align }
+    if a.size != b.size { return a.size > b.size }
+    let ra = fl_item_rank(a.kind)
+    let rb = fl_item_rank(b.kind)
+    if ra.0 != rb.0 { return ra.0 < rb.0 }
+    ra.1 < rb.1
+}
+
+/// Bottom-up `O(n log n)` stable merge sort for `FrameField`.
+priv fn fl_sort_fields(mut a: Vec<FrameField>) {
+    let n: u64 = a.len()
+    if n <= 1u64 { return }
+    let tmp: Vec<FrameField> = a.clone()
+    let width: u64 = 1u64
+    while width < n {
+        let lo: u64 = 0u64
+        while lo < n {
+            let mid: u64 = if lo + width < n { lo + width } else { n }
+            let hi: u64 = if mid + width < n { mid + width } else { n }
+            let l: u64 = lo
+            let r: u64 = mid
+            let k: u64 = lo
+            while l < mid && r < hi {
+                if !fl_field_before(a[r], a[l]) { tmp[k] = a[l]; l += 1u64 }
+                else { tmp[k] = a[r]; r += 1u64 }
+                k += 1u64
+            }
+            while l < mid { tmp[k] = a[l]; l += 1u64; k += 1u64 }
+            while r < hi { tmp[k] = a[r]; r += 1u64; k += 1u64 }
+            for ci in lo..hi { a[ci] = tmp[ci] }
+            lo = hi
+        }
+        width = width << 1u64
+    }
+}
+
+/// Packs `items` after `CONT_FRAME_HEADER_BYTES` in descending `(align, size)` order with first-fit
+/// alignment-hole backfilling (including the `[4..8)` header gap). Rejects non-power-of-two
+/// alignment on non-zero-sized fields (`1u8`) and arithmetic overflow (`2u8`).
+priv fn fl_pack_fields(mut items: Vec<FrameField>) -> (u8, u64, u64) {
+    fl_sort_fields(mut items)
+    let pos: u64 = CONT_FRAME_HEADER_BYTES
+    let frame_align: u64 = CONT_FRAME_HEADER_ALIGN
+    let gaps: Vec<FlGap> = Vec.new()
+
+    for idx in 0u64..items.len() {
+        let fld: FrameField = items[idx]
+        if fld.size == 0u64 {
+            fld.offset = CONT_FRAME_HEADER_BYTES
+            fld.align = 1u64
+            items[idx] = fld
+            continue
+        }
+        if !fl_is_pow2(fld.align) { return (1u8, fld.align, 0u64) }
+        let al: u64 = fld.align
+        if al > frame_align { frame_align = al }
+
+        let placed: bool = for gi in 0u64..gaps.len() {
+            let g: FlGap = gaps[gi]
+            if g.hi <= g.lo { continue }
+            let Option.Some(at) = align_up(g.lo, al) else { continue }
+            let Option.Some(end) = checked_add(at, fld.size) else { continue }
+            if end <= g.hi {
+                fld.offset = at
+                items[idx] = fld
+                if at > g.lo && end < g.hi {
+                    gaps[gi] = FlGap { lo: g.lo, hi: at }
+                    gaps.push(FlGap { lo: end, hi: g.hi })
+                } else if at > g.lo {
+                    gaps[gi] = FlGap { lo: g.lo, hi: at }
+                } else if end < g.hi {
+                    gaps[gi] = FlGap { lo: end, hi: g.hi }
+                } else {
+                    gaps[gi] = FlGap { lo: 0u64, hi: 0u64 }
+                }
+                break true
+            }
+        } else { false }
+        if !placed {
+            let Option.Some(at) = align_up(pos, al) else { return (2u8, pos, al) }
+            let Option.Some(end) = checked_add(at, fld.size) else { return (2u8, at, fld.size) }
+            if at > pos { gaps.push(FlGap { lo: pos, hi: at }) }
+            fld.offset = at
+            items[idx] = fld
+            pos = end
+        }
+    }
+
+    let Option.Some(total) = align_up(pos, frame_align) else { return (2u8, pos, frame_align) }
+    (0u8, total, frame_align)
+}
+
+priv fn fl_empty_layout(fn_def: u32, emit_ready: bool, cfg: FrameLayoutConfig, move issues: Vec<FrameIssue>) -> FnFrameLayout {
+    FnFrameLayout {
+        fn_def,
+        emit_ready: emit_ready && issues.len() == 0u64,
+        max_size: 0u64,
+        max_align: 1u64,
+        fits_inline_scratch: true,
+        fits_scratch_align: fl_is_pow2(cfg.max_scratch_align) && cfg.max_scratch_align >= CONT_FRAME_HEADER_ALIGN && cfg.max_scratch_align <= CONT_SCRATCH_ALIGN_MAX,
+        has_errors: issues.len() > 0u64,
+        sites: [],
+        fields: [],
+        drop_flags: [],
+        issues: move issues,
+    }
+}
+
+priv fn fl_bump_reg_taint(mut reg_taint: Vec<u8>, dst: u32, val: u8, mut changed: bool) {
+    let du: u64 = dst.to_u64()
+    if du < reg_taint.len() && val > reg_taint[du] {
+        reg_taint[du] = val
+        changed = true
+    }
+}
+
+priv fn fl_all_targets_in(f: BirFunction, callee: u32, set: Set<u32>) -> bool {
+    let buf: Vec<u32> = Vec.new()
+    collect_call_targets(f, callee, mut buf)
+    for t in buf { if !set.contains(t) { return false } }
+    true
+}
+
+priv fn fl_step_forward_inst(
+    m: BirModule,
+    f: BirFunction,
+    cfg: FrameLayoutConfig,
+    pure_intra_defs: Set<u32>,
+    op: BirOp,
+    lo: LocalOperands,
+    site: SuspendCallSite,
+    ns: u64,
+    nr: u64,
+    slot_needs_drop: [bool],
+    slot_is_linear: [bool],
+    slot_is_ref: [bool],
+    slot_has_borrow_ty: [bool],
+    slot_is_imut: [bool],
+    reg_needs_drop: [bool],
+    reg_is_linear: [bool],
+    has_counted: bool,
+    mut slot_st: Vec<u8>,
+    mut slot_taint: Vec<u8>,
+    mut addr_taken: Vec<bool>,
+    mut mem_taint: u8,
+    mut stack_cap_live: bool,
+    mut reg_taint: Vec<u8>,
+    mut reg_static: Vec<bool>,
+    mut reg_changed: bool,
+    freeze_regs: bool,
+    mut issues: Vec<FrameIssue>,
+    record_issues: bool,
+) {
+    // 1. Register taint (monotone may-taint) and static provenance (when !freeze_regs).
+    if !freeze_regs {
+        if fl_op_is_clean_producer(op) {
+            ()
+        } else {
+            match op {
+                BirOp.AtomicAddr { dst, place } => {
+                    fl_bump_reg_taint(mut reg_taint, dst, 1u8, mut reg_changed)
+                    let _ = place
+                },
+                BirOp.RtCellAddr { dst, cell, .. } => {
+                    if cell is RtCell.Tls { fl_bump_reg_taint(mut reg_taint, dst, 2u8, mut reg_changed) }
+                },
+                BirOp.LendPlace { dst, .. }
+                | BirOp.RtBindBorrow { dst, .. }
+                | BirOp.RtSliceFromParts { dst, .. }
+                | BirOp.RtSlicePtr { dst, .. }
+                | BirOp.RtStrParts { dst, .. }
+                | BirOp.RtJobParts { dst, .. }
+                | BirOp.BufSlice { dst, .. }
+                | BirOp.BufStrView { dst, .. }
+                | BirOp.MakeStackFn { dst, .. }
+                | BirOp.ArenaSave { dst }
+                | BirOp.ArenaAllocSlice { dst, .. }
+                | BirOp.ArenaEmptySlice { dst } => {
+                    fl_bump_reg_taint(mut reg_taint, dst, 1u8, mut reg_changed)
+                },
+                BirOp.StrSlice { dst, src, .. } => {
+                    let du: u64 = dst.to_u64()
+                    let su: u64 = src.to_u64()
+                    let src_t: u8 = if su < nr { reg_taint[su] } else { 0u8 }
+                    match f.counted {
+                        Option.Some(own) => {
+                            if own.regs[du].borrowed {
+                                if !reg_static[du] {
+                                    fl_bump_reg_taint(mut reg_taint, dst, fl_combine_taint(1u8, src_t), mut reg_changed)
+                                }
+                            } else {
+                                // Owned copy (`str_slice_v2`): independent of source lifetime.
+                                ()
+                            }
+                        },
+                        Option.None => {
+                            if !reg_static[du] {
+                                fl_bump_reg_taint(mut reg_taint, dst, fl_combine_taint(1u8, src_t), mut reg_changed)
+                            }
+                        },
+                    }
+                },
+                BirOp.SliceSub { dst, src, .. } => {
+                    let du: u64 = dst.to_u64()
+                    let su: u64 = src.to_u64()
+                    let src_t: u8 = if su < nr { reg_taint[su] } else { 0u8 }
+                    if !reg_static[du] {
+                        fl_bump_reg_taint(mut reg_taint, dst, fl_combine_taint(1u8, src_t), mut reg_changed)
+                    }
+                },
+                BirOp.LoadPlace { dst, place } => {
+                    let du: u64 = dst.to_u64()
+                    let su: u64 = place.root.to_u64()
+                    let st_t: u8 = if slot_is_ref[su] || fl_place_has_deref(place) || addr_taken[su] {
+                        fl_combine_taint(slot_taint[su], mem_taint)
+                    } else {
+                        slot_taint[su]
+                    }
+                    // Without `counted`, loading a non-copy owning value without taking it aliases the slot.
+                    let uncounted_borrow: u8 = if !has_counted && reg_needs_drop[du] { 1u8 } else { 0u8 }
+                    let proj_t: u8 = if fl_type_is_bool_or_unit(m, f.reg_types[du]) { 0u8 } else { fl_combine_taint(st_t, uncounted_borrow) }
+                    fl_bump_reg_taint(mut reg_taint, dst, proj_t, mut reg_changed)
+                },
+                BirOp.TakeSlot { dst, slot } | BirOp.TakeRec { dst, owner: slot, .. } => {
+                    let du: u64 = dst.to_u64()
+                    let su: u64 = slot.to_u64()
+                    if !fl_type_is_bool_or_unit(m, f.reg_types[du]) {
+                        let st_t: u8 = if addr_taken[su] || slot_is_ref[su] { fl_combine_taint(slot_taint[su], mem_taint) } else { slot_taint[su] }
+                        fl_bump_reg_taint(mut reg_taint, dst, st_t, mut reg_changed)
+                    }
+                },
+                BirOp.Copy { dst, src } => {
+                    let du: u64 = dst.to_u64()
+                    let su: u64 = src.to_u64()
+                    if reg_static[su] && !reg_static[du] && (!has_counted || match f.counted { Option.Some(own) => own.regs[du].borrowed, Option.None => false }) {
+                        reg_static[du] = true
+                        reg_changed = true
+                    }
+                    fl_bump_reg_taint(mut reg_taint, dst, reg_taint[su], mut reg_changed)
+                },
+                BirOp.MakeArrayRepeat { dst, elem, len, .. } => {
+                    if len > 0u32 { fl_bump_reg_taint(mut reg_taint, dst, reg_taint[elem.to_u64()], mut reg_changed) }
+                },
+                BirOp.LoadConstDef { .. } | BirOp.QuoteDef { .. } => {
+                    // Do not assume `Static`: LLVM may materialize an owned recursive copy.
+                    ()
+                },
+                BirOp.Call { callee, .. } => {
+                    let in_t: u8 = 0u8
+                    for r in lo.reads { in_t = fl_combine_taint(in_t, reg_taint[r.to_u64()]) }
+                    for s in lo.slots {
+                        let su: u64 = s.to_u64()
+                        in_t = fl_combine_taint(in_t, slot_taint[su])
+                        if addr_taken[su] || slot_is_ref[su] { in_t = fl_combine_taint(in_t, mem_taint) }
+                    }
+                    for pl in lo.places { if fl_place_has_deref(pl) { in_t = fl_combine_taint(in_t, mem_taint) } }
+                    let proved_ret_clean: bool = fl_all_targets_in(f, callee, pure_intra_defs) || fl_all_targets_in(f, callee, cfg.clean_return_defs)
+                    if !proved_ret_clean {
+                        in_t = fl_combine_taint(in_t, mem_taint)
+                        if cfg.unknown_call_taint { in_t = fl_combine_taint(in_t, 2u8) }
+                    }
+                    if in_t != 0u8 {
+                        for d in lo.defs {
+                            if !fl_type_is_bool_or_unit(m, f.reg_types[d.to_u64()]) {
+                                fl_bump_reg_taint(mut reg_taint, d, in_t, mut reg_changed)
+                            }
+                        }
+                    }
+                },
+                BirOp.CallFn { .. } => {
+                    let in_t: u8 = mem_taint
+                    for r in lo.reads { in_t = fl_combine_taint(in_t, reg_taint[r.to_u64()]) }
+                    for s in lo.slots {
+                        let su: u64 = s.to_u64()
+                        in_t = fl_combine_taint(in_t, slot_taint[su])
+                        if addr_taken[su] || slot_is_ref[su] { in_t = fl_combine_taint(in_t, mem_taint) }
+                    }
+                    for pl in lo.places { if fl_place_has_deref(pl) { in_t = fl_combine_taint(in_t, mem_taint) } }
+                    if cfg.unknown_call_taint { in_t = fl_combine_taint(in_t, 2u8) }
+                    if in_t != 0u8 {
+                        for d in lo.defs {
+                            if !fl_type_is_bool_or_unit(m, f.reg_types[d.to_u64()]) {
+                                fl_bump_reg_taint(mut reg_taint, d, in_t, mut reg_changed)
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    // Fail-closed: every other producer (including BufFilled, Unary, Binary, Cast,
+                    // BlackBox, CarryArith, Lane*, Extract*, Make*, MakeFn, BufGet/BufPop, RtLoad*,
+                    // CellLoad, RtStateGet, AtomicLoad/Rmw/CmpXchg) inherits max taint from its
+                    // read operands & slots, plus `mem_taint` for raw-memory loads.
+                    let in_t: u8 = if fl_op_reads_raw_mem(op) { mem_taint } else { 0u8 }
+                    for r in lo.reads { in_t = fl_combine_taint(in_t, reg_taint[r.to_u64()]) }
+                    for s in lo.slots {
+                        let su: u64 = s.to_u64()
+                        in_t = fl_combine_taint(in_t, slot_taint[su])
+                        if addr_taken[su] || slot_is_ref[su] { in_t = fl_combine_taint(in_t, mem_taint) }
+                    }
+                    for pl in lo.places { if fl_place_has_deref(pl) { in_t = fl_combine_taint(in_t, mem_taint) } }
+                    if op is BirOp.CCall && cfg.unknown_call_taint {
+                        in_t = fl_combine_taint(in_t, 2u8)
+                    }
+                    if in_t != 0u8 {
+                        for d in lo.defs {
+                            if !fl_type_is_bool_or_unit(m, f.reg_types[d.to_u64()]) {
+                                fl_bump_reg_taint(mut reg_taint, d, in_t, mut reg_changed)
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    // 2. Track MakeStackFn owned-capture entry-block cells (dropped by `cleanup_slots`).
+    if op is BirOp.MakeStackFn { captures, .. } && fl_make_stack_fn_has_owned_cap(captures, nr, reg_needs_drop, reg_is_linear, f) {
+        stack_cap_live = true
+    }
+
+    // 3. Track permanent `addr_taken` from `AtomicAddr`.
+    if op is BirOp.AtomicAddr { place, .. } {
+        addr_taken[place.root.to_u64()] = true
+    }
+
+    // 4. Update `slot_taint`, `mem_taint`, and (when !has_counted) `slot_st`, plus linear checks.
+    match op {
+        BirOp.StorePlace { place, src } => {
+            let su: u64 = place.root.to_u64()
+            let src_t: u8 = reg_taint[src.to_u64()]
+            if slot_is_ref[su] || fl_place_has_deref(place) {
+                mem_taint = fl_combine_taint(mem_taint, src_t)
+                slot_taint[su] = fl_combine_taint(slot_taint[su], src_t)
+            } else if place.projections.len() == 0u64 {
+                if record_issues && slot_is_linear[su] && (slot_st[su] == 1u8 || slot_st[su] == 2u8) {
+                    issues.push(FrameIssue {
+                        kind: FrameIssueKind.LinearOverwrite,
+                        site,
+                        item: FrameItemKind.Slot { id: place.root },
+                        detail: slot_st[su].to_u64(),
+                    })
+                }
+                let base_t: u8 = if slot_has_borrow_ty[su] { 1u8 } else { 0u8 }
+                slot_taint[su] = fl_combine_taint(base_t, src_t)
+                if !has_counted { slot_st[su] = 1u8 }
+            } else {
+                slot_taint[su] = fl_combine_taint(slot_taint[su], src_t)
+                if !has_counted && slot_st[su] == 0u8 { slot_st[su] = 2u8 }
+            }
+        },
+        BirOp.TakeSlot { slot, .. } => {
+            let su: u64 = slot.to_u64()
+            if record_issues && slot_is_linear[su] {
+                if slot_st[su] == 0u8 {
+                    issues.push(FrameIssue { kind: FrameIssueKind.LinearDoubleMove, site, item: FrameItemKind.Slot { id: slot }, detail: 0u64 })
+                } else if slot_st[su] == 2u8 {
+                    issues.push(FrameIssue { kind: FrameIssueKind.LinearMaybeMove, site, item: FrameItemKind.Slot { id: slot }, detail: 0u64 })
+                }
+            }
+            if !has_counted { slot_st[su] = 0u8 }
+            slot_taint[su] = if slot_has_borrow_ty[su] { 1u8 } else { 0u8 }
+        },
+        BirOp.DropSlot { slot } => {
+            let su: u64 = slot.to_u64()
+            if record_issues && slot_is_linear[su] {
+                issues.push(FrameIssue { kind: FrameIssueKind.LinearDropForbidden, site, item: FrameItemKind.Slot { id: slot }, detail: slot_st[su].to_u64() })
+            }
+            if !has_counted {
+                slot_st[su] = 0u8
+                slot_taint[su] = if slot_has_borrow_ty[su] { 1u8 } else { 0u8 }
+            }
+        },
+        BirOp.SwapPlaces { a, b } => {
+            let au: u64 = a.root.to_u64()
+            let bu: u64 = b.root.to_u64()
+            let a_ind: bool = slot_is_ref[au] || fl_place_has_deref(a) || addr_taken[au]
+            let b_ind: bool = slot_is_ref[bu] || fl_place_has_deref(b) || addr_taken[bu]
+            if !a_ind && !b_ind && a.projections.len() == 0u64 && b.projections.len() == 0u64 {
+                let ta: u8 = slot_taint[au]
+                slot_taint[au] = fl_combine_taint(if slot_has_borrow_ty[au] { 1u8 } else { 0u8 }, slot_taint[bu])
+                slot_taint[bu] = fl_combine_taint(if slot_has_borrow_ty[bu] { 1u8 } else { 0u8 }, ta)
+                if !has_counted {
+                    let sa: u8 = slot_st[au]
+                    slot_st[au] = slot_st[bu]
+                    slot_st[bu] = sa
+                }
+            } else {
+                let mix_t: u8 = fl_combine_taint(fl_combine_taint(slot_taint[au], slot_taint[bu]), if a_ind || b_ind { mem_taint } else { 0u8 })
+                slot_taint[au] = fl_combine_taint(slot_taint[au], mix_t)
+                slot_taint[bu] = fl_combine_taint(slot_taint[bu], mix_t)
+                if a_ind || b_ind { mem_taint = fl_combine_taint(mem_taint, mix_t) }
+                if !has_counted && (slot_st[au] != slot_st[bu]) {
+                    if !a_ind { slot_st[au] = 2u8 }
+                    if !b_ind { slot_st[bu] = 2u8 }
+                }
+            }
+        },
+        BirOp.Call { args, .. }
+        | BirOp.CallFn { args, .. }
+        | BirOp.CCall { args, .. }
+        | BirOp.MakeStackFn { captures: args, .. } => {
+            let max_arg_t: u8 = 0u8
+            for r in lo.reads { max_arg_t = fl_combine_taint(max_arg_t, reg_taint[r.to_u64()]) }
+            for s in lo.slots {
+                let su: u64 = s.to_u64()
+                max_arg_t = fl_combine_taint(max_arg_t, slot_taint[su])
+                if addr_taken[su] || slot_is_ref[su] { max_arg_t = fl_combine_taint(max_arg_t, mem_taint) }
+            }
+            for pl in lo.places { if fl_place_has_deref(pl) { max_arg_t = fl_combine_taint(max_arg_t, mem_taint) } }
+            let is_pure_call: bool = match op {
+                BirOp.Call { callee, .. } => fl_all_targets_in(f, callee, pure_intra_defs),
+                BirOp.MakeStackFn => true,
+                _ => false,
+            }
+            if !is_pure_call {
+                mem_taint = fl_combine_taint(mem_taint, max_arg_t)
+                if cfg.unknown_call_taint {
+                    mem_taint = fl_combine_taint(mem_taint, 2u8)
+                    max_arg_t = fl_combine_taint(max_arg_t, 2u8)
+                } else {
+                    max_arg_t = fl_combine_taint(max_arg_t, mem_taint)
+                }
+            }
+            let moved_here: Vec<u32> = Vec.new()
+            for a in args {
+                if a is BirCallArg.ByPlace { place, convention } {
+                    let su: u64 = place.root.to_u64()
+                    match convention {
+                        ParamConvention.Move => {
+                            if place.projections.len() == 0u64 && !slot_is_ref[su] {
+                                if record_issues && slot_is_linear[su] {
+                                    if has_index(moved_here, place.root) || slot_st[su] == 0u8 {
+                                        issues.push(FrameIssue { kind: FrameIssueKind.LinearDoubleMove, site, item: FrameItemKind.Slot { id: place.root }, detail: 0u64 })
+                                    } else if slot_st[su] == 2u8 {
+                                        issues.push(FrameIssue { kind: FrameIssueKind.LinearMaybeMove, site, item: FrameItemKind.Slot { id: place.root }, detail: 0u64 })
+                                    }
+                                    moved_here.push(place.root)
+                                }
+                                if !has_counted { slot_st[su] = 0u8 }
+                                slot_taint[su] = if slot_has_borrow_ty[su] { 1u8 } else { 0u8 }
+                            }
+                        },
+                        ParamConvention.Inout => {
+                            slot_taint[su] = fl_combine_taint(slot_taint[su], max_arg_t)
+                            if slot_is_ref[su] || fl_place_has_deref(place) {
+                                mem_taint = fl_combine_taint(mem_taint, max_arg_t)
+                            }
+                        },
+                        ParamConvention.Read => {
+                            if !is_pure_call && slot_is_imut[su] {
+                                slot_taint[su] = fl_combine_taint(slot_taint[su], max_arg_t)
+                                if slot_is_ref[su] || fl_place_has_deref(place) {
+                                    mem_taint = fl_combine_taint(mem_taint, max_arg_t)
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        },
+        _ => {
+            // Mutating ops (`BufPush`, `BufSet`, `BufCopyBytes`, `StrPush`, `TakeRec`) write slots;
+            // raw-memory stores (`RtStore*`, `CellStore`, `RtStateSet`, `AtomTarget.Addr`, `RtMemcpy`,
+            // `LaneOp.Store*`) have empty `lo.writes` and taint `mem_taint` directly.
+            let write_t: u8 = 0u8
+            for r in lo.reads { write_t = fl_combine_taint(write_t, reg_taint[r.to_u64()]) }
+            if write_t != 0u8 {
+                for s in lo.writes {
+                    let su: u64 = s.to_u64()
+                    slot_taint[su] = fl_combine_taint(slot_taint[su], write_t)
+                    if slot_is_ref[su] || addr_taken[su] { mem_taint = fl_combine_taint(mem_taint, write_t) }
+                }
+                if op is BirOp.AtomicStore || op is BirOp.AtomicRmw || op is BirOp.AtomicCmpXchg {
+                    for s in lo.slots {
+                        let su: u64 = s.to_u64()
+                        slot_taint[su] = fl_combine_taint(slot_taint[su], write_t)
+                        if slot_is_ref[su] || addr_taken[su] { mem_taint = fl_combine_taint(mem_taint, write_t) }
+                    }
+                }
+                if lo.writes.len() > 0u64 || op is BirOp.AtomicStore || op is BirOp.AtomicRmw || op is BirOp.AtomicCmpXchg {
+                    for pl in lo.places {
+                        if fl_place_has_deref(pl) { mem_taint = fl_combine_taint(mem_taint, write_t) }
+                    }
+                }
+                if fl_op_writes_raw_mem(op) {
+                    mem_taint = fl_combine_taint(mem_taint, write_t)
+                }
+            }
+        },
+    }
+    let _ = ns
+}
+
+/// Computes callee-private per-suspend-point frame layouts and spill/borrow/linear diagnostics
+/// for `f` at the given `raw_sites`.
+priv fn fl_dom_intersect(idom: [u64], rpo_num: [u64], a: u64, b: u64) -> u64 {
+    let f1: u64 = a
+    let f2: u64 = b
+    while f1 != f2 {
+        while rpo_num[f1] > rpo_num[f2] { f1 = idom[f1] }
+        while rpo_num[f2] > rpo_num[f1] { f2 = idom[f2] }
+    }
+    f1
+}
+
+priv fn fl_dominates(idom: [u64], dom: u64, node: u64) -> bool {
+    let cur: u64 = node
+    loop {
+        if cur == dom { return true }
+        let p: u64 = idom[cur]
+        if p == cur || p == std.u64.MAX { return false }
+        cur = p
+    }
+}
+
+priv fn frame_layout_run(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    raw_sites: [SuspendCallSite],
+    cfg: FrameLayoutConfig,
+) -> FnFrameLayout {
+    let empty_clean: Set<u32> = Set.new()
+    fl_layout_run_with(m, mut memo, f, raw_sites, cfg, empty_clean)
+}
+
+priv fn fl_layout_run_with(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    raw_sites: [SuspendCallSite],
+    cfg: FrameLayoutConfig,
+    clean_defs: Set<u32>,
+) -> FnFrameLayout {
+    let issues: Vec<FrameIssue> = Vec.new()
+    let dummy_site = SuspendCallSite { fn_def: f.def, block_id: 0u32, inst_idx: 0u32 }
+    if !fl_is_pow2(cfg.max_scratch_align)
+        || cfg.max_scratch_align < CONT_FRAME_HEADER_ALIGN
+        || cfg.max_scratch_align > CONT_SCRATCH_ALIGN_MAX
+        || cfg.max_frame_bytes > CONT_MATERIALIZE_PAYLOAD_MAX
+    {
+        issues.push(FrameIssue { kind: FrameIssueKind.InvalidConfig, site: dummy_site, item: FrameItemKind.None, detail: cfg.max_scratch_align })
+        return fl_empty_layout(f.def, false, cfg, move issues)
+    }
+
+    let has_counted: bool = match f.counted {
+        Option.Some(own) => {
+            if !counted_bounds_ok(own, f) {
+                issues.push(FrameIssue { kind: FrameIssueKind.MalformedOwnership, site: dummy_site, item: FrameItemKind.None, detail: 0u64 })
+                return fl_empty_layout(f.def, false, cfg, move issues)
+            }
+            true
+        },
+        Option.None => {
+            if cfg.require_counted {
+                issues.push(FrameIssue { kind: FrameIssueKind.MissingOwnership, site: dummy_site, item: FrameItemKind.None, detail: 0u64 })
+                return fl_empty_layout(f.def, false, cfg, move issues)
+            }
+            false
+        },
+    }
+
+    let nb: u64 = f.blocks.len()
+    let nr: u64 = f.reg_types.len()
+    let ns: u64 = f.slots.len()
+
+    // Validate dense slot IDs, unique block IDs, parameter slot indices, CFG targets,
+    // operand bounds, and single-assignment register definitions.
+    let nt_all: u64 = m.types.len()
+    if f.return_type.to_u64() >= nt_all {
+        issues.push(FrameIssue { kind: FrameIssueKind.UnknownTypeLayout, site: dummy_site, item: FrameItemKind.None, detail: f.return_type.to_u64() })
+        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+    }
+    for si in 0u64..ns {
+        if f.slots[si].id.to_u64() != si {
+            issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: dummy_site, item: FrameItemKind.Slot { id: f.slots[si].id }, detail: si })
+            return fl_empty_layout(f.def, has_counted, cfg, move issues)
+        }
+        if f.slots[si].ty.to_u64() >= nt_all {
+            issues.push(FrameIssue { kind: FrameIssueKind.UnknownTypeLayout, site: dummy_site, item: FrameItemKind.Slot { id: f.slots[si].id }, detail: f.slots[si].ty.to_u64() })
+            return fl_empty_layout(f.def, has_counted, cfg, move issues)
+        }
+    }
+    for ri in 0u64..nr {
+        if f.reg_types[ri].to_u64() >= nt_all {
+            issues.push(FrameIssue { kind: FrameIssueKind.UnknownTypeLayout, site: dummy_site, item: FrameItemKind.Reg { id: ri.to_u32() }, detail: f.reg_types[ri].to_u64() })
+            return fl_empty_layout(f.def, has_counted, cfg, move issues)
+        }
+    }
+    for p in f.params {
+        if p.slot.to_u64() >= ns || p.ty.to_u64() >= m.types.len() {
+            issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: dummy_site, item: FrameItemKind.Slot { id: p.slot }, detail: 0u64 })
+            return fl_empty_layout(f.def, has_counted, cfg, move issues)
+        }
+    }
+    let id_to_idx: Map<u32, u64> = Map.with_capacity(nb)
+    for bi in 0u64..nb {
+        let bid: u32 = f.blocks[bi].id
+        if id_to_idx.lookup(bid) is Option.Some {
+            issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: dummy_site, item: FrameItemKind.None, detail: bid.to_u64() })
+            return fl_empty_layout(f.def, has_counted, cfg, move issues)
+        }
+        id_to_idx.insert(bid, bi)
+    }
+
+    let def_seen: Vec<bool> = Vec.filled(nr, false)
+    let def_blk: Vec<u64> = Vec.filled(nr, 0u64)
+    let def_inst: Vec<u64> = Vec.filled(nr, 0u64)
+    let borrow_deps: Vec<(u32, u32)> = Vec.new()
+    let succ_start: Vec<u64> = Vec.with_capacity(nb + 1u64)
+    let succ_buf: Vec<u64> = Vec.new()
+    let raw_succs: Vec<u32> = Vec.new()
+    for bi in 0u64..nb {
+        let blk = f.blocks[bi]
+        succ_start.push(succ_buf.len())
+        raw_succs.clear()
+        term_push_succs(blk.term, mut raw_succs)
+        for tid in raw_succs {
+            let Option.Some(ti) = id_to_idx.lookup(tid) else {
+                issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: dummy_site, item: FrameItemKind.None, detail: tid.to_u64() })
+                return fl_empty_layout(f.def, has_counted, cfg, move issues)
+            }
+            succ_buf.push(ti)
+        }
+        match blk.term {
+            BirTerminator.Branch { cond: r, .. }
+            | BirTerminator.Switch { discr: r, .. }
+            | BirTerminator.Return { value: r, .. } => {
+                if r.to_u64() >= nr {
+                    issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: dummy_site, item: FrameItemKind.Reg { id: r }, detail: nr })
+                    return fl_empty_layout(f.def, has_counted, cfg, move issues)
+                }
+            },
+            BirTerminator.Jump | BirTerminator.Trap | BirTerminator.Interrupt => (),
+        }
+        for ii in 0u64..blk.insts.len() {
+            let op = blk.insts[ii].op
+            let lo = local_operands(op)
+            let isite = SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: ii.to_u32() }
+            for r in lo.defs {
+                let ru: u64 = r.to_u64()
+                if ru >= nr || def_seen[ru] {
+                    issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: isite, item: FrameItemKind.Reg { id: r }, detail: 1u64 })
+                    return fl_empty_layout(f.def, has_counted, cfg, move issues)
+                }
+                def_seen[ru] = true
+                def_blk[ru] = bi
+                def_inst[ru] = ii
+            }
+            for r in lo.reads {
+                if r.to_u64() >= nr {
+                    issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: isite, item: FrameItemKind.Reg { id: r }, detail: 2u64 })
+                    return fl_empty_layout(f.def, has_counted, cfg, move issues)
+                }
+            }
+            for s in lo.slots {
+                if s.to_u64() >= ns {
+                    issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: isite, item: FrameItemKind.Slot { id: s }, detail: 3u64 })
+                    return fl_empty_layout(f.def, has_counted, cfg, move issues)
+                }
+            }
+            for s in lo.writes {
+                if s.to_u64() >= ns {
+                    issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: isite, item: FrameItemKind.Slot { id: s }, detail: 4u64 })
+                    return fl_empty_layout(f.def, has_counted, cfg, move issues)
+                }
+            }
+            match op {
+                BirOp.LendPlace { dst, place }
+                | BirOp.RtBindBorrow { dst, place, .. }
+                | BirOp.RtSliceFromParts { dst, place, .. }
+                | BirOp.BufSlice { dst, place, .. }
+                | BirOp.BufStrView { dst, place, .. } => fl_push_borrow_dep(mut borrow_deps, dst, place.root),
+                BirOp.MakeStackFn { dst, captures, .. } => {
+                    for a in captures {
+                        if a is BirCallArg.ByPlace { place, .. } { fl_push_borrow_dep(mut borrow_deps, dst, place.root) }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    succ_start.push(succ_buf.len())
+
+    // Reachability + iterative DFS postorder -> RPO + Cooper-Harvey-Kennedy dominators for SSA checks.
+    let reach: Vec<bool> = Vec.filled(nb, false)
+    let rpo_num: Vec<u64> = Vec.filled(nb, std.u64.MAX)
+    let rpo_order: Vec<u64> = Vec.new()
+    let idom: Vec<u64> = Vec.filled(nb, std.u64.MAX)
+    if nb > 0u64 {
+        let post: Vec<u64> = Vec.with_capacity(nb)
+        let dfs_b: Vec<u64> = [0u64]
+        let dfs_e: Vec<u64> = [succ_start[0u64]]
+        reach[0u64] = true
+        while dfs_b.len() > 0u64 {
+            let top: u64 = dfs_b.len() - 1u64
+            let bi: u64 = dfs_b[top]
+            let ei: u64 = dfs_e[top]
+            if ei < succ_start[bi + 1u64] {
+                dfs_e[top] = ei + 1u64
+                let ti: u64 = succ_buf[ei]
+                if !reach[ti] {
+                    reach[ti] = true
+                    dfs_b.push(ti)
+                    dfs_e.push(succ_start[ti])
+                }
+            } else {
+                let _ = dfs_b.pop() ?? 0u64
+                let _ = dfs_e.pop() ?? 0u64
+                post.push(bi)
+            }
+        }
+        let pi: u64 = post.len()
+        while pi > 0u64 {
+            pi -= 1u64
+            let bi: u64 = post[pi]
+            rpo_num[bi] = rpo_order.len()
+            rpo_order.push(bi)
+        }
+        let pred_cnt: Vec<u64> = Vec.filled(nb, 0u64)
+        for bi in 0u64..nb {
+            if !reach[bi] { continue }
+            for ei in succ_start[bi]..succ_start[bi + 1u64] { pred_cnt[succ_buf[ei]] += 1u64 }
+        }
+        let pred_start: Vec<u64> = Vec.with_capacity(nb + 1u64)
+        let psum: u64 = 0u64
+        for bi in 0u64..nb { pred_start.push(psum); psum += pred_cnt[bi] }
+        pred_start.push(psum)
+        let pred_buf: Vec<u64> = Vec.filled(psum, 0u64)
+        let pred_cur: Vec<u64> = pred_start.clone()
+        for bi in 0u64..nb {
+            if !reach[bi] { continue }
+            for ei in succ_start[bi]..succ_start[bi + 1u64] {
+                let ti: u64 = succ_buf[ei]
+                pred_buf[pred_cur[ti]] = bi
+                pred_cur[ti] += 1u64
+            }
+        }
+        idom[0u64] = 0u64
+        let dom_changed: bool = true
+        while dom_changed {
+            dom_changed = false
+            for ri in 1u64..rpo_order.len() {
+                let bi: u64 = rpo_order[ri]
+                let new_id: u64 = std.u64.MAX
+                for pe in pred_start[bi]..pred_start[bi + 1u64] {
+                    let p: u64 = pred_buf[pe]
+                    if idom[p] != std.u64.MAX {
+                        new_id = if new_id == std.u64.MAX { p } else { fl_dom_intersect(idom.view_of(), rpo_num.view_of(), p, new_id) }
+                    }
+                }
+                if new_id != std.u64.MAX && idom[bi] != new_id {
+                    idom[bi] = new_id
+                    dom_changed = true
+                }
+            }
+        }
+        // Verify every register read (including terminators) is defined and dominated by its def.
+        for bi in 0u64..nb {
+            if !reach[bi] { continue }
+            let blk = f.blocks[bi]
+            for ii in 0u64..blk.insts.len() {
+                let lo = local_operands(blk.insts[ii].op)
+                for r in lo.reads {
+                    let ru: u64 = r.to_u64()
+                    let ok: bool = def_seen[ru] && reach[def_blk[ru]] && ((def_blk[ru] == bi && def_inst[ru] < ii) || (def_blk[ru] != bi && fl_dominates(idom.view_of(), def_blk[ru], bi)))
+                    if !ok {
+                        issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: ii.to_u32() }, item: FrameItemKind.Reg { id: r }, detail: 5u64 })
+                        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+                    }
+                }
+            }
+            match blk.term {
+                BirTerminator.Branch { cond: r, .. }
+                | BirTerminator.Switch { discr: r, .. }
+                | BirTerminator.Return { value: r, .. } => {
+                    let ru: u64 = r.to_u64()
+                    let ok: bool = def_seen[ru] && reach[def_blk[ru]] && fl_dominates(idom.view_of(), def_blk[ru], bi)
+                    if !ok {
+                        issues.push(FrameIssue { kind: FrameIssueKind.MalformedFunction, site: SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: blk.insts.len().to_u32() }, item: FrameItemKind.Reg { id: r }, detail: 6u64 })
+                        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+                    }
+                },
+                BirTerminator.Jump | BirTerminator.Trap | BirTerminator.Interrupt => (),
+            }
+        }
+    }
+
+    // Validate, deduplicate (in O(R)), enforce state-id bound before sorting, and O(K log K) sort.
+    let seen_site_keys: Set<u64> = Set.new()
+    let valid_sites: Vec<FlSortedSite> = Vec.new()
+    for k in 0u64..raw_sites.len() {
+        let sc: SuspendCallSite = raw_sites[k]
+        if sc.fn_def != f.def {
+            issues.push(FrameIssue { kind: FrameIssueKind.InvalidSite, site: sc, item: FrameItemKind.None, detail: sc.fn_def.to_u64() })
+            continue
+        }
+        let Option.Some(bi) = id_to_idx.lookup(sc.block_id) else {
+            issues.push(FrameIssue { kind: FrameIssueKind.InvalidSite, site: sc, item: FrameItemKind.None, detail: sc.block_id.to_u64() })
+            continue
+        }
+        let ii: u64 = sc.inst_idx.to_u64()
+        if !reach[bi] || ii >= f.blocks[bi].insts.len() {
+            issues.push(FrameIssue { kind: FrameIssueKind.InvalidSite, site: sc, item: FrameItemKind.None, detail: ii })
+            continue
+        }
+        let Option.Some(skind) = fl_site_kind_opt(f.blocks[bi].insts[ii].op) else {
+            issues.push(FrameIssue { kind: FrameIssueKind.InvalidSite, site: sc, item: FrameItemKind.None, detail: ii })
+            continue
+        }
+        let key: u64 = (bi << 32u64) | ii
+        if seen_site_keys.contains(key) {
+            issues.push(FrameIssue { kind: FrameIssueKind.DuplicateSite, site: sc, item: FrameItemKind.None, detail: 0u64 })
+            continue
+        }
+        seen_site_keys.insert(key)
+        valid_sites.push(FlSortedSite { bi, ii, site: sc, kind: skind })
+        if valid_sites.len() > CONT_FRAME_MAX_STATES {
+            issues.push(FrameIssue { kind: FrameIssueKind.TooManySuspendPoints, site: dummy_site, item: FrameItemKind.None, detail: valid_sites.len() })
+            return fl_empty_layout(f.def, has_counted, cfg, move issues)
+        }
+    }
+    if valid_sites.len() == 0u64 {
+        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+    }
+    fl_sort_sites(mut valid_sites)
+    let n_sites: u64 = valid_sites.len()
+
+    let rw: u64 = fl_bit_words(nr)
+    let sw: u64 = fl_bit_words(ns)
+    let Option.Some(nb_ns) = checked_mul(nb, ns) else {
+        issues.push(FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: dummy_site, item: FrameItemKind.None, detail: 0u64 })
+        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+    }
+    let Option.Some(ns_sites) = checked_mul(n_sites, ns) else {
+        issues.push(FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: dummy_site, item: FrameItemKind.None, detail: 0u64 })
+        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+    }
+    let Option.Some(nb_rw) = checked_mul(nb, rw) else {
+        issues.push(FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: dummy_site, item: FrameItemKind.None, detail: 0u64 })
+        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+    }
+    let Option.Some(nb_sw) = checked_mul(nb, sw) else {
+        issues.push(FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: dummy_site, item: FrameItemKind.None, detail: 0u64 })
+        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+    }
+    let Option.Some(srw) = checked_mul(n_sites, rw) else {
+        issues.push(FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: dummy_site, item: FrameItemKind.None, detail: 0u64 })
+        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+    }
+    let Option.Some(ssw) = checked_mul(n_sites, sw) else {
+        issues.push(FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: dummy_site, item: FrameItemKind.None, detail: 0u64 })
+        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+    }
+
+    // Precompute per-slot and per-reg type properties once.
+    let slot_needs_drop: Vec<bool> = Vec.filled(ns, false)
+    let slot_is_linear: Vec<bool> = Vec.filled(ns, false)
+    let slot_has_borrow_ty: Vec<bool> = Vec.filled(ns, false)
+    let slot_is_imut: Vec<bool> = Vec.filled(ns, false)
+    let slot_is_ref: Vec<bool> = Vec.filled(ns, false)
+    let (ty_borrow, ty_linear) = fl_compute_type_tables(m, memo)
+    for si in 0u64..ns {
+        let s = f.slots[si]
+        slot_is_ref[si] = fl_slot_is_param_ref(s)
+        slot_needs_drop[si] = fl_type_needs_drop(m, mut memo, s.ty)
+        slot_is_linear[si] = ty_linear[s.ty.to_u64()]
+        slot_has_borrow_ty[si] = ty_borrow[s.ty.to_u64()]
+        slot_is_imut[si] = inline_interior_mut_in(m, mut memo, s.ty)
+    }
+
+    let reg_needs_drop: Vec<bool> = Vec.filled(nr, false)
+    let reg_is_linear: Vec<bool> = Vec.filled(nr, false)
+    let reg_has_borrow_ty: Vec<bool> = Vec.filled(nr, false)
+    let reg_to_lin: Vec<u64> = Vec.filled(nr, std.u64.MAX)
+    let lin_regs: Vec<u32> = Vec.new()
+    for ri in 0u64..nr {
+        let ty: u32 = f.reg_types[ri]
+        reg_needs_drop[ri] = fl_type_needs_drop(m, mut memo, ty)
+        let rl: bool = ty_linear[ty.to_u64()]
+        let r_borrowed: bool = match f.counted { Option.Some(own) => own.regs[ri].borrowed, Option.None => false }
+        reg_is_linear[ri] = rl && !r_borrowed
+        if rl && !r_borrowed { reg_to_lin[ri] = lin_regs.len(); lin_regs.push(ri.to_u32()) }
+        reg_has_borrow_ty[ri] = ty_borrow[ty.to_u64()]
+    }
+
+    // Forward dataflow: slot state (when !has_counted), slot/reg taint, mem_taint, addr_taken,
+    // and stack_cap_live. Monotone register updates participate in convergence, then freeze.
+    let st_in: Vec<u8> = Vec.filled(nb_ns, 255u8)
+    let taint_in: Vec<u8> = Vec.filled(nb_ns, 0u8)
+    let addr_in: Vec<bool> = Vec.filled(nb_ns, false)
+    let mem_taint_in: Vec<u8> = Vec.filled(nb, 0u8)
+    let scap_in: Vec<bool> = Vec.filled(nb, false)
+    let reg_taint: Vec<u8> = Vec.filled(nr, 0u8)
+    let reg_static: Vec<bool> = Vec.filled(nr, false)
+    let cur_st: Vec<u8> = Vec.filled(ns, 0u8)
+    let cur_taint: Vec<u8> = Vec.filled(ns, 0u8)
+    let cur_addr: Vec<bool> = Vec.filled(ns, false)
+    let blk_seen: Vec<bool> = Vec.filled(nb, false)
+
+    if nb > 0u64 {
+        for s in 0u64..ns {
+            st_in[s] = 0u8
+            taint_in[s] = if slot_has_borrow_ty[s] { 1u8 } else { 0u8 }
+        }
+        for p in f.params {
+            st_in[p.slot.to_u64()] = 1u8
+        }
+        if f.counted is Option.Some(own) {
+            for s in 0u64..ns {
+                st_in[s] = fl_slot_state_code(own.blocks[0u64].entry[s])
+                if own.slots[s].borrowed && fl_type_is_borrowed_carrier(m, f.slots[s].ty) {
+                    taint_in[s] = 1u8
+                }
+            }
+            for r in 0u64..nr {
+                if reg_is_static_str(m, f, own, r.to_u32()) { reg_static[r] = true }
+            }
+        }
+        blk_seen[0u64] = true
+    }
+
+    let fwd_changed: bool = nb > 0u64
+    let no_issues: Vec<FrameIssue> = Vec.new()
+    while fwd_changed {
+        fwd_changed = false
+        for bi in 0u64..nb {
+            if !reach[bi] || !blk_seen[bi] { continue }
+            let row: u64 = bi * ns
+            for s in 0u64..ns {
+                cur_st[s] = match f.counted {
+                    Option.Some(own) => fl_slot_state_code(own.blocks[bi].entry[s]),
+                    Option.None => st_in[row + s],
+                }
+                cur_taint[s] = taint_in[row + s]
+                cur_addr[s] = addr_in[row + s]
+            }
+            let cur_mem_t: u8 = mem_taint_in[bi]
+            let cur_scap: bool = scap_in[bi]
+            let blk = f.blocks[bi]
+            for ii in 0u64..blk.insts.len() {
+                let op = blk.insts[ii].op
+                let lo = local_operands(op)
+                let reg_ch: bool = false
+                let isite = SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: ii.to_u32() }
+                fl_step_forward_inst(
+                    m, f, cfg, clean_defs, op, lo, isite, ns, nr,
+                    slot_needs_drop.view_of(), slot_is_linear.view_of(), slot_is_ref.view_of(), slot_has_borrow_ty.view_of(), slot_is_imut.view_of(),
+                    reg_needs_drop.view_of(), reg_is_linear.view_of(), has_counted,
+                    mut cur_st, mut cur_taint, mut cur_addr, mut cur_mem_t, mut cur_scap,
+                    mut reg_taint, mut reg_static, mut reg_ch, false, mut no_issues, false,
+                )
+                if reg_ch { fwd_changed = true }
+                if f.counted is Option.Some(own) {
+                    for ch in own.blocks[bi].insts[ii].changes {
+                        let cu: u64 = ch.slot.to_u64()
+                        cur_st[cu] = fl_slot_state_code(ch.state)
+                        if ch.state is SlotState.Uninit { cur_taint[cu] = if slot_has_borrow_ty[cu] { 1u8 } else { 0u8 } }
+                    }
+                }
+            }
+            for ei in succ_start[bi]..succ_start[bi + 1u64] {
+                let ti: u64 = succ_buf[ei]
+                let trow: u64 = ti * ns
+                if !blk_seen[ti] { blk_seen[ti] = true; fwd_changed = true }
+                if cur_mem_t > mem_taint_in[ti] { mem_taint_in[ti] = cur_mem_t; fwd_changed = true }
+                if cur_scap && !scap_in[ti] { scap_in[ti] = true; fwd_changed = true }
+                for s in 0u64..ns {
+                    if !has_counted {
+                        let ns_code: u8 = fl_state_join(st_in[trow + s], cur_st[s])
+                        if ns_code != st_in[trow + s] { st_in[trow + s] = ns_code; fwd_changed = true }
+                    }
+                    let nt: u8 = fl_combine_taint(taint_in[trow + s], cur_taint[s])
+                    if nt != taint_in[trow + s] { taint_in[trow + s] = nt; fwd_changed = true }
+                    if cur_addr[s] && !addr_in[trow + s] { addr_in[trow + s] = true; fwd_changed = true }
+                }
+            }
+        }
+    }
+
+    // Frozen replay: record linear diagnostics once and capture pre- and post-inst site states.
+    let site_st: Vec<u8> = Vec.filled(ns_sites, 0u8)
+    let site_taint: Vec<u8> = Vec.filled(ns_sites, 0u8)
+    let site_taint_pre: Vec<u8> = Vec.filled(ns_sites, 0u8)
+    let site_addr: Vec<bool> = Vec.filled(ns_sites, false)
+    let site_scap: Vec<bool> = Vec.filled(n_sites, false)
+    let blk_site_lo: Vec<u64> = Vec.filled(nb, 0u64)
+    let blk_site_hi: Vec<u64> = Vec.filled(nb, 0u64)
+    let cur_k: u64 = 0u64
+    for bi in 0u64..nb {
+        blk_site_lo[bi] = cur_k
+        while cur_k < n_sites && valid_sites[cur_k].bi == bi { cur_k += 1u64 }
+        blk_site_hi[bi] = cur_k
+    }
+
+    // CFG must/may forward dataflow for linear registers (0 = consumed/absent, 1 = live, 2 = maybe).
+    let n_lin: u64 = lin_regs.len()
+    let Option.Some(nb_lin) = checked_mul(nb, n_lin) else {
+        issues.push(FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: dummy_site, item: FrameItemKind.None, detail: 0u64 })
+        return fl_empty_layout(f.def, has_counted, cfg, move issues)
+    }
+    let lin_in: Vec<u8> = Vec.filled(nb_lin, 255u8)
+    let cur_lin: Vec<u8> = Vec.filled(n_lin, 0u8)
+    if n_lin > 0u64 && nb > 0u64 {
+        for li in 0u64..n_lin { lin_in[li] = 0u8 }
+        let l_seen: Vec<bool> = Vec.filled(nb, false)
+        l_seen[0u64] = true
+        let l_ch: bool = true
+        while l_ch {
+            l_ch = false
+            for bi in 0u64..nb {
+                if !reach[bi] || !l_seen[bi] { continue }
+                for li in 0u64..n_lin { cur_lin[li] = lin_in[bi * n_lin + li] }
+                let blk = f.blocks[bi]
+                for ii in 0u64..blk.insts.len() {
+                    let op = blk.insts[ii].op
+                    let lo = local_operands(op)
+                    for li in 0u64..n_lin {
+                        if fl_op_count_linear_reg_consumes(op, lin_regs[li]) > 0u64 { cur_lin[li] = 0u8 }
+                    }
+                    for d in lo.defs {
+                        let li: u64 = reg_to_lin[d.to_u64()]
+                        if li != std.u64.MAX { cur_lin[li] = 1u8 }
+                    }
+                }
+                for ei in succ_start[bi]..succ_start[bi + 1u64] {
+                    let ti: u64 = succ_buf[ei]
+                    if !l_seen[ti] { l_seen[ti] = true; l_ch = true }
+                    for li in 0u64..n_lin {
+                        let jv: u8 = fl_state_join(lin_in[ti * n_lin + li], cur_lin[li])
+                        if jv != lin_in[ti * n_lin + li] { lin_in[ti * n_lin + li] = jv; l_ch = true }
+                    }
+                }
+            }
+        }
+    }
+
+    for bi in 0u64..nb {
+        if !reach[bi] { continue }
+        let row: u64 = bi * ns
+        for s in 0u64..ns {
+            cur_st[s] = match f.counted {
+                Option.Some(own) => fl_slot_state_code(own.blocks[bi].entry[s]),
+                Option.None => st_in[row + s],
+            }
+            cur_taint[s] = taint_in[row + s]
+            cur_addr[s] = addr_in[row + s]
+        }
+        let cur_mem_t: u8 = mem_taint_in[bi]
+        let cur_scap: bool = scap_in[bi]
+        for li in 0u64..n_lin { cur_lin[li] = lin_in[bi * n_lin + li] }
+        let blk = f.blocks[bi]
+        let sk: u64 = blk_site_lo[bi]
+        let sk_end: u64 = blk_site_hi[bi]
+        for ii in 0u64..blk.insts.len() {
+            let op = blk.insts[ii].op
+            let lo = local_operands(op)
+            let isite = SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: ii.to_u32() }
+            for r in lo.reads {
+                let li: u64 = reg_to_lin[r.to_u64()]
+                if li != std.u64.MAX && fl_op_count_linear_reg_consumes(op, r) == 0u64 {
+                    if cur_lin[li] == 0u8 {
+                        issues.push(FrameIssue { kind: FrameIssueKind.LinearDoubleMove, site: isite, item: FrameItemKind.Reg { id: r }, detail: 0u64 })
+                    } else if cur_lin[li] == 2u8 {
+                        issues.push(FrameIssue { kind: FrameIssueKind.LinearMaybeMove, site: isite, item: FrameItemKind.Reg { id: r }, detail: 0u64 })
+                    }
+                }
+            }
+            for li in 0u64..n_lin {
+                let cnt: u64 = fl_op_count_linear_reg_consumes(op, lin_regs[li])
+                if cnt > 0u64 {
+                    if cnt > 1u64 || cur_lin[li] == 0u8 {
+                        issues.push(FrameIssue { kind: FrameIssueKind.LinearDoubleMove, site: isite, item: FrameItemKind.Reg { id: lin_regs[li] }, detail: cnt })
+                    } else if cur_lin[li] == 2u8 {
+                        issues.push(FrameIssue { kind: FrameIssueKind.LinearMaybeMove, site: isite, item: FrameItemKind.Reg { id: lin_regs[li] }, detail: 0u64 })
+                    }
+                    cur_lin[li] = 0u8
+                }
+            }
+            for d in lo.defs {
+                let li: u64 = reg_to_lin[d.to_u64()]
+                if li != std.u64.MAX {
+                    if cur_lin[li] == 1u8 || cur_lin[li] == 2u8 {
+                        issues.push(FrameIssue { kind: FrameIssueKind.LinearRegUnconsumed, site: isite, item: FrameItemKind.Reg { id: d }, detail: cur_lin[li].to_u64() })
+                    }
+                    cur_lin[li] = 1u8
+                }
+            }
+            let at_site: bool = sk < sk_end && valid_sites[sk].ii == ii
+            if at_site {
+                let srow: u64 = sk * ns
+                for s in 0u64..ns { site_taint_pre[srow + s] = cur_taint[s] }
+            }
+            let dummy_ch: bool = false
+            fl_step_forward_inst(
+                m, f, cfg, clean_defs, op, lo, isite, ns, nr,
+                slot_needs_drop.view_of(), slot_is_linear.view_of(), slot_is_ref.view_of(), slot_has_borrow_ty.view_of(), slot_is_imut.view_of(),
+                reg_needs_drop.view_of(), reg_is_linear.view_of(), has_counted,
+                mut cur_st, mut cur_taint, mut cur_addr, mut cur_mem_t, mut cur_scap,
+                mut reg_taint, mut reg_static, mut dummy_ch, true, mut issues, true,
+            )
+            if f.counted is Option.Some(own) {
+                for ch in own.blocks[bi].insts[ii].changes {
+                    let cu: u64 = ch.slot.to_u64()
+                    cur_st[cu] = fl_slot_state_code(ch.state)
+                    if ch.state is SlotState.Uninit { cur_taint[cu] = if slot_has_borrow_ty[cu] { 1u8 } else { 0u8 } }
+                }
+            }
+            if at_site {
+                let srow: u64 = sk * ns
+                for s in 0u64..ns {
+                    site_st[srow + s] = cur_st[s]
+                    site_taint[srow + s] = cur_taint[s]
+                    site_addr[srow + s] = cur_addr[s]
+                }
+                site_scap[sk] = cur_scap
+                sk += 1u64
+            }
+        }
+        let exit_site = SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: blk.insts.len().to_u32() }
+        if blk.term is BirTerminator.Return { value, .. } {
+            let li: u64 = reg_to_lin[value.to_u64()]
+            if li != std.u64.MAX {
+                if cur_lin[li] == 0u8 {
+                    issues.push(FrameIssue { kind: FrameIssueKind.LinearDoubleMove, site: exit_site, item: FrameItemKind.Reg { id: value }, detail: 0u64 })
+                } else if cur_lin[li] == 2u8 {
+                    issues.push(FrameIssue { kind: FrameIssueKind.LinearMaybeMove, site: exit_site, item: FrameItemKind.Reg { id: value }, detail: 0u64 })
+                }
+                cur_lin[li] = 0u8
+            }
+        }
+        if blk.term is BirTerminator.Return || blk.term is BirTerminator.Interrupt {
+            for li in 0u64..n_lin {
+                if cur_lin[li] == 1u8 || cur_lin[li] == 2u8 {
+                    issues.push(FrameIssue { kind: FrameIssueKind.LinearRegUnconsumed, site: exit_site, item: FrameItemKind.Reg { id: lin_regs[li] }, detail: cur_lin[li].to_u64() })
+                }
+            }
+            for s in 0u64..ns {
+                if slot_is_linear[s] && !slot_is_ref[s] && (cur_st[s] == 1u8 || cur_st[s] == 2u8) {
+                    issues.push(FrameIssue {
+                        kind: FrameIssueKind.LinearLiveOnExit,
+                        site: exit_site,
+                        item: FrameItemKind.Slot { id: f.slots[s].id },
+                        detail: cur_st[s].to_u64(),
+                    })
+                }
+            }
+        }
+    }
+
+    // Backward liveness bitsets over registers, full slots, and syntactic-read-only slots.
+    let reg_in: Vec<u64> = Vec.filled(nb_rw, 0u64)
+    let slot_in: Vec<u64> = Vec.filled(nb_sw, 0u64)
+    let rslot_in: Vec<u64> = Vec.filled(nb_sw, 0u64)
+    let tmp_r: Vec<u64> = Vec.filled(rw, 0u64)
+    let tmp_s: Vec<u64> = Vec.filled(sw, 0u64)
+    let tmp_rs: Vec<u64> = Vec.filled(sw, 0u64)
+
+    let bwd_changed: bool = nb > 0u64
+    while bwd_changed {
+        bwd_changed = false
+        let bi: u64 = nb
+        while bi > 0u64 {
+            bi -= 1u64
+            if !reach[bi] { continue }
+            for w in 0u64..rw { tmp_r[w] = 0u64 }
+            for w in 0u64..sw { tmp_s[w] = 0u64; tmp_rs[w] = 0u64 }
+            for ei in succ_start[bi]..succ_start[bi + 1u64] {
+                let ti: u64 = succ_buf[ei]
+                for w in 0u64..rw { tmp_r[w] = tmp_r[w] | reg_in[ti * rw + w] }
+                for w in 0u64..sw {
+                    tmp_s[w] = tmp_s[w] | slot_in[ti * sw + w]
+                    tmp_rs[w] = tmp_rs[w] | rslot_in[ti * sw + w]
+                }
+            }
+            let blk = f.blocks[bi]
+            match blk.term {
+                BirTerminator.Branch { cond: r, .. }
+                | BirTerminator.Switch { discr: r, .. }
+                | BirTerminator.Return { value: r, .. } => fl_bit_set(mut tmp_r, 0u64, r.to_u64()),
+                BirTerminator.Jump | BirTerminator.Trap | BirTerminator.Interrupt => (),
+            }
+            let ii: u64 = blk.insts.len()
+            while ii > 0u64 {
+                ii -= 1u64
+                let op = blk.insts[ii].op
+                let lo = local_operands(op)
+                if f.counted is Option.Some(own) {
+                    for r in own.blocks[bi].insts[ii].dead_uses {
+                        let ru: u64 = r.to_u64()
+                        if !own.regs[ru].borrowed && reg_needs_drop[ru] { fl_bit_set(mut tmp_r, 0u64, ru) }
+                    }
+                }
+                for r in lo.defs { fl_bit_clear(mut tmp_r, 0u64, r.to_u64()) }
+                for r in lo.reads { fl_bit_set(mut tmp_r, 0u64, r.to_u64()) }
+                match op {
+                    BirOp.StorePlace { place, .. } => {
+                        let su: u64 = place.root.to_u64()
+                        if place.projections.len() == 0u64 && !slot_is_ref[su] {
+                            fl_bit_clear(mut tmp_rs, 0u64, su)
+                            if slot_needs_drop[su] { fl_bit_set(mut tmp_s, 0u64, su) } else { fl_bit_clear(mut tmp_s, 0u64, su) }
+                        } else {
+                            fl_bit_set(mut tmp_s, 0u64, su)
+                            fl_bit_set(mut tmp_rs, 0u64, su)
+                        }
+                    },
+                    BirOp.DropSlot { slot } => {
+                        let su: u64 = slot.to_u64()
+                        let s_bor: bool = match f.counted { Option.Some(own) => own.slots[su].borrowed, Option.None => false }
+                        fl_bit_clear(mut tmp_rs, 0u64, su)
+                        if slot_needs_drop[su] && !slot_is_ref[su] && !s_bor && dropped_at_return(f.slots[su]) {
+                            fl_bit_set(mut tmp_s, 0u64, su)
+                        } else {
+                            fl_bit_clear(mut tmp_s, 0u64, su)
+                        }
+                    },
+                    _ => {
+                        for s in lo.slots {
+                            let su: u64 = s.to_u64()
+                            fl_bit_set(mut tmp_s, 0u64, su)
+                            fl_bit_set(mut tmp_rs, 0u64, su)
+                        }
+                    },
+                }
+            }
+            if f.counted is Option.Some(own) {
+                for r in own.blocks[bi].dead_on_entry {
+                    let ru: u64 = r.to_u64()
+                    if !own.regs[ru].borrowed && reg_needs_drop[ru] { fl_bit_set(mut tmp_r, 0u64, ru) }
+                }
+            }
+            for w in 0u64..rw {
+                if tmp_r[w] != reg_in[bi * rw + w] { reg_in[bi * rw + w] = tmp_r[w]; bwd_changed = true }
+            }
+            for w in 0u64..sw {
+                if tmp_s[w] != slot_in[bi * sw + w] { slot_in[bi * sw + w] = tmp_s[w]; bwd_changed = true }
+                if tmp_rs[w] != rslot_in[bi * sw + w] { rslot_in[bi * sw + w] = tmp_rs[w]; bwd_changed = true }
+            }
+        }
+    }
+
+    // Snapshot live-across sets at each suspend site.
+    let site_live_r: Vec<u64> = Vec.filled(srw, 0u64)
+    let site_live_s: Vec<u64> = Vec.filled(ssw, 0u64)
+    let site_live_rs: Vec<u64> = Vec.filled(ssw, 0u64)
+    for bi in 0u64..nb {
+        if !reach[bi] || blk_site_lo[bi] == blk_site_hi[bi] { continue }
+        for w in 0u64..rw { tmp_r[w] = 0u64 }
+        for w in 0u64..sw { tmp_s[w] = 0u64; tmp_rs[w] = 0u64 }
+        for ei in succ_start[bi]..succ_start[bi + 1u64] {
+            let ti: u64 = succ_buf[ei]
+            for w in 0u64..rw { tmp_r[w] = tmp_r[w] | reg_in[ti * rw + w] }
+            for w in 0u64..sw {
+                tmp_s[w] = tmp_s[w] | slot_in[ti * sw + w]
+                tmp_rs[w] = tmp_rs[w] | rslot_in[ti * sw + w]
+            }
+        }
+        let blk = f.blocks[bi]
+        match blk.term {
+            BirTerminator.Branch { cond: r, .. }
+            | BirTerminator.Switch { discr: r, .. }
+            | BirTerminator.Return { value: r, .. } => fl_bit_set(mut tmp_r, 0u64, r.to_u64()),
+            BirTerminator.Jump | BirTerminator.Trap | BirTerminator.Interrupt => (),
+        }
+        let sk: u64 = blk_site_hi[bi]
+        let sk_lo: u64 = blk_site_lo[bi]
+        let ii: u64 = blk.insts.len()
+        while ii > 0u64 {
+            ii -= 1u64
+            let op = blk.insts[ii].op
+            let lo = local_operands(op)
+            if sk > sk_lo && valid_sites[sk - 1u64].ii == ii {
+                let k: u64 = sk - 1u64
+                for w in 0u64..rw { site_live_r[k * rw + w] = tmp_r[w] }
+                for w in 0u64..sw {
+                    site_live_s[k * sw + w] = tmp_s[w]
+                    site_live_rs[k * sw + w] = tmp_rs[w]
+                }
+                // Retain caller-dropped owned registers (including CallFn callee reg, which
+                // `push_blood_call` drops unconditionally after the call when in `dead_uses`).
+                if f.counted is Option.Some(own) {
+                    let io = own.blocks[bi].insts[ii]
+                    for r in io.dead_uses {
+                        let ru: u64 = r.to_u64()
+                        if !own.regs[ru].borrowed && reg_needs_drop[ru] {
+                            if !fl_reg_transferred_by_call(op, io.single_use_dead, r) {
+                                fl_bit_set(mut site_live_r, k * rw, ru)
+                            }
+                        }
+                    }
+                }
+                // `defs` (including `unused_def`) are produced on resume, not live across suspend.
+                for r in lo.defs { fl_bit_clear(mut site_live_r, k * rw, r.to_u64()) }
+                sk -= 1u64
+            }
+            if f.counted is Option.Some(own) {
+                for r in own.blocks[bi].insts[ii].dead_uses {
+                    let ru: u64 = r.to_u64()
+                    if !own.regs[ru].borrowed && reg_needs_drop[ru] { fl_bit_set(mut tmp_r, 0u64, ru) }
+                }
+            }
+            for r in lo.defs { fl_bit_clear(mut tmp_r, 0u64, r.to_u64()) }
+            for r in lo.reads { fl_bit_set(mut tmp_r, 0u64, r.to_u64()) }
+            match op {
+                BirOp.StorePlace { place, .. } => {
+                    let su: u64 = place.root.to_u64()
+                    if place.projections.len() == 0u64 && !slot_is_ref[su] {
+                        fl_bit_clear(mut tmp_rs, 0u64, su)
+                        if slot_needs_drop[su] { fl_bit_set(mut tmp_s, 0u64, su) } else { fl_bit_clear(mut tmp_s, 0u64, su) }
+                    } else {
+                        fl_bit_set(mut tmp_s, 0u64, su)
+                        fl_bit_set(mut tmp_rs, 0u64, su)
+                    }
+                },
+                BirOp.DropSlot { slot } => {
+                    let su: u64 = slot.to_u64()
+                    let s_bor: bool = match f.counted { Option.Some(own) => own.slots[su].borrowed, Option.None => false }
+                    fl_bit_clear(mut tmp_rs, 0u64, su)
+                    if slot_needs_drop[su] && !slot_is_ref[su] && !s_bor && dropped_at_return(f.slots[su]) {
+                        fl_bit_set(mut tmp_s, 0u64, su)
+                    } else {
+                        fl_bit_clear(mut tmp_s, 0u64, su)
+                    }
+                },
+                _ => {
+                    for s in lo.slots {
+                        let su: u64 = s.to_u64()
+                        fl_bit_set(mut tmp_s, 0u64, su)
+                        fl_bit_set(mut tmp_rs, 0u64, su)
+                    }
+                },
+            }
+        }
+    }
+
+    // Validate call-boundary operands, pack each site's frame, and assemble outputs.
+    let sites_out: Vec<SiteFrameLayout> = Vec.with_capacity(n_sites)
+    for _ in 0u64..n_sites {
+        sites_out.push(SiteFrameLayout {
+            site: dummy_site, state_id: 0u16, kind: FrameSiteKind.DirectCall, size: 0u64, align: CONT_FRAME_HEADER_ALIGN,
+            payload_bytes: 0u64, field_start: 0u64, field_len: 0u64, drop_flags_offset: 0u64, drop_flags_bytes: 0u64,
+            drop_flag_count: 0u32, fits_inline_scratch: true, fits_scratch_align: true,
+        })
+    }
+    let fields_out: Vec<FrameField> = Vec.new()
+    let drop_flags_out: Vec<FrameDropFlag> = Vec.new()
+    let max_size: u64 = 0u64
+    let max_align: u64 = 1u64
+    let all_fits_inline: bool = true
+    let all_fits_align: bool = true
+    let pbytes: u64 = ptr_bytes(memo.ptr)
+    let dep_slot_borrowed: Vec<bool> = Vec.filled(ns, false)
+
+    for k in 0u64..n_sites {
+        let vs = valid_sites[k]
+        let sc = vs.site
+        let op = f.blocks[vs.bi].insts[vs.ii].op
+        let srow: u64 = k * ns
+        let local_items: Vec<FrameField> = Vec.new()
+        let df_count: u32 = 0u32
+
+        if site_scap[k] {
+            issues.push(FrameIssue { kind: FrameIssueKind.StackCaptureAcrossSuspend, site: sc, item: FrameItemKind.None, detail: 0u64 })
+        }
+
+        // Validate call-boundary operands independently of post-call liveness.
+        match op {
+            BirOp.Call { args, .. } | BirOp.CallFn { args, .. } => {
+                if op is BirOp.CallFn { callee, .. } {
+                    let cu: u64 = callee.to_u64()
+                    let c_stat: bool = reg_static[cu]
+                    let c_bor: bool = match f.counted {
+                        Option.Some(own) => own.regs[cu].borrowed && !c_stat,
+                        Option.None => false,
+                    }
+                    if reg_taint[cu] == 2u8 {
+                        issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item: FrameItemKind.Reg { id: callee }, detail: f.reg_types[cu].to_u64() })
+                    } else if reg_taint[cu] != 0u8 || reg_has_borrow_ty[cu] || c_bor {
+                        issues.push(FrameIssue { kind: FrameIssueKind.CallBoundaryBorrow, site: sc, item: FrameItemKind.Reg { id: callee }, detail: f.reg_types[cu].to_u64() })
+                    }
+                    // Emit separate ResumeTarget only when `callee` itself is not already spilled as a Reg.
+                    if !fl_bit_get(site_live_r.view_of(), k * rw, cu) {
+                        local_items.push(FrameField {
+                            kind: FrameItemKind.ResumeTarget, offset: 0u64, size: pbytes, align: pbytes, ty: 0u32,
+                            ownership: FrameOwnershipKind.Copy, needs_zero_on_spill: false, drop_on_interrupt: false,
+                            drop_flag_bit: Option.None,
+                        })
+                    }
+                }
+                let formal_bad: Vec<bool> = Vec.filled(args.len(), false)
+                match op {
+                    BirOp.Call { callee, .. } => {
+                        let tbuf: Vec<u32> = Vec.new()
+                        collect_call_targets(f, callee, mut tbuf)
+                        for tgt in tbuf {
+                            let found_row: Option<u64> = for fi in 0u64..m.functions.len() {
+                                if m.functions[fi].def == tgt { break Option.Some(fi) }
+                            } else { Option.None }
+                            match found_row {
+                                Option.Some(fi) => {
+                                    let tf = m.functions[fi].function
+                                    for ai in 0u64..args.len() {
+                                        if ai >= tf.params.len() { formal_bad[ai] = true; continue }
+                                        let fty: u32 = tf.params[ai].ty
+                                        let fconv = tf.params[ai].convention
+                                        if fty.to_u64() >= nt_all || ty_borrow[fty.to_u64()] || (fconv is ParamConvention.Inout) {
+                                            formal_bad[ai] = true
+                                        } else {
+                                            let fpabi = param_abi(m, mut memo, fty, fconv)
+                                            if !(fpabi is ParamAbi.Scalar || fpabi is ParamAbi.Coerced) || ((fconv is ParamConvention.Read) && !reads_by_value_in(m, mut memo, fty)) {
+                                                formal_bad[ai] = true
+                                            }
+                                        }
+                                    }
+                                },
+                                Option.None => {
+                                    for ai in 0u64..args.len() {
+                                        if !(args[ai] is BirCallArg.ByValue { convention: ParamConvention.Move, .. }) { formal_bad[ai] = true }
+                                    }
+                                },
+                            }
+                        }
+                    },
+                    BirOp.CallFn { callee, .. } => {
+                        match m.types[f.reg_types[callee.to_u64()].to_u64()] {
+                            BirTypeNode.Fn { params, .. } | BirTypeNode.Closure { params, .. } => {
+                                for ai in 0u64..args.len() {
+                                    if ai >= params.len() { formal_bad[ai] = true; continue }
+                                    let fty: u32 = params[ai].ty
+                                    let fconv = params[ai].convention
+                                    if fty.to_u64() >= nt_all || ty_borrow[fty.to_u64()] || (fconv is ParamConvention.Inout) {
+                                        formal_bad[ai] = true
+                                    } else {
+                                        let fpabi = param_abi(m, mut memo, fty, fconv)
+                                        if !(fpabi is ParamAbi.Scalar || fpabi is ParamAbi.Coerced) || ((fconv is ParamConvention.Read) && !reads_by_value_in(m, mut memo, fty)) {
+                                            formal_bad[ai] = true
+                                        }
+                                    }
+                                }
+                            },
+                            _ => { for ai in 0u64..args.len() { formal_bad[ai] = true } },
+                        }
+                    },
+                    _ => (),
+                }
+                for ai in 0u64..args.len() {
+                    match args[ai] {
+                        BirCallArg.ByPlace { place, convention } => {
+                            let su: u64 = place.root.to_u64()
+                            let pabi = param_abi(m, mut memo, f.slots[su].ty, convention)
+                            let abi_ptr: bool = !(pabi is ParamAbi.Scalar || pabi is ParamAbi.Coerced)
+                            if formal_bad[ai] || !(convention is ParamConvention.Move) || place.projections.len() > 0u64 || abi_ptr || slot_is_ref[su] || slot_has_borrow_ty[su] || site_taint_pre[srow + su] != 0u8 {
+                                issues.push(FrameIssue { kind: FrameIssueKind.CallBoundaryBorrow, site: sc, item: FrameItemKind.Slot { id: place.root }, detail: f.slots[su].ty.to_u64() })
+                            }
+                        },
+                        BirCallArg.ByValue { reg, convention } => {
+                            let ru: u64 = reg.to_u64()
+                            let rty: u32 = f.reg_types[ru]
+                            let r_stat: bool = reg_static[ru]
+                            let r_bor: bool = match f.counted {
+                                Option.Some(own) => own.regs[ru].borrowed && !r_stat && (reg_needs_drop[ru] || reg_is_linear[ru] || reg_has_borrow_ty[ru] || fl_type_is_borrowed_carrier(m, rty)),
+                                Option.None => false,
+                            }
+                            let pabi = param_abi(m, mut memo, rty, convention)
+                            let abi_ptr: bool = !(pabi is ParamAbi.Scalar || pabi is ParamAbi.Coerced)
+                            let read_by_ref: bool = (convention is ParamConvention.Read) && !reads_by_value_in(m, mut memo, rty)
+                            let read_noncopy: bool = !(convention is ParamConvention.Move) && !r_stat && (reg_needs_drop[ru] || reg_is_linear[ru] || inline_interior_mut_in(m, mut memo, rty))
+                            if reg_taint[ru] == 2u8 {
+                                issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item: FrameItemKind.Reg { id: reg }, detail: rty.to_u64() })
+                            } else if formal_bad[ai] || (convention is ParamConvention.Inout) || abi_ptr || read_by_ref || reg_taint[ru] != 0u8 || (reg_has_borrow_ty[ru] && !r_stat) || r_bor || read_noncopy {
+                                issues.push(FrameIssue { kind: FrameIssueKind.CallBoundaryBorrow, site: sc, item: FrameItemKind.Reg { id: reg }, detail: rty.to_u64() })
+                            }
+                        },
+                    }
+                }
+            },
+            BirOp.Park { op: ParkOp.Wait, addr, .. } => {
+                let au: u64 = addr.to_u64()
+                if reg_taint[au] == 2u8 {
+                    issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item: FrameItemKind.Reg { id: addr }, detail: f.reg_types[au].to_u64() })
+                } else if reg_taint[au] != 0u8 {
+                    issues.push(FrameIssue { kind: FrameIssueKind.CallBoundaryBorrow, site: sc, item: FrameItemKind.Reg { id: addr }, detail: f.reg_types[au].to_u64() })
+                }
+            },
+            _ => (),
+        }
+
+        // Mark source slots whose derived borrow/stack-closure register stays live across site `k`.
+        for si in 0u64..ns { dep_slot_borrowed[si] = false }
+        for dep in borrow_deps {
+            if fl_bit_get(site_live_r.view_of(), k * rw, dep.0.to_u64()) {
+                dep_slot_borrowed[dep.1.to_u64()] = true
+            }
+        }
+
+        // Live-across registers.
+        for ri in 0u64..nr {
+            if !fl_bit_get(site_live_r.view_of(), k * rw, ri) { continue }
+            let rid: u32 = ri.to_u32()
+            let ty: u32 = f.reg_types[ri]
+            let item = FrameItemKind.Reg { id: rid }
+            let Option.Some(tl) = type_layout(m, mut memo, ty) else {
+                issues.push(FrameIssue { kind: FrameIssueKind.UnknownTypeLayout, site: sc, item, detail: ty.to_u64() })
+                continue
+            }
+            if tl.size > 0u64 && !fl_is_pow2(tl.align) {
+                issues.push(FrameIssue { kind: FrameIssueKind.InvalidAlignment, site: sc, item, detail: tl.align })
+                continue
+            }
+            let rt: u8 = reg_taint[ri]
+            let is_stat: bool = reg_static[ri]
+            let counted_borrow: bool = match f.counted {
+                Option.Some(own) => own.regs[ri].borrowed && !is_stat && (reg_needs_drop[ri] || reg_is_linear[ri] || reg_has_borrow_ty[ri] || fl_type_is_borrowed_carrier(m, ty)),
+                Option.None => false,
+            }
+            let is_tls: bool = rt == 2u8
+            let is_borrow: bool = is_tls || rt == 1u8 || counted_borrow || (reg_has_borrow_ty[ri] && !is_stat)
+            if is_tls {
+                issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item, detail: ty.to_u64() })
+            } else if is_borrow {
+                issues.push(FrameIssue { kind: FrameIssueKind.BorrowedRegAcrossSuspend, site: sc, item, detail: ty.to_u64() })
+            }
+            if reg_is_linear[ri] && !is_borrow && !cfg.allow_linear_across_suspend {
+                issues.push(FrameIssue { kind: FrameIssueKind.LinearLiveAcrossSuspend, site: sc, item, detail: ty.to_u64() })
+            }
+            let own_kind: FrameOwnershipKind = if is_borrow {
+                FrameOwnershipKind.Borrowed
+            } else if is_stat {
+                FrameOwnershipKind.Static
+            } else if reg_is_linear[ri] {
+                FrameOwnershipKind.Linear
+            } else if reg_needs_drop[ri] {
+                FrameOwnershipKind.Owned
+            } else {
+                FrameOwnershipKind.Copy
+            }
+            if tl.size == 0u64 && (own_kind is FrameOwnershipKind.Copy || own_kind is FrameOwnershipKind.Static || own_kind is FrameOwnershipKind.Borrowed) {
+                continue
+            }
+            let nz: bool = match f.counted {
+                Option.Some(own) => own.regs[ri].needs_zero || reg_needs_drop[ri],
+                Option.None => reg_needs_drop[ri],
+            }
+            local_items.push(FrameField {
+                kind: item,
+                offset: 0u64,
+                size: tl.size,
+                align: if tl.size == 0u64 { 1u64 } else { tl.align },
+                ty,
+                ownership: own_kind,
+                needs_zero_on_spill: nz && (own_kind is FrameOwnershipKind.Owned || own_kind is FrameOwnershipKind.Linear),
+                drop_on_interrupt: own_kind is FrameOwnershipKind.Owned,
+                drop_flag_bit: Option.None,
+            })
+        }
+
+        // Live-across slots (plus initialized/maybe-initialized owned/linear slots kept for cleanup/unwind).
+        for si in 0u64..ns {
+            let s = f.slots[si]
+            let st_code: u8 = site_st[srow + si]
+            let live_s: bool = fl_bit_get(site_live_s.view_of(), k * sw, si)
+            let live_rs: bool = fl_bit_get(site_live_rs.view_of(), k * sw, si)
+            let counted_borrow: bool = match f.counted {
+                Option.Some(own) => own.slots[si].borrowed && (slot_needs_drop[si] || slot_is_linear[si] || slot_has_borrow_ty[si] || fl_type_is_borrowed_carrier(m, s.ty)),
+                Option.None => false,
+            }
+            let is_ref: bool = slot_is_ref[si]
+            let cleanup_live: bool = dropped_at_return(s) && !counted_borrow && !is_ref
+                && (slot_needs_drop[si] || slot_is_linear[si])
+                && (st_code == 1u8 || st_code == 2u8)
+            let item = FrameItemKind.Slot { id: s.id }
+            if !cleanup_live {
+                if !live_s { continue }
+                if st_code == 0u8 && !is_ref {
+                    if slot_is_linear[si] {
+                        issues.push(FrameIssue { kind: FrameIssueKind.LinearUninitAcrossSuspend, site: sc, item, detail: s.ty.to_u64() })
+                    } else if live_rs {
+                        issues.push(FrameIssue { kind: FrameIssueKind.UninitializedSlotAcrossSuspend, site: sc, item, detail: s.ty.to_u64() })
+                    }
+                    continue
+                }
+            }
+
+            let Option.Some(tl) = type_layout(m, mut memo, s.ty) else {
+                issues.push(FrameIssue { kind: FrameIssueKind.UnknownTypeLayout, site: sc, item, detail: s.ty.to_u64() })
+                continue
+            }
+            if tl.size > 0u64 && !fl_is_pow2(tl.align) {
+                issues.push(FrameIssue { kind: FrameIssueKind.InvalidAlignment, site: sc, item, detail: tl.align })
+                continue
+            }
+            if site_addr[srow + si] || dep_slot_borrowed[si] {
+                issues.push(FrameIssue { kind: FrameIssueKind.AddressTakenSlotAcrossSuspend, site: sc, item, detail: s.ty.to_u64() })
+            }
+            let st_t: u8 = site_taint[srow + si]
+            let is_lending: bool = s.ownership is BirSlotOwn.LendingTemp
+            let is_tls: bool = st_t == 2u8
+            let is_borrow: bool = is_ref || is_lending || counted_borrow || slot_has_borrow_ty[si] || st_t != 0u8
+            if is_tls {
+                issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item, detail: s.ty.to_u64() })
+            } else if is_borrow {
+                issues.push(FrameIssue { kind: FrameIssueKind.BorrowedSlotAcrossSuspend, site: sc, item, detail: s.ty.to_u64() })
+            }
+            if slot_is_linear[si] && !is_ref && !is_borrow && !cfg.allow_linear_across_suspend {
+                issues.push(FrameIssue { kind: FrameIssueKind.LinearLiveAcrossSuspend, site: sc, item, detail: s.ty.to_u64() })
+            }
+            let is_maybe: bool = st_code == 2u8
+            let own_kind: FrameOwnershipKind = if is_borrow {
+                FrameOwnershipKind.Borrowed
+            } else if slot_is_linear[si] {
+                if is_maybe { FrameOwnershipKind.LinearMaybe } else { FrameOwnershipKind.Linear }
+            } else if slot_needs_drop[si] {
+                if is_maybe { FrameOwnershipKind.OwnedMaybe } else { FrameOwnershipKind.Owned }
+            } else {
+                FrameOwnershipKind.Copy
+            }
+            if tl.size == 0u64 && (own_kind is FrameOwnershipKind.Copy || own_kind is FrameOwnershipKind.Borrowed) {
+                continue
+            }
+            let df_bit: Option<u32> = if own_kind is FrameOwnershipKind.OwnedMaybe || own_kind is FrameOwnershipKind.LinearMaybe {
+                if df_count == std.u32.MAX {
+                    issues.push(FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: sc, item, detail: 0u64 })
+                    Option.None
+                } else {
+                    let b: u32 = df_count
+                    df_count += 1u32
+                    drop_flags_out.push(FrameDropFlag { site_idx: k, bit: b, slot: s.id, is_linear: slot_is_linear[si] })
+                    Option.Some(b)
+                }
+            } else {
+                Option.None
+            }
+            let nz: bool = match f.counted {
+                Option.Some(own) => own.slots[si].needs_zero || slot_needs_drop[si],
+                Option.None => slot_needs_drop[si],
+            }
+            local_items.push(FrameField {
+                kind: item,
+                offset: 0u64,
+                size: tl.size,
+                align: if tl.size == 0u64 { 1u64 } else { tl.align },
+                ty: s.ty,
+                ownership: own_kind,
+                needs_zero_on_spill: nz && !(own_kind is FrameOwnershipKind.Copy || own_kind is FrameOwnershipKind.Borrowed),
+                drop_on_interrupt: dropped_at_return(s) && (own_kind is FrameOwnershipKind.Owned || own_kind is FrameOwnershipKind.OwnedMaybe),
+                drop_flag_bit: df_bit,
+            })
+        }
+
+        let df_bytes: u64 = if df_count == 0u32 { 0u64 } else { (df_count.to_u64() + 7u64) >> 3u64 }
+        if df_bytes > 0u64 {
+            local_items.push(FrameField {
+                kind: FrameItemKind.DropFlags, offset: 0u64, size: df_bytes, align: 1u64, ty: 0u32,
+                ownership: FrameOwnershipKind.Copy, needs_zero_on_spill: false, drop_on_interrupt: false,
+                drop_flag_bit: Option.None,
+            })
+        }
+
+        let f_start: u64 = fields_out.len()
+        let (p_err, sz, al) = fl_pack_fields(mut local_items)
+        if p_err == 0u8 {
+            let df_off: u64 = 0u64
+            for fi in 0u64..local_items.len() {
+                let fld = local_items[fi]
+                if fld.kind is FrameItemKind.DropFlags { df_off = fld.offset }
+                fields_out.push(fld)
+            }
+            if al > cfg.max_scratch_align {
+                issues.push(FrameIssue { kind: FrameIssueKind.OverAligned, site: sc, item: FrameItemKind.None, detail: al })
+                all_fits_align = false
+            }
+            if sz > cfg.max_frame_bytes || !layout_fits_ptr(sz, al, memo.ptr) {
+                issues.push(FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: sc, item: FrameItemKind.None, detail: sz })
+            }
+            let fi_ok: bool = sz <= cfg.scratch_inline_bytes
+            if !fi_ok { all_fits_inline = false }
+            if sz > max_size { max_size = sz }
+            if al > max_align { max_align = al }
+            sites_out[k] = SiteFrameLayout {
+                site: sc,
+                state_id: (k + 1u64).to_u16(),
+                kind: vs.kind,
+                size: sz,
+                align: al,
+                payload_bytes: sz - CONT_FRAME_HEADER_BYTES,
+                field_start: f_start,
+                field_len: local_items.len(),
+                drop_flags_offset: df_off,
+                drop_flags_bytes: df_bytes,
+                drop_flag_count: df_count,
+                fits_inline_scratch: fi_ok,
+                fits_scratch_align: al <= cfg.max_scratch_align,
+            }
+        } else {
+            let ik = if p_err == 1u8 { FrameIssueKind.InvalidAlignment } else { FrameIssueKind.FrameTooLarge }
+            issues.push(FrameIssue { kind: ik, site: sc, item: FrameItemKind.None, detail: sz })
+            all_fits_inline = false
+            all_fits_align = false
+            sites_out[k] = SiteFrameLayout {
+                site: sc,
+                state_id: (k + 1u64).to_u16(),
+                kind: vs.kind,
+                size: 0u64,
+                align: CONT_FRAME_HEADER_ALIGN,
+                payload_bytes: 0u64,
+                field_start: f_start,
+                field_len: 0u64,
+                drop_flags_offset: 0u64,
+                drop_flags_bytes: 0u64,
+                drop_flag_count: df_count,
+                fits_inline_scratch: false,
+                fits_scratch_align: false,
+            }
+        }
+    }
+
+    FnFrameLayout {
+        fn_def: f.def,
+        emit_ready: has_counted && issues.len() == 0u64,
+        max_size,
+        max_align,
+        fits_inline_scratch: all_fits_inline,
+        fits_scratch_align: all_fits_align,
+        has_errors: issues.len() > 0u64,
+        sites: move sites_out,
+        fields: move fields_out,
+        drop_flags: move drop_flags_out,
+        issues: move issues,
+    }
+}
+
+/// Runs [[frame_layout_run]] for every `may_suspend` function in `m` using `analysis.site_start`,
+/// returning explicit validation issues on malformed `analysis` tables or duplicate `def` IDs
+/// (matching [[suspend_analysis_run]]'s first-wins policy).
+priv fn frame_layouts_for_module(
+    m: BirModule,
+    mut memo: AbiMemo,
+    analysis: SuspendAnalysis,
+    cfg: FrameLayoutConfig,
+) -> ModuleFrameLayouts {
+    let n: u64 = m.functions.len()
+    let issues: Vec<FrameIssue> = Vec.new()
+    let dummy = SuspendCallSite { fn_def: 0u32, block_id: 0u32, inst_idx: 0u32 }
+    if analysis.may_suspend.len() != n || analysis.site_start.len() != n + 1u64 {
+        issues.push(FrameIssue { kind: FrameIssueKind.MalformedAnalysis, site: dummy, item: FrameItemKind.None, detail: 1u64 })
+        return ModuleFrameLayouts { layouts: [], issues: move issues, has_errors: true }
+    }
+    if analysis.site_start[0u64] != 0u64 {
+        issues.push(FrameIssue { kind: FrameIssueKind.MalformedAnalysis, site: dummy, item: FrameItemKind.None, detail: 2u64 })
+        return ModuleFrameLayouts { layouts: [], issues: move issues, has_errors: true }
+    }
+    for i in 0u64..n {
+        let lo: u64 = analysis.site_start[i]
+        let hi: u64 = analysis.site_start[i + 1u64]
+        if hi < lo || hi > analysis.suspend_sites.len() || (!analysis.may_suspend[i] && hi != lo) {
+            issues.push(FrameIssue { kind: FrameIssueKind.MalformedAnalysis, site: dummy, item: FrameItemKind.None, detail: i })
+            return ModuleFrameLayouts { layouts: [], issues: move issues, has_errors: true }
+        }
+    }
+    if analysis.site_start[n] != analysis.suspend_sites.len() {
+        issues.push(FrameIssue { kind: FrameIssueKind.MalformedAnalysis, site: dummy, item: FrameItemKind.None, detail: 3u64 })
+        return ModuleFrameLayouts { layouts: [], issues: move issues, has_errors: true }
+    }
+    // Compute optimistic-to-fixed-point intra-module clean return provenance summaries: a non-stub
+    // function is clean iff it has a non-borrow return type, no direct raw-addr/TLS/raw-mem sources,
+    // no indirect CallFn calls, and calls only clean callees (seeded with cfg.clean_return_defs).
+    let def_to_slot: Map<u32, u64> = Map.with_capacity(n)
+    for i in 0u64..n {
+        let d: u32 = m.functions[i].def
+        if def_to_slot.lookup(d) is Option.None { def_to_slot.insert(d, i) }
+    }
+    let (ty_borrow_m, _) = fl_compute_type_tables(m, memo)
+    let nt_m: u64 = m.types.len()
+    let is_clean: Vec<bool> = Vec.filled(n, false)
+    for i in 0u64..n {
+        let fn_i = m.functions[i].function
+        if bir_fn_is_signature_stub(fn_i) {
+            is_clean[i] = false
+        } else {
+            let ret_ok: bool = fn_i.return_type.to_u64() < nt_m && !ty_borrow_m[fn_i.return_type.to_u64()]
+            is_clean[i] = ret_ok && !fl_fn_has_direct_addr_source(fn_i)
+        }
+    }
+    let tbuf_m: Vec<u32> = Vec.new()
+    let cl_changed: bool = true
+    while cl_changed {
+        cl_changed = false
+        for i in 0u64..n {
+            if !is_clean[i] { continue }
+            let fn_i = m.functions[i].function
+            let ok: bool = true
+            for blk in fn_i.blocks {
+                for inst in blk.insts {
+                    match inst.op {
+                        BirOp.CallFn => { ok = false; break },
+                        BirOp.Call { callee, .. } => {
+                            collect_call_targets(fn_i, callee, mut tbuf_m)
+                            for tgt in tbuf_m {
+                                let c_ok: bool = match def_to_slot.lookup(tgt) {
+                                    Option.Some(ci) => is_clean[ci],
+                                    Option.None => false,
+                                }
+                                if !c_ok { ok = false; break }
+                            }
+                            if !ok { break }
+                        },
+                        _ => (),
+                    }
+                }
+                if !ok { break }
+            }
+            if !ok { is_clean[i] = false; cl_changed = true }
+        }
+    }
+    let clean_defs: Set<u32> = Set.new()
+    for i in 0u64..n { if is_clean[i] { clean_defs.insert(m.functions[i].def) } }
+
+    let seen_defs: Set<u32> = Set.new()
+    let out: Vec<FnFrameLayout> = Vec.new()
+    let any_err: bool = false
+    let slice_sites: Vec<SuspendCallSite> = Vec.new()
+    for i in 0u64..n {
+        let def: u32 = m.functions[i].def
+        if seen_defs.contains(def) {
+            issues.push(FrameIssue { kind: FrameIssueKind.DuplicateFnDef, site: SuspendCallSite { fn_def: def, block_id: 0u32, inst_idx: 0u32 }, item: FrameItemKind.None, detail: i })
+            any_err = true
+            continue
+        }
+        seen_defs.insert(def)
+        if !analysis.may_suspend[i] { continue }
+        let lo: u64 = analysis.site_start[i]
+        let hi: u64 = analysis.site_start[i + 1u64]
+        if lo == hi { continue }
+        slice_sites.clear()
+        for k in lo..hi { slice_sites.push(analysis.suspend_sites[k].site) }
+        let lay = fl_layout_run_with(m, mut memo, m.functions[i].function, slice_sites.view_of(), cfg, clean_defs)
+        if lay.has_errors { any_err = true }
+        out.push(move lay)
+    }
+    ModuleFrameLayouts { layouts: move out, issues: move issues, has_errors: any_err }
+}

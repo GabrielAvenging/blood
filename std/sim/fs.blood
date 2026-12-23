@@ -319,15 +319,14 @@ pub fn std.sim.sim_fs_run(mut fs: std.sim.SimFs, op: std.sim.SimOp) -> std.sim.S
             simfs_fault(mut fs, path, simfs_kept(fs, wp)?, bytes.len())?;
             std.sim.mem_tree_write(mut fs.live, path, bytes)?;
             simfs_drain_barriers(mut fs);
-            let p: str = std.sim.mem_tree_norm(path)?;
-            let _ = fs.live.links.shift_remove(p);
+            let _ = fs.live.links.shift_remove(wp);
             // Whole-file atomic replacement allocates a fresh inode so hardlinks and open fds stay on the old one.
-            let old_id: Option<u64> = fs.ino.shift_remove(p);
-            let id: u64 = simfs_bind(mut fs, p);
-            simfs_drop_origin_at(mut fs, p);
+            let old_id: Option<u64> = fs.ino.shift_remove(wp);
+            let id: u64 = simfs_bind(mut fs, wp);
+            simfs_drop_origin_at(mut fs, wp);
             fs.synced.insert(id, bytes.clone());
             fs.files_by_id.insert(id, bytes.clone());
-            simfs_sync_dir_with(mut fs, simfs_parent(p), old_id, SimMtimeMode.Sync);
+            simfs_sync_dir_with(mut fs, simfs_parent(wp), old_id, SimMtimeMode.Sync);
             simfs_prune(mut fs);
             simfs_edge_done(mut fs)?;
             std.sim.SimOut.Done
@@ -345,6 +344,8 @@ pub fn std.sim.sim_fs_run(mut fs: std.sim.SimFs, op: std.sim.SimOp) -> std.sim.S
             std.sim.SimOut.Done
         },
         std.sim.SimOp.Rename { from, to } => {
+            memtree_reject_dot_leaf(from)?;
+            memtree_reject_dot_leaf(to)?;
             let f: str = std.sim.mem_tree_walk(fs.live, from, true)?;
             let t: str = std.sim.mem_tree_walk(fs.live, to, true)?;
             simfs_eintr(mut fs, from)?;
@@ -480,6 +481,7 @@ pub fn std.sim.sim_fs_run(mut fs: std.sim.SimFs, op: std.sim.SimOp) -> std.sim.S
             if !was_file && !was_link { fail std.sys.io(std.sys.IoKind.NotFound, from) };
             if std.sim.mem_tree_has_trailing_slash(to) { fail std.sys.io(std.sys.IoKind.NotDir, to) };
             let t: str = std.sim.mem_tree_walk(fs.live, to, true)?;
+            if std.sim.mem_tree_has_dot_leaf(to) { fail std.sys.io(std.sys.IoKind.Exists, to) };
             if fs.live.files.contains(t) || fs.live.dirs.contains(t) || fs.live.links.contains(t) {
                 fail std.sys.io(std.sys.IoKind.Exists, to)
             };
@@ -898,7 +900,8 @@ pub fn std.sim.mem_tree_open(
     path: str,
     how: std.sys.OpenHow,
 ) -> std.sim.MemTreeOpened fails { std.sys.IoError } {
-    let raw_p: str = std.sim.mem_tree_walk(tree, path, false)?;
+    let (raw_p, raw_need_dir): (str, bool) = memtree_walk_links_info(tree, path, .NoFollowIgnoreSlash)?;
+    let need_dir: bool = raw_need_dir || std.sim.mem_tree_has_trailing_slash(path);
     let p: str = if tree.links.contains(raw_p) {
         if how is std.sys.OpenHow.CreateNew | std.sys.OpenHow.ReadWriteCreateNew { fail std.sys.io(std.sys.IoKind.Exists, path) };
         // `O_NOFOLLOW` reports `ELOOP`, which `std.sys.IoKind.Invalid` carries.
@@ -909,11 +912,14 @@ pub fn std.sim.mem_tree_open(
         {
             fail std.sys.io(std.sys.IoKind.Invalid, path)
         };
-        let resolved: str = std.sim.mem_tree_resolve(tree, path)?;
+        let (resolved, follow_need_dir): (str, bool) = memtree_walk_links_info(tree, path, .Follow)?;
+        if follow_need_dir {
+            need_dir = true
+        };
         simfs_check_path(resolved)?;
-        std.sim.mem_tree_walk(tree, resolved, true)?
+        resolved
     } else {
-        if tree.files.contains(raw_p) && std.sim.mem_tree_has_trailing_slash(path) {
+        if tree.files.contains(raw_p) && need_dir {
             fail std.sys.io(std.sys.IoKind.NotDir, path)
         };
         raw_p
@@ -927,7 +933,7 @@ pub fn std.sim.mem_tree_open(
     if !existed && !is_dir && (how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow | std.sys.OpenHow.WriteOnly | std.sys.OpenHow.WriteOnlyNoFollow | std.sys.OpenHow.ReadWrite | std.sys.OpenHow.ReadWriteNoFollow) {
         fail std.sys.io(std.sys.IoKind.NotFound, path)
     };
-    if !is_dir && std.sim.mem_tree_has_trailing_slash(path) { fail std.sys.io(std.sys.IoKind.NotDir, path) };
+    if !is_dir && need_dir { fail std.sys.io(std.sys.IoKind.NotDir, path) };
     if !existed && !is_dir {
         std.sim.mem_tree_write(mut tree, p, Vec.new())?
     };
@@ -3065,104 +3071,150 @@ pub fn std.sim.mem_tree_has_trailing_slash(path: str) -> bool {
     end > 0u64
 }
 
-priv fn memtree_join_segs(abs: bool, segs: Vec<str>) -> str {
-    if segs.len() == 0 {
-        return if abs { "/" } else { "." }
-    };
-    let out: str = if abs { "/" } else { "" };
-    for i in 0..segs.len() {
-        if i > 0 { out.push("/") };
-        out.push(segs[i]);
-    };
-    out
-}
-
-priv fn memtree_require_dir_step(fs: std.sim.MemTree, raw_path: str, cur: [u8]) fails { std.sys.IoError } {
-    if fs.dirs.contains_bytes(cur) { return };
-    if fs.files.contains_bytes(cur) || fs.links.contains_bytes(cur) {
-        fail std.sys.io(std.sys.IoKind.NotDir, raw_path)
-    } else {
+/// Expands symbolic link `target` into `w`, rejecting empty/NUL targets and exceeding
+/// `std.path.MAX_SYMLINKS` (`ELOOP`). Returns the slash-normalized target string.
+priv fn memtree_expand_link(
+    mut w: std.path.ResolveWalk,
+    target: str,
+    raw_path: str,
+) -> str fails { std.sys.IoError } {
+    if target.len() == 0u64 {
         fail std.sys.io(std.sys.IoKind.NotFound, raw_path)
     }
-}
-
-/// Validates every traversed parent/dot/dot-dot directory component of `raw_path` and returns
-/// its normalized key. When `need_existing_dir` is true (or `raw_path` ends with `/` for
-/// non-mkdir ops), rejects regular files/symlinks with `NotDir`.
-pub fn std.sim.mem_tree_walk(fs: std.sim.MemTree, raw_path: str, require_dir_if_slash: bool) -> str fails { std.sys.IoError } {
-    if raw_path.len == 0 {
-        fail std.sys.io(std.sys.IoKind.NotFound, raw_path)
-    };
-    if std.sim.mem_tree_has_nul(raw_path) {
+    if std.sim.mem_tree_has_nul(target) {
         fail std.sys.io(std.sys.IoKind.Invalid, raw_path)
-    };
-    let abs: bool = memtree_is_sep(raw_path.byte(0));
-    let n: u64 = raw_path.len;
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n);
-    if abs { buf.push_byte(47u8) };
-    let prev_lens: Vec<u64> = Vec.new();
-    let dotdots: u64 = 0u64;
-    let i: u64 = 0;
-    let ended_in_dot: bool = false;
-    while i < n {
-        while i < n && memtree_is_sep(raw_path.byte(i)) { i += 1 };
-        if i >= n { break };
-        let start: u64 = i;
-        while i < n && !memtree_is_sep(raw_path.byte(i)) { i += 1 };
-        let seg_len: u64 = i - start;
-        let is_dot: bool = seg_len == 1u64 && raw_path.byte(start) == '.';
-        let is_dotdot: bool = seg_len == 2u64 && raw_path.byte(start) == '.' && raw_path.byte(start + 1u64) == '.';
-        if is_dot {
-            if prev_lens.len() == 0u64 && !abs {
-                memtree_require_dir_step(fs, raw_path, ".")?
-            } else {
-                memtree_require_dir_step(fs, raw_path, buf.view_of())?
-            };
-            ended_in_dot = true;
-        } else if is_dotdot {
-            if prev_lens.len() == 0u64 && !abs {
-                memtree_require_dir_step(fs, raw_path, ".")?
-            } else {
-                memtree_require_dir_step(fs, raw_path, buf.view_of())?
-            };
-            if prev_lens.len() > dotdots {
-                let prev: u64 = prev_lens.pop() ?? 0u64;
-                buf.truncate(prev)
-            } else if !abs {
-                let had: bool = prev_lens.len() > 0u64;
-                prev_lens.push(buf.len());
-                if had { buf.push_byte(47u8) };
-                buf.push_str("..");
-                dotdots += 1u64
-            };
-            ended_in_dot = true;
-        } else {
-            let had: bool = prev_lens.len() > 0u64;
-            if had {
-                memtree_require_dir_step(fs, raw_path, buf.view_of())?;
-            };
-            prev_lens.push(buf.len());
-            if had { buf.push_byte(47u8) };
-            buf.push_str_range(raw_path, start, seg_len);
-            ended_in_dot = false;
-        }
-    };
-    if (require_dir_if_slash && std.sim.mem_tree_has_trailing_slash(raw_path)) || ended_in_dot {
-        let is_non_dir: bool = if prev_lens.len() == 0u64 && !abs {
-            fs.files.contains_bytes(".") || fs.links.contains_bytes(".")
-        } else {
-            let cur: [u8] = buf.view_of();
-            fs.files.contains_bytes(cur) || fs.links.contains_bytes(cur)
-        };
-        if is_non_dir {
-            fail std.sys.io(std.sys.IoKind.NotDir, raw_path)
-        }
-    };
-    if prev_lens.len() == 0u64 {
-        if abs { "/" } else { "." }
-    } else {
-        try { std.bytes.Bytes.into_str(move buf)? } catch { std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, raw_path) }
     }
+    let link_norm: str = memtree_slash(target)
+    std.path.resolve_link(mut w, link_norm, raw_path)?
+    link_norm
+}
+
+/// Whether slash-normalized `norm` has `.` as its final component (ignoring trailing `/`).
+priv fn memtree_ends_in_dot(norm: str) -> bool {
+    let end: u64 = std.path.trim_slashes(norm)
+    (end == 1u64 && norm.byte(0u64) == '.')
+        || (end >= 2u64 && norm.byte(end - 1u64) == '.' && norm.byte(end - 2u64) == '/')
+}
+
+/// Whether slash-normalized `norm` has `..` as its final component (ignoring trailing `/`).
+priv fn memtree_ends_in_dotdot(norm: str) -> bool {
+    let end: u64 = std.path.trim_slashes(norm)
+    (end == 2u64 && norm.byte(0u64) == '.' && norm.byte(1u64) == '.')
+        || (end >= 3u64 && norm.byte(end - 1u64) == '.' && norm.byte(end - 2u64) == '.' && norm.byte(end - 3u64) == '/')
+}
+
+/// Whether `path` has `.` or `..` as its syntactic final component (before any symlink
+/// resolution, ignoring trailing `/` or `\`).
+pub fn std.sim.mem_tree_has_dot_leaf(path: str) -> bool {
+    if path.len == 0u64 { return false }
+    let norm: str = memtree_slash(path)
+    memtree_ends_in_dot(norm) || memtree_ends_in_dotdot(norm)
+}
+
+/// Validates that `path` is non-empty, NUL-free, and does not end in `.` or `..` before any
+/// symlink resolution, failing `NotFound` or `Invalid`.
+priv fn memtree_reject_dot_leaf(path: str) fails { std.sys.IoError } {
+    if path.len == 0u64 {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    }
+    if std.sim.mem_tree_has_nul(path) || std.sim.mem_tree_has_dot_leaf(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+}
+
+/// Follows one required directory component, including those inside a symlink target.
+priv fn memtree_walk_directory(fs: std.sim.MemTree, mut w: std.path.ResolveWalk, path: str, cand: str) fails { std.sys.IoError } {
+    std.sim.mem_tree_require_parent(fs, path, cand)?
+    if fs.links.get_cloned(cand) is .Some(target) {
+        let _ = memtree_expand_link(mut w, target, path)?
+    } else if !fs.dirs.contains(cand) {
+        fail std.sys.io(if fs.files.contains(cand) { .NotDir } else { .NotFound }, path)
+    }
+}
+
+@derive(Copy)
+priv enum MemTreeLeafMode {
+    Follow,
+    NoFollow,
+    NoFollowIgnoreSlash,
+}
+
+/// Walks `raw_path` component by component through `fs`, following intermediate symbolic links
+/// before applying `..` and enforcing `std.path.MAX_SYMLINKS` (`ELOOP`). Returns `(key, need_dir)`
+/// where `need_dir` records a trailing slash (unless `NoFollowIgnoreSlash`), a terminal `.`,
+/// or a directory requirement from a followed link. `ResolveWalk` drops `.` components,
+/// so a terminal `.` must explicitly follow the preceding link and require an existing directory.
+priv fn memtree_walk_links_info(
+    fs: std.sim.MemTree,
+    raw_path: str,
+    mode: MemTreeLeafMode,
+) -> (str, bool) fails { std.sys.IoError } {
+    if raw_path.is_empty() { fail std.sys.io(.NotFound, raw_path) }
+    simfs_check_path(raw_path)?
+    let norm_in: str = memtree_slash(raw_path)
+    let ends_dot: bool = memtree_ends_in_dot(norm_in)
+    let need_existing_dir: bool = ends_dot
+    let need_dir: bool = (!(mode is .NoFollowIgnoreSlash) && std.sim.mem_tree_has_trailing_slash(raw_path)) || ends_dot
+    let follow_last: bool = mode is .Follow || ends_dot
+    let w: std.path.ResolveWalk = std.path.resolve_start("", norm_in)
+    loop {
+        match std.path.resolve_next(mut w) {
+            .None => {
+                let fin: str = std.path.resolve_finish(w)
+                if need_existing_dir {
+                    if fs.files.contains(fin) {
+                        fail std.sys.io(std.sys.IoKind.NotDir, raw_path)
+                    }
+                    if !fs.dirs.contains(fin) {
+                        fail std.sys.io(std.sys.IoKind.NotFound, raw_path)
+                    }
+                } else if need_dir {
+                    if fs.files.contains(fin) || (!follow_last && fs.links.contains(fin)) {
+                        fail std.sys.io(std.sys.IoKind.NotDir, raw_path)
+                    }
+                }
+                break (fin, need_dir)
+            },
+            .Some(cand) => {
+                if !w.queue.is_empty() {
+                    memtree_walk_directory(fs, mut w, raw_path, cand)?
+                    continue
+                }
+                std.sim.mem_tree_require_parent(fs, raw_path, cand)?
+                if follow_last {
+                    if fs.links.get_cloned(cand) is .Some(target) {
+                        let link_norm: str = memtree_expand_link(mut w, target, raw_path)?
+                        if memtree_ends_in_dot(link_norm) {
+                            need_existing_dir = true
+                            need_dir = true
+                        } else if resolve_needs_dir_in(.Posix, link_norm) {
+                            need_dir = true
+                        }
+                        continue
+                    }
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Validates every traversed parent/dot/dot-dot directory component of `raw_path` (following
+/// intermediate symbolic links before applying `..`) and returns its normalized key without
+/// following a final symbolic link. When `require_dir_if_slash` is true and `raw_path` ends
+/// with `/`, rejects regular files/symlinks with `NotDir`.
+pub fn std.sim.mem_tree_walk(fs: std.sim.MemTree, raw_path: str, require_dir_if_slash: bool) -> str fails { std.sys.IoError } {
+    let mode: MemTreeLeafMode = if require_dir_if_slash { .NoFollow } else { .NoFollowIgnoreSlash }
+    let (p, _) = memtree_walk_links_info(fs, raw_path, mode)?
+    p
+}
+
+/// Walks `raw_path` through `fs` following both intermediate and final symbolic links (before
+/// applying `..`), rejecting non-directory or missing intermediate components and enforcing
+/// `std.path.MAX_SYMLINKS` (`ELOOP`).
+pub fn std.sim.mem_tree_walk_follow(fs: std.sim.MemTree, raw_path: str) -> str fails { std.sys.IoError } {
+    let (p, _) = memtree_walk_links_info(fs, raw_path, .Follow)?
+    p
 }
 
 pub fn std.sim.mem_tree_require_parent(fs: std.sim.MemTree, raw_path: str, norm: str) fails { std.sys.IoError } {
@@ -3190,7 +3242,8 @@ priv fn memtree_symlink_path(fs: std.sim.MemTree, link_path: str, target: str) -
         if fs.dirs.contains(p) { fail std.sys.io(std.sys.IoKind.Exists, link_path) };
         fail std.sys.io(std.sys.IoKind.NotDir, link_path)
     };
-    if fs.dirs.contains(p)
+    if std.sim.mem_tree_has_dot_leaf(link_path)
+        || fs.dirs.contains(p)
         || fs.files.contains(p)
         || fs.links.contains(p)
     {
@@ -3210,7 +3263,7 @@ pub fn std.sim.mem_tree_symlink(mut fs: std.sim.MemTree, link_path: str, target:
 /// `path`). A trailing slash forces symlink resolution and requires a directory target.
 pub fn std.sim.mem_tree_set_times_key(fs: std.sim.MemTree, path: str, follow: bool) -> str fails { std.sys.IoError } {
     if follow || std.sim.mem_tree_has_trailing_slash(path) {
-        let resolved: str = std.sim.mem_tree_resolve(fs, path)?;
+        let resolved: str = std.sim.mem_tree_walk_follow(fs, path)?;
         if fs.dirs.contains(resolved) || fs.files.contains(resolved) {
             return resolved
         };
@@ -3254,7 +3307,7 @@ pub fn std.sim.mem_tree_get_mtime(mtimes: Map<u64, i64>, id: u64) -> std.time.Ti
 }
 
 priv fn memtree_file_key(fs: std.sim.MemTree, path: str) -> str fails { std.sys.IoError } {
-    let p: str = std.sim.mem_tree_walk(fs, path, true)?;
+    let p: str = std.sim.mem_tree_walk_follow(fs, path)?;
     if fs.dirs.contains(p) {
         fail std.sys.io(std.sys.IoKind.IsDir, path)
     };
@@ -3334,12 +3387,10 @@ pub fn std.sim.mem_tree_write(mut fs: std.sim.MemTree, path: str, bytes: Vec<u8>
     fs.files.insert(p, bytes.clone());
 }
 
-/// `std.sys.Fs.list` over `fs`: the direct children of `dir`.
+/// `std.sys.Fs.list` over `fs`: the direct children of `dir` (following symbolic links).
 pub fn std.sim.mem_tree_list(fs: std.sim.MemTree, dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
-    let d: str = std.sim.mem_tree_walk(fs, dir, true)?;
-    if fs.files.contains(d)
-        || fs.links.contains(d)
-    {
+    let d: str = std.sim.mem_tree_walk_follow(fs, dir)?;
+    if fs.files.contains(d) {
         fail std.sys.io(std.sys.IoKind.NotDir, dir)
     } else if !fs.dirs.contains(d) {
         fail std.sys.io(std.sys.IoKind.NotFound, dir)
@@ -3358,7 +3409,7 @@ pub fn std.sim.mem_tree_stat_key(fs: std.sim.MemTree, path: str) -> (std.sys.Sta
     // POSIX `lstat("/link/")` follows a trailing symlink through the trailing slash and answers the
     // target's kind (a directory, or `NotDir` for a regular file), unlike statting the link itself.
     if std.sim.mem_tree_has_trailing_slash(path) {
-        let resolved: str = std.sim.mem_tree_resolve(fs, path)?;
+        let resolved: str = std.sim.mem_tree_walk_follow(fs, path)?;
         if fs.files.contains(resolved) {
             fail std.sys.io(std.sys.IoKind.NotDir, path)
         };
@@ -3396,7 +3447,20 @@ priv fn memtree_meta(kind: std.sys.FileKind, len: u64) -> std.sys.Stat {
 
 /// `std.sys.Fs.remove` over `fs`: a file, a symlink or an empty directory.
 pub fn std.sim.mem_tree_remove(mut fs: std.sim.MemTree, path: str) fails { std.sys.IoError } {
+    if path.len == 0u64 {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    }
+    if std.sim.mem_tree_has_nul(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    let norm_in: str = memtree_slash(path)
+    if memtree_ends_in_dotdot(norm_in) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
     let p: str = std.sim.mem_tree_walk(fs, path, true)?;
+    if memtree_ends_in_dot(norm_in) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
     if std.path.is_root(p) {
         fail std.sys.io(std.sys.IoKind.IsDir, path)
     } else if fs.files.shift_remove(p).is_some() || fs.links.shift_remove(p).is_some() {
@@ -3421,6 +3485,8 @@ pub fn std.sim.mem_tree_moved(k: str, f: str, t: str) -> str { "$t${k[f.len..k.l
 
 /// `std.sys.Fs.rename` over `fs`: moves a file, symlink, or directory tree.
 pub fn std.sim.mem_tree_rename(mut fs: std.sim.MemTree, from: str, to: str) fails { std.sys.IoError } {
+    memtree_reject_dot_leaf(from)?;
+    memtree_reject_dot_leaf(to)?;
     let f: str = std.sim.mem_tree_walk(fs, from, true)?;
     let t: str = std.sim.mem_tree_walk(fs, to, true)?;
     if fs.dirs.contains(f) {
@@ -3511,12 +3577,8 @@ priv fn memtree_has_entry(fs: std.sim.MemTree, p: str) -> bool {
 }
 
 priv fn memtree_exchange_paths(fs: std.sim.MemTree, from: str, to: str) -> (str, str) fails { std.sys.IoError } {
-    if std.sim.mem_tree_has_nul(from) {
-        fail std.sys.io(std.sys.IoKind.Invalid, from)
-    };
-    if std.sim.mem_tree_has_nul(to) {
-        fail std.sys.io(std.sys.IoKind.Invalid, to)
-    };
+    memtree_reject_dot_leaf(from)?;
+    memtree_reject_dot_leaf(to)?;
     let f: str = std.sim.mem_tree_walk(fs, from, true)?;
     let t: str = std.sim.mem_tree_walk(fs, to, true)?;
     if !memtree_has_entry(fs, f) {
@@ -3664,7 +3726,8 @@ pub fn std.sim.mem_tree_exchange_with_ino(mut fs: std.sim.MemTree, mut ino: Map<
 /// `std.sys.Fs.create_dir` over `fs`.
 pub fn std.sim.mem_tree_create_dir(mut fs: std.sim.MemTree, path: str) fails { std.sys.IoError } {
     let p: str = std.sim.mem_tree_walk(fs, path, false)?;
-    if fs.dirs.contains(p)
+    if std.sim.mem_tree_has_dot_leaf(path)
+        || fs.dirs.contains(p)
         || fs.files.contains(p)
         || fs.links.contains(p)
     {
@@ -3700,58 +3763,38 @@ pub fn std.sim.mem_tree_exists(fs: std.sim.MemTree, path: str) -> bool fails { s
     }
 }
 
-/// `std.sys.Fs.make_dir_all` over `fs`: each missing directory down to `path`, a directory or
-/// symlink already at a step left as it is; a file in the way fails `Exists` naming that step.
+/// Creates each missing directory before stepping through `..`. A final symlink is
+/// accepted as-is, but intermediate symlinks must lead to existing directories.
+/// A blocking file fails `Exists` at that step, or `NotDir` on the original path
+/// when traversed by `..` or a terminal `.`.
 pub fn std.sim.mem_tree_make_dir_all(mut fs: std.sim.MemTree, path: str) fails { std.sys.IoError } {
-    if std.sim.mem_tree_has_nul(path) {
-        fail std.sys.io(std.sys.IoKind.Invalid, path)
-    };
-    if path.len == 0 { return };
-    let norm: str = std.sim.mem_tree_norm(path)?;
-    // Walk raw segments to catch `/file/../dir` and reject stepping through a file.
-    // Skip entirely when `path` contains no `.` byte, since only `.` and `..` can trigger checks.
-    let pb: [u8] = path;
-    let n: u64 = pb.len;
-    if std.bytes.find_byte(pb, 0u64, n, 46u8) < n {
-        let abs: bool = memtree_is_sep(pb[0]);
-        let segs: Vec<str> = Vec.new();
-        let i: u64 = 0;
-        while i < n {
-            while i < n && memtree_is_sep(pb[i]) { i += 1 };
-            if i >= n { break };
-            let start: u64 = i;
-            i = std.bytes.find_byte2(pb, i, n, 47u8, 92u8);
-            let seg: str = path[start..i];
-            if seg == "." {
-                let cur: str = memtree_join_segs(abs, segs);
-                if fs.files.contains(cur) { fail std.sys.io(std.sys.IoKind.NotDir, path) }
-            } else if seg == ".." {
-                let cur: str = memtree_join_segs(abs, segs);
-                if fs.files.contains(cur) || fs.links.contains(cur) {
-                    fail std.sys.io(std.sys.IoKind.NotDir, path)
-                };
-                let slen: u64 = segs.len();
-                if slen > 0 && segs[slen - 1] != ".." {
-                    segs.truncate(slen - 1)
-                } else if !abs {
-                    segs.push("..")
-                }
-            } else {
-                segs.push(seg.clone());
-            }
+    simfs_check_path(path)?
+    let norm = memtree_slash(path)
+    let ends_dot = memtree_ends_in_dot(norm)
+    let w = std.path.resolve_start("", norm)
+    // The caller's remaining components sit below the expanded target on the queue.
+    let remaining: Option<u64> = .None
+    while std.path.resolve_next(mut w) is .Some(cand) {
+        if remaining is .Some(base) && w.queue.len() >= base {
+            memtree_walk_directory(fs, mut w, path, cand)?
+            continue
         }
-    };
-    let end: u64 = std.path.trim_slashes(norm);
-    let nb: [u8] = norm;
-    let j: u64 = 1u64;
-    while j <= end {
-        let at: u64 = if j < end { std.bytes.find_byte(nb, j, end, 47u8) } else { end };
-        if nb[at - 1u64] != 47u8 {
-            if !fs.dirs.contains_str(norm[0..at]) && !fs.links.contains_str(norm[0..at]) {
-                std.sim.mem_tree_create_dir(mut fs, norm[0..at].clone())?
+        remaining = .None
+        if fs.dirs.contains(cand) { continue }
+        if fs.links.get_cloned(cand) is .Some(target) {
+            if !w.queue.is_empty() || ends_dot {
+                remaining = .Some(w.queue.len())
+                let _ = memtree_expand_link(mut w, target, path)?
             }
-        };
-        j = at + 1u64
+            continue
+        }
+        if fs.files.contains(cand) {
+            let terminal_dot = w.queue.is_empty() && ends_dot
+            if terminal_dot || resolve_next_is_parent(w) { fail std.sys.io(.NotDir, path) }
+            fail std.sys.io(.Exists, cand)
+        }
+        std.sim.mem_tree_require_parent(fs, path, cand)?
+        fs.dirs.insert(cand)
     }
 }
 
@@ -3765,15 +3808,14 @@ pub fn std.sim.mem_tree_under(key: str, dir: str) -> bool {
 }
 
 /// `std.sys.Fs.remove_tree` over `fs`: a file or symlink, or a directory and everything under
-/// it. A missing `path` is done; a root refuses with `IsDir`, as `remove` does.
+/// it. A missing `path` is done; terminal `.`/`..` fail `Invalid` before symlink resolution
+/// (matching `std.os.remove_all`), and a root refuses with `IsDir`, as `remove` does.
 pub fn std.sim.mem_tree_remove_tree(mut fs: std.sim.MemTree, path: str) fails { std.sys.IoError } {
+    memtree_reject_dot_leaf(path)?;
     let p: str = try {
         std.sim.mem_tree_walk(fs, path, true)?
     } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
-            if path.len == 0 { fail std.sys.io(std.sys.IoKind.NotFound, path) };
-            return
-        },
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
         e => fail e,
     };
     if std.path.is_root(p) {
@@ -3798,22 +3840,6 @@ pub fn std.sim.mem_tree_read_link(fs: std.sim.MemTree, path: str) -> str fails {
     }
 }
 
-/// Whether slash-normalized `norm` ends with `/` or `/.`, requiring the final entry to be a
-/// directory (so `file/`, `file/.`, and symlink targets ending in `/` or `/.` fail `NotDir`).
-priv fn memtree_needs_dir(norm: str) -> bool {
-    let n = norm.len()
-    if n == 0 {
-        return false
-    }
-    norm.byte(n - 1) == '/' || (n > 1 && norm.byte(n - 1) == '.' && norm.byte(n - 2) == '/')
-}
-
-/// Whether the next unconsumed component of `w` is `..`.
-priv fn memtree_next_is_parent(w: std.path.ResolveWalk) -> bool {
-    let qlen = w.queue.len()
-    qlen > 0 && w.queue[qlen - 1] == ".."
-}
-
 /// `std.sys.Fs.resolve` over `fs`: walks `.` and `..` and follows symlinks to the final path,
 /// failing `NotFound` or `NotDir` before folding `..` across a missing or non-directory component
 /// (matching POSIX path resolution while leaving missing trailing components folded).
@@ -3826,7 +3852,7 @@ pub fn std.sim.mem_tree_resolve(fs: std.sim.MemTree, path: str) -> str fails { s
     }
     let norm_in = memtree_slash(path)
     let w = std.path.resolve_start("", norm_in)
-    let need_dir = memtree_needs_dir(norm_in)
+    let need_dir = resolve_needs_dir_in(.Posix, norm_in)
     let missing = false
     loop {
         match std.path.resolve_next(mut w) {
@@ -3839,7 +3865,7 @@ pub fn std.sim.mem_tree_resolve(fs: std.sim.MemTree, path: str) -> str fails { s
             },
             .Some(cand) => {
                 if missing {
-                    if memtree_next_is_parent(w) {
+                    if resolve_next_is_parent(w) {
                         fail std.sys.io(std.sys.IoKind.NotFound, path)
                     }
                     continue
@@ -3849,19 +3875,16 @@ pub fn std.sim.mem_tree_resolve(fs: std.sim.MemTree, path: str) -> str fails { s
                 }
                 if fs.links.get_cloned(cand) is .Some(link) {
                     if std.sim.mem_tree_has_nul(link) {
-                        fail std.sys.io(std.sys.IoKind.Invalid, path)
+                        fail std.sys.io(.Invalid, path)
                     }
                     let link_norm = memtree_slash(link)
-                    if w.queue.len() == 0 && memtree_needs_dir(link_norm) {
-                        need_dir = true
-                    }
-                    std.path.resolve_link(mut w, link_norm, path)?
-                } else if w.queue.len() > 0 {
+                    resolve_follow_link(mut w, link_norm, path, mut need_dir)?
+                } else if !w.queue.is_empty() {
                     if fs.files.contains(cand) {
                         fail std.sys.io(std.sys.IoKind.NotDir, path)
                     }
                     if !fs.dirs.contains(cand) {
-                        if memtree_next_is_parent(w) {
+                        if resolve_next_is_parent(w) {
                             fail std.sys.io(std.sys.IoKind.NotFound, path)
                         }
                         missing = true

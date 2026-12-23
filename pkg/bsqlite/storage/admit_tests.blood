@@ -836,3 +836,99 @@ test "writer_catalog and preserve_classes match indexed paths above ADMIT_INDEX_
         assert kept is .Active
     }
 }
+
+test "signed ClassDelta records add/sub, cancels at capacity, guards bounds, and applies per-class and via preserve_classes" {
+    assert CLASS_BUCKETS == 16_384u64
+    assert CLASS_DELTA_SLOT_MASK.to_u64() == CLASS_BUCKETS - 1u64
+    assert (CLASS_DELTA_SLOT_MASK & CLASS_DELTA_SUB) == 0u32
+
+    let b0 = Vec.filled(CLASS_BUCKETS, 0u16)
+    b0[10] = 2u16
+    b0[16_383] = 65535u16
+    let b1 = Vec.filled(CLASS_BUCKETS, 0u16)
+    b1[20] = 1u16
+    let committed: Vec<Classes> = [
+        Classes { table: TableId { raw: 0 }, column: ColumnId { raw: 1 }, state: .Ready(move b0) },
+        Classes { table: TableId { raw: 0 }, column: ColumnId { raw: 2 }, state: .Ready(move b1) },
+    ]
+    let d = ClassDelta {}
+
+    // Underflow on 0 and saturation on 65535 are rejected for .Delta (caller materializes & retires).
+    assert !class_delta_record(mut d, committed[0].state, 0u64, 5u64, .Sub)
+    assert !class_delta_record(mut d, committed[0].state, 0u64, 16_383u64, .Add)
+    assert d.len == 0u8
+
+    // Record 4 signed entries (filling CLASS_DELTA_CAP == 4): three decrements and one increment.
+    assert class_delta_record(mut d, committed[0].state, 0u64, 10u64, .Sub)
+    assert class_delta_record(mut d, committed[0].state, 0u64, 16_383u64, .Sub)
+    assert class_delta_record(mut d, committed[1].state, 1u64, 20u64, .Sub)
+    assert class_delta_record(mut d, committed[1].state, 1u64, 30u64, .Add)
+    assert d.len == 4u8
+
+    // A 5th distinct entry overflows capacity, while cancelling an existing entry succeeds at cap!
+    assert !class_delta_record(mut d, committed[0].state, 0u64, 7u64, .Add)
+    assert class_delta_record(mut d, committed[0].state, 0u64, 16_383u64, .Add)
+    assert d.len == 3u8
+    assert class_delta_net(d, 0u64, 16_383u64) == 0i64
+    assert class_delta_net(d, 0u64, 10u64) == -1i64
+    assert class_delta_net(d, 1u64, 20u64) == -1i64
+    assert class_delta_net(d, 1u64, 30u64) == 1i64
+
+    // apply_class_delta_one applies only entries targeting the requested class index.
+    let one0 = copy_class_state(committed[0].state)
+    let one1 = copy_class_state(committed[1].state)
+    apply_class_delta_one(mut one0, 0u64, d)
+    apply_class_delta_one(mut one1, 1u64, d)
+    assert match one0 { .Ready(c) => c[10] == 1u16 && c[16_383] == 65535u16 && c[30] == 0u16, _ => false }
+    assert match one1 { .Ready(c) => c[10] == 0u16 && c[20] == 0u16 && c[30] == 1u16, _ => false }
+
+    // class_bound reflects signed .Delta accurately without mutating committed.
+    let ev = Evidence { coverage: [], committed: move committed, current: .Delta(d) }
+    assert class_bound(ev, TableId { raw: 0 }, ColumnId { raw: 1 }, 10i64) == .Some(1u64)
+    assert class_bound(ev, TableId { raw: 0 }, ColumnId { raw: 1 }, -1i64) == .Some(65535u64)
+    assert class_bound(ev, TableId { raw: 0 }, ColumnId { raw: 2 }, 20i64) == .Some(0u64)
+    assert class_bound(ev, TableId { raw: 0 }, ColumnId { raw: 2 }, 30i64) == .Some(1u64)
+
+    // Applying signed deltas updates committed in place and matches materialized counts.
+    let mat = materialize_class_deltas(ev.committed.view_of(), d)
+    apply_class_deltas(mut ev.committed, d)
+    ev.current = .Same
+    assert ready_bound(ev.committed.view_of(), TableId { raw: 0 }, ColumnId { raw: 1 }, 10i64) == .Some(1u64)
+    assert ready_bound(ev.committed.view_of(), TableId { raw: 0 }, ColumnId { raw: 1 }, -1i64) == .Some(65535u64)
+    assert ready_bound(ev.committed.view_of(), TableId { raw: 0 }, ColumnId { raw: 2 }, 20i64) == .Some(0u64)
+    assert ready_bound(ev.committed.view_of(), TableId { raw: 0 }, ColumnId { raw: 2 }, 30i64) == .Some(1u64)
+    assert ready_bound(mat.view_of(), TableId { raw: 0 }, ColumnId { raw: 1 }, 10i64) == .Some(1u64)
+    assert ready_bound(mat.view_of(), TableId { raw: 0 }, ColumnId { raw: 2 }, 20i64) == .Some(0u64)
+    assert ready_bound(mat.view_of(), TableId { raw: 0 }, ColumnId { raw: 2 }, 30i64) == .Some(1u64)
+
+    // preserve_classes applies signed .Delta directly when carrying histograms across DDL.
+    provide { std.sys.MemFs } {
+        assert write_test_script("CREATE TABLE p(id INTEGER PRIMARY KEY, a INT, b INT); INSERT INTO p VALUES(1, 10, 20), (2, 10, 20)")? == ""
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        let pf = empty_evidence()
+        let w = admit_writer(mut p, mut pf)?
+        let pd = ClassDelta {}
+        assert class_delta_record(mut pd, pf.committed[0].state, 0u64, 10u64, .Sub)
+        assert class_delta_record(mut pd, pf.committed[1].state, 1u64, 20u64, .Sub)
+        assert class_delta_record(mut pd, pf.committed[1].state, 1u64, 30u64, .Add)
+        pf.current = .Delta(pd)
+        let kept = preserve_classes(mut p, w, w, pf)?
+        match kept {
+            .Active(cs) => {
+                assert ready_bound(cs.view_of(), TableId { raw: 0 }, ColumnId { raw: 1 }, 10i64) == .Some(1u64)
+                assert ready_bound(cs.view_of(), TableId { raw: 0 }, ColumnId { raw: 2 }, 20i64) == .Some(1u64)
+                assert ready_bound(cs.view_of(), TableId { raw: 0 }, ColumnId { raw: 2 }, 30i64) == .Some(1u64)
+            }
+            _ => assert false,
+        }
+    }
+
+    // Non-.Ready and wrong-length .Ready states are rejected by class_delta_record.
+    let col_state = ClassCounts.Collecting(Vec.filled(CLASS_BUCKETS, 0u16))
+    let short_state = ClassCounts.Ready([])
+    let d2 = ClassDelta {}
+    assert !class_delta_record(mut d2, col_state, 0u64, 0u64, .Add)
+    assert !class_delta_record(mut d2, short_state, 0u64, 0u64, .Add)
+    assert !class_delta_record(mut d2, .Unavailable, 0u64, 0u64, .Add)
+}

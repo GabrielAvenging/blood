@@ -216,14 +216,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 pending_path="releases/pending/$tag.md"
-if ! gh api "repos/$repo/contents/$pending_path?ref=$target_sha" \
-  > "$tmp/pending.meta" 2> "$tmp/pending.err"; then
+if ! fetch_repo_regular_file "$repo" "$target_sha" "$pending_path" \
+  "$tmp/pending.md" "$tmp/pending.err" > /dev/null; then
   die "Could not read $pending_path at $target_sha in $repo: $(cat "$tmp/pending.err")"
 fi
-jq -e '.type == "file" and .encoding == "base64"' "$tmp/pending.meta" > /dev/null ||
-  die "$pending_path at $target_sha in $repo is not a regular file."
-jq -r '.content' "$tmp/pending.meta" | tr -d '\n\r' | base64 -d > "$tmp/pending.md" ||
-  die "Could not decode $pending_path at $target_sha in $repo."
 pending_size=$(file_size "$tmp/pending.md")
 [ "$pending_size" -gt 0 ] || die "$pending_path at $target_sha is empty."
 [ "$pending_size" -le 4096 ] ||
@@ -258,9 +254,9 @@ notes="$tmp/notes.md"
   printf -- '- `%s` (SHA-256 `%s`)\n' "$api_sigs_name" "$api_sigs_sha"
   printf -- '- `%s` (SHA-256 `%s`)\n' "$sums_name" "$combined_digest"
   if [ "$include_windows" = true ]; then
-    printf '\n*(Windows x86_64 is experimental in 0.x and was staged from a verified `.github/workflows/windows.yml` cold-bootstrap run at this commit.)*\n'
+    printf '\n*(Windows x86_64 is experimental in 0.x and was built and verified via `.github/workflows/windows.yml` cold-bootstrap in this release run.)*\n'
   else
-    printf '\n*(Windows x86_64 is experimental in 0.x and is not included in this release; under immutable releases, pass `include_windows=true` with a verified `.github/workflows/windows.yml` `windows_artifact_run` before publishing.)*\n'
+    printf '\n*(Windows x86_64 is experimental in 0.x and was omitted from this release via `include_windows=false`.)*\n'
   fi
 } > "$notes"
 

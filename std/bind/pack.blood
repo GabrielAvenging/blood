@@ -185,51 +185,43 @@ priv fn pack_u64_wide(x: u64, mut out: buf<u8>) {
     }
 }
 
-@overflow(wrap)
-priv fn unpack_u64_tail(bytes: [u8], mut r: Reader, b0: u8, start: u64) -> u64 fails { Malformed } {
-    r.at = start + 1
-    loop (n: u64 = b0.to_u64() & 127, shift: u64 = 7) {
-        let b: u8 = byte(bytes, mut r)?
-        if (shift == 63 && b > 1) || b == 0 { fail Malformed { at: start } }
-        let next: u64 = n | ((b.to_u64() & 127) << shift)
-        if b < 128 { break next } else { continue(next, shift + 7) }
-    }
+/// Outcome of the out-of-line varint decode, carrying the updated cursor by value.
+@derive(Copy)
+priv enum UnpackSlow {
+    Ok { val: u64, next: u64 },
+    Err { err_at: u64, next: u64 },
 }
 
-/// Multi-byte and malformed fallback, inlined into `u64.unpack`.
-@inline(always)
+/// Out-of-line 9..=10-byte and short-tail varint decode. Returning by value instead of taking
+/// `mut r` keeps `Reader.at` unescaped in a register on the 1..=8-byte fast path.
+@cold
 @overflow(wrap)
-priv fn unpack_u64_wide(bytes: [u8], mut r: Reader, b0: u8, start: u64) -> u64 fails { Malformed } {
-    if start <= bytes.len && bytes.len - start >= 8 {
-        let rem: u64 = bytes.len - start
+priv fn unpack_u64_slow(bytes: [u8], start: u64) -> UnpackSlow {
+    if start >= bytes.len { return UnpackSlow.Err { err_at: start, next: start } }
+    let rem: u64 = bytes.len - start
+    if rem >= 9 {
         let w: u64 = load_word8(bytes, start)
-        let stop: u64 = (~w) & 0x8080_8080_8080_8080u64
-        if stop != 0 {
-            let tz: u64 = stop.trailing_zeros()
-            let sh8: u64 = tz & 56
-            if ((w >> sh8) & 127) == 0 { fail Malformed { at: start } }
-            let k: u64 = tz >> 3
-            r.at = (start + 1) + k
-            let keep: u64 = sh8 - k + 7
-            return swar_varint7(w) & ((1u64 << keep) - 1)
+        let b8: u8 = bytes[start + 8]
+        if b8 < 128 {
+            if b8 == 0 { return UnpackSlow.Err { err_at: start, next: start } }
+            return UnpackSlow.Ok { val: swar_varint7(w) | (b8.to_u64() << 56), next: start + 9 }
         }
-        if rem >= 9 {
-            let b8: u8 = bytes[start + 8]
-            if b8 < 128 {
-                if b8 == 0 { fail Malformed { at: start } }
-                r.at = start + 9
-                return swar_varint7(w) | (b8.to_u64() << 56)
-            }
-            if rem >= 10 {
-                if bytes[start + 9] != 1 { fail Malformed { at: start } }
-                r.at = start + 10
-                return swar_varint7(w) | ((b8.to_u64() & 127) << 56) | (1u64 << 63)
-            }
+        if rem >= 10 {
+            if bytes[start + 9] != 1 { return UnpackSlow.Err { err_at: start, next: start } }
+            return UnpackSlow.Ok { val: swar_varint7(w) | ((b8.to_u64() & 127) << 56) | (1u64 << 63), next: start + 10 }
         }
-        r.at = bytes.len
-        fail Malformed { at: bytes.len }
+        return UnpackSlow.Err { err_at: bytes.len, next: bytes.len }
     }
-    unpack_u64_tail(bytes, mut r, b0, start)?
+    let b0: u8 = bytes[start]
+    if b0 < 128 { return UnpackSlow.Ok { val: b0.to_u64(), next: start + 1 } }
+    loop (pos: u64 = start + 1, n: u64 = b0.to_u64() & 127, shift: u64 = 7) {
+        if pos >= bytes.len { break UnpackSlow.Err { err_at: pos, next: pos } }
+        let b: u8 = bytes[pos]
+        let next_pos: u64 = pos + 1
+        if (shift == 63 && b > 1) || b == 0 { break UnpackSlow.Err { err_at: start, next: next_pos } }
+        let next: u64 = n | ((b.to_u64() & 127) << shift)
+        if b < 128 { break UnpackSlow.Ok { val: next, next: next_pos } } else { continue(next_pos, next, shift + 7) }
+    }
 }
 
 impl Pack for u64 {
@@ -239,14 +231,40 @@ impl Pack for u64 {
         else { pack_u64_wide(x, mut out) }
     }
     @inline(always) @overflow(wrap) fn unpack(bytes: [u8], mut r: Reader) -> u64 fails { Malformed } {
-        let at: u64 = r.at; if at >= bytes.len { fail Malformed { at } }
-        let b: u8 = bytes[at]
-        if b < 128 { r.at = at + 1; b.to_u64() }
-        else if at + 1 < bytes.len && bytes[at + 1] < 128 {
-            if bytes[at + 1] == 0 { fail Malformed { at } }
-            r.at = at + 2
-            (b & 127).to_u64() | (bytes[at + 1].to_u64() << 7)
-        } else { unpack_u64_wide(bytes, mut r, b, at)? }
+        let at: u64 = r.at
+        if at < bytes.len {
+            let b: u8 = bytes[at]
+            if b < 128 {
+                r.at = at + 1
+                b.to_u64()
+            } else if bytes.len - at >= 2 && bytes[at + 1] < 128 {
+                let b1: u8 = bytes[at + 1]
+                if b1 == 0 { fail Malformed { at } }
+                r.at = at + 2
+                (b & 127).to_u64() | (b1.to_u64() << 7)
+            } else {
+                // `u64.MAX` has every continuation bit set (`stop == 0`), routing `< 8`-byte tails
+                // to the single cold `unpack_u64_slow` call without duplicating it.
+                let w: u64 = if bytes.len - at >= 8 { load_word8(bytes, at) } else { std.u64.MAX }
+                let stop: u64 = (~w) & 0x8080_8080_8080_8080u64
+                if stop != 0 {
+                    let tz: u64 = stop.trailing_zeros()
+                    let sh8: u64 = tz & 56
+                    if ((w >> sh8) & 127) == 0 { fail Malformed { at } }
+                    let k: u64 = tz >> 3
+                    r.at = (at + 1) + k
+                    let keep: u64 = sh8 - k + 7
+                    swar_varint7(w) & ((1u64 << keep) - 1)
+                } else {
+                    match unpack_u64_slow(bytes, at) {
+                        UnpackSlow.Ok { val, next } => { r.at = next; val }
+                        UnpackSlow.Err { err_at, next } => { r.at = next; fail Malformed { at: err_at } }
+                    }
+                }
+            }
+        } else {
+            fail Malformed { at }
+        }
     }
 }
 
@@ -258,10 +276,8 @@ pub fn pack_u8_buf(x: buf<u8>, mut out: buf<u8>) {
 }
 @overflow(wrap)
 pub fn unpack_u8_buf(bytes: [u8], mut r: Reader) -> buf<u8> fails { Malformed } {
-    enter(mut r)?
+    let count: u64 = open_vec_header<u8>(bytes, mut r)?
     defer leave(mut r)
-    let count: u64 = Pack.unpack(bytes, mut r)?
-    charge_items(mut r, count, 1)?
     let start = r.at
     if start > bytes.len || count > bytes.len - start {
         r.at = bytes.len
@@ -278,15 +294,24 @@ pub fn unpack_u8_buf(bytes: [u8], mut r: Reader) -> buf<u8> fails { Malformed } 
 pub fn pack_u8_vec(x: Vec<u8>, mut out: buf<u8>) { pack_u8_buf(x.items, mut out) }
 pub fn unpack_u8_vec(bytes: [u8], mut r: Reader) -> Vec<u8> fails { Malformed } { Vec { items: unpack_u8_buf(bytes, mut r)? } }
 
+/// Opens a packed list frame, decodes its element count, and charges the same
+/// word-scaled item budget as `open_vec_buf` without allocating or reserving
+/// storage. On success the caller owns the open frame and must defer `leave`
+/// until all items are read or skipped; on failure the frame is left closed.
+pub fn open_vec_header<T>(bytes: [u8], mut r: Reader) -> u64 fails { Malformed } {
+    enter(mut r)?
+    errdefer leave(mut r)
+    let count: u64 = Pack.unpack(bytes, mut r)?
+    charge_items(mut r, count, std.mem.size_of<T>())?
+    count
+}
+
 /// Ordinary and refined lists share the same allocation and work limits. On success
 /// the caller owns the open frame and must defer `leave` until all items are read.
 @overflow(wrap)
 pub fn open_vec_buf<T>(bytes: [u8], mut r: Reader, mut out_count: u64) -> buf<T> fails { Malformed } {
-    enter(mut r)?
-    errdefer leave(mut r)
-    let count: u64 = Pack.unpack(bytes, mut r)?
+    let count: u64 = open_vec_header<T>(bytes, mut r)?
     let size = std.mem.size_of<T>()
-    charge_items(mut r, count, size)?
     let b = std.buf.new<T>()
     if count > 0 && size > 0 {
         let rem = if r.at <= bytes.len { bytes.len - r.at } else { 0 }
@@ -424,11 +449,9 @@ impl<T: std.Eq + std.Hash + std.Ord + Pack> Pack for Set<T> {
         }
     }
     fn unpack(bytes: [u8], mut r: Reader) -> Set<T> fails { Malformed } {
-        enter(mut r)?
+        let count: u64 = open_vec_header<T>(bytes, mut r)?
         defer leave(mut r)
-        let count: u64 = Pack.unpack(bytes, mut r)?
         let item_size: u64 = std.mem.size_of<T>()
-        charge_items(mut r, count, item_size)?
         let rem: u64 = if r.at <= bytes.len { bytes.len - r.at } else { 0 }
         let s: Set<T> = if count == 0 { Set.new<T>() } else { Set.with_capacity<T>(reserve_hint(count, rem, item_size)) }
         for i in 0..count {

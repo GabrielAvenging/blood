@@ -276,7 +276,7 @@ priv fn pkg_resolve_graph(root: blood.drive_core.PackageManifest, cache: str, pr
                     } else {
                         match pkg_locked_by_name(step_selected, name) {
                             Option.Some(sel) => {
-                                sel.version == version && sel.hash == hash && (!is_ws || (sel.rev == rev && pkg_effective_commit(sel.rev, sel.commit) == pkg_effective_commit(rev, commit)))
+                                sel.version == version && sel.hash == hash && (!is_ws || (sel.rev == rev && pkg_ws_effective_sha(sel.rev, sel.commit) == pkg_ws_effective_sha(rev, commit)))
                             }
                             Option.None => false
                         }
@@ -693,6 +693,60 @@ priv fn pkg_check_cached_or_fail(
     }
 }
 
+/// Collect, replay-verify, and format every missing `Dep`/`Grant` approval on a non-frozen
+/// `blood pkg lock` authority failure using the existing `pkg_cli_collect_authority` and
+/// `pkg_cli_verify_exit3_replay` pipeline. Propagates ceiling, upstream-edge, shadowing, and
+/// structural replay failures directly so unsatisfiable snippets are never emitted.
+priv fn pkg_lock_authority_why(
+    clean_root: str,
+    cache: str,
+    root: blood.drive_core.PackageManifest,
+    in_workspace: bool,
+    all_local: Vec<blood.drive_core.PkgFound>,
+    root_name: str,
+    prior_lock: blood.drive_core.PackageLock,
+    res: PkgResolveOutcome,
+    deficits: Vec<blood.drive_core.PkgAuthorityDeficit>,
+    first_why: str,
+    context_why: str,
+) -> str needs { std.os.Libc } fails { PkgFault } {
+    try {
+        blood.drive_core.manifest_check_external_edge_ceilings(all_local)?
+    } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+    pkg_cli_check_resolved_no_shadow(cache, root, res.lock, res.found, in_workspace, all_local, root_name)?
+    let issues = pkg_cli_collect_authority(cache, root, res.lock, res.found, all_local, res.deficits)?
+    if issues.len() == 0 && deficits.len() > 0 {
+        issues = pkg_cli_issues_from_deficits(cache, root, res.lock, res.found, all_local, deficits)?
+    }
+    if issues.len() == 0 { return first_why.clone() }
+    let keys: Vec<str> = [
+        "${it.name}\n${it.manifest}\n${if it.test_only { "1" } else { "0" }}\n${it.snippet}"
+        for it in issues
+    ]
+    let ordered = blood.permute<PkgAuthorityIssue>(issues, blood.sort_order<str>(keys))
+    let _ = pkg_cli_verify_exit3_replay(
+        clean_root,
+        cache,
+        root,
+        in_workspace,
+        all_local,
+        root_name,
+        PkgFfiReachCtx {},
+        prior_lock,
+        res.lock,
+        res.found,
+        [],
+        ordered,
+        false,
+    )?
+    let current_manifest = if in_workspace { "" } else { "package.blood" }
+    let body = pkg_cli_format_authority_lines(current_manifest, ordered, false)
+    if body == "" { return first_why.clone() }
+    "$context_why\nauthority approval required (no files modified):\n$body"
+}
+
 priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offline: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
     if !(req is (PkgRequest.Lock | PkgRequest.Fetch)) {
         return exec_pkg_cli_from(root_dir, req, frozen, offline, fmt)
@@ -701,12 +755,15 @@ priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offl
         let clean_root = pkg_cli_clean_root(root_dir)
         let lock_path = pkg_cli_join(clean_root, "package.lock")
         let cache = pkg_cache_root()
-        let (root, all_local, lock_snap) = if req is PkgRequest.Lock && !frozen {
+        let (root, all_local, in_workspace, root_name, prior_lock, lock_snap) = if req is PkgRequest.Lock && !frozen {
             pkg_cli_require_manifest(clean_root)?
             let snap = pkg_with_commit_lock<PkgWsLockSnapshot>(clean_root, || { pkg_cli_snapshot_ws_and_lock(clean_root, lock_path, true)? })?
             let grant = snap.ws.grant.clone()
             let all_local = snap.ws.all_local.clone()
-            (grant, all_local, Option.Some(snap))
+            let in_ws = snap.ws.vouched
+            let rname = snap.ws.root_name.clone()
+            let prior = snap.prior_lock.clone()
+            (grant, all_local, in_ws, rname, prior, Option.Some(snap))
         } else {
             let ws = provide { blood.drive_core.SystemManifestWorkspaceReader } {
                 try { blood.drive_core.manifest_workspace_snapshot_with(clean_root, "", Option.None)? } catch {
@@ -714,19 +771,39 @@ priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offl
                 }
             }
             let none: Option<PkgWsLockSnapshot> = Option.None
-            (ws.grant, ws.all_local, none)
+            (ws.grant, ws.all_local, ws.vouched, ws.root_name, blood.drive_core.PackageLock {}, none)
         }
-        let lock = match req {
-            PkgRequest.Lock => if frozen {
-                try { pkg_read_lock(lock_path, root)? } catch {
+        let disk = blood.drive_core.system_disk()
+        let (lock, pre_found) = match req {
+            PkgRequest.Lock if !frozen => match pkg_resolve_for_lock(root, cache, prior_lock, offline)? {
+                PkgLockResolve.Authority { res, why, context } => {
+                    pkg_cli_prune_after_abort(clean_root, lock_path)
+                    fail PkgFault { why: pkg_lock_authority_why(clean_root, cache, root, in_workspace, all_local, root_name, prior_lock, res, [], why, context)? }
+                }
+                PkgLockResolve.Ok { res } => {
+                    let checked = try {
+                        blood.drive_core.pkg_check_cached_detailed(mut disk, clean_root, root, res.lock, false)?
+                    } catch {
+                        err => {
+                            pkg_cli_prune_after_abort(clean_root, lock_path)
+                            fail pkg_workspace_fault(err)
+                        }
+                    }
+                    match checked {
+                        blood.drive_core.PkgCachedCheck.Ok { found: pf } => (res.lock, pf)
+                        blood.drive_core.PkgCachedCheck.Authority { deficits, why } => {
+                            pkg_cli_prune_after_abort(clean_root, lock_path)
+                            fail PkgFault { why: pkg_lock_authority_why(clean_root, cache, root, in_workspace, all_local, root_name, prior_lock, res, deficits, why, why)? }
+                        }
+                    }
+                }
+            }
+            PkgRequest.Lock => {
+                let lock = try { pkg_read_lock(lock_path, root)? } catch {
                     PkgFault { why } => fail PkgFault { why: "cannot update package.lock with --frozen: $why" }
                 }
-            } else {
-                let prior = match lock_snap {
-                    Option.Some(s) => s.prior_lock.clone()
-                    Option.None => pkg_read_prior_lock(lock_path)?
-                }
-                if offline { pkg_resolve_with_offline(root, cache, prior, true)? } else { pkg_resolve(root, cache, prior)? }
+                let pf = pkg_check_cached_or_fail(mut disk, clean_root, lock_path, root, lock, frozen, false)?
+                (lock, pf)
             }
             PkgRequest.Fetch => {
                 let lock = if frozen {
@@ -737,12 +814,11 @@ priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offl
                     pkg_read_lock(lock_path, root)?
                 }
                 if !frozen { pkg_fetch_locked_with(cache, root, lock, offline)? }
-                lock
+                let pf = pkg_check_cached_or_fail(mut disk, clean_root, lock_path, root, lock, frozen, false)?
+                (lock, pf)
             }
-            _ => blood.drive_core.PackageLock {}
+            _ => (blood.drive_core.PackageLock {}, Vec.new<blood.drive_core.PkgFound>())
         }
-        let disk = blood.drive_core.system_disk()
-        let pre_found = pkg_check_cached_or_fail(mut disk, clean_root, lock_path, root, lock, frozen, false)?
         pkg_check_external_members_or_fail(clean_root, lock_path, req, frozen, all_local, pre_found)?
         let found = pkg_check_cached_or_fail(mut disk, clean_root, lock_path, root, lock, frozen, true)?
         pkg_check_external_members_or_fail(clean_root, lock_path, req, frozen, all_local, found)?

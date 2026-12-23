@@ -1,12 +1,14 @@
 # Concurrency and Parallelism
 
-Task code `needs { std.tasks.Tasks }`. `main` or a test provides `std.tasks.PoolTasks` (threads) or `std.tasks.Tasks.Deterministic` (fibers; add `std.tasks.SimClock` for virtual time), and `main` leaves `Tasks` out of its `needs`.
+Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main` or a test (OS threads; inline with `width() == 1` on `wasm32`). `main` omits `Tasks` from `needs`.
+
+`blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers. Add `std.tasks.SimClock` for virtual time. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `std.tasks.sleep` can block.
 
 ## Scoped tasks
-- `scope { ... }` / `scope(max_concurrency = N) { ... }` bounds children, joins on exit. A `fork` waiting for a slot may run a queued child itself.
+- `scope { ... }` joins on exit. With `scope(max_concurrency = N)`, waiting forks may run queued work.
 - `fork { expr }` -> linear `Task<T,E>`; `Task.join(move t) -> Result<T,E>`, `Task.join_ok(move t) -> T` (tasks that can't fail), `Task.cancel(move t)` (scope joins).
-- `let (a, b) = all { load(x)?, y + 3u64 }`: a failure cancels and joins the siblings, then raises in the enclosing `fails`. `race { ... }` -> first value or typed failure, cancels siblings, joins all. `race_ok { ... }` -> first success, else first error; failures don't cancel siblings.
-- `with_timeout(std.time.seconds(1)) { ... }` cancels and joins it, then fails `std.tasks.Timeout` (`d <= 0` immediately); needs concurrent `Tasks` to cancel blocked work.
+- `all { a(), b() }`: failure cancels and joins siblings, then propagates. `race` cancels siblings on first result and joins all. `race_ok` waits for first success, else returns first error.
+- `with_timeout(d) { ... }` cancels, joins, fails `std.tasks.Timeout` (`d <= 0` immediately); blocked work needs concurrent `Tasks`.
 - `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource` (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`, `WaitFlag.wait_cancel`, `Channel.recv`/`send` and, except on VM fibers, `wait_any`. It doesn't wake `Semaphore.acquire` or `Latch.wait` (use `_timeout`).
 
 ## Parallel CPU work

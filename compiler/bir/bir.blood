@@ -1,10 +1,22 @@
 /// Single-source BIR wire envelope, packed cursor helpers, and the frame reader.
 namespace compiler;
 
-pub const WIRE_VERSION: u8 = 29
+pub const WIRE_VERSION: u8 = 31
 
 /// Maximum BIR wire envelope or frame size in bytes (512 MiB, matching `blood.codec.DERIVED_FRAME_MAX`).
 priv const MAX_WIRE_BYTES: u64 = 536_870_912
+
+/// Inline record costs matching each type's `bind.Pack` impl (see `stream_frames.blood` for derived
+/// field weights: scalar/bool = 1, `str` = 4, `Vec` = 5, `Option<T>` = 1 + T). Pinned against each
+/// decoder's `enter_record` charge by `views_wire_tests.blood`.
+/// `FnOwnership`: `1 + 3 * 5 (Vec)` (matches `FnOwnership`'s hand-written `Pack` impl in `types.blood`).
+priv const FN_OWNERSHIP_COST: u64 = 16
+/// `BirFunction` inline record cost (the `BirFunction` term of `PACKED_FN_COST` in `stream_frames.blood`).
+priv const BIR_FN_COST: u64 = 103
+/// `BirWireEnvelope`: `1 + 4 (str) + 1 (EntryAbi) + 5 * 1 (scalars/bools) + 15 * 5 (Vec) + 21 (Option<AbiPlan>)`.
+priv const WIRE_ENVELOPE_COST: u64 = 107
+/// `BirConstDef`: `1 + 2 * 1 (u32) + BIR_FN_COST + 2 (Option<u32>) + 6 (Option<DefHash>) + 7 (Option<BirConstValue>)`.
+priv const CONST_DEF_COST: u64 = 1 + 2 + BIR_FN_COST + 2 + 6 + 7
 
 /// Bounded `bind.Reader` for BIR wire frames and envelopes starting at `at`.
 /// Enforces `bytes.len <= limit`, delegates overflow-clamped work budget and the
@@ -31,6 +43,7 @@ pub fn unpack_at<T: bind.Pack>(bytes: [u8], mut at: u64) -> T fails { std.Malfor
 }
 
 @derive(bind.Pack)
+/// Keep field order in lockstep with `unpack_wire_envelope_with_reader`.
 pub struct BirWireEnvelope {
     target: str, entry_abi: EntryAbi, arena_capacity_bytes: u64, unchecked_bounds: bool,
     entry: u32, uses_arena: bool, uses_process: bool,
@@ -150,6 +163,7 @@ priv fn validate_envelope_bounds(m: BirModule, library: Option<AbiPlan>, fn_coun
     }
     let scratch: Vec<OpOperand> = []
     let locals = empty_local_operands()
+    let const_slots_left: u64 = MAX_WIRE_BYTES
     for c in m.consts {
         if c.def.to_u64() >= nr || c.init_fn.def != c.def || c.ty.to_u64() >= nt { fail std.Malformed { at: 0 } }
         if need_seen && !mark_unique_def(mut seen, c.def, SEEN_CONST) { fail std.Malformed { at: 0 } }
@@ -159,6 +173,8 @@ priv fn validate_envelope_bounds(m: BirModule, library: Option<AbiPlan>, fn_coun
             Option.Some(BirConstValue.Trap { trap }) => if trap.def.to_u64() >= nr { fail std.Malformed { at: 0 } }
             _ => ()
         }
+        let need = fn_ownership_slots_checked(c.init_fn, const_slots_left, 0u64)?
+        const_slots_left -= need
         validate_function_bounds_readonly_with(c.init_fn, m.refs, m.types, true, 0, mut scratch, mut locals)?
     }
     for (s, imp) in m.services { if s.to_u64() >= nr || imp.to_u64() >= nr { fail std.Malformed { at: 0 } } }
@@ -248,12 +264,120 @@ priv fn validate_cached_functions(rows: Vec<BirFunctionEntry>, fn_defs: Vec<u32>
     }
 }
 
-priv fn unpack_wire_envelope(raw: [u8]) -> BirWireEnvelope fails { std.Malformed } {
+/// Pre-scan a packed `Option<FnOwnership>` header (`slots.len() * blocks.len()`) without
+/// allocating, returning 0 when `.None`. Callers position `r` at field 0 (`counted`) of a
+/// packed `BirFunction` and pass the remaining envelope/frame allowance `limit`.
+priv fn peek_counted_ownership_slots(bytes: [u8], mut r: bind.Reader, limit: u64) -> u64 fails { std.Malformed } {
+    let tag_at = r.at
+    let has_counted: u8 = bind.byte(bytes, mut r)?
+    if has_counted == 0u8 { return 0u64 }
+    if has_counted != 1u8 { fail std.Malformed { at: tag_at } }
+    bind.enter_record(mut r, FN_OWNERSHIP_COST)?
+    defer bind.leave(mut r)
+    let n_regs = bind.open_vec_header<RcFlags>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if n_regs > (bytes.len - r.at) / 2u64 { fail std.Malformed { at: bytes.len } }
+    r.at += n_regs * 2u64
+    let n_slots = bind.open_vec_header<RcFlags>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if n_slots > (bytes.len - r.at) / 2u64 { fail std.Malformed { at: bytes.len } }
+    r.at += n_slots * 2u64
+    let blocks_at = r.at
+    let n_blocks = bind.open_vec_header<BlockOwnership>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if !ownership_slots_within_cap(n_slots, n_blocks, limit) { fail std.Malformed { at: blocks_at } }
+    n_slots * n_blocks
+}
+
+/// Pre-scan a packed `BirPackedFunction` frame's leading `counted` header without allocating.
+priv fn peek_frame_ownership_slots(bytes: [u8], limit: u64) -> u64 fails { std.Malformed } {
+    if bytes.len == 0u64 || bytes[0u64] != FRAME_PACK_TAG { fail std.Malformed { at: 0u64 } }
+    let r = wire_reader(bytes, 1u64)?
+    bind.enter_record(mut r, PACKED_FN_COST)?
+    defer bind.leave(mut r)
+    bind.enter_record(mut r, BIR_FN_COST)?
+    defer bind.leave(mut r)
+    peek_counted_ownership_slots(bytes, mut r, limit)?
+}
+
+/// Checked `slots.len() * blocks.len()` for a caller-supplied `BirFunction`, returning
+/// `std.Malformed` at `at` if the product exceeds `limit`.
+priv fn fn_ownership_slots_checked(f: BirFunction, limit: u64, at: u64) -> u64 fails { std.Malformed } {
+    let .Some(c) = f.counted else { return 0u64 }
+    let ns = c.slots.len()
+    let nb = c.blocks.len()
+    if !ownership_slots_within_cap(ns, nb, limit) { fail std.Malformed { at } }
+    ns * nb
+}
+
+/// Unpack `BirWireEnvelope` from `r` while debiting each `consts[].init_fn`'s declared ownership
+/// expansion against `remaining_slots` *before* decoding it, keeping field order and `enter_record`
+/// charges in lockstep with `@derive(bind.Pack)` on `BirWireEnvelope`.
+priv fn unpack_wire_envelope_with_reader(raw: [u8], mut r: bind.Reader, mut remaining_slots: u64) -> BirWireEnvelope fails { std.Malformed } {
+    bind.enter_record(mut r, WIRE_ENVELOPE_COST)?
+    defer bind.leave(mut r)
+    let target: str = bind.Pack.unpack(raw, mut r)?
+    let entry_abi: EntryAbi = bind.Pack.unpack(raw, mut r)?
+    let arena_capacity_bytes: u64 = bind.Pack.unpack(raw, mut r)?
+    let unchecked_bounds: bool = bind.Pack.unpack(raw, mut r)?
+    let entry: u32 = bind.Pack.unpack(raw, mut r)?
+    let uses_arena: bool = bind.Pack.unpack(raw, mut r)?
+    let uses_process: bool = bind.Pack.unpack(raw, mut r)?
+    let strings: Vec<str> = bind.Pack.unpack(raw, mut r)?
+    let refs: Vec<BirRef> = bind.Pack.unpack(raw, mut r)?
+    let types: Vec<BirTypeNode> = bind.Pack.unpack(raw, mut r)?
+    let baked: Vec<BirConstNode> = bind.Pack.unpack(raw, mut r)?
+    let structs: Vec<BirStructDef> = bind.Pack.unpack(raw, mut r)?
+    let struct_order: Vec<u32> = bind.Pack.unpack(raw, mut r)?
+    let enums: Vec<BirEnumDef> = bind.Pack.unpack(raw, mut r)?
+    let enum_order: Vec<u32> = bind.Pack.unpack(raw, mut r)?
+    let n_consts: u64 = 0u64
+    let consts_buf = bind.open_vec_buf<BirConstDef>(raw, mut r, mut n_consts)?
+    let consts = {
+        defer bind.leave(mut r)
+        for _ in 0u64..n_consts {
+            let pr = r
+            bind.enter_record(mut pr, CONST_DEF_COST)?
+            let _: u32 = bind.Pack.unpack(raw, mut pr)?
+            let _: u32 = bind.Pack.unpack(raw, mut pr)?
+            bind.enter_record(mut pr, BIR_FN_COST)?
+            let need = peek_counted_ownership_slots(raw, mut pr, remaining_slots)?
+            remaining_slots -= need
+            let c: BirConstDef = bind.Pack.unpack(raw, mut r)?
+            consts_buf.push(move c)
+        }
+        Vec { items: move consts_buf }
+    }
+    let const_order: Vec<u32> = bind.Pack.unpack(raw, mut r)?
+    let fn_defs: Vec<u32> = bind.Pack.unpack(raw, mut r)?
+    let fn_frames: Vec<Vec<u8>> = bind.Pack.unpack(raw, mut r)?
+    let services: Vec<(u32, u32)> = bind.Pack.unpack(raw, mut r)?
+    let names: Vec<BirName> = bind.Pack.unpack(raw, mut r)?
+    let runtime: Vec<BirName> = bind.Pack.unpack(raw, mut r)?
+    let library: Option<AbiPlan> = bind.Pack.unpack(raw, mut r)?
+    BirWireEnvelope {
+        target, entry_abi, arena_capacity_bytes, unchecked_bounds, entry, uses_arena, uses_process,
+        strings, refs, types, baked, structs, struct_order, enums, enum_order, consts, const_order,
+        fn_defs, fn_frames, services, names, runtime, library,
+    }
+}
+
+/// Unpack a complete `BirWireEnvelope` starting after its 5-byte header, enforcing the shared
+/// ownership expansion cap, exact trailing-byte consumption, and `fn_defs`/`fn_frames` length parity.
+priv fn unpack_wire_envelope_with_cap(raw: [u8], mut remaining_slots: u64) -> BirWireEnvelope fails { std.Malformed } {
     let r = wire_reader(raw, 5)?
-    let env: BirWireEnvelope = bind.Pack.unpack(raw, mut r)?
+    let env = unpack_wire_envelope_with_reader(raw, mut r, mut remaining_slots)?
     if r.at != raw.len { fail std.Malformed { at: r.at } }
     if env.fn_defs.len() != env.fn_frames.len() { fail std.Malformed { at: 5 } }
     env
+}
+
+/// Reserve `fn_frames`' declared ownership slots against `remaining_slots` before decoding them.
+priv fn reserve_frames_ownership_slots(fn_frames: Vec<Vec<u8>>, mut remaining_slots: u64) fails { std.Malformed } {
+    for i in 0u64..fn_frames.len() {
+        let need = peek_frame_ownership_slots(fn_frames[i].view_of(), remaining_slots)?
+        remaining_slots -= need
+    }
 }
 
 priv fn decode_frame_entry(env: BirWireEnvelope, i: u64) -> BirFunctionEntry fails { std.Malformed } {
@@ -284,14 +408,12 @@ priv fn check_envelope_header(bytes: [u8], version: u8) fails { std.Malformed } 
     if version != WIRE_VERSION || bytes[4] != WIRE_VERSION { fail std.Malformed { at: 4 } }
 }
 
-/// Decode a `BirWire` envelope, unpacking and validating each function frame in parallel when
-/// `raw.len >= min_bytes`. `read_function` validates each frame against `env.refs`/`env.types`
-/// and `decode_frame_entry` checks exact length and matches `env.fn_defs[i]`, avoiding a redundant
-/// serial re-validation pass.
-pub fn read_envelope_parallel(raw: [u8], version: u8, min_bytes: u64) -> BirWire fails { std.Malformed } {
-    if raw.len < min_bytes { return read_envelope(raw, version)? }
+priv fn read_envelope_parallel_with_cap(raw: [u8], version: u8, min_bytes: u64, max_total_slots: u64) -> BirWire fails { std.Malformed } {
+    if raw.len < min_bytes { return decode_frames_with_cap(raw, version, .None, max_total_slots)?.wire }
     check_envelope_header(raw, version)?
-    let env = unpack_wire_envelope(raw)?
+    let remaining_slots = max_total_slots
+    let env = unpack_wire_envelope_with_cap(raw, mut remaining_slots)?
+    reserve_frames_ownership_slots(env.fn_frames, mut remaining_slots)?
     let n_frames = env.fn_defs.len()
     let order = [i for i in 0..n_frames]
     let parsed = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -304,19 +426,41 @@ pub fn read_envelope_parallel(raw: [u8], version: u8, min_bytes: u64) -> BirWire
     build_checked_wire(move env, move functions, n_frames)?.wire
 }
 
-priv fn decode_frames(input_bytes: [u8], version: u8, move cached: Option<Vec<BirFunctionEntry>>) -> BirDecodedWire fails { std.Malformed } {
+/// Decode a `BirWire` envelope, unpacking and validating each function frame in parallel when
+/// `raw.len >= min_bytes`. `read_function` validates each frame against `env.refs`/`env.types`
+/// and `decode_frame_entry` checks exact length and matches `env.fn_defs[i]`, avoiding a redundant
+/// serial re-validation pass. Caps total expanded `BlockOwnership.entry` slot states across
+/// `consts` and `fn_frames` at `MAX_WIRE_BYTES` before allocating past the limit.
+pub fn read_envelope_parallel(raw: [u8], version: u8, min_bytes: u64) -> BirWire fails { std.Malformed } {
+    read_envelope_parallel_with_cap(raw, version, min_bytes, MAX_WIRE_BYTES)?
+}
+
+priv fn decode_frames_with_cap(input_bytes: [u8], version: u8, move cached: Option<Vec<BirFunctionEntry>>, max_total_slots: u64) -> BirDecodedWire fails { std.Malformed } {
     check_envelope_header(input_bytes, version)?
-    let env = unpack_wire_envelope(input_bytes)?
+    let remaining_slots = max_total_slots
+    let env = unpack_wire_envelope_with_cap(input_bytes, mut remaining_slots)?
     let n_frames = env.fn_frames.len()
     let functions: Vec<BirFunctionEntry> = match move cached {
-        .Some(rows) => { validate_cached_functions(rows, env.fn_defs, env.refs, env.types)?; move rows }
+        .Some(rows) => {
+            validate_cached_functions(rows, env.fn_defs, env.refs, env.types)?
+            for i in 0u64..rows.len() {
+                let need = fn_ownership_slots_checked(rows[i].function, remaining_slots, 5u64)?
+                remaining_slots -= need
+            }
+            move rows
+        }
         .None => {
+            reserve_frames_ownership_slots(env.fn_frames, mut remaining_slots)?
             let functions: Vec<BirFunctionEntry> = Vec.with_capacity(n_frames)
             for i in 0..n_frames { functions.push(decode_frame_entry(env, i)?) }
             move functions
         }
     }
     build_checked_wire(move env, move functions, n_frames)?
+}
+
+priv fn decode_frames(input_bytes: [u8], version: u8, move cached: Option<Vec<BirFunctionEntry>>) -> BirDecodedWire fails { std.Malformed } {
+    decode_frames_with_cap(input_bytes, version, move cached, MAX_WIRE_BYTES)?
 }
 
 pub fn read_envelope(input_bytes: [u8], version: u8) -> BirWire fails { std.Malformed } { read_envelope_with_frames(input_bytes, version)?.wire }
@@ -352,7 +496,7 @@ priv fn est_fn_pack_bytes(f: BirFunction, has_frames: bool) -> u64 {
     let n_insts: u64 = 0
     for i in 0..nb { n_insts = n_insts + f.blocks[i].insts.len() }
     let est: u64 = 64 + nb * 24 + n_insts * 20 + f.reg_types.len() * 2 + f.slots.len() * 16
-    if f.counted is Option.Some { est = est + nb * (f.slots.len() + 8) + n_insts * 8 + f.reg_types.len() * 2 }
+    if f.counted is Option.Some { est = est + nb * 24 + n_insts * 8 + f.reg_types.len() * 2 + f.slots.len() * 2 }
     if has_frames { est = est + nb * 16 + n_insts * 8 + f.reg_types.len() * 2 + f.slots.len() * 2 }
     est
 }
@@ -361,6 +505,7 @@ priv fn est_fn_pack_bytes(f: BirFunction, has_frames: bool) -> u64 {
 pub fn counted_bounds_ok(c: FnOwnership, f: BirFunction) -> bool {
     let nr = f.reg_types.len(); let ns = f.slots.len(); let nb = f.blocks.len()
     if c.regs.len() != nr || c.slots.len() != ns || c.blocks.len() != nb { return false }
+    if !ownership_slots_within_cap(ns, nb, MAX_WIRE_BYTES) { return false }
     for bi in 0..nb {
         let ni = f.blocks[bi].insts.len()
         if c.blocks[bi].entry.len() != ns || c.blocks[bi].insts.len() != ni || c.blocks[bi].dead_on_entry.len() > nr || !ids_under(c.blocks[bi].dead_on_entry, nr) { return false }

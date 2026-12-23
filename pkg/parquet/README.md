@@ -35,6 +35,11 @@ Other entry points over `[u8]`:
 - `parquet.stats_column_slice(file, meta, col_idx)` — exact count, nulls, and min/max across `INT32`, `INT64`, `DOUBLE`, and `BYTE_ARRAY` columns.
 - `parquet.row_group_can_match(meta, rg_idx, preds)` / `parquet.stats_can_match(st, num_rows, leaf, pred)` — conservative row-group pruning checks.
 
+For unsigned integer columns, sums and comparisons use the full unsigned value.
+Integer predicate literals are signed 64-bit values. For non-null unsigned values,
+`has_uint` marks exact `min_uint` and `max_uint` bounds. The signed fields
+`min_int` and `max_int` are also available (`has_int`) when both bounds fit in `i64`.
+
 ## Modules
 
 - `thrift.blood` — `Error`, exact two's-complement `I128`, allocation bounds (`MAX_THRIFT_DEPTH`, `MAX_FOOTER_BYTES`, `MAX_PAGE_BYTES`, `MAX_RG_ROWS`, `MAX_PAGE_VALUES`, `MAX_LIST_LEN`), and TCompactProtocol cursor/decoder.

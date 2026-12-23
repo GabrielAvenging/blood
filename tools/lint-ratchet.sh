@@ -198,6 +198,10 @@ if [ -z "$head_json_in" ]; then
     blood_bin=$(CDPATH='' cd -- "$(dirname -- "$blood_bin")" && pwd)/$(basename -- "$blood_bin")
 fi
 
+ratchet_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=tools/workspace-manifest.sh
+. "$ratchet_dir/workspace-manifest.sh"
+
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
 cd "$repo_root"
 repo_root=$(pwd -P)
@@ -283,7 +287,7 @@ in_scope_raw() {
 
 is_manifest_file() {
     case $1 in
-        package.blood | */package.blood | workspace.blood | */workspace.blood) return 0 ;;
+        package.blood | */package.blood | workspace.blood) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -298,7 +302,8 @@ has_dot_segment() {
 # Manifest evaluator shared by `workspace.blood` (`mode=workspace`) and `package.blood`
 # (`mode=package`), mirroring `pkg_decode` and `pkg_workspace_decode` in
 # `compiler/drive_core/workspace/manifest/parse.blood` (which decode `blood.parse_data_expr` output).
-cat > "$tmp/manifest-loaded.awk" <<'AWK_EOF'
+printf '%s\n' "$workspace_manifest_prefix_awk" > "$tmp/manifest-loaded.awk"
+cat >> "$tmp/manifest-loaded.awk" <<'AWK_EOF'
 function glob_match(pat, text,    pn, tn, pi, ti, star, match_at) {
     pn = length(pat)
     tn = length(text)
@@ -374,21 +379,21 @@ function read_str_list(pos, prefix,    n, p) {
 }
 
 {
+    if (mode == "workspace" && wm_state < 3 && !wm_bad) {
+        if (!wm_feed_line($0, NR == 1)) wm_bad = 1
+    }
     buf = buf $0 "\n"
 }
 
 END {
+    buf = wm_strip_prefix(buf)
     len = length(buf)
     i = 1
     while (i <= len) {
+        i = wm_skip_trivia(buf, len, i)
+        if (i > len) break
         c = substr(buf, i, 1)
-        if (c == " " || c == "\t" || c == "\n" || c == "\r") {
-            i++
-        } else if (c == "/" && i < len && substr(buf, i + 1, 1) == "/") {
-            nl_p = index(substr(buf, i), "\n")
-            if (nl_p == 0) break
-            i += nl_p
-        } else if (c == "\"") {
+        if (c == "\"") {
             i++; s = ""; closed = 0
             while (i <= len) {
                 ch = substr(buf, i, 1)
@@ -402,13 +407,13 @@ END {
             }
             if (!closed) bad_syntax = 1
             emit("S", s)
-        } else if (c == "{" || c == "}" || c == "[" || c == "]" || c == ":" || c == ",") {
+        } else if (c == "{" || c == "}" || c == "[" || c == "]" || c == ":" || c == "," || c == ".") {
             emit(c, c); i++
         } else {
             w = c; i++
             while (i <= len) {
                 ch = substr(buf, i, 1)
-                if (index(" \t\n\r{}[]:,\"/", ch) > 0) break
+                if (index(ws "{}[]:.,\"/", ch) > 0) break
                 w = w ch; i++
             }
             emit("W", w)
@@ -416,6 +421,10 @@ END {
     }
 
     if (mode == "workspace") {
+        if (wm_bad || wm_state != 3) {
+            print "lint-ratchet: workspace.blood must start with Workspace { or .Workspace {" > "/dev/stderr"
+            exit 2
+        }
         found_members = 0
         list_n["members"] = 0
         depth = 0
@@ -530,14 +539,27 @@ END {
 }
 AWK_EOF
 
-# Returns 0 if DIR/workspace.blood exists and parsed, 1 if absent; dies (exit 2) on error.
+# Returns 0 if DIR/workspace.blood exists as a regular file and parsed, 1 if absent or a
+# directory; dies (exit 2) on symlink, non-regular entry, or parse error.
 load_ws_patterns() {
     _dir=$1
     _out=$2
     : > "$_out"
+    if [ -L "$_dir/workspace.blood" ]; then
+        die "refusing symlinked workspace manifest: $_dir/workspace.blood"
+    fi
+    if [ -d "$_dir/workspace.blood" ]; then
+        return 1
+    fi
+    if [ -e "$_dir/workspace.blood" ] && [ ! -f "$_dir/workspace.blood" ]; then
+        die "refusing non-regular workspace manifest: $_dir/workspace.blood"
+    fi
     [ -f "$_dir/workspace.blood" ] || return 1
+    if ! is_regular_workspace_manifest "$_dir/workspace.blood"; then
+        die "failed to parse $_dir/workspace.blood (must be NUL-free valid UTF-8 <= 16 MiB starting with Workspace { or .Workspace {)"
+    fi
     _ws_rc=0
-    awk -v mode=workspace -f "$tmp/manifest-loaded.awk" "$_dir/workspace.blood" > "$_out" || _ws_rc=$?
+    LC_ALL=C awk -v mode=workspace -v bom="$workspace_manifest_bom" -v ws="$workspace_manifest_ws" -f "$tmp/manifest-loaded.awk" "$_dir/workspace.blood" > "$_out" || _ws_rc=$?
     if [ "$_ws_rc" -ne 0 ]; then
         die "failed to parse $_dir/workspace.blood (awk exit $_ws_rc)"
     fi
@@ -556,6 +578,14 @@ is_loaded_file_at() {
         load_reject_reason=unloaded
         return 1
     fi
+    case $_p in
+        */workspace.blood)
+            if ! has_symlink_parent_under "$_dir" "$_p" && is_regular_workspace_manifest "$_dir/$_p"; then
+                load_reject_reason=unloaded
+                return 1
+            fi
+            ;;
+    esac
     _member=''
     _best_len=0
     if [ "$_has_file" -eq 0 ]; then
@@ -565,6 +595,32 @@ is_loaded_file_at() {
             [ -n "$_pat" ] || continue
             _cand_m=''
             case $_pat in
+                '**' | *'/**')
+                    _prefix=''
+                    [ "$_pat" != '**' ] && _prefix=${_pat%/**}
+                    _walk_d=${_p%/*}
+                    while [ -n "$_walk_d" ] && [ "$_walk_d" != "$_p" ]; do
+                        if [ -n "$_prefix" ] && [ "$_walk_d" = "$_prefix" ]; then
+                            break
+                        fi
+                        _in_pre=0
+                        if [ -z "$_prefix" ]; then
+                            _in_pre=1
+                        else
+                            case "$_walk_d" in
+                                "$_prefix"/*) _in_pre=1 ;;
+                            esac
+                        fi
+                        if [ "$_in_pre" -eq 1 ] && ! has_dot_segment "$_walk_d" && [ -f "$_dir/$_walk_d/package.blood" ]; then
+                            _cand_m=$_walk_d
+                            break
+                        fi
+                        case $_walk_d in
+                            */*) _walk_d=${_walk_d%/*} ;;
+                            *) _walk_d='' ;;
+                        esac
+                    done
+                    ;;
                 *'/*')
                     _prefix=${_pat%/*}
                     case $_p in
@@ -593,6 +649,19 @@ is_loaded_file_at() {
         [ -n "$_member" ] || return 1
     fi
 
+    # Skip descendants beneath a genuine nested workspace strictly inside $_member.
+    _anc=${_p%/*}
+    while [ -n "$_anc" ] && [ "$_anc" != "$_p" ] && [ "$_anc" != "$_member" ]; do
+        if ! has_symlink_parent_under "$_dir" "$_anc/workspace.blood" && is_regular_workspace_manifest "$_dir/$_anc/workspace.blood"; then
+            load_reject_reason=unloaded
+            return 1
+        fi
+        case $_anc in
+            */*) _anc=${_anc%/*} ;;
+            *) _anc='' ;;
+        esac
+    done
+
     _manifest="$_dir/$_member/package.blood"
     [ "$_member" = "." ] && _manifest="$_dir/package.blood"
     if [ ! -f "$_manifest" ]; then
@@ -605,8 +674,8 @@ is_loaded_file_at() {
         _load_base=$_dir
     fi
     _awk_rc=0
-    _verdict=$(awk -v mode=package -v cand="$_p" -v member_dir="$_member" -v load_base="$_load_base" \
-        -f "$tmp/manifest-loaded.awk" "$_manifest") || _awk_rc=$?
+    _verdict=$(LC_ALL=C awk -v mode=package -v cand="$_p" -v member_dir="$_member" -v load_base="$_load_base" \
+        -v bom="$workspace_manifest_bom" -v ws="$workspace_manifest_ws" -f "$tmp/manifest-loaded.awk" "$_manifest") || _awk_rc=$?
     if [ "$_awk_rc" -ne 0 ]; then
         die "failed to evaluate $_manifest for $_p (awk exit $_awk_rc)"
     fi

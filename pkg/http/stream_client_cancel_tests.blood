@@ -741,13 +741,79 @@ priv fn scc_case_cancel_during_connect() -> bool
     ok_pre && counts_pre && ok_conn && counts_conn && ok_ref && counts_ref
 }
 
+/// Pumps `chunk` into nonblocking `fd` until both kernel send/receive loopback queues stop
+/// draining: on macOS `lo0` asynchronously moves bytes from `so_snd` into `so_rcv` and grows the
+/// socket buffers after the first `EAGAIN`, so a single `EAGAIN` leaves room for a later write.
+/// Polling `Writable` wakes immediately while the kernel is still draining and finishes once `fd`
+/// stays non-writable across the settle window and a final probe still fails `EAGAIN`.
+priv fn scc_saturate_send_buffer(fd: std.os.Fd, chunk: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let reg_ok: bool = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return false }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let settle_ns: u64 = 25_000_000u64
+    loop (sends: u64 = 0u64, waits: u64 = 0u64) {
+        if sends >= 2048u64 || waits >= 64u64 { break false }
+        let send_res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, chunk, 0u64)
+        match send_res {
+            .Ok(_) => continue(sends + 1u64, waits),
+            .Err(err) => {
+                if fetch_is_errno(err, std.os.EINTR) {
+                    continue(sends + 1u64, waits)
+                }
+                if !fetch_is_errno(err, std.os.EAGAIN) {
+                    break false
+                }
+                let wait_res: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poller, mut events, .Some(settle_ns))
+                match wait_res {
+                    .Ok(n_ev) => {
+                        if n_ev > 0u64 || poller.was_interrupted() {
+                            continue(sends, waits + 1u64)
+                        }
+                        let probe_eagain: Option<bool> = match (try std.sys.Net.send_from(fd, chunk, 0u64)) {
+                            .Ok(_) => .Some(false),
+                            .Err(perr) => if fetch_is_errno(perr, std.os.EAGAIN) {
+                                .Some(true)
+                            } else if fetch_is_errno(perr, std.os.EINTR) {
+                                .Some(false)
+                            } else {
+                                .None
+                            },
+                        }
+                        match probe_eagain {
+                            .Some(true) => break true,
+                            .Some(false) => continue(sends + 1u64, waits + 1u64),
+                            .None => break false,
+                        }
+                    },
+                    .Err(werr) => {
+                        if fetch_is_errno(werr, std.os.EINTR) {
+                            continue(sends, waits + 1u64)
+                        }
+                        break false
+                    },
+                }
+            },
+        }
+    }
+}
+
 priv fn scc_case_cancel_during_blocked_write() -> bool
-    needs { SccSpy, SccBaseNet, SccBasePoll, http.Tls, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { SccSpy, SccBaseNet, SccBasePoll, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError } {
     SccSpy.reset_all()
     let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SCC_LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 4i32 })?
     defer { std.sys.Net.close(move listener) ?? () }
     let port: u16 = std.sys.Net.local_port(listener)?
+    let accepted: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer accepted.close()
     let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
     defer done.close()
     let shared: std.sync.Shared<std.sync.Mutex<SccSpyState>> = SccSpy.share_state()
@@ -757,6 +823,7 @@ priv fn scc_case_cancel_during_blocked_write() -> bool
         let server = fork {
             let p: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option.None }
             if move p is .Some(peer) {
+                accepted.notify_all()
                 let _ = done.wait_timeout(5_000_000_000u64)
                 std.sys.Net.close(move peer) ?? ()
             }
@@ -766,24 +833,15 @@ priv fn scc_case_cancel_during_blocked_write() -> bool
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
         }
         let client_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SCC_LOOPBACK), port), Option.Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
-        let nb_ok: bool = try { std.sys.Net.set_nonblocking(client_fd, true)?; true } catch { std.sys.IoError { .. } => false }
+        let peer_ready: bool = accepted.wait_timeout(5_000_000_000u64)
+        let nb_ok: bool = peer_ready && (try { std.sys.Net.set_nonblocking(client_fd, true)?; true } catch { std.sys.IoError { .. } => false })
         if !nb_ok {
             std.sys.Net.close(move client_fd) ?? ()
             return false
         }
         let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
         for _i: u64 in 0u64..65_536u64 { chunk.push_byte(0x61u8) }
-        let did_fill: bool = loop (n: u64 = 0u64) {
-            if n >= 512u64 { break false }
-            let step: bool = try {
-                let _ = std.sys.Net.send_from(client_fd, chunk, 0u64)?
-                false
-            } catch {
-                err => fetch_is_errno(err, std.os.EAGAIN),
-            }
-            if step { break true }
-            continue(n + 1u64)
-        }
+        let did_fill: bool = scc_saturate_send_buffer(client_fd, chunk)
         let body_vec: Vec<u8> = Vec.with_capacity_u8(65_536u64)
         for _i: u64 in 0u64..65_536u64 { body_vec.push(0x62u8) }
         let req: ClientRequest = ClientRequest.post("http://127.0.0.1:$port/upload")

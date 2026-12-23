@@ -28,6 +28,9 @@ namespace blood.store_v2;
 priv const STAGED_META_DOMAIN: str = "k2.staged.meta.v1"
 priv const STAGED_VERSION: u64 = 1u64
 priv const STAGED_LOCK: str = "staged.lock"
+/// Private POSIX creation modes (masked by process umask): `0o700` for `staged_dir`, `0o600` for sidecar files.
+priv const STAGED_DIR_MODE: u32 = 448u32
+priv const STAGED_FILE_MODE: u32 = 384u32
 priv const STAGED_META: str = "staged.meta"
 priv const STAGED_OBJECTS_0: str = "staged.objects.0"
 priv const STAGED_OBJECTS_1: str = "staged.objects.1"
@@ -163,32 +166,13 @@ priv fn staged_check_distinct_dir(store_dir: str, staged_dir: str, allow_missing
     (parent, clean, target)
 }
 
-/// Lock the permanent `staged.lock` inode without following symlinks. Mirrors
-/// `lock_owner`'s regular-file check and normalizes non-regular open errors
+/// Lock the permanent `staged.lock` inode without following symlinks via
+/// [[lock_regular_file]], normalizing non-regular open errors
 /// (such as `IsDir`) to `IoKind.Invalid`. Never unlinked so concurrent callers
 /// synchronize on one inode. Callers must not already hold an aliased lock
 /// pointing at `staged.lock`.
 priv fn lock_staged_fd(staged_dir: str, how: std.sys.OpenHow, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = staged_path(staged_dir, STAGED_LOCK)
-    let fd = try {
-        std.sys.Fs.open(path, how)?
-    } catch {
-        err => {
-            if ((try std.sys.Fs.lstat(path)).ok() is .Some(st)) && !(st.kind is std.sys.FileKind.File) {
-                fail std.sys.io(std.sys.IoKind.Invalid, path)
-            }
-            fail err
-        }
-    }
-    {
-        errdefer std.sys.close_quiet(move fd)
-        let st = std.sys.Fs.stat_fd(fd)?
-        if !(st.kind is std.sys.FileKind.File) {
-            fail std.sys.io(std.sys.IoKind.Invalid, path)
-        }
-        std.sys.Fs.lock(fd, mode)?
-    }
-    move fd
+    lock_regular_file(staged_path(staged_dir, STAGED_LOCK), how, .Some(STAGED_FILE_MODE), mode, .None, .Normalize)?
 }
 
 priv fn lock_staged_exclusive(staged_dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -288,14 +272,6 @@ priv fn staged_frame_fence_matches(head: blood_core.Snapshot, frame: Frame) -> b
     probe.fence() == frame.fence
 }
 
-priv fn staged_parents_ok(parents: blood_core.Parents, base: Map<blood_core.SnapshotId, blood_core.Snapshot>, added: Map<blood_core.SnapshotId, blood_core.Snapshot>) -> bool {
-    match parents {
-        .Genesis => false
-        .One(p) => base.contains(p) || added.contains(p)
-        .Merge { left, right } => left != right && (base.contains(left) || added.contains(left)) && (base.contains(right) || added.contains(right))
-    }
-}
-
 /// A sparse session with `latest == true` has no durable revision descending
 /// from `anchor.fence.head`, and `publish_once` keeps `s.latest = true` on
 /// subsequent commits. Keep `s` sparse only when every added revision builds
@@ -379,106 +355,26 @@ priv fn staged_read_objects(staged_dir: str, slot: u8, frame: Frame, mut reads: 
     (move probe, move keys)
 }
 
-priv fn staged_probe_segment(s: Session, fd: std.os.Fd, n: u64, h: blood_core.ContentDigest, mut probe: Forest, mut blocks: Map<blood_core.ContentDigest, Vec<Locator>>, mut reads: Reads) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let dir = s.frames[n].directory
-    let low = 0u64
-    let high = dir.len()
-    while low < high {
-        let i = low + (high - low) / 2u64
-        if dir[i].last < h.a { low = i + 1u64 } else { high = i }
-    }
-    while low < dir.len() {
-        let block = dir[low]
-        if block.first > h.a { break }
-        let start = if low > 0u64 { dir[low - 1u64].index.at + dir[low - 1u64].index.len } else { s.frames[n].start }
-        let found: Option<Locator> = match indexed_row(s.blocks, block.index, h) {
-            .Some(row) => .Some(row)
-            .None => {
-                if !blocks.contains(block.index.address) {
-                    let rows = disk_rows(fd, block, start, mut reads)?
-                    blocks.insert(block.index.address, move rows)
-                }
-                indexed_row(blocks, block.index, h)
-            }
-        }
-        if found is .Some(row) {
-            let data = read_range(fd, row.at, row.len)?
-            reads.pages += 1u64
-            reads.objects += 1u64
-            reads.bytes += data.len()
-            probe.admit(row.address, move data) ?? fail DiskFault.Corrupt
-            return true
-        }
-        low += 1u64
-    }
-    false
-}
-
 /// Read-only isolated lookup into `$dir/backing` without touching `s`'s
-/// caches or writing `$dir/backing.idx`.
+/// caches or writing `$dir/backing.idx`. Honors `s.backing_index_disabled`
+/// (matching `Session.load_backing_page`) by skipping `backing.idx` and
+/// `s.backing_index` and scanning the backing pack directly.
 priv fn staged_probe_backing(s: Session, h: blood_core.ContentDigest, mut probe: Forest, mut bfd: Option<std.os.Fd>, mut b_idx: Option<BackingIndex>, mut b_full: bool) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if s.anchor.fence.generation.value == 0 || s.store.pages.mounted() || b_full { return }
-    let opened_stamp: Option<std.sys.Stat> = match bfd {
-        .None => {
-            let .Some((fd, st)) = open_backing_if_present("${s.dir}/backing")? else {
+    if !s.backing_index_disabled {
+        match probe_backing_indexed_into(s.dir, s.backing_index, mut b_idx, mut bfd, h, mut probe)? {
+            .Admitted => return
+            .Missing => {
                 b_full = true
                 return
             }
-            let prev = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.Some(move fd))
-            close_backing_fd(move prev)
-            .Some(st)
-        }
-        .Some(raw_fd) => .Some(std.sys.Fs.stat_fd(raw_fd)?)
-    }
-    let st = opened_stamp ?? fail DiskFault.Corrupt
-    let hit: Option<(u64, u64)> = .None
-    if b_idx is .None {
-        if s.backing_index is .Some(existing) && same_stat_stamp(st, existing.stamp) {
-            if existing.lookup(h) is .Some((at, len)) &&
-                pack_frame_end(existing.backing_len) is .Some(end) &&
-                pack_payload_in_bounds(end, at, len) {
-                hit = .Some((at, len))
-            }
-        } else {
-            let meta = match bfd {
-                .Some(raw_fd) => read_backing_meta(raw_fd, st.len)?
-                .None => fail DiskFault.Corrupt
-            }
-            if try_load_backing_index(s.dir, meta, st.len, st)? is .Some(loaded_idx) {
-                b_idx = .Some(move loaded_idx)
-            }
+            .Fallback => {}
         }
     }
-    if hit is .None && b_idx is .Some(idx) && same_stat_stamp(st, idx.stamp) {
-        if idx.lookup(h) is .Some((at, len)) &&
-            pack_frame_end(idx.backing_len) is .Some(end) &&
-            pack_payload_in_bounds(end, at, len) {
-            hit = .Some((at, len))
-        }
-    }
-    if hit is .Some((payload_at, payload_len)) {
-        let payload_opt: Option<Vec<u8>> = match bfd {
-            .Some(raw_fd) => try {
-                Option<Vec<u8>>.Some(read_backing_frame(raw_fd, payload_at, payload_len)?)
-            } catch {
-                DiskFault.Corrupt => Option<Vec<u8>>.None
-                err => fail err
-            }
-            .None => Option<Vec<u8>>.None
-        }
-        if payload_opt is .Some(payload) {
-            if (try probe.admit(h, move payload)).is_ok() { return }
-        }
-    }
-    // Missing/stale/corrupt index or absent entry: verify via full pack scan in `probe`.
+    // Disabled, missing/stale/corrupt index, or absent entry: verify via full pack scan in `probe`.
     b_full = true
     b_idx = .None
-    let pinned = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.None)
-    let loaded: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = match pinned {
-        .Some(fd) => .Some(read_backing_pack_fd(move fd, .None)?)
-        .None => read_backing_pack(s.dir)?
-    }
-    if move loaded is .Some((bytes, ranges)) {
+    if read_backing_pack_into(s.dir, mut bfd)? is .Some((bytes, ranges)) {
         probe.attach(move bytes, move ranges)
     }
 }
@@ -486,9 +382,15 @@ priv fn staged_probe_backing(s: Session, h: blood_core.ContentDigest, mut probe:
 priv fn staged_admit_into_probe(s: Session, h: blood_core.ContentDigest, mut probe: Forest, mut obj_fd: Option<std.os.Fd>, mut bfd: Option<std.os.Fd>, mut blocks: Map<blood_core.ContentDigest, Vec<Locator>>, mut directory: Directory, mut b_idx: Option<BackingIndex>, mut b_full: bool, mut reads: Reads) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if h.is_zero() { fail DiskFault.Corrupt }
     if probe.has(h) { return }
-    if (try s.store.pages.bytes(h)) is .Ok(slice) {
-        probe.objects.insert(h, slice.to_vec())
-        return
+    match (try s.store.pages.bytes(h)) {
+        .Ok(slice) => {
+            probe.objects.insert(h, slice.to_vec())
+            return
+        }
+        .Err(d) => {
+            // Honor `Forest.bytes`: a damaged resident genesis slot fails closed instead of falling through.
+            if d.damaged { fail DiskFault.Corrupt }
+        }
     }
     if obj_fd is .None {
         let opened = read_part(s.dir, s.anchor.format, "objects")?
@@ -496,39 +398,7 @@ priv fn staged_admit_into_probe(s: Session, h: blood_core.ContentDigest, mut pro
         close_backing_fd(move prev)
     }
     let .Some(fd) = obj_fd else { fail DiskFault.Corrupt }
-    let end = s.frames.len()
-    if end > 0u64 {
-        end -= 1u64
-        if staged_probe_segment(s, fd, end, h, mut probe, mut blocks, mut reads)? { return }
-    }
-    if s.base is .Some(b) {
-        if locate_leaf(mut directory, fd, b.objects, h, mut reads)? is .Some(p) {
-            let block = Block { first: p.first.a, last: p.last.a, index: p.index }
-            let found: Option<Locator> = match indexed_row(s.blocks, p.index, h) {
-                .Some(row) => .Some(row)
-                .None => {
-                    if !blocks.contains(p.index.address) {
-                        let rows = disk_rows(fd, block, p.start, mut reads)?
-                        check_bounds(rows.view_of(), p)?
-                        blocks.insert(p.index.address, move rows)
-                    }
-                    indexed_row(blocks, p.index, h)
-                }
-            }
-            if found is .Some(row) {
-                let data = read_range(fd, row.at, row.len)?
-                reads.pages += 1u64
-                reads.objects += 1u64
-                reads.bytes += data.len()
-                probe.admit(row.address, move data) ?? fail DiskFault.Corrupt
-                return
-            }
-        }
-    }
-    while end > 0u64 {
-        end -= 1u64
-        if staged_probe_segment(s, fd, end, h, mut probe, mut blocks, mut reads)? { return }
-    }
+    if load_objects_page_into(s.frames.view_of(), s.base, fd, h, s.blocks, mut blocks, mut directory, mut probe, mut reads)? { return }
     staged_probe_backing(s, h, mut probe, mut bfd, mut b_idx, mut b_full)?
     if !probe.has(h) { fail DiskFault.Corrupt }
 }
@@ -539,11 +409,6 @@ priv fn staged_unpack_page<T: bind.Pack>(s: Session, h: blood_core.ContentDigest
     blood_core.unpacked<T>(raw) ?? fail DiskFault.Corrupt
 }
 
-/// Diff-walk a single radix tree (paired with `bindings` for `.Definitions`)
-/// against `base_root`/`base_bindings` from an already-validated parent
-/// snapshot. Identical `(root, bindings)` pairs are skipped without reading
-/// disk; changed leaves delegate to `scrub_map` at depth 0 using a fresh
-/// per-attempt `seen` set so retrying after a `Demand` never skips the leaf.
 /// Reject any local-writer `DefId` outside `1..=issued` (matching `allocate`'s
 /// 1-based allocator in `model.blood`) so a lowered `frame.issued` cannot
 /// cause a subsequent fresh create to collide with an existing or retired ID.
@@ -556,6 +421,68 @@ priv fn staged_check_leaf_issued(probe: Forest, root: blood_core.ContentDigest, 
     }
 }
 
+/// Pre-admit a depth-0 leaf's root, optional paired `bindings`, and referenced
+/// cold blobs in one pass before calling `scrub_map`, avoiding quadratic
+/// row-0 restarts per cold sibling blob. Shares `scrub_map`'s depth-0 row
+/// validators and unpacks each `.Definitions` row's `DefContent` immediately
+/// after admitting its blob so a malformed earlier row fails `DiskFault.Corrupt`
+/// before probing later rows.
+priv fn staged_pre_admit_leaf(
+    s: Session,
+    root: blood_core.ContentDigest,
+    bindings: Option<blood_core.ContentDigest>,
+    kind: ScrubKind,
+    routed: u64,
+    mut probe: Forest,
+    mut obj_fd: Option<std.os.Fd>,
+    mut bfd: Option<std.os.Fd>,
+    mut blocks: Map<blood_core.ContentDigest, Vec<Locator>>,
+    mut directory: Directory,
+    mut b_idx: Option<BackingIndex>,
+    mut b_full: bool,
+    mut reads: Reads,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if kind is .Definitions && bindings is .None { fail DiskFault.Corrupt }
+    match kind {
+        .Definitions | .Assets => {
+            let rows = staged_unpack_page<Vec<Cell>>(s, root, mut probe, mut obj_fd, mut bfd, mut blocks, mut directory, mut b_idx, mut b_full, mut reads)?
+            if rows.len() == 0 { fail DiskFault.Corrupt }
+            let meta: Vec<Cell> = match bindings {
+                .Some(b) => {
+                    let parsed = staged_unpack_page<Vec<Cell>>(s, b, mut probe, mut obj_fd, mut bfd, mut blocks, mut directory, mut b_idx, mut b_full, mut reads)?
+                    if rows.len() != parsed.len() { fail DiskFault.Corrupt }
+                    move parsed
+                }
+                .None => []
+            }
+            for i in 0..rows.len() {
+                if !scrub_leaf_key_ok(rows, i, routed) { fail DiskFault.Corrupt }
+                if kind is .Definitions {
+                    let blob = scrub_def_leaf_blob(rows[i], meta[i]) ?? fail DiskFault.Corrupt
+                    let _ = staged_unpack_page<blood_core.DefContent>(s, blob, mut probe, mut obj_fd, mut bfd, mut blocks, mut directory, mut b_idx, mut b_full, mut reads)?
+                } else {
+                    let (blob, spec_id) = scrub_asset_leaf_blobs(rows[i]) ?? fail DiskFault.Corrupt
+                    staged_admit_into_probe(s, blob, mut probe, mut obj_fd, mut bfd, mut blocks, mut directory, mut b_idx, mut b_full, mut reads)?
+                    staged_admit_into_probe(s, spec_id, mut probe, mut obj_fd, mut bfd, mut blocks, mut directory, mut b_idx, mut b_full, mut reads)?
+                }
+            }
+        }
+        .Names | .Candidates | .References | .Retired | .Paths | .Members => {
+            staged_admit_into_probe(s, root, mut probe, mut obj_fd, mut bfd, mut blocks, mut directory, mut b_idx, mut b_full, mut reads)?
+            if bindings is .Some(b) {
+                staged_admit_into_probe(s, b, mut probe, mut obj_fd, mut bfd, mut blocks, mut directory, mut b_idx, mut b_full, mut reads)?
+            }
+        }
+    }
+}
+
+/// Diff-walk a single radix tree (paired with `bindings` for `.Definitions`)
+/// against `base_root`/`base_bindings` from an already-validated parent
+/// snapshot. Identical `(root, bindings)` pairs are skipped without reading
+/// disk; changed leaves pre-admit their cold pages and blobs in one pass via
+/// `staged_pre_admit_leaf`, then delegate to `scrub_map` at depth 0 using a
+/// fresh per-attempt `seen` set so any unexpected `Demand` retry never skips
+/// the leaf.
 priv fn staged_verify_diff(
     s: Session,
     writer: u64,
@@ -588,6 +515,7 @@ priv fn staged_verify_diff(
     let key = ScrubKey { page: root, paired: bindings ?? zero, kind, depth, route: routed }
     if seen.contains(key) { return }
     if depth == 0u64 {
+        staged_pre_admit_leaf(s, root, bindings, kind, routed, mut probe, mut obj_fd, mut bfd, mut blocks, mut directory, mut b_idx, mut b_full, mut reads)?
         loop {
             let leaf_seen: Set<ScrubKey> = []
             match (try scrub_map(probe, root, bindings, kind, 0u64, routed, mut leaf_seen)) {
@@ -715,10 +643,18 @@ priv fn staged_verify_added(s: Session, writer: u64, issued: u64, added: [blood_
     }
 }
 
+/// Return the durable [[Anchor]] that `s` is pinned to (matching the anchor
+/// recorded in `staged.meta` by [[Session.save_staged]]).
+pub fn Session.anchor(s: Session) -> Anchor { s.anchor }
+
 /// Save `s`'s uncommitted delta (revisions added since its durable anchor,
 /// updated cursor metadata, and newly staged objects) into `staged_dir`
-/// without altering `s` or `s.dir`. Creates `staged_dir` if absent (its parent
-/// directory must already exist). Concurrent savers on the same anchor
+/// without altering `s` or `s.dir`. Creates `staged_dir` with mode `0o700`
+/// and sidecar files with mode `0o600` (before umask on POSIX) when absent.
+/// Its parent directory must already exist and remain openable `O_RDONLY` on
+/// POSIX (including when retrying into a stateless pre-existing `staged_dir`
+/// that has no `staged.meta` or object slots) so the directory entry can be
+/// flushed before first publication. Concurrent savers on the same anchor
 /// overwrite last-writer-wins under `staged.lock`.
 ///
 /// Returns `false` without creating files when `s` has no uncommitted edits.
@@ -752,7 +688,7 @@ pub fn Session.save_staged(s: Session, staged_dir: str, mut cuts: Cuts) -> bool 
     if existing_dir is .None {
         if disk_anchor(s.dir)? != s.anchor { fail DiskFault.Superseded }
         let created = try {
-            std.sys.Fs.create_dir(clean_dir)?
+            std.sys.Fs.create_dir_mode(clean_dir, STAGED_DIR_MODE)?
             true
         } catch {
             std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => false
@@ -814,13 +750,13 @@ pub fn Session.save_staged(s: Session, staged_dir: str, mut cuts: Cuts) -> bool 
             }
         }
         if data_len > 0u64 {
-            stage_durable_part(obj_path, staged.data.view_of(), mut cuts)?
+            stage_durable_part_mode(obj_path, staged.data.view_of(), STAGED_FILE_MODE, mut cuts)?
             wrote_obj = true
             cuts.edge()?
             sync_directory(clean_dir, mut cuts)?
         }
         replacing_meta = true
-        replace_durable(meta_path, raw_meta.view_of(), mut cuts)?
+        replace_durable_mode(meta_path, raw_meta.view_of(), STAGED_FILE_MODE, mut cuts)?
     }
 
     let retired = staged_remove_if_present(other_path, mut cuts) ?? false
@@ -896,7 +832,7 @@ pub fn Session.load_staged(mut s: Session, staged_dir: str) -> bool needs { std.
         for snap in frame.added {
             let id = snap.id()
             if s.store.versions.contains(id) || seen.contains(id) { fail DiskFault.Corrupt }
-            if !staged_parents_ok(snap.parents, s.store.versions, seen) { fail DiskFault.Corrupt }
+            if !has_parents(snap.parents, s.store.versions, seen) { fail DiskFault.Corrupt }
             seen.insert(id, snap)
         }
         let tip = match s.store.version(frame.fence.head) {
@@ -962,14 +898,18 @@ pub fn Session.load_staged(mut s: Session, staged_dir: str) -> bool needs { std.
 /// `.blood-tmp-*` file left by an abrupt process kill is not collected, matching
 /// `HEAD` temporary files).
 ///
-/// When `expected_fence` is `.Some(want)`, removes files only if `staged.meta`
-/// is present and anchored to `want` (propagating `DiskFault.Corrupt` if
-/// `staged.meta` is unreadable). When `.None`, removes `staged.meta` first,
-/// flushes the directory (even if `staged.meta` was already unlinked by an
-/// earlier interrupted clear while object slots remain), and then removes both
-/// object slots. Returns `true` if at least one file was removed, or `false`
-/// when nothing matched.
-pub fn clear_staged(staged_dir: str, expected_fence: Option<blood_core.PublishFence>, mut cuts: Cuts) -> bool needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+/// When `expected_anchor` is `.Some(want)`, removes files only if `staged.meta`
+/// is present and anchored to `want` (matching [[Session.save_staged]] and
+/// [[Session.load_staged]], so a stale pre-compaction caller with the same
+/// `PublishFence` never clears a newer sidecar; propagates `DiskFault.Corrupt`
+/// if `staged.meta` is unreadable). When `.None`, removes `staged.meta` first,
+/// flushes the directory unconditionally once past the empty-directory fast
+/// path and conditional-anchor check (so retries after an interrupted clear
+/// that unlinked `staged.meta` before syncing flush even on a zero-object
+/// sidecar without relying on a pre-lock sample), and then removes both object
+/// slots. Returns `true` if at least one file was removed, or `false` when
+/// nothing matched.
+pub fn clear_staged(staged_dir: str, expected_anchor: Option<Anchor>, mut cuts: Cuts) -> bool needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     let (_, clean_dir) = staged_normalize_dir(staged_dir)?
     let .Some(st) = lstat_if_present(clean_dir)? else { return false }
     if !(st.kind is std.sys.FileKind.Dir) { fail DiskFault.Corrupt }
@@ -983,19 +923,16 @@ pub fn clear_staged(staged_dir: str, expected_fence: Option<blood_core.PublishFe
     }
     let lock = lock_staged_exclusive(clean_dir)?
     defer std.sys.close_quiet(move lock)
-    if expected_fence is .Some(want) {
+    if expected_anchor is .Some(want) {
         let scratch_reads = Reads {}
         let .Some(rec) = read_staged_meta(clean_dir, mut scratch_reads)? else { return false }
-        if rec.base.fence != want { return false }
+        if rec.base != want { return false }
     }
     let removed_meta = staged_remove_if_present(meta_path, mut cuts)?
-    let has_obj = lstat_if_present(obj0)? is .Some(_) || lstat_if_present(obj1)? is .Some(_)
-    if removed_meta || has_obj {
-        // Persist the removal of `staged.meta` (including across a retry after
-        // an interrupted clear that unlinked `staged.meta` before syncing)
-        // before deleting either object slot.
-        sync_directory(clean_dir, mut cuts)?
-    }
+    // Persist the removal of `staged.meta` (including across a retry after an
+    // interrupted clear that unlinked `staged.meta` before syncing, even for
+    // zero-object sidecars) before deleting either object slot.
+    sync_directory(clean_dir, mut cuts)?
     let removed_0 = staged_remove_if_present(obj0, mut cuts)?
     let removed_1 = staged_remove_if_present(obj1, mut cuts)?
     if removed_0 || removed_1 {

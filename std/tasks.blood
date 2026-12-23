@@ -468,20 +468,30 @@ pub service Tasks {
     fn cancel(token: CancelToken)
     fn is_cancelled(token: CancelToken) -> bool
     fn yield_now(frame: ScopeFrame) -> u64
-    /// How many forks can run at once: `1` when every fork runs on the calling fiber or thread.
-    /// [[PoolTasks]] answers its runnable tokens: a thread holds one only while it runs, and one
-    /// about to park ([[std.rt.park_point]], [[std.rt.enter_blocking]], a join out of its own
-    /// work) gives it to a carrier, so `width()` long-lived workers under a parked caller all run
-    /// while `width()` stays below the pool's carrier thread cap ([[std.rt.total_os_threads_max]],
-    /// at most 64).
+    /// How many tasks may run Blood code at once. Use this to size CPU-bound work.
+    /// Native [[PoolTasks]] defaults to the available CPU count; `BLOOD_THREADS` (a decimal in
+    /// `1..=std.rt.POOL_MAX_SLOTS`, 4096) sets it directly, clamped by [[Tasks.carrier_limit]]
+    /// (and thread creation failures). `0`, invalid, and `> std.rt.POOL_MAX_SLOTS` values are
+    /// ignored and fall back to the CPU count. When `BLOOD_THREADS` is unset or ignored, Linux
+    /// CPU quotas can also reduce it. A parked task lends its token to another worker while a
+    /// carrier slot is available. [[Tasks.Deterministic]], VM fibers and Wasm return `1`. Native
+    /// [[std.rt.OffPoolTasks]] returns [[std.rt.blocking_width]].
     fn width() -> u64
-    /// The most jobs that can hold a carrier thread at once, blocked ones and the caller's slot 0
-    /// included. [[PoolTasks]] answers its live slot ceiling: at most [[std.rt.POOL_MAX_SLOTS]],
-    /// without slots whose thread is dead for good or the rescue slots `pool_cap_for_budget`
-    /// reserves, and `1` when no carrier can start. `BLOOD_THREADS` and CPU quota throttling lower
-    /// its `width()` but never this, and its first call may set up the native pool page.
-    /// [[std.rt.OffPoolTasks]] answers its blocking width. [[Tasks.Deterministic]] answers a fixed
-    /// [[std.rt.POOL_SLOTS]] (64) and never asks the host.
+    /// Maximum number of jobs that can hold a carrier thread at once, including blocked jobs
+    /// and the caller. Busy threads count toward this ceiling.
+    ///
+    /// Native [[PoolTasks]] uses the CPU count and host or container thread limits
+    /// (`RLIMIT_NPROC` and Linux `pids.max`). With ample headroom, expect `254` slots on
+    /// 1 to 16 CPUs and `510` on 32 CPUs, up to [[std.rt.POOL_MAX_SLOTS]] (4096).
+    /// The first call initializes the pool without starting carriers. Dead slots and spawn
+    /// failures can lower the ceiling. `BLOOD_THREADS` and CPU quotas only affect [[Tasks.width]].
+    /// Wasm and pools unable to start a carrier return `1`. [[Tasks.Deterministic]] and VM
+    /// fibers return `64`; native [[std.rt.OffPoolTasks]] returns [[std.rt.blocking_width]].
+    ///
+    /// For blocking work, choose a modest `scope(max_concurrency = N)` or fixed worker count.
+    /// Each carrier reserves an 8 MiB stack. Leave slots for the caller and long-lived tasks.
+    /// Channels, `Mutex`, and most `std.sys` waits lend their token. Most `std.os` and C calls
+    /// keep it. For many concurrent sockets, prefer `std.sys.Poll`.
     fn carrier_limit() -> u64
 }
 /// This thread's (in the VM, this fiber's) dynamic cancellation chain. Never a provider
@@ -499,8 +509,10 @@ pub fn std.rt.exchange_scope(next: Option<CancelToken>) -> CancelToken {
 /// Returns the innermost enclosing `scope { ... }`'s cancellation token; lowered by the compiler frontend.
 pub fn scope_token() -> CancelToken needs { Tasks } { task_box_check(false); make_cancel_token(0u64, 0u64) }
 /// A cancel cell's value once its scope is cancelled or has exited. Before that it holds the
-/// parent's cancel address, which is a cell address or 0 and never 1.
-priv const SCOPE_CANCELLED: u64 = 1u64
+/// parent's cancel address, which is a cell address or 0 and never 1. A failing arm of an `all`
+/// compares the two itself (`c_mark_error` in `compiler/check/conc.blood`).
+pub const std.rt.SCOPE_CANCELLED: u64 = 1u64
+priv const SCOPE_CANCELLED: u64 = std.rt.SCOPE_CANCELLED
 /// The deepest scope chain a cancel check walks: a longer one is a corrupt frame, read as cancelled.
 priv const SCOPE_MAX_DEPTH: u64 = 4096u64
 @overflow(wrap)
@@ -763,10 +775,12 @@ priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_p
     std.rt.atomic_store_at<u32>(ha.fired_a, 1u32, std.sync.Ordering.Release)
     let head = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u64>(ha.waiters_a, 0u64, std.sync.Ordering.Relaxed)
-    // Atomically detach the separate cooperative continuation waiter head; nothing links here yet,
-    // so this is a no-op returning 0 until the follow-up wires waking the detached chain outside
-    // the hub lock.
-    let _ = std.rt.atomic_swap_at<u64>(ha.coop_waiters_a, 0u64, std.sync.Ordering.AcqRel)
+    // Detach, pin, and fire the cooperative WaitLine inside one step-uncounted boundary so
+    // a recoverable step trap cannot split detach from fire (ha.fired_a is already 1 and every
+    // detached arm carries WAIT_ARM_DETACHED_BIT, so unregister skips the hub lock).
+    if std.rt.atomic_load_at<u64>(ha.coop_waiters_a, std.sync.Ordering.Relaxed) != 0u64 {
+        std.rt.wait_line_drain_and_fire_uc(ha.coop_waiters_a, true)
+    }
     let chain = loop (cur: u64 = head, kept: u64 = 0u64, out: u64 = acc) {
         if cur == 0u64 { break out }
         let wn = cancel_wait_node_addrs(cur)
@@ -1352,6 +1366,60 @@ pub fn std.rt.park_cancel(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -
     true
 }
 
+/// Status returned by [[std.rt.cancel_coop_register]] and [[std.rt.cancel_coop_arm]].
+/// Inside a native `@export` frame, cooperative arms are not linked and callers receive
+/// [[std.rt.CANCEL_COOP_SLICE]] so they re-check in bounded slices instead of leaking across `_longjmp`.
+pub const std.rt.CANCEL_COOP_NONE: u8 = 0u8
+pub const std.rt.CANCEL_COOP_LINKED: u8 = 1u8
+pub const std.rt.CANCEL_COOP_CANCELLED: u8 = 2u8
+pub const std.rt.CANCEL_COOP_SLICE: u8 = 3u8
+
+/// Links an unlinked, ready `WaitArm` (`arm_a`) onto `tok`'s `CancelHub.coop_waiters` `WaitLine`.
+/// Returns `(CANCEL_COOP_LINKED, hub_a)` on success (pass `hub_a` to [[std.rt.cancel_coop_unregister]]
+/// before retiring), or `(status, 0)` otherwise.
+pub fn std.rt.cancel_coop_register(tok: CancelToken, arm_a: u64) -> (u8, u64) {
+    if det_is_cancelled(tok) { return (std.rt.CANCEL_COOP_CANCELLED, 0u64) }
+    let hub_a = cancel_token_hub(tok)
+    if hub_a == 0u64 {
+        return (if det_is_cancelled(tok) { std.rt.CANCEL_COOP_CANCELLED } else { std.rt.CANCEL_COOP_NONE }, 0u64)
+    }
+    if !std.rt.cancel_poll_trackable() { return (std.rt.CANCEL_COOP_SLICE, 0u64) }
+    std.rt.wait_arm_check_ready(arm_a)
+    cancel_hub_ensure_linked(hub_a)
+    let ha = cancel_hub_addrs(hub_a)
+    std.rt.mutex_lock_no_hint_at(ha.lock_a, ha.owner_a)
+    let already = std.rt.atomic_load_at<u32>(ha.fired_a, std.sync.Ordering.Acquire) != 0u32 || det_is_cancelled(tok)
+    if already {
+        std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
+        return (std.rt.CANCEL_COOP_CANCELLED, 0u64)
+    }
+    std.rt.wait_line_push_back(ha.coop_waiters_a, arm_a)
+    std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
+    (std.rt.CANCEL_COOP_LINKED, hub_a)
+}
+
+/// Arms `arm_a` on the calling thread's innermost scope hub, honoring native interruption masking.
+pub fn std.rt.cancel_coop_arm(arm_a: u64) -> (u8, u64) {
+    if std.perf.steps() == 0u64 {
+        let state = std.rt.cancel_scope_state()
+        if state == std.rt.CANCEL_SCOPE_CANCELLED { return (std.rt.CANCEL_COOP_CANCELLED, 0u64) }
+        if state == std.rt.CANCEL_SCOPE_NONE { return (std.rt.CANCEL_COOP_NONE, 0u64) }
+        if !std.rt.cancel_poll_trackable() { return (std.rt.CANCEL_COOP_SLICE, 0u64) }
+    }
+    std.rt.cancel_coop_register(std.rt.exchange_scope(.None), arm_a)
+}
+
+/// Idempotently unlinks `arm_a` from `hub_a`'s `coop_waiters` line. Skips `hub.lock` only when
+/// [[std.rt.wait_arm_is_detached]] observes `WAIT_ARM_DETACHED_BIT` with `Acquire`. Callers must
+/// keep `hub_a` alive across this call and run [[std.rt.wait_round_retire]] before reusing `arm_a`.
+pub fn std.rt.cancel_coop_unregister(hub_a: u64, arm_a: u64) {
+    if hub_a == 0u64 || std.rt.wait_arm_is_detached(arm_a) { return }
+    let ha = cancel_hub_addrs(hub_a)
+    std.rt.mutex_lock_no_hint_at(ha.lock_a, ha.owner_a)
+    let _ = std.rt.wait_line_unlink(ha.coop_waiters_a, arm_a)
+    std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
+}
+
 /// Parks without spinning until `tok` (or an enclosing parent scope) is cancelled. Zero heap allocation.
 pub fn CancelToken.wait(tok: CancelToken) needs { Tasks } {
     if Tasks.is_cancelled(tok) { return }
@@ -1805,7 +1873,9 @@ pub layer SimClock: std.sys.Clock {
     fn sleep(d: std.time.Duration) { if d.ns > 0 { fiber_sleep(d.ns.to_u64()) } }
 }
 
-/// Pure deterministic seeded scheduler layer; runs in the BIR VM with `TestPurity.Pure`, each fork a fiber.
+/// Pure deterministic seeded scheduler layer; runs in the BIR VM with `TestPurity.Pure`, each fork
+/// a fiber. Natively, forks run inline on the calling thread; `width()` is always `1` and
+/// `carrier_limit()` is always [[std.rt.POOL_SLOTS]] (64).
 pub layer std.tasks.Tasks.Deterministic: Tasks {
     fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
     fn scope_exit(frame: ScopeFrame) { det_scope_exit(frame) }
@@ -1828,11 +1898,14 @@ pub layer std.tasks.Tasks.Deterministic: Tasks {
 /// `WaitFlag`, `Poll.wait`, `Signals.wait`, a fork past `max_concurrency`, or a join out of its own
 /// work) gives its token to a carrier ([[std.rt.enter_blocking]]), so a supervisor parked in
 /// `Signals.wait` over `width()` long-lived workers starves none of them while `width()` stays below
-/// the carrier thread cap (about `max(256, 16 * CPUs)`, lower on a host with a tight thread budget).
+/// [[Tasks.carrier_limit]] (roughly `max(256, 16 * CPUs)` minus 2 reserved slots, up to
+/// [[std.rt.POOL_MAX_SLOTS]] (4096), or lower on a host with a tight thread budget).
 /// A fork never runs on its producer, even at `width() == 1`: a full deque spills to a FIFO queue.
 /// It runs inline only when no carrier thread can start, memory runs out, or
 /// [[std.rt.QUEUE_SOFT_CAP]] jobs already wait in that queue.
-/// Under the VM's fibers it runs as [[Tasks.Deterministic]] does. A program asks for it by name:
+/// Under the VM's fibers it runs as [[Tasks.Deterministic]] does. On single-threaded `wasm32`
+/// targets (`wasm32-unknown-unknown` and `wasm32-wasip1`) it runs inline with `width() == 1` and
+/// no OS threads. A program asks for it by name:
 /// `provide { std.tasks.PoolTasks } { ... }` (gated by `.Scheduler` on external `Dep` edges and explicit `caps` ceilings).
 pub layer PoolTasks: Tasks {
     fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }

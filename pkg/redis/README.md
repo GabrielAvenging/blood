@@ -17,10 +17,10 @@ Pure-Blood RESP2/RESP3 bounded incremental codec and Redis client (`namespace re
 
 ## Protocol & Safety Invariants
 
-- **Bounded decoding (`Limits`):** `Decoder` enforces `max_depth` (default `64`), `max_bulk_len` (default `512 MiB`), `max_aggregate_len` (default `1_048_576`), `max_frame_bytes` (default `64 MiB`), and `max_line_len` (default `64 KiB`) before allocating. Bare `\r` or `\n`, invalid trailers, negative lengths `< -1`, invalid UTF-8 in text frames, malformed verbatim headers, and odd-length streamed maps fail with typed `Error.Protocol(ProtocolError)`.
+- **Bounded decoding (`Limits`):** `Decoder` enforces `max_depth` (default `64`, hard ceiling `512`), `max_bulk_len` (default `512 MiB`), `max_aggregate_len` (default `1_048_576`), `max_frame_bytes` (default `64 MiB`), and `max_line_len` (default `64 KiB`) before allocating. Bare `\r` or `\n`, invalid trailers, negative lengths `< -1`, invalid UTF-8 in text frames, malformed verbatim headers, and odd-length streamed maps fail with typed `Error.Protocol(ProtocolError)`.
 - **Fail-closed framing:** Any I/O error, timeout, buffer-limit breach, or RESP protocol error marks `Client.is_closed() == true` so a desynchronized socket can never be reused. Server-level command errors (`-` / `!`) return `Error.Server(ServerError)` (or `Result.Err(ServerError)` per pipeline slot) while keeping the connection synchronized and open.
 - **Deadlock-free pipelining:** Pipelines larger than `16 KiB` (or with `write_timeout_ms > 0`) interleave non-blocking reads while writing so send/receive socket buffers cannot deadlock, bounded by `Config.max_pipeline_rx_bytes` (default `64 MiB`).
-- **Bounded out-of-band push inbox:** RESP3 `>` push frames arriving during ordinary commands are queued into a bounded `std.VecDeque` (default `1024`, configurable via `Config.max_queued_pushes`), evicting the oldest entry and incrementing `dropped_pushes` when full.
+- **Bounded out-of-band push inbox:** RESP3 `>` push frames arriving during ordinary commands are queued into a bounded `std.VecDeque` (default `1024`, configurable via `Config.max_queued_pushes`), with a cumulative `16 MiB` byte cap, evicting the oldest entry and incrementing `dropped_pushes` when full. Oversized pushes are dropped without evicting existing entries.
 
 ## Example
 

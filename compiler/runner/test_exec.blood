@@ -446,6 +446,213 @@ pub fn test_host_env_for_store(store: Option<TestStoreEnv>, cwd: str) -> Vec<str
     apply_test_store_env_entries(move env, current, s, cwd, host_child_env_os())
 }
 
+/// POSIX descriptor-pinned handle retained by [[HostTempScope]]: keeps both the parent
+/// directory fd + single-component leaf and the opened child directory fd (`O_DIRECTORY |
+/// O_NOFOLLOW | O_CLOEXEC`) so teardown clears children strictly through `dir_fd` and removes
+/// `leaf` strictly through `parent_fd` without ever reopening by path.
+priv linear struct HostTempPosixHandle {
+    parent_fd: std.os.DirFd
+    dir_fd: std.os.DirFd
+    leaf: str
+}
+
+/// Runner-owned temporary directory scoped strictly to `HostEffectful` native tests.
+/// On POSIX, retains the opened `0o700` `DirFd` and `parent_fd` + `leaf` plus its creation-time
+/// [[std.sys.FileId]] so teardown never reopens by path. On Windows, retains the absolute path
+/// and pinned [[std.sys.FileId]] (failing closed whenever `FileId` is absent). `linear` so open
+/// directory descriptors cannot be leaked.
+pub linear struct HostTempScope {
+    path: str
+    file_id: Option<std.sys.FileId>
+    priv posix: Option<HostTempPosixHandle>
+}
+
+/// Whether `tier` requires a runner-owned [[HostTempScope]]: strictly `HostEffectful` tests
+/// (not `RunDependent` or cacheable tiers).
+pub fn test_host_temp_needed(tier: blood.query.TestTier) -> bool {
+    tier is blood.query.TestTier.HostEffectful
+}
+
+/// Owned copy of `scope`'s temp root path without consuming `scope`.
+pub fn HostTempScope.path(scope: HostTempScope) -> str {
+    scope.path.clone()
+}
+
+/// Pure env rewriter pointing `TMPDIR` (POSIX) or `TEMP`/`TMP`/`TMPDIR` (Windows) at
+/// `temp_dir` while preserving every other host environment variable intact.
+priv fn test_env_with_temp_dir_for(move env: Vec<str>, temp_dir: str, os: ChildEnvOs) -> Vec<str> {
+    if temp_dir == "" { return env }
+    match os {
+        ChildEnvOs.Posix => {
+            let out: Vec<str> = [e.clone() for e in env if env_entry_match_eq(e, "TMPDIR", os) is .None]
+            out.push("TMPDIR=${temp_dir}")
+            out
+        }
+        ChildEnvOs.Windows => {
+            let out: Vec<str> = [
+                e.clone()
+                for e in env
+                if env_entry_match_eq(e, "TEMP", os) is .None
+                    && env_entry_match_eq(e, "TMP", os) is .None
+                    && env_entry_match_eq(e, "TMPDIR", os) is .None
+            ]
+            out.push("TEMP=${temp_dir}")
+            out.push("TMP=${temp_dir}")
+            out.push("TMPDIR=${temp_dir}")
+            out
+        }
+    }
+}
+
+/// Points the host-effectful child env's temp root at `temp_dir` (no-op when `temp_dir` is empty).
+pub fn test_env_with_temp_dir(move env: Vec<str>, temp_dir: str) -> Vec<str> {
+    test_env_with_temp_dir_for(move env, temp_dir, host_child_env_os())
+}
+
+/// `fstat(dir_fd)` returning `Some(FileId)` iff the open descriptor is a directory with a
+/// non-zero file identity.
+priv fn host_temp_fd_dir_id(dir_fd: std.os.DirFd) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let raw_st = (try dir_fd.borrow().fstat()).ok() ?? return .None
+    let st = std.sys.stat_meta(raw_st)
+    if !(st.kind is std.sys.FileKind.Dir) { return .None }
+    st.file_id()
+}
+
+/// `fstatat(parent, leaf, AT_SYMLINK_NOFOLLOW)` returning `Some(FileId)` iff `leaf` under
+/// `parent` is still a real directory with a non-zero file identity.
+priv fn host_temp_at_dir_id(parent: std.os.DirFd, leaf: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let raw_st = (try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)).ok() ?? return .None
+    let st = std.sys.stat_meta(raw_st)
+    if !(st.kind is std.sys.FileKind.Dir) { return .None }
+    st.file_id()
+}
+
+/// Creates a runner-owned temporary directory under the host temp root (absolutized against
+/// `cwd` without resolving symlinks) and pins its creation-time [[std.sys.FileId]] (and on
+/// POSIX its open `parent_fd` + `dir_fd`). Fails closed (returns `None`) if `FileId` is absent.
+pub fn test_host_temp_begin(cwd: str) -> Option<HostTempScope> needs { std.os.Libc } {
+    if std.os.windows() {
+        let created = (try blood.drive_core.scratch_work_dir("bt")).ok() ?? return .None
+        let path = abs_against(created, cwd)
+        let st = match (try std.os.lstat(path)) {
+            .Ok(raw) => std.sys.stat_meta(raw),
+            .Err(_) => return .None,
+        }
+        if !(st.kind is std.sys.FileKind.Dir) { return .None }
+        let .Some(fid) = st.file_id() else { return .None }
+        return .Some(HostTempScope { path, file_id: .Some(fid), posix: .None })
+    }
+    let parent_path = abs_against(blood.drive_core.host_temp_dir(), cwd)
+    if parent_path == "" { return .None }
+    let parent_fd = (try std.os.DirFd.open_dir(parent_path)).ok() ?? return .None
+    let pid: i32 = std.os.current_pid().to_i32()
+    let seed: u64 = std.rt.temp_nonce(pid, "bt")
+    let leaf = ""
+    for attempt in 0u64..64u64 {
+        let cand = std.os.temp_name("", "bt", pid, std.u64.wrapping_add(seed, attempt))
+        let made: bool = try {
+            parent_fd.mkdir_at_bytes(std.bytes.of_str(cand).view_of(), 448u32)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else {
+                std.os.DirFd.close_quiet(move parent_fd)
+                return .None
+            },
+        }
+        if made {
+            leaf = cand
+            break
+        }
+    }
+    if leaf == "" {
+        std.os.DirFd.close_quiet(move parent_fd)
+        return .None
+    }
+    let dir_fd = match (try parent_fd.open_dir_at_nofollow(leaf)) {
+        .Ok(d) => d,
+        .Err(_) => {
+            std.os.DirFd.close_quiet(move parent_fd)
+            return .None
+        }
+    }
+    let fd_id = host_temp_fd_dir_id(dir_fd)
+    let at_id = host_temp_at_dir_id(parent_fd, leaf)
+    let .Some(fid) = fd_id else {
+        std.os.DirFd.close_quiet(move dir_fd)
+        std.os.DirFd.close_quiet(move parent_fd)
+        return .None
+    }
+    if at_id != .Some(fid) {
+        std.os.DirFd.close_quiet(move dir_fd)
+        std.os.DirFd.close_quiet(move parent_fd)
+        return .None
+    }
+    let path = std.path.join_in(std.path.host_flavor(), parent_path, leaf)
+    .Some(HostTempScope {
+        path,
+        file_id: .Some(fid),
+        posix: .Some(HostTempPosixHandle { parent_fd, dir_fd, leaf }),
+    })
+}
+
+/// Safely removes `scope`'s temporary tree, failing closed if `scope.file_id` is absent.
+/// On POSIX, verifies `fstat(dir_fd)` matches `file_id` and `S_ISDIR`, clears all children
+/// strictly through the already-open `dir_fd` (zero path reopening), closes `dir_fd`, verifies
+/// `fstatat(parent_fd, leaf, AT_SYMLINK_NOFOLLOW)` still matches `file_id` and `S_ISDIR`, and
+/// removes `leaf` via `unlinkat(parent_fd, leaf, AT_REMOVEDIR)`.
+/// On Windows, requires `lstat(path)` to match `FileKind.Dir` and `file_id` before removal.
+pub fn test_host_temp_finish(move scope: HostTempScope) needs { std.os.Libc } {
+    let HostTempScope { path, file_id, posix } = scope
+    let .Some(want_id) = file_id else {
+        match posix {
+            .Some(h) => {
+                let HostTempPosixHandle { parent_fd, dir_fd, .. } = h
+                std.os.DirFd.close_quiet(move dir_fd)
+                std.os.DirFd.close_quiet(move parent_fd)
+            }
+            .None => ()
+        }
+        return
+    }
+    match posix {
+        .Some(h) => {
+            let HostTempPosixHandle { parent_fd, dir_fd, leaf } = h
+            defer std.os.DirFd.close_quiet(move parent_fd)
+            let cleared = {
+                defer std.os.DirFd.close_quiet(move dir_fd)
+                if host_temp_fd_dir_id(dir_fd) == .Some(want_id) {
+                    std.os.DirFd.clear_tree(dir_fd) ?? ()
+                    true
+                } else {
+                    false
+                }
+            }
+            if !cleared { return }
+            if host_temp_at_dir_id(parent_fd, leaf) != .Some(want_id) { return }
+            parent_fd.unlink_at(leaf, std.os.AT_REMOVEDIR) ?? ()
+        }
+        .None => {
+            if path == "" { return }
+            let st = match (try std.os.lstat(path)) {
+                .Ok(raw) => std.sys.stat_meta(raw),
+                .Err(_) => return,
+            }
+            if !(st.kind is std.sys.FileKind.Dir) { return }
+            let .Some(got_id) = st.file_id() else { return }
+            if got_id != want_id { return }
+            std.os.remove_all(path) ?? ()
+        }
+    }
+}
+
+/// Consumes an optional [[HostTempScope]] on a `defer` exit path.
+pub fn test_host_temp_finish_opt(move scope: Option<HostTempScope>) needs { std.os.Libc } {
+    match scope {
+        .Some(s) => test_host_temp_finish(move s),
+        .None => (),
+    }
+}
+
 priv enum NativeSpecExecPlan {
     Single { cmd_idx: u64 }
     Seeded { cmd_start: u64, ring: u64, draws: Vec<Vec<u64>> }
@@ -814,12 +1021,208 @@ priv fn decode_native_check_str(s: str) -> Option<str> {
     }
 }
 
+priv const FAIL_MSG_PREFIX_HEX: str = "\\x1eBLOOD_FAIL_MSG_V1\\x1f"
+priv const FAIL_MSG_NATIVE_OPEN: str = "\"\\x1eBLOOD_FAIL_MSG_V1\\x1f"
+priv const FAIL_MSG_NATIVE_CLOSE: str = "\\x1e\" != \"\""
+
+priv fn fail_msg_native_utf8_step(b: u8, avail: u64) -> u64 {
+    let w: u64 = if b < 0x80u8 { 1u64 }
+        else if b < 0xe0u8 { 2u64 }
+        else if b < 0xf0u8 { 3u64 }
+        else { 4u64 }
+    if w > avail { avail } else { w }
+}
+
+/// Stream-decode the native-escaped payload `raw` (inside `FAIL_MSG_NATIVE_OPEN` ..
+/// `FAIL_MSG_NATIVE_CLOSE`) directly into a `blood.FAIL_MSG_MAX_OUT_BYTES`-bounded UTF-8-safe
+/// buffer so huge multi-MB or control-heavy native failures never allocate proportional to input
+/// size while matching `blood.format_assert_str_cmp` byte-for-byte. Returns `None` if `raw`
+/// contains an invalid escape or raw terminal control byte so the caller can sanitize cleanly.
+priv fn decode_native_fail_msg_stream(raw: str, start: u64, end: u64) -> Option<str> {
+    if start > end || end > raw.len { return Option.None }
+    let span: u64 = end - start
+    let cap: u64 = if span + 16u64 < blood.FAIL_MSG_MAX_OUT_BYTES + 64u64 {
+        span + 16u64
+    } else {
+        blood.FAIL_MSG_MAX_OUT_BYTES + 64u64
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let i: u64 = start
+    let emitted: u64 = 0u64
+    let total_raw: u64 = 0u64
+    let truncated: bool = false
+    while i < end {
+        let b = raw.byte(i)
+        if b == 92u8 {
+            if i + 1u64 >= end { return Option.None }
+            let next = raw.byte(i + 1u64)
+            if next == 92u8 {
+                total_raw = total_raw + 1u64
+                if !truncated {
+                    if emitted + 1u64 > blood.FAIL_MSG_MAX_OUT_BYTES {
+                        truncated = true
+                    } else {
+                        out.push_byte(92u8)
+                        emitted = emitted + 1u64
+                    }
+                }
+                i = i + 2u64
+            } else if next == 120u8 {
+                if i + 3u64 >= end { return Option.None }
+                let h_byte = raw.byte(i + 2u64)
+                let l_byte = raw.byte(i + 3u64)
+                let hv = match native_hex_nibble(h_byte) {
+                    Option.Some { value: v } => v,
+                    Option.None => return Option.None,
+                }
+                let lv = match native_hex_nibble(l_byte) {
+                    Option.Some { value: v } => v,
+                    Option.None => return Option.None,
+                }
+                let v: u8 = (hv << 4u8) | lv
+                let raw_step: u64 = if (v < 32u8 && v != 9u8 && v != 10u8) || v == 127u8 {
+                    1u64
+                } else if v >= 128u8 && v <= 159u8 {
+                    2u64
+                } else {
+                    return Option.None
+                }
+                total_raw = total_raw + raw_step
+                if !truncated {
+                    if emitted + 4u64 > blood.FAIL_MSG_MAX_OUT_BYTES {
+                        truncated = true
+                    } else {
+                        out.push_byte(92u8)
+                        out.push_byte(120u8)
+                        out.push_byte(h_byte)
+                        out.push_byte(l_byte)
+                        emitted = emitted + 4u64
+                    }
+                }
+                i = i + 4u64
+            } else {
+                return Option.None
+            }
+        } else if (b < 32u8 && b != 9u8 && b != 10u8) || b == 127u8 {
+            return Option.None
+        } else if b == 0xc2u8 && i + 1u64 < end && raw.byte(i + 1u64) >= 0x80u8 && raw.byte(i + 1u64) <= 0x9fu8 {
+            return Option.None
+        } else if b < 0x80u8 {
+            total_raw = total_raw + 1u64
+            if !truncated {
+                if emitted + 1u64 > blood.FAIL_MSG_MAX_OUT_BYTES {
+                    truncated = true
+                } else {
+                    out.push_byte(b)
+                    emitted = emitted + 1u64
+                }
+            }
+            i = i + 1u64
+        } else {
+            let step = fail_msg_native_utf8_step(b, end - i)
+            total_raw = total_raw + step
+            if !truncated {
+                if emitted + step > blood.FAIL_MSG_MAX_OUT_BYTES {
+                    truncated = true
+                } else {
+                    for k: u64 in 0u64..step {
+                        out.push_byte(raw.byte(i + k))
+                    }
+                    emitted = emitted + step
+                }
+            }
+            i = i + step
+        }
+    }
+    let prefix = try { std.bytes.to_str(out.view_of())? } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    Option.Some(if truncated { "${prefix}… (truncated, ${total_raw} bytes total)" } else { prefix })
+}
+
+/// Decode one native `std.test.fail_msg` / `assert_msg` body (`"\x1eBLOOD_FAIL_MSG_V1\x1f...\x1e" != ""`)
+/// into the clean bounded message without `!= ""`, returning `None` when `body` is not a framed
+/// fail-message line. Any fallback still runs through `blood.format_fail_msg` so raw ESC/C1
+/// controls and overlong payloads can never leak unsanitized or unbounded.
+priv fn decode_native_fail_msg_body(body: str, body_utf8_ok: bool) -> Option<str> {
+    if body.len < FAIL_MSG_NATIVE_OPEN.len + FAIL_MSG_NATIVE_CLOSE.len { return Option.None }
+    if !body.starts_with(FAIL_MSG_NATIVE_OPEN) || !body.ends_with(FAIL_MSG_NATIVE_CLOSE) { return Option.None }
+    let inner_start = FAIL_MSG_NATIVE_OPEN.len
+    let inner_end = body.len - FAIL_MSG_NATIVE_CLOSE.len
+    if body_utf8_ok {
+        if decode_native_fail_msg_stream(body, inner_start, inner_end) is Option.Some(clean) {
+            return Option.Some(clean)
+        }
+    }
+    Option.Some(blood.format_fail_msg(body[inner_start..inner_end].clone()))
+}
+
+/// Fast prefilter for native or raw `std.test.fail_msg` / `assert_msg` marker prefixes in captured
+/// test output.
+pub fn has_fail_msg_marker(text: str) -> bool {
+    text.contains(FAIL_MSG_PREFIX_HEX) || text.contains(blood.FAIL_MSG_PREFIX)
+}
+
+/// Replace any framed native `std.test.fail_msg` / `assert_msg` comparison payload
+/// (`"\x1eBLOOD_FAIL_MSG_V1\x1f...\x1e" != ""`) inside captured `stderr` / `detail` text with the
+/// decoded bounded message alone, preserving surrounding lines and line breaks. Matches the last
+/// terminator before the next marker or end of text so embedded `" != ""\n` lines stay intact.
+pub fn strip_fail_msg_markers(src: str) -> str {
+    if !has_fail_msg_marker(src) { return src.clone() }
+    let Option.Some(open_at) = (try src.find(FAIL_MSG_NATIVE_OPEN)).ok() else { return src.clone() }
+    if !src.contains(FAIL_MSG_NATIVE_CLOSE) { return src.clone() }
+    let out = std.text.with_capacity(if src.len < blood.FAIL_MSG_MAX_OUT_BYTES + 256u64 { src.len } else { blood.FAIL_MSG_MAX_OUT_BYTES + 256u64 })
+    let pos: u64 = 0u64
+    let cur: u64 = open_at
+    loop {
+        out.push(src[pos..cur])
+        let search_start = cur + FAIL_MSG_NATIVE_OPEN.len
+        let next_open_opt: Option<u64> = (try src.find_from(FAIL_MSG_NATIVE_OPEN, search_start)).ok()
+        let limit: u64 = next_open_opt ?? src.len
+        let search_at = search_start
+        let found_end: Option<u64> = Option.None
+        while search_at + FAIL_MSG_NATIVE_CLOSE.len <= limit {
+            let close_opt: Option<u64> = (try src.find_from(FAIL_MSG_NATIVE_CLOSE, search_at)).ok()
+            let Option.Some(close_at) = close_opt else { break }
+            let end_at = close_at + FAIL_MSG_NATIVE_CLOSE.len
+            if end_at > limit { break }
+            if end_at == limit || end_at == src.len || src.byte(end_at) == 10u8 || src.byte(end_at) == 13u8 {
+                found_end = Option.Some(end_at)
+            }
+            search_at = close_at + 1u64
+        }
+        let Option.Some(body_end) = found_end else {
+            out.push(src[cur..limit])
+            pos = limit
+            match next_open_opt {
+                Option.Some(next_at) => { cur = next_at; continue }
+                Option.None => break,
+            }
+        }
+        let candidate = src[cur..body_end].clone()
+        if decode_native_fail_msg_body(candidate, true) is Option.Some(clean) {
+            out.push(clean)
+        } else {
+            out.push(candidate)
+        }
+        pos = body_end
+        let next_opt: Option<u64> = (try src.find_from(FAIL_MSG_NATIVE_OPEN, pos)).ok()
+        match next_opt {
+            Option.Some(next_at) => { cur = next_at }
+            Option.None => break,
+        }
+    }
+    if pos < src.len { out.push(src[pos..src.len]) }
+    out
+}
+
 /// Bound overlong native `CheckState.Full` string operands through the shared
 /// `blood.format_assert_str_cmp` window (so the native runner prints the same first-diff detail as
 /// the VM) without touching `blood.eval`: `test_bin_run_fast`'s Emit stage cone stays separate.
+/// Framed `std.test.fail_msg` / `assert_msg` payloads are unwrapped in full at any length.
 /// Operands are decoded from `bytes` so invalid UTF-8 in the header path cannot taint the body.
 priv fn bound_native_assert_message(move message: str, bytes: [u8]) -> str {
-    if message.len <= 240 { return message }
+    if message.len <= 240 && !has_fail_msg_marker(message) { return message }
     let key = "blood failure: assert failed in "
     let key_bytes = std.bytes.of_str(key)
     let at = std.bytes.find(bytes, 0u64, bytes.len, key_bytes.view_of())
@@ -833,6 +1236,9 @@ priv fn bound_native_assert_message(move message: str, bytes: [u8]) -> str {
     let body_bytes = bytes[(nl + 1u64)..body_end]
     let (body, body_utf8_ok) = try { (std.bytes.to_str(body_bytes)?, true) } catch {
         std.Malformed { .. } => (std.path.OsPath.from_bytes(body_bytes).display_safe(), false),
+    }
+    if decode_native_fail_msg_body(body, body_utf8_ok) is Option.Some(clean) {
+        return "${head}${clean}\n"
     }
     if body.len >= 8 && body.byte(0) == '"' && body.byte(body.len - 1) == '"' {
         for sep in ["\" != \"", "\" == \""] {

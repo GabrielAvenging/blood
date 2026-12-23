@@ -185,6 +185,7 @@ pub service Exchange {
     }
 
     /// Transforms one upstream chunk for an active [[Outcome.Pipe]] `flight`.
+    /// Output may span multiple downstream frames; the next read waits for queue space.
     /// Defaults to pass-through (appending `chunk` to `out` and finishing on `done`).
     /// `chunk` is always consumed on return; returning [[PullStep.Wait]] behaves like
     /// [[PullStep.More]] because upstream backpressure is governed by the downstream queue cap.
@@ -290,9 +291,15 @@ priv fn exchange_extract_head(res: Response) -> ResponseHead {
 }
 
 /// Writes validated [[ClientHeaders]] directly into `tx`, preserving RFC 9110 `obs-text` bytes,
-/// suppressing forbidden framing headers, and emitting at most the first `Content-Type` so wire
-/// output matches `ResponseHead.content_type()`. Returns whether a `Content-Type` line was emitted.
-priv fn exchange_push_head_bytes(mut tx: std.bytes.Bytes, headers: ClientHeaders, allow_upgrade_headers: bool) -> bool {
+/// suppressing forbidden framing headers, and emitting at most one `Content-Type` (the first,
+/// matching `ResponseHead.content_type()`, or the first non-empty, non-OWS, valid value when
+/// `omit_empty_ct` is set). Returns whether a `Content-Type` line was emitted.
+priv fn exchange_push_head_bytes(
+    mut tx: std.bytes.Bytes,
+    headers: ClientHeaders,
+    allow_upgrade_headers: bool,
+    omit_empty_ct: bool,
+) -> bool {
     let entries: [ClientHeader] = headers.entries()
     let saw_ct: bool = false
     for i in 0u64..entries.len() {
@@ -315,6 +322,14 @@ priv fn exchange_push_head_bytes(mut tx: std.bytes.Bytes, headers: ClientHeaders
         if is_ct {
             if saw_ct {
                 continue
+            }
+            if omit_empty_ct {
+                let v0: u64 = 0u64
+                let v1: u64 = 0u64
+                trim_ows(val, 0u64, val.len(), mut v0, mut v1)
+                if v0 == v1 || http.field_value_end(val, 0u64, val.len()) != val.len() {
+                    continue
+                }
             }
             saw_ct = true
         }
@@ -342,7 +357,13 @@ priv fn exchange_head_closes(headers: ClientHeaders) -> bool {
 
 /// Runs [[Exchange.on_send]] over the head of `res` and serializes the whole reply into `tx`, saying
 /// `Connection: close` when `close` is set or the hook asked for it. An interim status writes nothing
-/// unless `allow_interim`.
+/// unless `allow_interim`. Under `head_only`, preserves the declared `Content-Length` of
+/// [[Body.SizedEmpty]]; when `!head_only` for a final status with a representation, a non-zero
+/// `Body.SizedEmpty` fails closed with `500 Internal Server Error` and `Content-Length: 0` before
+/// writing any bytes of `res`. When the final post-hook status is `304 Not Modified`, empty,
+/// OWS-only, or invalid `Content-Type` values are omitted, matching [[write_response]]. For
+/// `Body.Empty` and bodyless statuses (`1xx`, `204`, `205`), no default
+/// `text/plain; charset=utf-8` is synthesized when `Content-Type` is absent.
 priv fn exchange_write_reply(
     meta: RequestMeta,
     move res: Response,
@@ -360,17 +381,29 @@ priv fn exchange_write_reply(
     let status: u16 = valid_status(raw_status)
     let interim: bool = status < 200u16
     if !interim || allow_interim {
-        let raw_body: [u8] = body.as_bytes()
+        let send_body: bool = !head_only
+        let has_repr: bool = has_representation(status)
         let closes: bool = !interim && (close || exchange_head_closes(headers))
-        let body_bytes: u64 = if !head_only && has_representation(status) { raw_body.len() } else { 0u64 }
-        tx.reserve(160u64 + date.len() + body_bytes)
-        tx_put_status_line_valid(mut tx, status)
-        append_date(mut tx, date)
-        let saw_ct: bool = exchange_push_head_bytes(mut tx, headers, false)
-        if !saw_ct && has_representation(status) {
-            tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+        let mismatch: bool = send_body && has_repr && (match body {
+            Body.SizedEmpty(n) => n > 0u64,
+            _ => false,
+        })
+        if mismatch {
+            write_internal_error_empty(mut tx, date, closes)
+        } else {
+            let default_ct = needs_default_content_type(status, body)
+            let declared_len: u64 = body.len()
+            let raw_body: [u8] = body.as_bytes()
+            let body_bytes: u64 = if send_body && has_repr { raw_body.len() } else { 0u64 }
+            tx.reserve(160u64 + date.len() + body_bytes)
+            tx_put_status_line_valid(mut tx, status)
+            append_date(mut tx, date)
+            let saw_ct: bool = exchange_push_head_bytes(mut tx, headers, false, status == 304u16)
+            if !saw_ct && default_ct {
+                tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+            }
+            finish_known_response_len(mut tx, status, closes, raw_body, declared_len, send_body)
         }
-        finish_known_response(mut tx, status, closes, raw_body, !head_only)
     }
     client_headers_zeroize(mut headers)
 }
@@ -383,7 +416,7 @@ priv fn exchange_write_bodyless_head(
     headers: ClientHeaders,
 ) {
     let rw: ResponseWriter = http.begin_response_minor(mut tx, status, date, minor)
-    let _ = exchange_push_head_bytes(mut tx, headers, false)
+    let _ = exchange_push_head_bytes(mut tx, headers, false, status == 304u16)
     if status == 205u16 {
         append_length(mut tx, 0u64)
     }
@@ -406,7 +439,7 @@ priv fn exchange_write_sse_head(
     let status: u16 = valid_status(head.status)
     if has_representation(status) {
         let rw: ResponseWriter = http.begin_response_minor(mut tx, status, date, minor)
-        let _ = exchange_push_head_bytes(mut tx, head.headers, false)
+        let _ = exchange_push_head_bytes(mut tx, head.headers, false, false)
         let sw: SseWriter = SseWriter.from_response(mut tx, move rw)
         sw.finish()
     } else {
@@ -429,7 +462,7 @@ priv fn exchange_write_pull_head(
     let status: u16 = valid_status(head.status)
     if has_representation(status) {
         let rw: ResponseWriter = http.begin_response_minor(mut tx, status, date, minor)
-        let _ = exchange_push_head_bytes(mut tx, head.headers, false)
+        let _ = exchange_push_head_bytes(mut tx, head.headers, false, false)
         if minor >= 1u8 {
             tx.push_str("Connection: close\r\n")
         }
@@ -472,6 +505,32 @@ priv struct ActivePull {
     priv just_waited: bool = false,
 }
 
+priv struct ActivePipe {
+    priv id: ConnId,
+    priv pending: Option<PipeOutput> = .None,
+}
+
+/// A single transform can expand beyond the queue budget. Keep its original buffer
+/// until every slice has been accepted, without requesting another upstream read.
+priv struct PipeOutput {
+    priv bytes: std.bytes.Bytes,
+    priv offset: u64 = 0,
+    priv chunked: bool,
+    priv finish: bool,
+}
+
+priv fn ActivePipe.discard(mut pipe: ActivePipe) {
+    if pipe.pending.take() is .Some(output) {
+        output.bytes.zeroize()
+    }
+}
+
+priv fn ExchangeState.remove_pipe(mut st: ExchangeState, raw_id: u64) -> bool {
+    let .Some(pipe) = st.pipes.remove(raw_id) else { return false }
+    pipe.discard()
+    true
+}
+
 priv struct ActiveWorker {
     priv id: ConnId,
     priv meta: RequestMeta,
@@ -490,7 +549,7 @@ priv struct ExchangeState {
     // Keyed by ConnId.raw() for in-flight BodyPlan.Worker requests awaiting completion on WorkerLane.
     priv workers: Map<u64, ActiveWorker>,
     // Keyed by ConnId.raw() for in-flight Outcome.Pipe exchanges routed through PipeLane.
-    priv pipes: Map<u64, ConnId>,
+    priv pipes: Map<u64, ActivePipe>,
     // Keyed by ConnId.slot (one pending 101 upgrade per slot; prevents unbounded growth on rejected/failed upgrades).
     priv upgrades: Map<u32, ActiveExchange>,
 }
@@ -537,7 +596,11 @@ priv fn exchange_session_new_tls() -> ExchangeSession {
 /// Releases the correlation maps held by `s`.
 pub fn ExchangeSession.close(move s: ExchangeSession) {
     let ExchangeSession { state, is_tls: _ } = move s
-    let _ = std.sync.Mutex.into_inner<ExchangeState>(move state)
+    let st = std.sync.Mutex.into_inner<ExchangeState>(move state)
+    let pipes = st.pipes.values_view_mut()
+    for pipe in mut pipes {
+        pipe.discard()
+    }
 }
 
 priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): ServiceDispatchOps needs { Exchange, SseHub, WorkerLane, PipeLane } {
@@ -686,7 +749,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                 }
                 Exchange.on_send(meta, mut head)
                 let rw: ResponseWriter = http.begin_response_minor(mut tx, head.status, date, minor)
-                let _ = exchange_push_head_bytes(mut tx, head.headers, true)
+                let _ = exchange_push_head_bytes(mut tx, head.headers, true, head.status == 304u16)
                 client_headers_zeroize(mut head.headers)
                 http.finish_headers(mut tx, move rw)
                 std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
@@ -779,7 +842,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                         let raw_id: u64 = id.raw()
                         std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
                             let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
-                            let _ = st.pipes.put(raw_id, id)
+                            st.pipes.insert(raw_id, ActivePipe { id })
                         })
                         return StreamAction.StartSse { config: exchange_pull_stream_config() }
                     }
@@ -808,7 +871,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                     let raw_id: u64 = ev.id.raw()
                     let _ = st.pulls.remove(raw_id)
                     let _ = st.workers.remove(raw_id)
-                    let had_pipe: bool = st.pipes.remove(raw_id) is .Some(_)
+                    let had_pipe = st.remove_pipe(raw_id)
                     (st.streams.remove(raw_id), had_pipe)
                 })
                 if was_pipe {
@@ -1165,7 +1228,7 @@ priv fn exchange_apply_worker_outcome<T: Transport>(
             }
             std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
                 let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
-                let _ = st.pipes.put(raw_id, conn)
+                st.pipes.insert(raw_id, ActivePipe { id: conn })
             })
         },
         Outcome.Upgrade { head, flight: _ } => {
@@ -1257,8 +1320,45 @@ priv fn pump_exchange_workers_sockets(mut r: Reactor, session: ExchangeSession, 
 
 priv fn exchange_remove_pipe(session: ExchangeSession, raw_id: u64) {
     std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
-        let _ = st.pipes.remove(raw_id)
+        let _ = st.remove_pipe(raw_id)
     })
+}
+
+@derive(Copy)
+priv enum PipeProgress { Refill, Repoll, Stop }
+
+priv fn Reactor.can_refill(r: Reactor, id: ConnId) -> bool {
+    r.stream_queued(id) is .Some(q) && q < EXCHANGE_PULL_HIGH_WATER
+}
+
+/// Only the last slice may terminate the stream. When a slice leaves more to send,
+/// move the buffer into the session; otherwise the caller can reuse or wipe it.
+priv fn PipeOutput.push<T: Transport>(
+    mut output: PipeOutput,
+    mut r: Reactor,
+    mut t: T,
+    session: ExchangeSession,
+    id: ConnId,
+    now_ms: u64,
+    now_ns: u64,
+    mut frame: std.bytes.Bytes,
+) -> PipeProgress needs { PipeLane, std.sys.Poll, SocketTransportOps } {
+    let end = output.offset + std.num.min(PIPE_MAX_READ_CHUNK_BYTES, output.bytes.len() - output.offset)
+    let last = end == output.bytes.len()
+    let finish = last && output.finish
+    exchange_encode_pull_frame(mut frame, output.bytes.view_range(output.offset, end), output.chunked, finish)
+    let status = push_pull_raw_core(mut r, mut t, id, frame.view_of(), now_ms, finish)
+    if finish || !(status is .Sent | .Queued) {
+        exchange_remove_pipe(session, id.raw())
+        if !output.finish { PipeLane.finish_conn(r.id, mut r.poll, id, true, now_ns) }
+        return .Stop
+    }
+    if last { return if r.can_refill(id) { .Refill } else { .Stop } }
+    std.sync.Mutex.with(session.state) { mut st =>
+        let pending = PipeOutput { bytes: std.mem.take(mut output.bytes), offset: end, chunked: output.chunked, finish: output.finish }
+        st.pipes.insert(id.raw(), ActivePipe { id, pending: .Some(move pending) })
+    }
+    if status is .Sent { .Repoll } else { .Stop }
 }
 
 priv fn pipe_cap_wait_ms(reactor_id: u64, now_ns: u64, base: Option<u64>) -> Option<u64> needs { PipeLane } {
@@ -1321,6 +1421,12 @@ priv fn pump_exchange_pipes_core<T: Transport>(
         if frame.cap() > 0u64 { frame.zeroize() }
     }
     for act in move actions {
+        defer {
+            if buf.cap() > PIPE_MAX_READ_CHUNK_BYTES {
+                buf.zeroize()
+                buf = std.bytes.Bytes.new()
+            }
+        }
         match move act {
             PipeAction.OpenedHead { conn, meta, status: raw_st, headers, head_only, minor, has_body } => {
                 if !r.is_stream_alive(conn) {
@@ -1353,7 +1459,7 @@ priv fn pump_exchange_pipes_core<T: Transport>(
                     continue
                 }
                 let rw: ResponseWriter = http.begin_response_minor(mut buf, status, now.date, minor)
-                let _ = exchange_push_head_bytes(mut buf, h_out, false)
+                let _ = exchange_push_head_bytes(mut buf, h_out, false, false)
                 client_headers_zeroize(mut h_out)
                 if minor >= 1u8 {
                     buf.push_str("Connection: close\r\n")
@@ -1390,35 +1496,19 @@ priv fn pump_exchange_pipes_core<T: Transport>(
                 buf.clear()
                 let step: PullStep = Exchange.pipe_chunk(meta, flight, chunk.view_of(), done, mut buf)
                 std.crypto.Wipe.wipe_in_place(mut chunk)
-                let chunked: bool = minor >= 1u8
-                match step {
-                    PullStep.Abort => {
-                        exchange_remove_pipe(session, raw_id)
-                        if !done { PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns) }
-                        let _ = close_stream_reason_core(mut r, mut t, conn, StreamCloseReason.IoError)
-                    },
-                    PullStep.Done => {
-                        exchange_encode_pull_frame(mut frame, buf.view_of(), chunked, true)
-                        exchange_remove_pipe(session, raw_id)
-                        if !done { PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns) }
-                        let _ = push_pull_raw_core(mut r, mut t, conn, frame.view_of(), now.ms, true)
-                    },
-                    PullStep.More | PullStep.Wait => {
-                        if done {
-                            exchange_encode_pull_frame(mut frame, buf.view_of(), chunked, true)
-                            exchange_remove_pipe(session, raw_id)
-                            let _ = push_pull_raw_core(mut r, mut t, conn, frame.view_of(), now.ms, true)
-                        } else if buf.len() > 0u64 {
-                            exchange_encode_pull_frame(mut frame, buf.view_of(), chunked, false)
-                            match push_pull_raw_core(mut r, mut t, conn, frame.view_of(), now.ms, false) {
-                                SsePush.Sent | SsePush.Queued => (),
-                                SsePush.Overflow | SsePush.Stale | SsePush.Closed => {
-                                    exchange_remove_pipe(session, raw_id)
-                                    PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns)
-                                },
-                            }
-                        }
-                    },
+                if !done && step is .Done | .Abort {
+                    PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns)
+                }
+                if step is .Abort {
+                    exchange_remove_pipe(session, raw_id)
+                    let _ = close_stream_reason_core(mut r, mut t, conn, .IoError)
+                    continue
+                }
+                let finish = done || step is .Done
+                if finish || !buf.is_empty() {
+                    let output = PipeOutput { bytes: std.mem.take(mut buf), chunked: minor >= 1, finish }
+                    let _ = output.push(mut r, mut t, session, conn, now.ms, now_ns, mut frame)
+                    buf = move output.bytes
                 }
             },
             PipeAction.Abort { conn } => {
@@ -1428,18 +1518,28 @@ priv fn pump_exchange_pipes_core<T: Transport>(
         }
     }
 
-    // Backpressure refill: only request another upstream chunk when downstream queue < high water.
-    let active_ids: Vec<ConnId> = std.sync.Mutex.with<ExchangeState, Vec<ConnId>>(session.state, |mut st: ExchangeState| -> Vec<ConnId> {
-        let out: Vec<ConnId> = Vec.with_capacity(st.pipes.len())
-        for cid in st.pipes.values_view() {
-            out.push(cid)
-        }
-        out
-    })
     let ready_conns: Vec<ConnId> = []
-    for cid in active_ids {
-        if r.stream_queued(cid) is .Some(q) && q < EXCHANGE_PULL_HIGH_WATER {
-            ready_conns.push(cid)
+    let pending: Vec<(ConnId, PipeOutput)> = []
+    std.sync.Mutex.with(session.state) { mut st =>
+        let pipes = st.pipes.values_view_mut()
+        for pipe in mut pipes {
+            if r.can_refill(pipe.id) {
+                if pipe.pending.take() is .Some(output) {
+                    pending.push((pipe.id, move output))
+                } else {
+                    ready_conns.push(pipe.id)
+                }
+            }
+        }
+    }
+    let more_output = false
+    for (id, output) in move pending {
+        let progress = output.push(mut r, mut t, session, id, now.ms, now_ns, mut frame)
+        output.bytes.zeroize()
+        match progress {
+            .Refill => ready_conns.push(id),
+            .Repoll => more_output = true,
+            .Stop => (),
         }
     }
     let aborts: Vec<ConnId> = []
@@ -1453,7 +1553,7 @@ priv fn pump_exchange_pipes_core<T: Transport>(
         let unconsumed: Vec<DetachedConn> = ServiceDispatchOps.deliver(mut r)
         close_detached_via_transport(mut t, move unconsumed)
     }
-    let more: bool = more_step || more_refill
+    let more: bool = more_step || more_refill || more_output
     if more {
         r.pending_work = true
     }
@@ -1604,7 +1704,7 @@ priv fn serve_exchange_session_on(listener: std.os.Fd, router: Router, session: 
         let attached_pipes: bool = claim_pipe_lane(rid)?
         defer { if attached_pipes { PipeLane.release_reactor(rid, mut r.poll) } }
         let pulls_more: bool = false
-        while !r.is_drained() {
+        while keeps_serving(r) {
             let before_ns: u64 = std.sys.Clock.now()
             let before_ms: u64 = before_ns / 1_000_000u64
             let base_cap: Option<u64> = pipe_cap_wait_ms(rid, before_ns, next_wait_cap(r.is_draining(), eff_tick, before_ms, next_tick_ms))

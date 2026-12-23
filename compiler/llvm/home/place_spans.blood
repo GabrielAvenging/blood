@@ -117,6 +117,89 @@ priv fn copy_borrow_source_ok(m: BirModule, mut memo: AbiMemo, c: FnCtx, pl: Bir
     place_no_deref(pl)
 }
 
+/// Whether projections `projs[from..]` stay strictly inside the starting object's own storage
+/// (`Struct`/`Tuple` fields and `Array` element indices), excluding `Deref`, `Slice`, `Buf`,
+/// `Variant`, and `UnionField`.
+priv fn projs_stay_inline(m: BirModule, start_ty: u32, projs: Vec<BirProj>, from: u64) -> bool {
+    let ty = start_ty
+    for i in from..projs.len() {
+        let tu = ty.to_u64()
+        if tu >= m.types.len() { return false }
+        match projs[i] {
+            .Field { field_ty, .. } => {
+                if !(m.types[tu] is .Struct { .. } || m.types[tu] is .Tuple { .. }) { return false }
+                ty = field_ty
+            }
+            .Index { elem_ty, .. } => {
+                if !(m.types[tu] is .Array { .. }) { return false }
+                ty = elem_ty
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Whether `pl` (already accepted by [[copy_borrow_source_ok]]) addresses bytes strictly within
+/// the `ParamBorrow` parameter's own `noalias readonly` object: an unpacked slice's element buffer
+/// on a leading `Index`, or a non-`View` `RefPtr` pointee.
+priv fn param_borrow_stays_in_object(m: BirModule, f: BirFunction, ssa_slices: buf<bool>, pl: BirPlace) -> bool {
+    let su = pl.root.to_u64()
+    if su >= f.slots.len() { return false }
+    if ssa_slices.get(su) {
+        if pl.projections.len() == 0u64 { return false }
+        match pl.projections[0] {
+            .Index { elem_ty, .. } => projs_stay_inline(m, elem_ty, pl.projections, 1u64)
+            _ => false
+        }
+    } else {
+        let rty = f.slots[su].ty
+        if rty.to_u64() >= m.types.len() || m.types[rty.to_u64()] is .View { .. } { return false }
+        projs_stay_inline(m, rty, pl.projections, 0u64)
+    }
+}
+
+/// Single-use non-owning `Copy` `LoadPlace` defining `rr` at flat site `k` whose sole use `k2` is
+/// a canonical raw `BirOp.StorePlace` in the same block with a destination proved disjoint from
+/// the source place (either inside an immutable `ParamBorrow` object or inside a distinct
+/// non-escaped, non-lent, non-view-escaped local/temp slot group).
+priv fn disjoint_copy_store_place(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, st: HomeState, b: u64, j: u64, k: u64, k2: u64, rr: u32, ty: u32) -> Option<BirPlace> {
+    let .StorePlace { place: dst_pl, src } = ops[k2] else { return .None }
+    if src != rr { return .None }
+    let f = c.f
+    let j2 = k2 - st.start.get(b)
+    if !(f.blocks[b].insts[j2].ownership is .None) { return .None }
+    let r = rr.to_u64()
+    if r >= c.ownership.regs.len() || st.move_args.get(r) { return .None }
+    if c.ownership.blocks.len() != f.blocks.len() || f.blocks[b].id.to_u64() != b || j >= c.ownership.blocks[b].insts.len() { return .None }
+    let io = c.ownership.blocks[b].insts[j]
+    if !(io.unused_def is .None) || inst_drops_live(m, mut memo, c, io) { return .None }
+    let inst = f.blocks[b].insts[j]
+    if !(inst.ownership is .Some(.Copy { .. })) { return .None }
+    let .LoadPlace { place: op_pl, .. } = ops[k] else { return .None }
+    let .Some(pl) = copy_read_place(m, mut memo, inst, ops[k], rr, ty) else { return .None }
+    if type_size_align(m, mut memo, ty).size == 0u64 { return .None }
+    let su = pl.root.to_u64()
+    let du = dst_pl.root.to_u64()
+    let ns = f.slots.len()
+    if su >= ns || du >= ns || du >= c.ownership.slots.len() || su == du || f.slots[su].id != pl.root || f.slots[du].id != dst_pl.root { return .None }
+    if st.slots[du] is .BorrowPtr || st.slots[du] is .Staged || compact_place(m, memo, f, dst_pl) { return .None }
+    let ro_param = copy_borrow_source_ok(m, mut memo, c, pl, st.writes, st.borrow_bad, st.hard_escaped)
+        && param_borrow_stays_in_object(m, f, st.ssa_slices, pl)
+        && param_borrow_stays_in_object(m, f, st.ssa_slices, op_pl)
+    let pg = group(st.slots, pl.root)
+    let pgu = pg.to_u64()
+    let distinct_local = !ro_param && pg != group(st.slots, dst_pl.root)
+        && !(st.slots[su] is .BorrowPtr || st.slots[su] is .Staged)
+        && !(st.slots[pgu] is .BorrowPtr || st.slots[pgu] is .Staged || st.slots[pgu] is .SretOut)
+        && plain_slot(c, st.escaped, su) && plain_slot(c, st.escaped, pgu)
+        && !st.view_escaped.get(su) && !st.view_escaped.get(pgu)
+        && !st.slot_lent.get(su) && !st.slot_lent.get(pgu)
+        && projs_stay_inline(m, f.slots[su].ty, pl.projections, 0u64)
+        && projs_stay_inline(m, f.slots[su].ty, op_pl.projections, 0u64)
+    if ro_param || distinct_local { .Some(pl) } else { .None }
+}
+
 /// Non-owning `LoadPlace` `Copy` whose place cannot trap (no checked index or deref).
 /// Excludes `OwnershipOp.Take` (whose lowering bypasses `push_place_load` and may owe `%full_`
 /// clearing or slot zeroing) and owning types (whose `Copy` passes `retain = true`).
@@ -253,7 +336,7 @@ priv fn inline_chain_root(ops: Vec<BirOp>, regs: Vec<RegHome>, defs: Vec<SiteCou
             RegHome.DestSret => return InlineChainRoot.Sret
             RegHome.ScratchAlloca => return InlineChainRoot.Reg { id: cur }
             RegHome.DestField { parent, .. } => { cur = parent }
-            RegHome.InlinePlace => {
+            .InlinePlace { .. } => {
                 let SiteCount.One { site: dk } = defs[cu] else { return InlineChainRoot.Invalid }
                 if dk >= ops.len() { return InlineChainRoot.Invalid }
                 match ops[dk] {

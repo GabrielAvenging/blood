@@ -90,6 +90,10 @@ case $target_os in
   *) die "invalid --os value: $target_os (expected any, linux, macos, or windows)" ;;
 esac
 
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=tools/workspace-manifest.sh
+. "$script_dir/workspace-manifest.sh"
+
 [ $# -ge 1 ] && [ -n "$1" ] || { usage >&2; exit 2; }
 [ $# -le 2 ] || die "too many arguments"
 if [ $# -eq 2 ] && [ -z "$2" ]; then
@@ -417,6 +421,15 @@ covered() {
   esac
   return 1
 }
+is_git_workspace_manifest() {
+  _mode=$(git ls-tree "$head" -- "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')
+  case $_mode in
+    100644 | 100755) ;;
+    *) return 1 ;;
+  esac
+  git cat-file blob "$head:$1" 2>/dev/null | is_workspace_manifest_stream
+}
+
 pick() {
   if grep -qxF -e "$1" "$tmp/tree" && ! covered "$1"; then
     printf '%s\n' "$1" >> "$tmp/picked"
@@ -456,8 +469,10 @@ while IFS= read -r f; do
     compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
     compiler/drive/session/execute.blood) pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
     compiler/drive/test_plan_k2.blood) pick "compiler/drive/test_run/plan_tests.blood" ;; # drop once test_plan_k2.blood moves to test_run/plan.blood
-    compiler/drive/cli_guide.blood) pick "compiler/drive/cli/eval_dx_tests.blood"; pick "compiler/drive/cli/new_tests.blood"; pick "compiler/drive/cli_tests.blood"; pick "compiler/drive/read/query_tests.blood" ;;
+    compiler/drive/cli_guide.blood) pick "compiler/drive/cli/eval_dx_tests.blood"; pick "compiler/drive/cli/new_tests.blood"; pick "compiler/drive/cli_tests.blood"; pick "compiler/drive/read/query_tests.blood"; pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
+    compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/test_run/receipt.blood|compiler/drive/test_run/exec/core.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
+    compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
     # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood edits otherwise
     # select zero suites and miss regressions such as interp_seq_tests.blood (caught on #11745).
     compiler/eval/value.blood)
@@ -551,7 +566,10 @@ while IFS= read -r f; do
           case $parent in
             pkg|apps|.|"") break ;;
           esac
-          if grep -qxF -e "$cur/package.blood" -e "$cur/workspace.blood" "$tmp/tree"; then
+          if grep -qxF -e "$cur/package.blood" "$tmp/tree"; then
+            break
+          fi
+          if grep -qxF -e "$cur/workspace.blood" "$tmp/tree" && is_git_workspace_manifest "$cur/workspace.blood"; then
             break
           fi
           cur_base=${cur##*/}

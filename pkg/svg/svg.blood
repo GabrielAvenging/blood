@@ -11,10 +11,12 @@ priv const MAX_RENDER_LAYER_ALLOC_BYTES: u64 = 536_870_912
 priv const MAX_GRAD_HREF_DEPTH: u64 = 64
 priv const MAX_TOTAL_GRAD_STOPS: u64 = 65_536
 priv const MAX_ELEMENT_VISITS: u64 = 1_000_000
-// Per-render path budgets, charged again each time `<use>` repeats a shape: commands parsed from the
-// document, and segments derived from them (curve subdivision steps and stroke outline commands).
+// Per-render work budgets, charged again each time `<use>` repeats a subtree: parsed path
+// commands, one unit per attribute, plus scanned tag/attribute-name/attribute-value bytes (one unit
+// per `ATTR_BYTES_PER_COMMAND` bytes, including `transform` attributes), and derived segments.
 priv const MAX_TOTAL_PATH_COMMANDS: u64 = 8_000_000
 priv const MAX_TOTAL_PATH_SEGMENTS: u64 = 64_000_000
+priv const ATTR_BYTES_PER_COMMAND: u64 = 64
 
 pub struct RenderState {
     pub transform: Transform,
@@ -233,7 +235,36 @@ priv fn find_attr(data: [u8], attrs: [XmlAttr], target: str) -> Option<Span> {
     .None
 }
 
-priv fn parse_viewbox(data: [u8], s: Span) -> Option<(f64, f64, f64, f64)> {
+/// Resolves an SVG `href` attribute per SVG 2 linking rules: an unprefixed `href`
+/// always takes precedence over `xlink:href`, regardless of attribute order.
+priv fn find_href_attr(data: [u8], attrs: [XmlAttr]) -> Option<Span> {
+    let xlink: Option<Span> = .None
+    for a in attrs {
+        if span_eq(data, a.name, "href") { return .Some(a.val) }
+        if xlink is .None && span_eq(data, a.name, "xlink:href") {
+            xlink = .Some(a.val)
+        }
+    }
+    xlink
+}
+
+/// Extracts the fragment identifier from an SVG `href` / `xlink:href` attribute (`#id` -> `id`).
+priv fn parse_local_href(data: [u8], attrs: [XmlAttr]) -> Option<Span> {
+    let .Some(raw) = find_href_attr(data, attrs) else { return .None }
+    let trimmed = trim_span(data, raw)
+    if trimmed.is_empty() || data[trimmed.start] != '#' { return .None }
+    .Some(Span { start: trimmed.start + 1, end: trimmed.end })
+}
+
+priv fn parse_transform_attr_into(data: [u8], s: Span, mut entity_buf: std.bytes.Bytes) -> Transform {
+    if span_has_entity(data, s) {
+        decode_entities_into(data, s, mut entity_buf)
+        return parse_transform(entity_buf.view_of(), Span { start: 0, end: entity_buf.len() })
+    }
+    parse_transform(data, s)
+}
+
+priv fn parse_viewbox_raw(data: [u8], s: Span) -> Option<(f64, f64, f64, f64)> {
     let i0 = skip_ws(data, s.start, s.end)
     let .Some(p0) = parse_f64_at(data, i0, s.end) else { return .None }
     let i1 = skip_ws_comma(data, p0.1, s.end)
@@ -244,6 +275,15 @@ priv fn parse_viewbox(data: [u8], s: Span) -> Option<(f64, f64, f64, f64)> {
     let .Some(p3) = parse_f64_at(data, i3, s.end) else { return .None }
     if skip_ws(data, p3.1, s.end) != s.end { return .None }
     .Some((p0.0, p1.0, p2.0, p3.0))
+}
+
+priv fn parse_viewbox(data: [u8], s: Span) -> Option<(f64, f64, f64, f64)> {
+    if span_has_entity(data, s) {
+        let buf = std.bytes.Bytes.new()
+        decode_entities_into(data, s, mut buf)
+        return parse_viewbox_raw(buf.view_of(), Span { start: 0, end: buf.len() })
+    }
+    parse_viewbox_raw(data, s)
 }
 
 priv fn compute_viewbox_tf(
@@ -449,14 +489,34 @@ priv fn apply_prop(data: [u8], key: Span, val: Span, ref_w: f64, ref_h: f64, mut
     }
 }
 
-priv fn apply_element_attrs(data: [u8], attrs: [XmlAttr], ref_w: f64, ref_h: f64, mut st: RenderState, mut styles: Vec<XmlAttr>) {
+priv fn apply_element_attrs(
+    data: [u8],
+    attrs: [XmlAttr],
+    ref_w: f64,
+    ref_h: f64,
+    mut st: RenderState,
+    mut styles: Vec<XmlAttr>,
+    mut entity_buf: std.bytes.Bytes,
+    mut path_commands: u64,
+) {
     let inherited_none = st.display_none
     let style_span = span_empty()
     let has_style = false
+    if attrs.len() > 0u64 && !charge_path_commands(mut path_commands, attrs.len()) {
+        return
+    }
+    let attr_bytes: u64 = 0
+    for a in attrs {
+        attr_bytes = attr_bytes.saturating_add(a.name.len()).saturating_add(a.val.len())
+    }
+    let attr_cost = attr_bytes_cost(attr_bytes)
+    if attr_cost > 0u64 && !charge_path_commands(mut path_commands, attr_cost) {
+        return
+    }
     for a in attrs {
         let k = local_name(data, a.name)
         if span_eq(data, k, "transform") {
-            let composed = tf_mul(st.transform, parse_transform(data, a.val))
+            let composed = tf_mul(st.transform, parse_transform_attr_into(data, a.val, mut entity_buf))
             if composed.is_finite() { st.transform = composed }
         } else if span_eq(data, k, "style") {
             style_span = a.val
@@ -490,7 +550,7 @@ priv fn parse_grad_coord(data: [u8], raw: Span, units: GradUnits, ref_len: f64, 
     }
 }
 
-priv fn parse_grad_elem(data: [u8], attrs: [XmlAttr], vp: Viewport) -> LinearGradient {
+priv fn parse_grad_elem(data: [u8], attrs: [XmlAttr], vp: Viewport, mut entity_buf: std.bytes.Bytes) -> LinearGradient {
     let id = find_attr(data, attrs, "id") ?? span_empty()
     let g = linear_gradient_new(id)
     g.ref_w = vp.ref_w
@@ -527,13 +587,10 @@ priv fn parse_grad_elem(data: [u8], attrs: [XmlAttr], vp: Viewport) -> LinearGra
         if v.is_finite() { g.y2 = v; g.has_y2 = true; if !g.has_units && st_s.end > st_s.start && data[st_s.end - 1u64] == '%' { g.pct_mask |= 8u8 } }
     }
     if find_attr(data, attrs, "gradientTransform") is .Some(s) {
-        g.transform = parse_transform(data, s); g.has_transform = true
+        g.transform = parse_transform_attr_into(data, s, mut entity_buf); g.has_transform = true
     }
-    if find_attr(data, attrs, "href") is .Some(hs) {
-        let th = trim_span(data, hs)
-        if !th.is_empty() && data[th.start] == '#' {
-            g.href = Span { start: th.start + 1, end: th.end }
-        }
+    if parse_local_href(data, attrs) is .Some(target_id) {
+        g.href = target_id
     }
     g
 }
@@ -593,7 +650,7 @@ priv fn index_definitions(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr]
                     }
                 }
                 if span_eq(data, ln, "linearGradient") {
-                    let g = parse_grad_elem(data, attrs, vp)
+                    let g = parse_grad_elem(data, attrs, vp, mut ctx.entity_buf)
                     ctx.gradients.push(move g)
                     if !self_close {
                         active_grad = .Some(ctx.gradients.len() - 1)
@@ -894,23 +951,49 @@ priv fn build_shape_into(data: [u8], tag: Span, attrs: [XmlAttr], vp: Viewport, 
         true
     } else if span_eq(data, tag, "polyline") {
         let .Some(ps) = find_attr(data, attrs, "points") else { return false }
-        build_points_path(data, ps, false, mut path)
+        build_points_attr_into(data, ps, false, mut entity_buf, mut path)
         true
     } else if span_eq(data, tag, "polygon") {
         let .Some(ps) = find_attr(data, attrs, "points") else { return false }
-        build_points_path(data, ps, true, mut path)
+        build_points_attr_into(data, ps, true, mut entity_buf, mut path)
         true
     } else {
         false
     }
 }
 
-/// Command budget charge for one parsed shape. Attribute bytes count too, so a long value that
-/// yields few commands is not free to rescan.
-priv fn shape_command_cost(path: PathBuf, attrs: [XmlAttr]) -> u64 {
-    let bytes: u64 = 0
-    for a in attrs { bytes += a.val.end - a.val.start }
-    path.cmds.len() + bytes / 64
+priv fn build_points_attr_into(
+    data: [u8],
+    raw: Span,
+    closed: bool,
+    mut entity_buf: std.bytes.Bytes,
+    mut path: PathBuf,
+) {
+    if span_has_entity(data, raw) {
+        decode_entities_into(data, raw, mut entity_buf)
+        build_points_path(entity_buf.view_of(), Span { start: 0, end: entity_buf.len() }, closed, mut path)
+    } else {
+        build_points_path(data, raw, closed, mut path)
+    }
+}
+
+/// Converts scanned tag or attribute bytes into path-command budget units.
+@inline
+priv fn attr_bytes_cost(bytes: u64) -> u64 {
+    bytes / ATTR_BYTES_PER_COMMAND
+}
+
+/// Charges `cost` units against `path_commands`, saturating above `MAX_TOTAL_PATH_COMMANDS`
+/// without wrapping. Returns `true` while total commands stay within `MAX_TOTAL_PATH_COMMANDS`
+/// so an exact-fit element still completes and subsequent visits stop via `render_budget_spent`.
+@inline
+priv fn charge_path_commands(mut path_commands: u64, cost: u64) -> bool {
+    if path_commands > MAX_TOTAL_PATH_COMMANDS || cost > MAX_TOTAL_PATH_COMMANDS - path_commands {
+        path_commands = MAX_TOTAL_PATH_COMMANDS + 1u64
+        return false
+    }
+    path_commands += cost
+    true
 }
 
 /// True once any per-render work budget is used up; rendering then stops and keeps what is painted.
@@ -948,8 +1031,7 @@ priv fn push_composite_layer_mode(op: f64, tracked: bool, mut canvas: Canvas, mu
     } else {
         if pn > 0 { ctx.layer_pool.clear() }
         layer_opt = try { .Some(canvas_try_new(w, h)?) } catch {
-            Error.CanvasTooLarge { width: _, height: _ } => .None
-            Error.InvalidDimension => .None
+            Error.CanvasTooLarge { .. } | Error.InvalidDimension | Error.LimitExceeded => .None
         }
     }
     if layer_opt is .Some(layer) {
@@ -1041,6 +1123,8 @@ priv fn render_subtree(
                 ctx.visit_count += 1
                 if ctx.visit_count > MAX_ELEMENT_VISITS { break }
                 let attrs = event_attrs[attr_start..attr_start + attr_count]
+                let tag_cost = attr_bytes_cost(name.len())
+                if tag_cost > 0u64 && !charge_path_commands(mut ctx.path_commands, tag_cost) { break }
                 let tag = local_name(data, name)
                 let st = ctx.state_stack[ctx.state_stack.len() - 1].clone()
                 st.group_opacity = 1.0
@@ -1051,44 +1135,41 @@ priv fn render_subtree(
                 if is_non_rendered_container(data, tag) && !(single_element && rel_depth == 0 && span_eq(data, tag, "symbol")) {
                     st.in_defs = true
                 }
-                apply_element_attrs(data, attrs, vp.ref_w, vp.ref_h, mut st, mut ctx.styles)
+                apply_element_attrs(data, attrs, vp.ref_w, vp.ref_h, mut st, mut ctx.styles, mut ctx.entity_buf, mut ctx.path_commands)
+                if ctx.path_commands > MAX_TOTAL_PATH_COMMANDS { break }
                 let elem_op = st.group_opacity
 
-                if !st.in_defs && !st.display_none && st.visible && elem_op > 1e-6 {
+                // `visibility` is inherited and overridable by descendants (unlike `display: none` or `opacity: 0`),
+                // so `<use>` still expands its referenced subtree while individual shapes check `st.visible`.
+                if !st.in_defs && !st.display_none && elem_op > 1e-6 {
                     if span_eq(data, tag, "use") {
                         let ux = attr_len(data, attrs, "x", vp.ref_w, 0.0)
                         let uy = attr_len(data, attrs, "y", vp.ref_h, 0.0)
-                        let href_opt = find_attr(data, attrs, "href")
-                        if href_opt is .Some(hs) {
-                            let th = trim_span(data, hs)
-                            if !th.is_empty() && data[th.start] == '#' {
-                                let target_id = Span { start: th.start + 1, end: th.end }
-                                if find_id_start(data, ctx.ids.view_of(), ctx.id_index.view_of(), target_id) is .Some(tpos) {
-                                    if tpos != ev_idx && !ancestor_contains(ctx, tpos) {
-                                        let use_st = st.clone()
-                                        if ux != 0.0 || uy != 0.0 {
-                                            let composed = tf_mul(use_st.transform, tf_translate(ux, uy))
-                                            if composed.is_finite() { use_st.transform = composed }
-                                        }
-                                        use_st.group_opacity = 1.0
-                                        let use_layered = push_opacity_layer(elem_op, mut use_st, mut canvas, mut ctx)
-                                        let pushed_use = if find_attr(data, attrs, "id") is .Some(id) { !id.is_empty() } else { false }
-                                        if pushed_use { ancestor_push(mut ctx, ev_idx) }
-                                        render_subtree(data, events, event_attrs, tpos, true, vp, use_st, use_depth + 1, mut canvas, mut ctx)
-                                        if use_layered && ctx.layers.len() > layer_base {
-                                            pop_composite_layer(mut canvas, mut ctx)
-                                        }
-                                        if pushed_use && ctx.ancestor_starts.len() > ancestor_base {
-                                            ancestor_pop(mut ctx)
-                                        }
-                                        if render_budget_spent(ctx) { break }
+                        if parse_local_href(data, attrs) is .Some(target_id) {
+                            if find_id_start(data, ctx.ids.view_of(), ctx.id_index.view_of(), target_id) is .Some(tpos) {
+                                if tpos != ev_idx && !ancestor_contains(ctx, tpos) {
+                                    let use_st = st.clone()
+                                    if ux != 0.0 || uy != 0.0 {
+                                        let composed = tf_mul(use_st.transform, tf_translate(ux, uy))
+                                        if composed.is_finite() { use_st.transform = composed }
                                     }
+                                    use_st.group_opacity = 1.0
+                                    let use_layered = push_opacity_layer(elem_op, mut use_st, mut canvas, mut ctx)
+                                    let pushed_use = if find_attr(data, attrs, "id") is .Some(id) { !id.is_empty() } else { false }
+                                    if pushed_use { ancestor_push(mut ctx, ev_idx) }
+                                    render_subtree(data, events, event_attrs, tpos, true, vp, use_st, use_depth + 1, mut canvas, mut ctx)
+                                    if use_layered && ctx.layers.len() > layer_base {
+                                        pop_composite_layer(mut canvas, mut ctx)
+                                    }
+                                    if pushed_use && ctx.ancestor_starts.len() > ancestor_base {
+                                        ancestor_pop(mut ctx)
+                                    }
+                                    if render_budget_spent(ctx) { break }
                                 }
                             }
                         }
-                    } else if build_shape_into(data, tag, attrs, vp, mut ctx.path, mut ctx.entity_buf) {
-                        ctx.path_commands += shape_command_cost(ctx.path, attrs)
-                        if ctx.path_commands > MAX_TOTAL_PATH_COMMANDS { break }
+                    } else if st.visible && build_shape_into(data, tag, attrs, vp, mut ctx.path, mut ctx.entity_buf) {
+                        if !charge_path_commands(mut ctx.path_commands, ctx.path.cmds.len()) { break }
                         if !ctx.path.is_empty() {
                             let has_fill = !(st.fill is .None)
                             let draw_stroke = false
@@ -1171,39 +1252,19 @@ priv fn render_subtree(
 pub fn probe_svg_viewport(data: [u8], req_w: u64, req_h: u64) -> Viewport fails { Error } {
     let scanner = xml.Scanner.with_options(xml_scanner_options())
     let attrs: Vec<XmlAttr> = Vec.with_capacity<XmlAttr>(16)
-    let n = data.len()
     let pos: u64 = 0
-    while pos < n {
-        let rem = n - pos
-        let take = if rem > 4096 { 4096u64 } else { rem }
-        scanner.push(data[pos..pos + take])
-        pos += take
-        if pos == n { scanner.finish() }
-        loop {
-            let step = try { scanner.next()? } catch {
-                xml.Error.Malformed { at: _, fault: _ } => return default_viewport(req_w, req_h)?
-                xml.Error.Truncated { at: _ } => return default_viewport(req_w, req_h)?
-                xml.Error.TooLarge { at: _, cap: _ } => return default_viewport(req_w, req_h)?
-                xml.Error.TooManyAttributes { at: _, cap: _ } => return default_viewport(req_w, req_h)?
-                xml.Error.WrongState { at: _ } => return default_viewport(req_w, req_h)?
-            }
-            match step {
-                .Token { token } => {
-                    if token.kind is .StartTag || token.kind is .EmptyTag {
-                        let buf = scanner.buffer()
-                        if token.named(buf, "svg") {
-                            attrs.clear()
-                            collect_token_attrs(token, buf, mut attrs)
-                            return parse_viewport(buf, attrs.view_of(), req_w, req_h)?
-                        }
-                    }
-                }
-                .NeedMore => break
-                .Eof => return default_viewport(req_w, req_h)?
+    loop {
+        let .Some(token) = xml_stream_next(mut scanner, data, mut pos) else {
+            return default_viewport(req_w, req_h)?
+        }
+        if token.kind is .StartTag || token.kind is .EmptyTag {
+            let buf = scanner.buffer()
+            if token.named(buf, "svg") {
+                collect_token_attrs(token, buf, mut attrs)?
+                return parse_viewport(buf, attrs.view_of(), req_w, req_h)?
             }
         }
     }
-    default_viewport(req_w, req_h)?
 }
 
 priv fn has_ascii_needle(data: [u8], needle: str) -> bool {
@@ -1215,6 +1276,10 @@ priv fn has_ascii_needle(data: [u8], needle: str) -> bool {
 }
 
 /// Renders an SVG byte slice into `canvas` (clearing it to `bg_premul` when `clear` is set).
+/// Because this entry point cannot fail, exceeding the per-document XML limit (2,097,152 events
+/// or 4,194,304 attributes) stops scanning, skips definition indexing (disabling gradients and
+/// `<use>`), and renders only the scanned prefix. Use `render` or `render_with_background` to fail
+/// with `Error.LimitExceeded` instead.
 pub fn render_svg_into(
     data: [u8],
     vp: Viewport,
@@ -1239,8 +1304,15 @@ pub fn render_svg_into(
     ctx.layer_alloc_bytes = 0
     let events = std.mem.replace(mut ctx.events, Vec.with_capacity<XmlEvent>(0))
     let event_attrs = std.mem.replace(mut ctx.event_attrs, Vec.with_capacity<XmlAttr>(0))
-    tokenize_xml(data, mut events, mut event_attrs)
-    if has_ascii_needle(data, "Gradient") || has_ascii_needle(data, "<use") || has_ascii_needle(data, ":use") {
+    // This in-place API cannot fail. Preserve events scanned before an error, but skip definition
+    // indexing in that partial document; fallible render entry points reject budget excess first.
+    let tokenized: bool = try {
+        tokenize_xml(data, mut events, mut event_attrs)?
+        true
+    } catch {
+        Error.CanvasTooLarge { .. } | Error.InvalidDimension | Error.LimitExceeded => false
+    }
+    if tokenized && (has_ascii_needle(data, "Gradient") || has_ascii_needle(data, "<use") || has_ascii_needle(data, ":use")) {
         index_definitions(data, events.view_of(), event_attrs.view_of(), vp, mut ctx)
     } else {
         ctx.gradients.clear()
@@ -1255,9 +1327,9 @@ pub fn render_svg_into(
                     let attrs = event_attrs[attr_start..attr_start + attr_count]
                     let root = default_state()
                     root.transform = vp.root_tf
-                    apply_element_attrs(data, attrs, vp.ref_w, vp.ref_h, mut root, mut ctx.styles)
+                    apply_element_attrs(data, attrs, vp.ref_w, vp.ref_h, mut root, mut ctx.styles, mut ctx.entity_buf, mut ctx.path_commands)
                     let root_op = root.group_opacity
-                    if !root.display_none && root_op > 1e-6 {
+                    if !root.display_none && root_op > 1e-6 && ctx.path_commands <= MAX_TOTAL_PATH_COMMANDS {
                         if ctx.ids.len() > 0 {
                             if find_attr(data, attrs, "id") is .Some(id) {
                                 if !id.is_empty() { ancestor_push(mut ctx, idx) }
@@ -1282,13 +1354,17 @@ pub fn render_svg_into(
 
 /// Renders `data` onto a transparent background and returns tightly packed straight RGBA8 pixels.
 /// Pass `width = 0` or `height = 0` to derive that dimension from the SVG's intrinsic size
-/// or `viewBox` (preserving aspect ratio when only one side is specified).
+/// or `viewBox` (preserving aspect ratio when only one side is specified). Fails with
+/// `Error.LimitExceeded` when `data` exceeds 2,097,152 XML events or 4,194,304 attributes.
 pub fn render(data: [u8], width: u64, height: u64) -> Surface fails { Error } {
     render_with_background(data, width, height, rgba_transparent())?
 }
 
 /// Renders `data` composited over `bg` and returns tightly packed straight RGBA8 pixels.
+/// Fails with `Error.LimitExceeded` when `data` exceeds 2,097,152 XML events or
+/// 4,194,304 attributes.
 pub fn render_with_background(data: [u8], width: u64, height: u64, bg: Rgba8) -> Surface fails { Error } {
+    validate_svg_xml(data)?
     let vp = probe_svg_viewport(data, width, height)?
     let canvas = canvas_try_new(vp.width, vp.height)?
     let ctx = svg_context_new()

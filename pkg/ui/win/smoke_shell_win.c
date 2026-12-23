@@ -1525,14 +1525,60 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
         }
     }
 
+    // Visible-window animating present + poll pacing (after h_after so visible-window DWM handle
+    // caching cannot perturb handles_delta): exercises waitable-swapchain MsgWaitForMultipleObjectsEx,
+    // custom poll(0) + present, and repeated polls without an intervening present (no double-wait stall).
+    bool anim_pace_ok = false;
+    {
+        static const uint8_t anim_title[] = "Blood Anim Pace";
+        uint64_t anim_host = blood_ui_open(
+            160uLL, 100uLL, anim_title, sizeof(anim_title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_NO_KEY
+        );
+        if (anim_host != 0uLL) {
+            QuadInst aq = make_quad(0.0f, 0.0f, 160.0f, 100.0f, 40u, 90u, 180u);
+            HostEvent aevs[16];
+            ULONGLONG at0 = GetTickCount64();
+            (void)blood_ui_present_frame(
+                anim_host, &aq, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 1uLL | 2uLL, 0uLL
+            );
+            bool saw_tick = false;
+            for (int tries = 0; tries < 8 && !saw_tick; tries++) {
+                uint64_t an = blood_ui_poll(anim_host, 50uLL, aevs, 16uLL);
+                for (uint64_t k = 0uLL; k < an && k < 16uLL; k++) {
+                    if (aevs[k].kind == 1u) saw_tick = true;
+                }
+            }
+            (void)blood_ui_present_frame(
+                anim_host, &aq, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 1uLL | 2uLL, 0uLL
+            );
+            (void)blood_ui_poll(anim_host, 0uLL, aevs, 16uLL);
+            (void)blood_ui_present_frame(
+                anim_host, &aq, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 1uLL | 2uLL, 0uLL
+            );
+            (void)blood_ui_poll(anim_host, 25uLL, aevs, 16uLL);
+            (void)blood_ui_poll(anim_host, 25uLL, aevs, 16uLL);
+            ULONGLONG anim_elapsed = GetTickCount64() - at0;
+            uint64_t anim_errs = ui_win_debug_error_count(anim_host);
+            (void)blood_ui_present_frame(
+                anim_host, &aq, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 0uLL, 0uLL
+            );
+            (void)blood_ui_close(anim_host);
+            anim_pace_ok = saw_tick && (anim_errs == 0uLL) && (anim_elapsed < 2000uLL);
+        }
+    }
+
     bool ok = disp_ok && pre_dims_ok && dwm_ok && off_ok && menu_ok && clickthrough_ok && wake_ok
            && wm_borrow_ok && sibling_close_ok && f11_live_close_ok && f11_toggle_ok
            && off_thread_close_ok && off_thread_adopt_ok && headless_xfer_ok
-           && theme_dwm_ok && open_close_ok
+           && theme_dwm_ok && open_close_ok && anim_pace_ok
            && leak_ok && (d3d_errs == 0uLL);
-    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
+    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d anim_pace=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
            disp_ok, (double)dm_win.scale, pre_dims_ok, dwm_ok, off_ok, utf8_png_ok, menu_ok, clickthrough_ok, wake_ok, (unsigned long long)elapsed,
-           wm_borrow_ok, sibling_close_ok, f11_live_close_ok, f11_toggle_ok, off_thread_close_ok, off_thread_adopt_ok, headless_xfer_ok, theme_dwm_ok, open_close_ok,
+           wm_borrow_ok, sibling_close_ok, f11_live_close_ok, f11_toggle_ok, off_thread_close_ok, off_thread_adopt_ok, headless_xfer_ok, theme_dwm_ok, open_close_ok, anim_pace_ok,
            (long long)h_delta, (unsigned long long)d3d_errs, ok ? "ok" : "FAILED");
     return ok;
 }

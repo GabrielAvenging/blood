@@ -69,26 +69,46 @@ pub fn Session.lend_sidecar(mut s: Session) -> (Store, SidecarMark) {
     (move image, mark)
 }
 
-/// Restore `image` returned from [[Session.lend_sidecar]], dropping the disposable sidecar and
-/// truncating `backing_admitted` back to its pre-lend length so digests loaded only into the
-/// discarded sidecar can never be evicted from a later locally staged pending object on a failed
-/// `audit()`. If a sidecar miss fell back to a full verified `$dir/backing` scan while lent,
-/// transfers the verified pack onto `image` (and leaves `verified_backing_at` cleared) instead
-/// of discarding it and forcing a second full scan.
+/// Restore `image` returned from [[Session.lend_sidecar]], transferring any fallback verified
+/// `$dir/backing` pack and any verified pages faulted into the sidecar (local or indexed backing)
+/// not already resident on `image` back onto `image`, then dropping the disposable sidecar.
+/// Truncates `backing_admitted` to its pre-lend length, then re-records each distinct backing
+/// digest actually transferred into `s.store.pages.objects`, as [[Session.load_backing_page]] does,
+/// so restore adds only newly transferred backing pages to the existing eviction list for a failed
+/// `audit()`. Digests not transferred, already resident on `image`, or covered by the transferred
+/// pack are not recorded. Leaves `verified_backing_at` cleared when
+/// a fallback pack is transferred, and restores its pre-lend value otherwise.
 pub fn Session.restore_sidecar(mut s: Session, move image: Store, move mark: SidecarMark) {
     let prev = move s.store
     s.store = move image
     if mark.state is .Active { backing_admitted_len, verified_backing_at } {
+        let from_backing: Set<blood_core.ContentDigest> = []
         while s.backing_admitted.len() > backing_admitted_len {
-            let _ = s.backing_admitted.pop() ?? break
+            let h = s.backing_admitted.pop() ?? break
+            let _ = from_backing.insert(h)
         }
+        let need_routing = false
         if !s.store.pages.mounted() && prev.pages.std_prefix is .None && prev.pages.backing.len() != 0 {
             s.store.pages.attach(std.mem.take(mut prev.pages.backing), std.mem.take(mut prev.pages.ranges))
-            s.store.prepare_routing()
+            need_routing = true
             s.verified_backing_at = .None
         } else {
             s.verified_backing_at = verified_backing_at
         }
+        if prev.pages.objects.len() != 0 {
+            let keys = prev.pages.objects.keys_view().to_vec()
+            s.store.pages.objects.reserve(keys.len())
+            for h in keys.view_of() {
+                if !s.store.pages.has(h) {
+                    if prev.pages.objects.remove(h) is .Some(bytes) {
+                        forest_admit_verified(mut s.store.pages, h, move bytes)
+                        if from_backing.contains(h) { s.backing_admitted.push(h) }
+                        need_routing = true
+                    }
+                }
+            }
+        }
+        if need_routing { s.store.prepare_routing() }
     }
 }
 
@@ -507,19 +527,342 @@ pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs {
     }
 }
 
-priv fn admit_tree(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, root: blood_core.ContentDigest) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    if root.is_zero() { return }
-    let level: Vec<blood_core.ContentDigest> = [root]
-    for depth in 0..TREE_DEPTH + 1 {
-        let next: Vec<blood_core.ContentDigest> = []
-        for node in level {
-            if node.is_zero() { continue }
-            s.load_page(fd, mut bfd, node)?
-            if depth == TREE_DEPTH { continue }
-            let kids = s.store.pages.children(node) ?? fail DiskFault.Corrupt
-            for kid in kids { next.push(kid) }
+/// Minimum missing digests before `admit_batch` switches from per-page loads to sorted
+/// block-grouped contiguous reads and bounded-chunk parallel digest verification.
+priv const ADMIT_BATCH_MIN: u64 = 16
+/// Maximum pending contiguous-read jobs buffered before flushing through `PoolTasks`.
+priv const ADMIT_BATCH_JOBS: u64 = 256
+/// Soft flush threshold for raw scratch bytes buffered per verification flush (32 MiB; a single
+/// contiguous `MAX_OBJECT` job up to 128 MiB may exceed it on its own).
+priv const ADMIT_BATCH_BYTES: u64 = 32 * 1024 * 1024
+/// Sparse candidate threshold below which an uncached small block reads payload + index together.
+priv const ADMIT_WHOLE_BLOCK_SPARSE_BYTES: u64 = 32 * 1024
+
+priv enum AdmitJob {
+    BlockWithIndex {
+        block: Block
+        start: u64
+        page: Option<IndexPage>
+        raw: Vec<u8>
+        wants: Vec<(u64, blood_core.ContentDigest)>
+    }
+    Span {
+        base_at: u64
+        raw: Vec<u8>
+        picks: Vec<(u64, Locator)>
+    }
+}
+
+priv enum AdmitResult {
+    Corrupt
+    Ok {
+        index: Option<(blood_core.ContentDigest, Vec<Locator>)>
+        items: Vec<(u64, blood_core.ContentDigest, Vec<u8>)>
+    }
+}
+
+priv struct AdmitBatchState {
+    jobs: Vec<AdmitJob> = []
+    bytes: u64 = 0u64
+    done: Vec<bool> = []
+    rem: u64 = 0u64
+    width: u64 = 1u64
+}
+
+/// Intersect `rows` (sorted ascending by `address`) with `wants` (sorted ascending by digest),
+/// appending each matching `(index, row)` to `picks`. Shared by [[verify_admit_job]] and
+/// [[admit_batch_block]].
+priv fn merge_sorted_wants(rows: [Locator], wants: [(u64, blood_core.ContentDigest)], mut picks: Vec<(u64, Locator)>) {
+    let ri = 0u64
+    let wi = 0u64
+    while ri < rows.len() && wi < wants.len() {
+        let row = rows[ri]
+        let (idx, want) = wants[wi]
+        match digest_order(row.address, want) {
+            .Less => ri += 1u64
+            .Greater => wi += 1u64
+            .Equal => {
+                picks.push((idx, row))
+                ri += 1u64
+                wi += 1u64
+            }
         }
-        level = move next
+    }
+}
+
+/// Slice and verify each `(idx, row)` against `raw` (anchored at file offset `base_at`),
+/// returning `.None` if any payload's `blob_id` disagrees with `row.address`.
+priv fn verify_admit_picks(raw: [u8], base_at: u64, picks: [(u64, Locator)]) -> Option<Vec<(u64, blood_core.ContentDigest, Vec<u8>)>> {
+    let items: Vec<(u64, blood_core.ContentDigest, Vec<u8>)> = Vec.with_capacity(picks.len())
+    for (idx, row) in picks {
+        let off = row.at - base_at
+        let slice = raw[off..off + row.len]
+        if blood_core.blob_id(slice) != row.address { return .None }
+        items.push((idx, row.address, slice.to_vec()))
+    }
+    .Some(move items)
+}
+
+priv fn verify_admit_job(job: AdmitJob) -> AdmitResult {
+    match job {
+        .BlockWithIndex { block, start, page, raw, wants } => {
+            if block.index.at < start { return .Corrupt }
+            let payload_len = block.index.at - start
+            if payload_len > raw.len() || raw.len() - payload_len != block.index.len { return .Corrupt }
+            let ix_raw = raw.view_of()[payload_len..raw.len()]
+            let rows = (try checked_index(ix_raw, block, start)).ok() ?? return .Corrupt
+            if page is .Some(p) {
+                let bounded: Option<()> = try check_bounds(rows.view_of(), p)
+                if bounded is .None { return .Corrupt }
+            }
+            let picks: Vec<(u64, Locator)> = Vec.with_capacity(wants.len())
+            merge_sorted_wants(rows.view_of(), wants.view_of(), mut picks)
+            let .Some(items) = verify_admit_picks(raw.view_of(), start, picks.view_of()) else { return .Corrupt }
+            .Ok { index: .Some((block.index.address, move rows)), items: move items }
+        }
+        .Span { base_at, raw, picks } => {
+            let .Some(items) = verify_admit_picks(raw.view_of(), base_at, picks.view_of()) else { return .Corrupt }
+            .Ok { index: .None, items: move items }
+        }
+    }
+}
+
+priv fn flush_admit_jobs(mut s: Session, mut st: AdmitBatchState) fails { DiskFault } {
+    if st.jobs.len() == 0u64 { return }
+    let results: Vec<AdmitResult> = if st.width > 1u64 && st.jobs.len() >= 2u64 {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(st.jobs.view_of(), 1u64) { job => verify_admit_job(job) }
+        }
+    } else {
+        let out: Vec<AdmitResult> = Vec.with_capacity(st.jobs.len())
+        for job in st.jobs.view_of() { out.push(verify_admit_job(job)) }
+        move out
+    }
+    st.jobs.clear()
+    st.bytes = 0u64
+    let corrupt = false
+    for res in move results {
+        match move res {
+            .Corrupt => { corrupt = true }
+            .Ok { index, items } => {
+                if !corrupt {
+                    if move index is .Some((index_key, rows)) {
+                        if !s.blocks.contains(index_key) {
+                            s.blocks.insert(index_key, move rows)
+                            s.reads.index += 1u64
+                        }
+                    }
+                    for (idx, h, bytes) in move items {
+                        if !st.done[idx] {
+                            st.done[idx] = true
+                            st.rem -= 1u64
+                            forest_admit_verified(mut s.store.pages, h, move bytes)
+                            s.reads.objects += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if corrupt { fail DiskFault.Corrupt }
+}
+
+priv fn flush_before_admit(mut s: Session, mut st: AdmitBatchState, add: u64) fails { DiskFault } {
+    if st.jobs.len() != 0u64 && (st.jobs.len() >= ADMIT_BATCH_JOBS || add >= ADMIT_BATCH_BYTES || st.bytes > ADMIT_BATCH_BYTES - add) {
+        flush_admit_jobs(mut s, mut st)?
+    }
+}
+
+priv fn maybe_flush_admit(mut s: Session, mut st: AdmitBatchState) fails { DiskFault } {
+    if st.jobs.len() >= ADMIT_BATCH_JOBS || st.bytes >= ADMIT_BATCH_BYTES {
+        flush_admit_jobs(mut s, mut st)?
+    }
+}
+
+priv fn admit_load_block_index(mut s: Session, fd: std.os.Fd, block: Block, start: u64, page: Option<IndexPage>) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if page is .Some(p) {
+        let _ = find_row_in_leaf(fd, p, p.first, [], mut s.blocks, mut s.reads)?
+    } else {
+        let _ = find_row_in_block(fd, block, start, blood_core.ContentDigest.zero(), [], mut s.blocks, mut s.reads)?
+    }
+}
+
+priv fn admit_batch_block(mut s: Session, fd: std.os.Fd, block: Block, start: u64, page: Option<IndexPage>, wants: [(u64, blood_core.ContentDigest)], mut st: AdmitBatchState) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if wants.len() == 0u64 { return }
+    let cached = s.blocks.contains(block.index.address)
+    if !cached && wants.len() >= 2u64 && block.index.at >= start && block.index.len <= MAX_OBJECT && block.index.at - start <= MAX_OBJECT - block.index.len {
+        let total = (block.index.at - start) + block.index.len
+        if wants.len() >= 32u64 || total <= ADMIT_WHOLE_BLOCK_SPARSE_BYTES {
+            flush_before_admit(mut s, mut st, total)?
+            let raw = read_range(fd, start, total)?
+            s.reads.pages += 1u64
+            s.reads.bytes += total
+            st.bytes += total
+            st.jobs.push(.BlockWithIndex { block, start, page, raw: move raw, wants: wants.to_vec() })
+            maybe_flush_admit(mut s, mut st)?
+            return
+        }
+    }
+    if !cached { admit_load_block_index(mut s, fd, block, start, page)? }
+    let picks: Vec<(u64, Locator)> = []
+    if s.blocks.get_view(block.index.address) is .Some(rows) {
+        let rview = rows.view_of()
+        // `find_row_in_block` caches rows without checking full `IndexPage` `(first, last)`
+        // endpoints, so re-validate `check_bounds` even on cached base hits.
+        if page is .Some(p) { check_bounds(rview, p)? }
+        if wants.len() <= 4u64 {
+            for (idx, want) in wants {
+                if indexed_row_in(rview, want) is .Some(row) { picks.push((idx, row)) }
+            }
+        } else {
+            merge_sorted_wants(rview, wants, mut picks)
+        }
+    }
+    if picks.len() == 0u64 { return }
+    if picks.len() >= 2u64 {
+        let span_start = picks[0].1.at
+        let last_row = picks[picks.len() - 1u64].1
+        let span_end = last_row.at + last_row.len
+        let matched = 0u64
+        for (_, row) in picks.view_of() { matched += row.len }
+        let span = span_end - span_start
+        if span <= MAX_OBJECT && span <= matched * 2u64 {
+            flush_before_admit(mut s, mut st, span)?
+            let raw = read_range(fd, span_start, span)?
+            s.reads.pages += 1u64
+            s.reads.bytes += span
+            st.bytes += span
+            st.jobs.push(.Span { base_at: span_start, raw: move raw, picks: move picks })
+            maybe_flush_admit(mut s, mut st)?
+            return
+        }
+    }
+    for (idx, row) in picks.view_of() {
+        flush_before_admit(mut s, mut st, row.len)?
+        let raw = read_range(fd, row.at, row.len)?
+        s.reads.pages += 1u64
+        s.reads.bytes += row.len
+        st.bytes += row.len
+        st.jobs.push(.Span { base_at: row.at, raw: move raw, picks: [(idx, row)] })
+        maybe_flush_admit(mut s, mut st)?
+    }
+}
+
+priv fn admit_batch_segment(mut s: Session, fd: std.os.Fd, seg_idx: u64, missing: [blood_core.ContentDigest], mut st: AdmitBatchState) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let n = missing.len()
+    let n_blocks = s.frames[seg_idx].directory.len()
+    let start = s.frames[seg_idx].start
+    let mi = 0u64
+    let wants: Vec<(u64, blood_core.ContentDigest)> = []
+    for bi in 0u64..n_blocks {
+        if st.rem == 0u64 { break }
+        let block = s.frames[seg_idx].directory[bi]
+        while mi < n && (st.done[mi] || missing[mi].a < block.first) { mi += 1u64 }
+        if mi == n { break }
+        wants.clear()
+        let j = mi
+        while j < n && missing[j].a <= block.last {
+            if !st.done[j] { wants.push((j, missing[j])) }
+            j += 1u64
+        }
+        if wants.len() != 0u64 {
+            admit_batch_block(mut s, fd, block, start, .None, wants.view_of(), mut st)?
+        }
+        // Keep keys tied on `block.last` eligible for the next block in case of a 64-bit prefix
+        // tie; when `block.last == next.first` and a missing key falls on that tied prefix, flush
+        // before scanning the next block and verify strict full-digest order across the boundary
+        // so duplicate or out-of-order objects across tied blocks cannot slip through.
+        if wants.len() != 0 && wants[wants.len() - 1].1.a == block.last && bi + 1 < n_blocks && block.last == s.frames[seg_idx].directory[bi + 1].first {
+            flush_admit_jobs(mut s, mut st)?
+            let next_block = s.frames[seg_idx].directory[bi + 1]
+            let next_start = block.index.at + block.index.len
+            if !s.blocks.contains(next_block.index.address) {
+                admit_load_block_index(mut s, fd, next_block, next_start, .None)?
+            }
+            let .Some(cur_rows) = s.blocks.get_view(block.index.address) else { fail DiskFault.Corrupt }
+            let .Some(next_rows) = s.blocks.get_view(next_block.index.address) else { fail DiskFault.Corrupt }
+            if !(digest_order(cur_rows[cur_rows.len() - 1].address, next_rows[0].address) is .Less) {
+                fail DiskFault.Corrupt
+            }
+        }
+        while mi < n && (st.done[mi] || missing[mi].a < block.last) { mi += 1u64 }
+        start = block.index.at + block.index.len
+    }
+    flush_admit_jobs(mut s, mut st)?
+}
+
+priv fn admit_batch_base(mut s: Session, fd: std.os.Fd, tree: IndexTree, missing: [blood_core.ContentDigest], mut st: AdmitBatchState) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let n = missing.len()
+    let mi = 0u64
+    let wants: Vec<(u64, blood_core.ContentDigest)> = []
+    while mi < n && st.rem != 0u64 {
+        while mi < n && st.done[mi] { mi += 1u64 }
+        if mi == n { break }
+        let .Some(p) = locate_leaf(mut s.directory, fd, tree, missing[mi], mut s.reads)? else { mi += 1u64; continue }
+        wants.clear()
+        let j = mi
+        while j < n && !(digest_order(p.last, missing[j]) is .Less) {
+            if !st.done[j] { wants.push((j, missing[j])) }
+            j += 1u64
+        }
+        let block = Block { first: p.first.a, last: p.last.a, index: p.index }
+        if wants.len() != 0u64 {
+            admit_batch_block(mut s, fd, block, p.start, .Some(p), wants.view_of(), mut st)?
+        }
+        mi = j
+    }
+    flush_admit_jobs(mut s, mut st)?
+}
+
+/// Admit every non-zero digest in `digests` not yet resident in `s.store.pages`. For small lists
+/// delegates to [[Session.load_page]]; for large batches sorts by `digest_order`, reads
+/// overlapping 128-object blocks in contiguous spans following [[object_lookup_tier]], and verifies
+/// digests in bounded parallel chunks before inserting via [[forest_admit_verified]].
+priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let missing: Vec<blood_core.ContentDigest> = []
+    for h in digests {
+        if !h.is_zero() && !s.store.pages.has(h) { missing.push(h) }
+    }
+    if missing.len() == 0u64 { return }
+    if missing.len() < ADMIT_BATCH_MIN {
+        for h in missing.view_of() { s.load_page(fd, mut bfd, h)? }
+        return
+    }
+    missing.sort_unstable_by { a, b => digest_order(a, b) }
+    missing.dedup()
+    let unique = missing.len()
+    s.store.pages.objects.reserve(unique)
+    let width: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    let st = AdmitBatchState { done: Vec.filled(unique, false), rem: unique, width }
+    let has_base = s.base is .Some(_)
+    let step = 0u64
+    while st.rem != 0u64 && object_lookup_tier(s.frames.len(), has_base, step) is .Some(tier) {
+        step += 1u64
+        match tier {
+            .Frame { index } => admit_batch_segment(mut s, fd, index, missing.view_of(), mut st)?
+            .Base => if s.base is .Some(b) { admit_batch_base(mut s, fd, b.objects, missing.view_of(), mut st)? }
+        }
+    }
+    if st.rem != 0u64 {
+        for i in 0u64..unique {
+            if !st.done[i] && !s.store.pages.has(missing[i]) {
+                s.load_page(fd, mut bfd, missing[i])?
+            }
+        }
+    }
+}
+
+priv fn admit_trees(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, roots: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let seen_roots: Set<blood_core.ContentDigest> = Set.new()
+    let level: Vec<blood_core.ContentDigest> = []
+    for root in roots {
+        if !root.is_zero() && seen_roots.insert(root) { level.push(root) }
+    }
+    for depth in 0..TREE_DEPTH + 1 {
+        if level.len() == 0 { break }
+        s.admit_batch(fd, mut bfd, level.view_of())?
+        if depth == TREE_DEPTH { break }
+        level = canonical_level_children(s.store.pages, level.view_of()) ?? fail .Corrupt
     }
 }
 
@@ -532,41 +875,23 @@ pub fn Session.admit_catalog(mut s: Session) -> Vec<blood_core.DefEntry> needs {
     defer std.sys.close_quiet(move fd)
     let bfd: Option<std.os.Fd> = .None
     defer close_backing_fd(move bfd)
-    for root in [head.image.definitions, head.image.bindings] {
-        admit_tree(mut s, fd, mut bfd, root)?
-    }
+    admit_trees(mut s, fd, mut bfd, [head.image.definitions, head.image.bindings])?
     s.store.pages.entries(head) ?? fail DiskFault.Corrupt
 }
 
-/// Load `h` if missing for speculative pre-admission. Demand-driven `fetch_input` surfaces the
-/// exact fault in canonical order only for demanded keys so `width >= 2` matches `width == 1`.
-priv fn try_load_page(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, h: blood_core.ContentDigest) -> bool needs { std.sys.Fs } {
-    try {
-        s.load_page(fd, mut bfd, h)?
-        true
-    } catch {
-        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted | DiskFault.Limit | DiskFault.Unavailable => false
-        std.sys.IoError { .. } => false
-    }
-}
-
-priv fn admit_tree_soft(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, root: blood_core.ContentDigest) -> bool needs { std.sys.Fs } {
-    if root.is_zero() { return true }
-    let level: Vec<blood_core.ContentDigest> = [root]
-    for depth in 0..TREE_DEPTH + 1 {
-        let next: Vec<blood_core.ContentDigest> = []
-        for node in level {
-            if node.is_zero() { continue }
-            if !try_load_page(mut s, fd, mut bfd, node) { return false }
-            if depth == TREE_DEPTH { continue }
-            match (try s.store.pages.children(node)) {
-                .Ok { value: kids } => for kid in kids { next.push(kid) }
-                .Err(_) => return false
-            }
-        }
-        level = move next
-    }
-    true
+priv fn admit_image_inner(mut s: Session) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    let bfd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move bfd)
+    let head = s.current()
+    s.load_page(fd, mut bfd, head.indexes)?
+    let ix = s.store.pages.indexes(head) ?? fail DiskFault.Corrupt
+    admit_trees(mut s, fd, mut bfd, [head.image.definitions, head.image.bindings, ix.names, ix.candidates])?
+    s.load_page(fd, mut bfd, ix.members)?
+    s.load_page(fd, mut bfd, head.image.assets)?
+    let blobs = forest_definition_blobs(s.store.pages, head) ?? fail DiskFault.Corrupt
+    s.admit_batch(fd, mut bfd, blobs.view_of())?
 }
 
 /// Best-effort cold image pre-admission: loads the head's index and the radix trees a cold DAG
@@ -575,241 +900,11 @@ priv fn admit_tree_soft(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd
 /// sessions are already resident and return `true` without opening `objects`.
 pub fn Session.admit_image(mut s: Session) -> bool needs { std.sys.Fs } {
     if s.durable_count <= 1 || s.anchor.fence.generation.value == 0 || s.dir == "" { return true }
-    let opened: Option<std.os.Fd> = try read_part(s.dir, s.anchor.format, "objects")
-    let .Some(fd) = opened else { return false }
-    defer std.sys.close_quiet(move fd)
-    let bfd: Option<std.os.Fd> = .None
-    defer close_backing_fd(move bfd)
-    let head = s.current()
-    if !try_load_page(mut s, fd, mut bfd, head.indexes) { return false }
-    let ix = match (try s.store.pages.indexes(head)) {
-        .Ok { value } => value
-        .Err(_) => return false
-    }
-    for root in [head.image.definitions, head.image.bindings, ix.names, ix.candidates] {
-        if !admit_tree_soft(mut s, fd, mut bfd, root) { return false }
-    }
-    if !try_load_page(mut s, fd, mut bfd, ix.members) { return false }
-    if !try_load_page(mut s, fd, mut bfd, head.image.assets) { return false }
-    let rows = match (try s.store.pages.entries(head)) {
-        .Ok { value } => move value
-        .Err(_) => return false
-    }
-    for row in rows {
-        if !row.content.blob.is_zero() && !try_load_page(mut s, fd, mut bfd, row.content.blob) { return false }
-    }
-    true
+    let ok: Option<()> = try admit_image_inner(mut s)
+    ok is .Some(_)
 }
 
 /// A consumer holding answers must revalidate the same owner, including ABA.
 pub fn Session.current_on_disk(s: Session) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     disk_anchor(s.dir)?.fence == s.owner()
-}
-
-/// Session-level sidecar leases scope backing_admitted and verified_backing_at to the disposable
-/// sidecar, transfer a lazily verified backing pack back on restore, reset cleanly on abort, and
-/// keep image admission best-effort on damaged objects.
-test "b2724 Session sidecar scopes backing_admitted, verified_backing_at, mounted pack, and abort" {
-    provide { std.sim.SimDisk } {
-        provide { std.sys.SimFs, std.sys.Process.Test } {
-            let cuts = Cuts {}
-            initialize("/b2724adm", 0, "", mut cuts)?
-
-            // Clean genesis initialized with (0, "") never pairs a sidecar or opens objects.
-            let gen0 = recover_tip("/b2724adm")?
-            gen0.reads.pages = 0
-            assert !gen0.can_sidecar()
-            assert gen0.admit_image()
-            assert gen0.reads.pages == 0
-            let fence0 = gen0.view().fence()
-            let (img0, mark0) = gen0.lend_sidecar()
-            assert !mark0.is_active()
-            assert gen0.view().fence() != fence0
-            gen0.restore_sidecar(move img0, move mark0)
-            assert gen0.view().fence() == fence0
-
-            // release_heap leaves durable_count == 0: no sidecar and admission is a no-op.
-            let heap = recover_tip("/b2724adm")?
-            heap.release_heap()
-            assert heap.durable_count == 0
-            assert !heap.can_sidecar()
-            assert heap.admit_image()
-
-            // Publish two defs so the store has a real durable image at generation >= 1.
-            let seed = recover_tip("/b2724adm")?
-            let ops: Vec<blood_core.EditOp> = [
-                .CreateDef {
-                    birth: blood_core.Birth.Fresh(blood_core.DraftId { index: 0 })
-                    name: named("main", "sample", "admit_a")
-                    body: blood_core.DefDraft { form: std.bytes.of_str("admit_keep_a"), slots: [] }
-                }
-                .CreateDef {
-                    birth: blood_core.Birth.Fresh(blood_core.DraftId { index: 1 })
-                    name: named("main", "sample", "admit_b")
-                    body: blood_core.DefDraft { form: std.bytes.of_str("admit_flip_b"), slots: [] }
-                }
-            ]
-            let .Ok(_) = seed.prepare(seed.current(), move ops)? else { fail DiskFault.Corrupt }
-            seed.publish(mut cuts)?
-            let a_id = blood_core.DefId { hi: 0, lo: 1 }
-            let b_id = blood_core.DefId { hi: 0, lo: 2 }
-
-            // Post-recovery release_heap on a published store also clears durable_count and aligns history_len.
-            let heap_post = recover_tip("/b2724adm")?
-            assert heap_post.durable_count == 2
-            heap_post.release_heap()
-            assert heap_post.durable_count == 0
-            assert heap_post.history_len == heap_post.store.versions.len()
-            assert !heap_post.can_sidecar()
-            assert heap_post.admit_image()
-
-            let s = recover_tip("/b2724adm")?
-            assert s.durable_count == 2 && s.anchor.fence.generation.value >= 1
-            assert s.can_sidecar()
-
-            let keep_bytes = std.bytes.of_str("b2724adm_keep")
-            let side_bytes = std.bytes.of_str("b2724adm_side")
-            let h_keep = blood_core.blob_id(keep_bytes.view_of())
-            let h_side = blood_core.blob_id(side_bytes.view_of())
-            let h_side2 = blood_core.blob_id(b"b2724adm_side2")
-            let h_side3 = blood_core.blob_id(b"b2724adm_side3")
-
-            // Lend swaps in a tip-only sidecar and clears verified_backing_at; restore truncates
-            // sidecar-only backing admissions and restores the authorization stamp.
-            s.backing_admitted = [h_keep]
-            let verified: Option<(u64, blood_core.SnapshotId)> = .Some((s.store.serial, s.store.tip_id))
-            s.verified_backing_at = verified
-            let (img1, mark1) = s.lend_sidecar()
-            assert mark1.is_active()
-            // `recover_tip` keeps both genesis and tip on the lent image; only the sidecar is tip-only.
-            assert img1.versions.len() == 2
-            assert s.store.versions.len() == 1
-            assert s.verified_backing_at is .None
-            s.backing_admitted.push(h_side)
-            s.restore_sidecar(move img1, move mark1)
-            assert s.backing_admitted.len() == 1 && s.backing_admitted[0] == h_keep
-            assert s.verified_backing_at == verified
-
-            // Full-history sessions keep all versions on the lent image while the sidecar is tip-only,
-            // and SidecarMark stays Copy.
-            let full = recover("/b2724adm")?
-            assert full.store.versions.len() == 2 && full.can_sidecar()
-            let (img_full, mark_full) = full.lend_sidecar()
-            let mark_copy = mark_full
-            assert mark_full.is_active() && mark_copy.is_active()
-            assert img_full.versions.len() == 2
-            assert full.store.versions.len() == 1
-            full.restore_sidecar(move img_full, move mark_full)
-            assert full.store.versions.len() == 2
-
-            // Evicting backing-admitted pages must not drop the sidecar-only digest from objects
-            // (it survives on the restored session only because backing_admitted was truncated).
-            s.store.pages.objects.insert(h_keep, move keep_bytes)
-            s.store.pages.objects.insert(h_side, move side_bytes)
-            let evicted = std.mem.take(mut s.backing_admitted)
-            for h in evicted {
-                let _ = s.store.pages.objects.remove(h)
-            }
-            assert !s.store.pages.objects.contains(h_keep)
-            assert s.store.pages.objects.contains(h_side)
-
-            // A sidecar miss that mounted a full backing pack transfers it back on restore and
-            // disables further sidecar pairing.
-            let (img2, mark2) = s.lend_sidecar()
-            assert mark2.is_active()
-            let ranges: Map<blood_core.ContentDigest, (u64, u64)> = []
-            ranges.insert(h_side2, (0u64, 2u64))
-            s.store.pages.attach([1u8, 2u8], move ranges)
-            s.backing_admitted.push(h_side2)
-            s.restore_sidecar(move img2, move mark2)
-            assert s.store.pages.mounted()
-            assert s.store.pages.backing == [1u8, 2u8]
-            assert s.store.pages.ranges.len() == 1
-            assert s.store.pages.ranges.get_cloned(h_side2) == .Some((0u64, 2u64))
-            assert s.backing_admitted.len() == 0
-            assert s.verified_backing_at is .None
-            assert !s.can_sidecar()
-
-            // Disabled backing.idx lookup also prevents sidecar pairing on a fresh session.
-            let disabled = recover_tip("/b2724adm")?
-            assert disabled.can_sidecar()
-            disabled.backing_index_disabled = true
-            assert !disabled.can_sidecar()
-
-            // Aborting a lent image installs a distinct-scope sentinel and unwinds sidecar state.
-            let aborted = recover("/b2724adm")?
-            assert aborted.history_len == 2 && aborted.durable_count == 2
-            let afence = aborted.view().fence()
-            aborted.backing_admitted = [h_keep]
-            aborted.verified_backing_at = .Some((aborted.store.serial, aborted.store.tip_id))
-            assert aborted.can_sidecar()
-            let (_, mark3) = aborted.lend_sidecar()
-            assert mark3.is_active()
-            aborted.backing_admitted.push(h_side3)
-            aborted.verified_backing_at = .Some((aborted.store.serial, aborted.store.tip_id))
-            aborted.abort_sidecar(mark3, afence.scope)
-            assert aborted.view().fence() != afence
-            assert aborted.view().fence().scope != afence.scope
-            assert aborted.backing_admitted.len() == 0
-            assert aborted.verified_backing_at is .None
-            assert aborted.durable_count == 0
-            assert aborted.history_len == aborted.store.versions.len()
-            assert aborted.history_len == 1
-            assert aborted.sparse && !aborted.latest
-            assert !aborted.can_sidecar() && aborted.admit_image()
-            assert aborted.base is .None && aborted.directory.pages.len() == 0 && aborted.frames.len() == 0
-            assert aborted.blocks.len() == 0 && aborted.backing_index is .None
-            let aborted_hist_corrupt = try {
-                aborted.admit_history()?
-                false
-            } catch {
-                DiskFault.Corrupt => true
-                _ => ?
-            }
-            assert aborted_hist_corrupt
-
-            // Exercise the scope-collision branch where release_heap's replacement matches lent_scope.
-            let aborted_col = recover_tip("/b2724adm")?
-            let zero_scope = Store.new(0, "").scope
-            assert aborted_col.anchor.fence.scope == zero_scope
-            let collide_scope = Store.new(1, "").scope
-            let (_, mark_col) = aborted_col.lend_sidecar()
-            aborted_col.abort_sidecar(mark_col, collide_scope)
-            let got_scope = aborted_col.view().fence().scope
-            assert got_scope != afence.scope && got_scope != collide_scope && got_scope != aborted_col.anchor.fence.scope
-            assert aborted_col.history_len == aborted_col.store.versions.len()
-
-            // Flip one payload byte of def b on disk: admission stays best-effort (false, no
-            // fault), def a still fetches, and def b faults DiskFault.Corrupt on demand.
-            let dir = "/b2724adm"
-            let obj_path = "${dir}/objects"
-            for entry in std.sys.Fs.list(dir)? {
-                if entry.name.starts_with("objects") {
-                    obj_path = "${dir}/${entry.name}"
-                    break
-                }
-            }
-            let raw = std.sys.Fs.read(obj_path)?
-            let needle = std.bytes.of_str("admit_flip_b")
-            let at = std.bytes.rfind(raw.view_of(), needle.view_of()) ?? fail DiskFault.Corrupt
-            raw[at + 2u64] ^= 1u8
-            std.sys.Fs.write(obj_path, raw)?
-
-            let damaged = recover_tip("/b2724adm")?
-            assert !damaged.admit_image()
-            let dfence = damaged.view().fence()
-            let good = damaged.fetch_input(dfence, member(a_id, .Form))?
-            let .Some(raw_a) = good.bytes else { fail DiskFault.Corrupt }
-            let body_a = blood_core.unpacked<blood_core.DefContent>(raw_a.view_of())?
-            assert body_a.form == b"admit_keep_a"
-            let bad_fault = try {
-                let _ = damaged.fetch_input(dfence, member(b_id, .Form))?
-                false
-            } catch {
-                DiskFault.Corrupt => true
-                _ => ?
-            }
-            assert bad_fault
-        }
-    }
 }

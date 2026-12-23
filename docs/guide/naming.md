@@ -2,22 +2,20 @@
 
 One meaning, one word. One word, one promise.
 
-Start with `["Ada", "Bo", "Cam", "Dee"]` and remove Bo at `i = 1`. This keeps the
-rest in order:
+With `["Ada", "Bo", "Cam", "Dee"]` and `i = 1`, `remove` keeps order:
 
 ```blood
 let gone = names.remove(i)?
 ```
 
-That leaves Ada, Cam, Dee. Start again with the same four names:
+That leaves Ada, Cam, Dee. With the same four names:
 
 ```blood
 let gone = names.swap_remove(i)?
 ```
 
 Now you have Ada, Dee, Cam. Both calls return Bo. `remove` shifts every later
-name up one place, and `swap_remove` fills the gap with the last name. The longer
-name tells a reviewer you gave up ordering to avoid the shift.
+name up one place, and `swap_remove` fills the gap with the last name. The longer name signals giving up order.
 
 ## Core laws and casing
 
@@ -31,8 +29,8 @@ for tests.
 ## Ownership and conversion
 
 `as_*` reads the same data another way: a view, or an `Option` from a tagged value
-(`json.as_i64()`). When `as_str` returns a plain `str` you get an owned copy;
-`as_str_view` borrows. `to_*` borrows and returns an owned value,
+(`json.as_i64()`). Target: `as_*` borrows only with no `to_*` twin (chain `.to_owned()` to copy);
+copying `as_str` and `as_str_view` are retiring. `to_*` borrows and returns an owned value,
 `into_*` consumes the receiver, and `from_*` constructs or validates. For a
 `Vec<u8>`, `buf.to_str()?` copies the bytes and `buf.into_str()?` takes the buffer
 and reuses its storage.
@@ -47,8 +45,7 @@ validation. A failed consuming conversion must dispose of ownership or return a
 preserving the original: `let ranked = xs.clone()`, then `ranked.sort()`.
 One exception today: `s.trim()` returns an owned copy.
 
-A `with_*` configuration step borrows a `Copy` receiver and consumes an owning
-one. `Vec.with_capacity` is a constructor. Getters are bare nouns like
+`with_*` borrows a `Copy` receiver and consumes an owning one. `Vec.with_capacity` is a constructor. Getters are bare nouns like
 `timeout()`.
 
 `take()` empties a slot, `pop()` shortens, and `remove(k)` removes an element.
@@ -62,10 +59,8 @@ owner drains buffered items.
 
 `m.get(k)` fails `NotFound` and clones on a hit; `m.get_view(k)` and
 `m.get_cloned(k)` give `Option`; the first borrows, the second clones.
-`m.get(k) ?? fallback` gives a default on a miss. Reserve `try_*` for
-nonblocking attempts in new APIs, like `Mutex.try_with` or `Channel.try_send`;
-`try_send` returns the payload on failure. `contains(x)`, `has_body()`,
-`is_open()`, and `is_empty()` ask questions; `len()` counts logical elements.
+`m.get(k) ?? fallback` gives a default on a miss. Reserve `try_*` for immediate non-blocking/non-growing calls (`try_with`, `try_send`, `Vec.try_push`). `contains(x)`, `has_body()`,
+`is_open()`, and `is_empty()` ask questions; `len()` counts elements; `capacity()` replaces `cap()`.
 
 ## Nouns, companions, and services
 
@@ -75,8 +70,8 @@ request-scoped information, not hidden services. Spell out `Options`, `Config`,
 and `Context` in new names, not `Opts`, `Cfg`, or `Ctx`. Ambient capabilities belong in
 `needs`; write `service Fs`, not `service FsService`.
 
-Use `Owner.Companion` for a type that belongs to one owner, as in `Record.Kind`.
-Package errors stay bare: `sql.Error`.
+Use `Owner.Companion` for one type's helpers (`Record.Kind`, `Client.Request`).
+Package errors stay bare (`sql.Error`, never `*Err`); shared-field errors use `kind: Error.Kind`.
 
 Name a layer after its service: `std.sys.Net.Live` for production,
 `std.sys.Dns.Memory` for in-memory use. Other suffixes describe behavior:

@@ -29,10 +29,15 @@ Practices).
   `iat`, `jti`, including fractional `NumericDate` support) plus typed custom payloads via
   `@derive(std.Json)` (`sign_typed`, `verify_typed<T>`).
 - Safe `kid`-based key rotation via `peek_header`, returning a distinct `UnverifiedHeader` type.
+- External-algorithm JWS inspection and verification via `peek_raw_header_with` and `verify_with`
+  (`RawHeader` / `RawToken`, stack-buffered signatures up to `MAX_EXTERNAL_SIG_BYTES` = 1024 bytes,
+  reusing the same RFC 8725 verify-before-decode, strict base64url, header, `Limits`, and claims
+  checks without adding crypto dependencies or capabilities).
 
 **Explicitly out of scope (fail closed):**
 - `"alg": "none"` (unsecured JWTs) — unconditionally rejected.
-- RSA (`RS*`/`PS*`) and NIST ECDSA (`ES256`/`ES384`/`ES512`) — not in `std.crypto`.
+- RSA (`RS*`/`PS*`) and NIST ECDSA (`ES256`/`ES384`/`ES512`) — not built into `std.crypto`;
+  callers provide their own verifier callback via `verify_with`.
 - JWE (encrypted 5-segment tokens, `"enc"`), JWS JSON Serialization, detached/unencoded payloads
   (`"b64": false`, RFC 7797), compression (`"zip"`), and `"crit"` critical header extensions.
 - Remote key fetching (`jku`/`x5u`/JWKS HTTP) or trusting embedded header keys (`jwk`/`x5c`) —
@@ -93,6 +98,17 @@ pub fn verify(token: str, key: VerifyingKey, validation: Validation) -> Token fa
 pub fn verify_claims(token: str, key: VerifyingKey, validation: Validation) -> VerifiedClaims fails { Error }
 pub fn verify_typed<T: std.Json>(token: str, key: VerifyingKey, validation: Validation) -> TypedToken<T> fails { Error }
 pub fn validate_claims(claims: Claims, validation: Validation) fails { Error }
+
+// External-Algorithm Inspection & Verification (pass AlgorithmSet.empty() in Validation)
+pub const MAX_EXTERNAL_SIG_BYTES: u64 = 1024
+pub fn peek_raw_header_with(token: str, limits: Limits = Limits.default()) -> RawHeader fails { Error }
+pub fn verify_with(
+    token: str,
+    allowed_algs: [str],
+    validation: Validation,
+    max_sig_bytes: u64,
+    verify_sig: (RawHeader, [u8], [u8]) -> bool,
+) -> RawToken fails { Error }
 ```
 
 ## Example

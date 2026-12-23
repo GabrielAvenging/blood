@@ -33,7 +33,7 @@ priv enum TestKind {
     DeferredErr(Error),
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv enum KeyCoercion { Direct, Number, Text }
 
 @derive(Copy)
@@ -272,17 +272,22 @@ priv fn index_set(f: ExprFacts, lookup: SetTest, lits: [u8], mut set: Membership
     let where_coll: Collation = if set.inner_first { set.coll } else { outer_coll }
     let coll: Collation = if lookup.kind is .SelfIn && where_coll != outer_coll { .Binary } else { where_coll }
     let is_scalar: bool = lookup.kind is .Scalar | .RowScalar
+    let has_deferred_errs: bool = set.poison_keys.len() > 0 || set.row_errs.len() > 0
     if is_scalar {
         // Grouping by the inner key is legal only when its equality
         // classes coincide with the equality used by the correlation.
         if coll != set.coll || (f.aff != set.aff && !(numeric_affinity(f.aff) && numeric_affinity(set.aff))) {
             fail Error.Unsupported
         }
+    } else if lookup.kind is .SelfIn && has_deferred_errs && coll != where_coll {
+        // Narrowing `coll` to BINARY could hide a deferred ORDER BY / filter error
+        // on an inner row that matched the correlation WHERE under `where_coll`.
+        fail Error.Unsupported
     }
     set.coll = coll
     set.probe_mode = coercion(f.aff, set.aff)
     let key_mode: KeyCoercion = coercion(set.aff, f.aff)
-    if !is_scalar && (coll is .Binary) && !(key_mode is .Text) && !(set.probe_mode is .Text) {
+    if !is_scalar && !has_deferred_errs && (coll is .Binary) && !(key_mode is .Text) && !(set.probe_mode is .Text) {
         let null_seen: bool = set.has_null
         if try_build_int_set_with_key(set.keys.view_of(), set.hash_key, mut null_seen, mut retained) is .Some(iset) {
             set.has_null = null_seen
@@ -348,6 +353,14 @@ priv fn index_set(f: ExprFacts, lookup: SetTest, lits: [u8], mut set: Membership
                             values[at] = i
                         }
                     }
+                }
+            } else if skip == 0 && (lookup.kind is .SelfIn) && rerr is .Some(re) && !re.skippable {
+                if set.index.values_view()[at] < SET_ERR_BIT {
+                    charge(mut retained, 16)?
+                    let ei: u64 = set.errs.len()
+                    set.errs.push(re.err)
+                    let values = set.index.values_view_mut()
+                    values[at] = SET_ERR_BIT | ei
                 }
             }
         } else {
@@ -421,10 +434,10 @@ priv fn eval_set(q: Query, row: RowView, lookup: SetTest, mut tmp: std.bytes.Byt
             tmp.truncate(mark)
         }
     }
-    if lookup.kind is .Scalar && pos is .Some(i) && !set.int_set.active {
+    if (lookup.kind is .Scalar | .SelfIn) && pos is .Some(i) && !set.int_set.active {
         let at: u64 = set.index.values_view()[i]
         if at >= SET_ERR_BIT { fail set.errs[at - SET_ERR_BIT] }
-        if at < set.payload_json.len() && set.payload_json[at] && at < set.payload.len() {
+        if lookup.kind is .Scalar && at < set.payload_json.len() && set.payload_json[at] && at < set.payload.len() {
             if set.payload[at] is .LitText { off, len } {
                 return computed_json(q.lits.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())], mut tmp)?
             }
@@ -464,34 +477,104 @@ priv struct Correlation {
     priv kind: TestKind,
 }
 
-priv fn find_correlation(parent: Query, child: Query, e: ExprId, depth: u32) -> Option<Correlation> {
+priv struct InnerSourceCols {
+    priv loaded: bool = false,
+    priv ok: bool = false,
+    priv table_idx: Option<u64> = .None,
+    priv derived: Vec<ColSpec> = [],
+}
+
+priv fn parent_matches_qualifier(parent: Query, outside: str) -> bool {
+    for source in parent.sources {
+        if qualifier_matches(source, outside) { return true }
+    }
+    false
+}
+
+priv fn inner_source_has_col(
+    mut p: Pager,
+    child: Query,
+    s: Schema,
+    mut env: Scope,
+    depth: u64,
+    mut cache: InnerSourceCols,
+    name: str,
+) -> bool needs { std.sys.Fs } {
+    if !cache.loaded {
+        cache.loaded = true
+        if inspect_child_source(mut p, child, s, mut env, depth) is .Some((ti, dc, _)) {
+            cache.ok = true
+            cache.table_idx = ti
+            cache.derived = move dc
+        }
+    }
+    if !cache.ok { return false }
+    match (try resolve_single_source_col(child, s, cache.table_idx, cache.derived.view_of(), name, .None, false)) {
+        .Ok(hit) => hit,
+        .Err(_) => false,
+    }
+}
+
+priv fn find_correlation(
+    mut p: Pager,
+    parent: Query,
+    child: Query,
+    s: Schema,
+    mut env: Scope,
+    sub_depth: u64,
+    mut inner_cols: InnerSourceCols,
+    e: ExprId,
+    depth: u32,
+) -> Option<Correlation> needs { std.sys.Fs } {
     if depth >= MAX_EXPR_DEPTH { return .None }
     let kind: ExprKind = child.exprs[e.raw].kind
     if kind is .And(a, b) {
-        if find_correlation(parent, child, a, depth + 1) is .Some(c) { return .Some(c) }
-        return find_correlation(parent, child, b, depth + 1)
+        if find_correlation(mut p, parent, child, s, mut env, sub_depth, mut inner_cols, a, depth + 1) is .Some(c) { return .Some(c) }
+        return find_correlation(mut p, parent, child, s, mut env, sub_depth, mut inner_cols, b, depth + 1)
     }
     let .Bin(op) = kind else { return .None }
     if op.op != CMP_EQ { return .None }
     let a: ExprNode = child.exprs[op.lhs.raw]
     let b: ExprNode = child.exprs[op.rhs.raw]
-    if !(a.kind is .Name) || !(b.kind is .Name) || a.collate is .Some || b.collate is .Some { return .None }
-    let .Some(qa) = a.qualifier else { return .None }
-    let .Some(qb) = b.qualifier else { return .None }
-    let first: str = span_str(child.lits.view_of(), qa)
-    let second: str = span_str(child.lits.view_of(), qb)
-    let inner_first: bool = qualifier_matches(child.sources[0], first)
-    if qualifier_matches(child.sources[0], second) == inner_first { return .None }
-    let outside: str = if inner_first { second } else { first }
-    for source in parent.sources {
-        if qualifier_matches(source, outside) {
-            return .Some(Correlation {
-                comparison: e, inner: if inner_first { op.lhs } else { op.rhs },
-                outer: if inner_first { op.rhs } else { op.lhs }, inner_first, kind: TestKind.Exists(false),
-            })
+    let .Name(na) = a.kind else { return .None }
+    let .Name(nb) = b.kind else { return .None }
+    if a.collate is .Some || b.collate is .Some { return .None }
+    let inner_first: bool = false
+    let outside: str = ""
+    let unqual_span: Option<StrSpan> = .None
+    match (a.qualifier, b.qualifier) {
+        (.Some(qa), .Some(qb)) => {
+            let first: str = span_str(child.lits.view_of(), qa)
+            let second: str = span_str(child.lits.view_of(), qb)
+            inner_first = qualifier_matches(child.sources[0], first)
+            if qualifier_matches(child.sources[0], second) == inner_first { return .None }
+            outside = if inner_first { second } else { first }
         }
+        (.None, .Some(qb)) => {
+            if a.in_main { return .None }
+            outside = span_str(child.lits.view_of(), qb)
+            if qualifier_matches(child.sources[0], outside) { return .None }
+            inner_first = true
+            unqual_span = .Some(na)
+        }
+        (.Some(qa), .None) => {
+            if b.in_main { return .None }
+            outside = span_str(child.lits.view_of(), qa)
+            if qualifier_matches(child.sources[0], outside) { return .None }
+            inner_first = false
+            unqual_span = .Some(nb)
+        }
+        (.None, .None) => return .None,
     }
-    .None
+    if !parent_matches_qualifier(parent, outside) { return .None }
+    if unqual_span is .Some(us) {
+        let iname: str = span_str(child.lits.view_of(), us)
+        if !inner_source_has_col(mut p, child, s, mut env, sub_depth, mut inner_cols, iname) { return .None }
+    }
+    .Some(Correlation {
+        comparison: e, inner: if inner_first { op.lhs } else { op.rhs },
+        outer: if inner_first { op.rhs } else { op.lhs }, inner_first, kind: TestKind.Exists(false),
+    })
 }
 
 priv fn same_inner_col(child: Query, proj_id: ExprId, inner_id: ExprId) -> bool {
@@ -562,10 +645,20 @@ priv fn references_outer(parent: Query, child: Query) -> bool {
     false
 }
 
-/// Lift one qualified equality from the inner WHERE. EXISTS becomes a set
-/// lookup. A single aggregate becomes a GROUP BY with the correct empty-set
-/// fallback; a single non-aggregate projection retains the first row per key.
-priv fn decorrelate(mut q: Query, probe: ExprId, how: SubqueryKind, s: Schema, mut child: Query) -> Option<Correlation> {
+/// Lift one equi-correlation (qualified outer column, qualified or inner-owned
+/// unqualified inner column) from the inner WHERE. EXISTS becomes a set lookup.
+/// A single aggregate becomes a GROUP BY with the correct empty-set fallback;
+/// a single non-aggregate projection retains the first row per key.
+priv fn decorrelate(
+    mut p: Pager,
+    mut q: Query,
+    probe: ExprId,
+    how: SubqueryKind,
+    s: Schema,
+    mut env: Scope,
+    depth: u64,
+    mut child: Query,
+) -> Option<Correlation> needs { std.sys.Fs } {
     let row_sub: Option<u64> = find_sub_by_probe(q, probe)
     let is_row_scalar: bool = false
     let is_row_any: bool = false
@@ -612,7 +705,8 @@ priv fn decorrelate(mut q: Query, probe: ExprId, how: SubqueryKind, s: Schema, m
         if cap_single { clamp_single_row(mut child) }
         return .None
     }
-    let .Some(c) = find_correlation(q, child, filter, 0) else {
+    let inner_cols: InnerSourceCols = InnerSourceCols {}
+    let .Some(c) = find_correlation(mut p, q, child, s, mut env, depth, mut inner_cols, filter, 0) else {
         if cap_single { clamp_single_row(mut child) }
         return .None
     }
@@ -667,7 +761,7 @@ priv fn decorrelate(mut q: Query, probe: ExprId, how: SubqueryKind, s: Schema, m
     q.exprs[probe.raw].in_main = outer.in_main
     lift_sites(mut q, probe, child, c.outer)
     child.exprs[c.comparison.raw].kind = ExprKind.Lit(Val.Int(1))
-    if (kind is .Scalar | .RowScalar) && child.limit != .Some(0) {
+    if ((kind is .Scalar | .RowScalar) && child.limit != .Some(0)) || (kind is .SelfIn && child.order.len() > 0) {
         child.defer_key_err = true
     }
     // DISTINCT cannot change non-emptiness, and the projection below is the
@@ -675,12 +769,10 @@ priv fn decorrelate(mut q: Query, probe: ExprId, how: SubqueryKind, s: Schema, m
     // key's own collation.
     if !(kind is .SelfIn) && child.limit != .Some(0) { child.bad_limit = .None }
     if kind is .Exists { child.distinct = false }
-    if kind is .Exists | .SelfIn { child.cols.clear() }
-    else if grouped_agg {
+    if grouped_agg {
         child.group_by.push(c.inner)
         child.group_ord.push(Ordinal { is_ord: false, n: 0, at: 0 })
     }
-    child.cols.push(ProjCol { expr: c.inner, alias: .None, is_star: false })
     let result: Correlation = c
     result.kind = kind
     .Some(result)
@@ -736,6 +828,27 @@ priv fn inspect_single_source(mut p: Pager, s: Schema, mut env: Scope, src: Sour
     }
     let .Some((dc, dm)) = describe_source_cols(mut p, s, mut env, src, depth) else { return .None }
     .Some((.None, move dc, dm))
+}
+
+priv fn inspect_child_source(mut p: Pager, child: Query, s: Schema, mut env: Scope, depth: u64) -> Option<(Option<u64>, Vec<ColSpec>, bool)> needs { std.sys.Fs } {
+    let need_ctes: bool = child.ctes.len() > 0 &&
+        (child.sources[0].sql.len > 0 || is_child_cte([], child.ctes.view_of(), child.sources[0]))
+    if !need_ctes {
+        return inspect_single_source(mut p, s, mut env, child.sources[0], depth)
+    }
+    if env.statements >= 128 { return .None }
+    let saved_binds: u64 = env.bindings.len()
+    let saved_tbls: u64 = env.tables.len()
+    let saved_vis = env.visible
+    defer {
+        env.visible = saved_vis
+        env.bindings.truncate(saved_binds)
+        env.tables.truncate(saved_tbls)
+    }
+    let tmp: Query = empty_query()
+    for cte in child.ctes { tmp.ctes.push(cte.clone()) }
+    if (try declare_ctes(mut tmp, mut env)) is .Err { return .None }
+    inspect_single_source(mut p, s, mut env, child.sources[0], depth)
 }
 
 priv fn parent_has_alias(parent: Query, probe: ExprId, name: str) -> bool {
@@ -856,14 +969,14 @@ priv fn has_unqualified_outer_ref_mode(mut p: Pager, parent: Query, probe: ExprI
                                   depth: u64, lifted_alias: Option<str>, all_sources: bool) -> bool needs { std.sys.Fs } fails { Error } {
     let has_alias_scope: bool = probe.raw.to_u64() >= parent.projected && !parent.exprs[probe.raw].no_alias && parent.cols.len() > 0
     if (parent.sources.len() == 0 && !has_alias_scope) || child.sources.len() > 1 || child.arms.len() > 0 ||
-        child.ctes.len() > 0 || child.value_rows.len() > 0 { return false }
+        (child.ctes.len() > 0 && !all_sources) || child.value_rows.len() > 0 { return false }
     let has_local: bool = child.sources.len() == 1
     let table_idx: Option<u64> = .None
     let derived_cols: Vec<ColSpec> = []
     let saved_main: bool = false
     if has_local {
         saved_main = child.sources[0].is_main_table
-        let .Some((ti, dc, dm)) = inspect_single_source(mut p, s, mut env, child.sources[0], depth) else { return false }
+        let .Some((ti, dc, dm)) = inspect_child_source(mut p, child, s, mut env, depth) else { return false }
         table_idx = ti
         derived_cols = move dc
         child.sources[0].is_main_table = dm
@@ -1106,7 +1219,7 @@ priv fn json_fn_returns_subtype(f: JsonFn) -> bool {
 /// function-like node (`Call` except `~`, `LIKE`, `->>`, `+`, alias, `RowCase` /
 /// `RowSubCase` result arms) wrapping one, and pinned `.Fn`/`.FnPlain` guard literals.
 priv fn expr_can_return_subtype(q: Query, e: ExprId, depth: u32) -> bool {
-    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
     let node = q.exprs[e.raw]
     let next: u32 = depth + 1
     match node.kind {
@@ -1121,31 +1234,31 @@ priv fn expr_can_return_subtype(q: Query, e: ExprId, depth: u32) -> bool {
             if c.func is .BitNot { return false }
             if c.func is .Json(jf) && json_fn_returns_subtype(jf) { return true }
             let base: u64 = c.first.to_u64()
+            if !expr_args_in_bounds(q.args.len(), base, c.count.to_u64()) { return true }
             for k in 0..c.count.to_u64() {
                 if expr_can_return_subtype(q, q.args[base + k], next) { return true }
             }
             false
         }
-        .SetTest(x) => {
-            if x.id.to_u64() >= q.sets.len() { return false }
-            let set: Membership = q.sets[x.id]
-            let w: u64 = set.width.to_u64()
-            let base: u64 = set.probe_first.to_u64()
-            match x.kind {
-                .RowCase(arms) => {
-                    for r in 0..arms.to_u64() {
-                        if expr_can_return_subtype(q, q.args[base + w + r * (w + 1) + w], next) { return true }
-                    }
-                    expr_can_return_subtype(q, q.args[base + w + arms.to_u64() * (w + 1)], next)
+        .SetTest(x) => match x.kind {
+            .RowCase(arms) => {
+                let .Some((base, _, _)) = set_test_children(q, x) else { return true }
+                let w: u64 = q.sets[x.id].width.to_u64()
+                for r in 0..arms.to_u64() {
+                    if expr_can_return_subtype(q, q.args[base + w + r * (w + 1) + w], next) { return true }
                 }
-                .RowSubCase(arms) => {
-                    for r in 0..arms.to_u64() {
-                        if expr_can_return_subtype(q, q.args[base + r * (w + 1) + w], next) { return true }
-                    }
-                    expr_can_return_subtype(q, q.args[base + arms.to_u64() * (w + 1)], next)
-                }
-                _ => false,
+                expr_can_return_subtype(q, q.args[base + w + arms.to_u64() * (w + 1)], next)
             }
+            .RowSubCase(arms) => {
+                let .Some((base, _, _)) = set_test_children(q, x) else { return true }
+                let w: u64 = q.sets[x.id].width.to_u64()
+                for r in 0..arms.to_u64() {
+                    if expr_can_return_subtype(q, q.args[base + r * (w + 1) + w], next) { return true }
+                }
+                expr_can_return_subtype(q, q.args[base + arms.to_u64() * (w + 1)], next)
+            }
+            .DeferredErr(_) => false,
+            _ => false,
         }
         _ => false,
     }
@@ -1399,6 +1512,7 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
         for i in 0..q.subqueries.len() {
             let is_empty_in: bool = q.subqueries[i].empty_in
             if !q.subqueries[i].per_row && !is_empty_in { continue }
+            if spec_work_exhausted(env) { fail Error.ResourceLimit }
             let sub_orefs: u64 = env.outer_refs.len()
             env.statements = saved_stmts
             env.used_outer = false
@@ -1425,7 +1539,7 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
                 c_charge = 0
                 if !(kind is .Exists) && srel.cols.len() != 1 { fail Error.Unsupported }
                 if is_empty_in {
-                    env.outer_refs.truncate(sub_orefs)
+                    truncate_outer_refs(mut env, sub_orefs)
                 } else {
                     if env.used_outer && env.min_outer_depth < min_seen { min_seen = env.min_outer_depth }
                     if env.min_non_trig_depth < min_nt_seen { min_nt_seen = env.min_non_trig_depth }
@@ -1436,6 +1550,8 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
                 }
             }
             if saved_ei_td is .Some(td) { restore_temp_desc(mut env, move td) }
+            if env.statements > saved_stmts { charge_spec_work(mut env, env.statements - saved_stmts) }
+            env.statements = saved_stmts
             if step_res is .Err(e) { fail e }
         }
     }
@@ -1457,10 +1573,13 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
             kept.push(pair)
         }
     }
-    env.outer_refs.truncate(saved_orefs)
-    if res is .Ok {
-        for pair in kept { env.outer_refs.push(pair) }
+    truncate_outer_refs(mut env, saved_orefs)
+    let keep_res = try {
+        if res is .Ok && saved_desc {
+            for pair in kept { push_outer_ref(mut env, pair)? }
+        }
     }
+    if keep_res is .Err { truncate_outer_refs(mut env, saved_orefs) }
     q.per_row_need_cols = move need
     if min_seen < cur_depth {
         q.uses_outer = true
@@ -1479,9 +1598,10 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
         env.min_outer_depth = saved_min_d
     }
     if res is .Err(e) { fail e }
+    if keep_res is .Err(e) { fail e }
 }
 priv fn expr_has_nondet(q: Query, e: ExprId, depth: u32) -> bool {
-    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
     match q.exprs[e.raw].kind {
         .Alias(a) | .Neg(a) | .Not(a) | .Positive(a) => expr_has_nondet(q, a, depth + 1),
         .Bin(bn) => expr_has_nondet(q, bn.lhs, depth + 1) || expr_has_nondet(q, bn.rhs, depth + 1),
@@ -1492,12 +1612,14 @@ priv fn expr_has_nondet(q: Query, e: ExprId, depth: u32) -> bool {
             (lk.escape is .Some(es) && expr_has_nondet(q, es, depth + 1)),
         .InList(il) => {
             if il.count == 0 { return false }
+            if !expr_args_in_bounds(q.args.len(), il.first.to_u64(), il.count.to_u64()) { return true }
             if expr_has_nondet(q, il.operand, depth + 1) { return true }
             for k in 0..il.count.to_u64() { if expr_has_nondet(q, q.args[il.first.to_u64() + k], depth + 1) { return true } }
             false
         }
         .Call(c) => {
             if c.func is .Core(.Random | .RandomBlob) { return true }
+            if !expr_args_in_bounds(q.args.len(), c.first.to_u64(), c.count.to_u64()) { return true }
             for k in 0..c.count.to_u64() { if expr_has_nondet(q, q.args[c.first.to_u64() + k], depth + 1) { return true } }
             false
         }
@@ -2303,6 +2425,40 @@ priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: E
                         let sa: Vec<Affinity> = set.cols_aff.clone()
                         return row_between_need_sub(mut q, row, w, sk.view_of(), sa.view_of(), .None, base, base + w, negated, bmode, target, done, mut tmp, mut pinned, next)?
                     }
+                    .RowScalar(op, swapped, _) => {
+                        let kv: Val = match eval_and_pin_slot(mut q, row, x.probe, done, mut tmp, mut pinned)? {
+                            .Val(v) => v,
+                            .Defer(sj) => return .Defer(sj),
+                        }
+                        let set_p: Membership = q.sets[x.id]
+                        let hit_row: Option<u64> = .None
+                        if !(kv is .Null) {
+                            let kmark: u64 = tmp.len()
+                            set_key_append(kv, set_p.probe_mode, set_p.coll, Buf { row: row.payload, lits: q.lits.view_of(), agg: b"" }, mut tmp)
+                            let pos: Option<u64> = (try set_p.index.index_of_slice(tmp.view_range(kmark, tmp.len()))).ok()
+                            tmp.truncate(kmark)
+                            if pos is .Some(i) {
+                                let at: u64 = set_p.index.values_view()[i]
+                                if at >= SET_ERR_BIT {
+                                    let ei: u64 = at - SET_ERR_BIT
+                                    if ei < set_p.errs.len() { fail set_p.errs[ei] }
+                                    fail Error.Corrupt
+                                }
+                                if w > 0 && at < set_p.payload.len() / w { hit_row = .Some(at) }
+                            }
+                        }
+                        let sk: Vec<Val> = match hit_row {
+                            .Some(at) => {
+                                let v: Vec<Val> = Vec.with_capacity(w)
+                                for k in 0..w { v.push(set_p.payload[at * w + k]) }
+                                move v
+                            }
+                            .None => [],
+                        }
+                        let sa: Vec<Affinity> = set_p.cols_aff.clone()
+                        let (hit, _) = row_vals_vs_exprs_need_sub(mut q, row, op, swapped, w, sk.view_of(), sa.view_of(), .None, base, target, false, done, mut tmp, mut pinned, next)?
+                        return hit
+                    }
                     _ => {
                         for k in 0..n {
                             let ae: ExprId = q.args[base + k]
@@ -2368,9 +2524,34 @@ priv fn sub_needed_for_proj(mut q: Query, row: RowView, target: ExprId, done: [b
     .Need
 }
 
+priv fn reset_per_row_state(
+    mut q: Query,
+    mut env: Scope,
+    mut pinned: Vec<(u32, ExprKind, JsonLit)>,
+    base_lits: u64,
+    base_sets: u64,
+    mut set_charge: u64,
+    saved_orefs: u64,
+) {
+    restore_pinned(mut q, mut pinned)
+    q.lits.truncate(base_lits)
+    q.sets.truncate(base_sets)
+    env.retained -= set_charge
+    set_charge = 0
+    truncate_outer_refs(mut env, saved_orefs)
+    for si in 0..q.subqueries.len() {
+        if q.subqueries[si].per_row {
+            let tr = q.subqueries[si].target.raw
+            q.exprs[tr].kind = ExprKind.Lit(Val.Null)
+            q.exprs[tr].json_lit = .None
+        }
+    }
+}
+
 priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
     let mat = relation()
-    let pushed_order_strips: bool = false
+    // Compute while q.order is still unpinned so pinning absorbed constants cannot mask subtype stripping.
+    let order_strips: bool = order_strips_tvf_subtype(q, t)
     let scan_out: Outcome = {
         let q_saved_o = std.mem.replace(mut q.outer, .None)
         let q_saved_e = std.mem.replace(mut q.outer_extra, [])
@@ -2403,9 +2584,9 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
             if hit { break true }
         } else { false }
         if !q.distinct && !order_uses_per_row {
-            pushed_order_strips = order_strips_tvf_subtype(q, t)
             q_scan.limit = q.limit
             q_scan.offset = q.offset
+            if q.order.len() == 0 && q.offset == 0 && q.skip_proj > 0 { q_scan.skip_proj = q.skip_proj }
             q.order.clear()
             q.limit = .None
             q.offset = 0
@@ -2468,6 +2649,8 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
     let pinned: Vec<(u32, ExprKind, JsonLit)> = []
     let saved_stmts = env.statements
     let saved_spec = env.spec_work
+    let max_stmts = saved_stmts
+    let max_spec = saved_spec
     let saved_desc = env.describe_only
     let saved_floor = env.cte_cache_floor
     let saved_track = env.tracking
@@ -2519,6 +2702,8 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
             let (no, ne, _) = build_row_outer_scopes(q, t, rid, cvals, saved_o, saved_e.view_of(), s, false, false)
             env.outer = move no
             env.outer_extra = move ne
+            env.statements = saved_stmts
+            env.spec_work = saved_spec
             let saved_row_td: Vec<TempDescEntry> = enter_temp_desc(mut env)
             let done: Vec<bool> = Vec.filled(q.subqueries.len(), false)
             let in_stack: Vec<bool> = Vec.filled(q.subqueries.len(), false)
@@ -2545,8 +2730,8 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                             q.exprs[target.raw].json_lit = .None
                             continue
                         }
-                env.statements = saved_stmts
-                env.spec_work = saved_spec
+                if env.correlated_execs >= MAX_CORRELATED_EXECS { fail Error.ResourceLimit }
+                env.correlated_execs += 1
                 env.used_outer = false
                 env.min_non_trig_depth = std.u32.MAX
                 env.min_outer_depth = std.u32.MAX
@@ -2585,33 +2770,25 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
             }
             restore_temp_desc(mut env, move saved_row_td)
             if sub_res is .Err(se) { fail se }
+            if env.statements > max_stmts { max_stmts = env.statements }
+            if env.spec_work > max_spec { max_spec = env.spec_work }
             for ci in 0..q.cols.len() { let _ = pin_absorbed_consts(mut q, q.cols[ci].expr, mut pinned, 0) }
+            for oi in 0..q.order.len() { let _ = pin_absorbed_consts(mut q, q.order[oi].expr, mut pinned, 0) }
             emit(mut p, q, rv, no_tail(), mut acc, mut out)?
-            restore_pinned(mut q, mut pinned)
-            q.lits.truncate(base_lits)
-            q.sets.truncate(base_sets)
-            env.retained -= set_charge
-            set_charge = 0
-            for si in 0..q.subqueries.len() {
-                if q.subqueries[si].per_row {
-                    let tr = q.subqueries[si].target.raw
-                    q.exprs[tr].kind = ExprKind.Lit(Val.Null)
-                    q.exprs[tr].json_lit = .None
-                }
-            }
+            reset_per_row_state(mut q, mut env, mut pinned, base_lits, base_sets, mut set_charge, saved_orefs)
         }
     }
-    restore_pinned(mut q, mut pinned)
-    q.lits.truncate(base_lits)
+    if env.statements > max_stmts { max_stmts = env.statements }
+    if env.spec_work > max_spec { max_spec = env.spec_work }
+    reset_per_row_state(mut q, mut env, mut pinned, base_lits, base_sets, mut set_charge, saved_orefs)
     env.outer = move saved_o
     env.outer_extra = move saved_e
-    env.retained -= row_charge + set_charge
-    env.statements = saved_stmts
-    env.spec_work = saved_spec
+    env.retained -= row_charge
+    env.statements = max_stmts
+    env.spec_work = max_spec
     env.describe_only = saved_desc
     env.cte_cache_floor = saved_floor
     env.tracking = saved_track
-    env.outer_refs.truncate(saved_orefs)
     if min_seen < cur_depth {
         q.uses_outer = true
         if min_seen < q.min_outer_depth { q.min_outer_depth = min_seen }
@@ -2630,7 +2807,11 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
     }
     if loop_res is .Err(e) { fail e }
     let done = finish(q, t, scan_out.plan, mode, move acc, mut rel, mut out)?
-    if pushed_order_strips {
+    if mat.skipped > 0 && (mode.destination is .Typed) {
+        rel.skipped += mat.skipped
+        done.rows += mat.skipped
+    }
+    if order_strips {
         for row in mut rel.rows { row.col0_json = false }
     }
     done

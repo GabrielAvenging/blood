@@ -815,7 +815,7 @@ priv fn hash_worktree_entry(
         },
         .File => {
             let raw: std.bytes.Bytes = try {
-                std.sys.Fs.read_regular_bounded(abs_path, MAX_WORKTREE_FILE)?
+                std.sys.Fs.read_regular_bounded_nofollow(abs_path, MAX_WORKTREE_FILE)?
             } catch {
                 std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail git.Error.ObjectTooLarge { size: MAX_WORKTREE_FILE },
                 _ => ?,
@@ -826,6 +826,16 @@ priv fn hash_worktree_entry(
         },
         .Dir | .Other => (0x4000u32, git.Oid.zero(fmt)),
     }
+}
+
+/// Deleted diff for an index entry whose worktree path cannot be present.
+priv fn deleted_worktree_entry(ix: git.index.Index, idx: u64) -> Option<FileDiff> {
+    let .Some(e) = ix.entry(idx) else { return .None }
+    .Some(FileDiff {
+        path: std.text.from_utf8_lossy(e.path(ix)), kind: DeltaKind.Deleted,
+        old_mode: canonical_file_mode(e.mode), new_mode: 0u32,
+        old_oid: ix.entry_oid(idx), new_oid: .None,
+    })
 }
 
 /// Compares one stage-0 index entry at an already-constructed `abs_path` against the working tree,
@@ -846,13 +856,7 @@ pub fn check_worktree_entry_at(
         std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => .None,
         _ => ?,
     }
-    let .Some(st) = st_opt else {
-        return .Some(FileDiff {
-            path: std.text.from_utf8_lossy(e.path(ix)), kind: DeltaKind.Deleted,
-            old_mode: old_mode, new_mode: 0u32,
-            old_oid: ix.entry_oid(idx), new_oid: .None,
-        })
-    }
+    let .Some(st) = st_opt else { return deleted_worktree_entry(ix, idx) }
     if e.intent_to_add() {
         if st.kind is std.sys.FileKind.Dir {
             return .Some(FileDiff {
@@ -933,6 +937,53 @@ pub fn check_worktree_entry_at(
     })
 }
 
+/// Whether every intermediate component of `rel` is a real directory below `root`.
+/// A missing, non-directory, or symlink component makes the tracked leaf absent, matching Git.
+priv fn worktree_parents_real(root: str, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let cur: str = root.clone()
+    let start: u64 = 0u64
+    for i in 0u64..rel.len() {
+        if rel.byte(i) != '/' { continue }
+        if i == start { return false }
+        let seg: str = rel[start..i].clone()
+        if seg == "." || seg == ".." { return false }
+        cur = std.path.join_in(flavor, cur, seg)
+        let st: std.sys.Stat = try { std.sys.Fs.lstat(cur)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return false,
+            std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return false,
+            _ => ?,
+        }
+        if !(st.kind is std.sys.FileKind.Dir) { return false }
+        start = i + 1u64
+    }
+    true
+}
+
+/// Checks a worktree entry only after proving its intermediate parents are real directories.
+/// Consecutive sorted entries with the same verified parent avoid repeating those `lstat` calls.
+priv fn check_worktree_entry_below(
+    root: str,
+    rel: str,
+    abs_path: str,
+    ix: git.index.Index,
+    idx: u64,
+    index_mtime_s: i64,
+    mut verified_parent: Option<str>,
+) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let slash: Option<u64> = std.bytes.rfind_byte(rel, '/')
+    let parent_len: u64 = match slash { .Some(i) => i, .None => 0u64 }
+    let parent: str = rel[0u64..parent_len].clone()
+    let cache_hit: bool = match verified_parent { .Some(p) => p == parent, .None => false }
+    if !cache_hit {
+        if parent.len() > 0u64 && !worktree_parents_real(root, rel)? {
+            return deleted_worktree_entry(ix, idx)
+        }
+        verified_parent = .Some(parent)
+    }
+    check_worktree_entry_at(abs_path, ix, idx, index_mtime_s)?
+}
+
 /// Compares one stage-0 index entry against the working tree, using stat-cache fast-path with
 /// racy-git protection (`index_mtime_s`). Returns `None` when clean.
 pub fn check_worktree_entry(
@@ -945,7 +996,8 @@ pub fn check_worktree_entry(
     if !e.stage0() || e.skip_worktree() { return .None }
     let rel: str = std.text.from_utf8_lossy(e.path(ix))
     let abs: str = std.path.join_in(std.path.host_flavor(), repo.root, rel)
-    check_worktree_entry_at(abs, ix, idx, index_mtime_s)?
+    let verified_parent: Option<str> = .None
+    check_worktree_entry_below(repo.root, rel, abs, ix, idx, index_mtime_s, mut verified_parent)?
 }
 
 /// Diffs stage-0 entries in `ix` (parsed with `include_oids: true`) against the working tree.
@@ -961,16 +1013,15 @@ pub fn diff_index_to_worktree(
     let flavor: std.path.PathFlavor = std.path.host_flavor()
     let is_win: bool = flavor is std.path.PathFlavor.Windows
     let path_scratch: str = std.text.with_capacity(repo.root.len() + 256u64)
+    let verified_parent: Option<str> = .None
     for i in 0u64..ix.len() {
         let .Some(e) = ix.entry(i) else { continue }
         if !e.stage0() || e.skip_worktree() { continue }
-        if has_prefix {
-            let p: str = std.text.from_utf8_lossy(e.path(ix))
-            if !matches_prefix(p, options.prefix) { continue }
-        }
+        let rel: str = std.text.from_utf8_lossy(e.path(ix))
+        if has_prefix && !matches_prefix(rel, options.prefix) { continue }
         if is_win {
-            let abs: str = std.path.join_in(flavor, repo.root, std.text.from_utf8_lossy(e.path(ix)))
-            if check_worktree_entry_at(abs, ix, i, index_mtime_s)? is .Some(fd) {
+            let abs: str = std.path.join_in(flavor, repo.root, rel)
+            if check_worktree_entry_below(repo.root, rel, abs, ix, i, index_mtime_s, mut verified_parent)? is .Some(fd) {
                 out.push(fd)
             }
         } else {
@@ -982,7 +1033,7 @@ pub fn diff_index_to_worktree(
             if !utf8_ok {
                 std.text.push(mut path_scratch, std.text.from_utf8_lossy(raw))
             }
-            if check_worktree_entry_at(path_scratch, ix, i, index_mtime_s)? is .Some(fd) {
+            if check_worktree_entry_below(repo.root, rel, path_scratch, ix, i, index_mtime_s, mut verified_parent)? is .Some(fd) {
                 out.push(fd)
             }
         }

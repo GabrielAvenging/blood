@@ -2,15 +2,6 @@
 /// string-keyed hash, equality and 16-lane home-group helpers they share with [[seek_str]].
 namespace std;
 
-
-/// Packs a `1..=3` byte slice into `b[0] | (b[n >> 1] << 8) | (b[n - 1] << 16) | (n << 24)`:
-/// bit-identical to [[hash_bytes]] for `1 <= n <= 3` and injective on `1..=3` byte strings.
-@inline(always)
-@overflow(wrap)
-priv fn pack_bytes1_3(b: [u8], n: u64) -> u64 {
-    b[0].to_u64() | (b[n >> 1].to_u64() << 8) | (b[n - 1].to_u64() << 16) | (n << 24)
-}
-
 /// Outcome of an inline `0..=16` byte borrowed-`str` home-group probe:
 /// - `Hit`: matched at dense entry `index`.
 /// - `EmptyGroup`: zero lanes in the home group equal `key`, and `slot` is the first `0x80` lane
@@ -27,10 +18,11 @@ priv enum SeekStrHome {
     Cold,
 }
 
-/// Monomorphic loopless home-group probe for all `0..=16` byte borrowed `str` keys, shared across
-/// [[seek_str]], [[std.Map.ensure_str]], [[std.Map.insert_str_view]], and
-/// [[std.Map.update_or_insert_str]]. Uses one SIMD control load site across `0`, `1..=3`,
-/// `4..=7`, and `8..=16` byte keys with zero `memcmp` calls and zero out-parameter stack stores.
+/// Finishes a home-group probe when `ms == 0`, the first matching lane did not equal `key`, or
+/// (defensively) `s >= idx.len()` or `e0 >= keys.len()`. Callers pass an even aligned `g2` so
+/// `(g2 << 3) | (free.trailing_zeros() & 15)` indexes into the 16-lane group: returns
+/// [[SeekStrHome.EmptyGroup]] when at most one lane matched `h2` (`(ms & (ms - 1)) == 0`) and an
+/// empty (`0x80`) lane exists in `v`, otherwise [[SeekStrHome.Slow]].
 @inline(always)
 @overflow(wrap)
 priv fn probe_str_finish(v: simd<u8, 16>, g2: u64, ms: u32, mixed: u64) -> SeekStrHome {
@@ -45,6 +37,12 @@ priv fn probe_str_finish(v: simd<u8, 16>, g2: u64, ms: u32, mixed: u64) -> SeekS
     }
 }
 
+/// Monomorphic loopless home-group probe for all `0..=16` byte borrowed `str` keys, called by
+/// [[seek_str]], [[std.Map.ensure_str]], [[std.Map.insert_str_view]], and
+/// [[std.Map.update_or_insert_str]]. Returns [[SeekStrHome.Cold]] with zero SIMD control loads
+/// when `ctrl.len() < 2` or `key.len > 16`; otherwise it performs one SIMD control load per call
+/// across `0`, `1..=3`, `4..=7`, and `8..=16` byte keys with zero `memcmp` calls and zero
+/// out-parameter stack stores.
 @inline(always)
 @overflow(wrap)
 priv fn probe_str_home(ctrl: buf<u64>, idx: buf<u32>, keys: buf<str>, key: str) -> SeekStrHome {
@@ -97,7 +95,7 @@ priv fn probe_str_home(ctrl: buf<u64>, idx: buf<u32>, keys: buf<str>, key: str) 
         return probe_str_finish(v, g2, ms, mixed)
     }
     if n > 0 {
-        let packed: u64 = pack_bytes1_3(kb, n)
+        let packed: u64 = hash_short1_3(kb[0], kb[n >> 1], kb[n - 1], n)
         let mixed: u64 = swar_mix(packed)
         let g2: u64 = mixed & (nw - 2)
         let v: simd<u8, 16> = ctrl_load16(ctrl, g2)
@@ -109,7 +107,7 @@ priv fn probe_str_home(ctrl: buf<u64>, idx: buf<u32>, keys: buf<str>, key: str) 
                 if e0 < keys.len() {
                     let cand: str = keys.get(e0)
                     let cb: [u8] = cand
-                    if cb.len == n && pack_bytes1_3(cb, n) == packed {
+                    if cb.len == n && hash_short1_3(cb[0], cb[n >> 1], cb[n - 1], n) == packed {
                         return SeekStrHome.Hit { index: e0 }
                     }
                 }
@@ -183,14 +181,16 @@ priv impl MapKeyMatch<str> for StrKeyMatch {
 }
 
 /// Out-of-line continuation probing a `Map<str, V>` by borrowed `view str` with precomputed
-/// `mixed`, zero string clones, and zero heap allocations. Callers ([[probe_str_home]],
-/// [[ensure_str_cold_v]], [[std.Map.insert_str_view_cold]]) already checked and rejected the home
-/// group's first `h2` match, so `step2 == 0` clears the lowest set match bit.
+/// `mixed`, zero string clones, and zero heap allocations. Direct callers
+/// ([[ensure_str_slow_v]], [[std.Map.insert_str_view_slow]], and [[update_or_insert_str_slow]])
+/// are reached after an upstream home-group probe ([[probe_str_home]] or
+/// [[probe_str_cold_home]]) already checked and rejected the home group's first `h2` match when
+/// present, so `step2 == 0` clears the lowest set match bit.
 @overflow(wrap)
 priv fn map_probe_slot_str<V>(m: Map<str, V>, key: str, mixed: u64) -> MapSlot { map_probe_with<str, V, StrKeyMatch>(m, key, mixed, StrKeyMatch {}) }
 
 /// The first free (`0x80`) table slot across all 16 lanes of `key`'s home SIMD group when
-/// `TOMB_BIT` is clear (`growth_left.to_i64() > 0`), or [[NO_ENTRY]].
+/// `nw >= 2`, `TOMB_BIT` is clear, and load headroom remains (`growth_left.to_i64() > 0`), or [[NO_ENTRY]].
 @inline
 @overflow(wrap)
 priv fn map_str_home_slot(ctrl: buf<u64>, growth_left: u64, mixed: u64, nw: u64) -> u64 {
@@ -212,30 +212,74 @@ priv fn ensure_str_miss_v<V>(mut m: Map<str, V>, key: view str, move val: V, slo
     ensure_str_slow_v<V>(mut m, key, move val, mixed)
 }
 
+/// Outcome of the monomorphic `@cold` home-group probe used by [[ensure_str_cold_v]],
+/// [[std.Map.insert_str_view_cold]], and [[update_or_insert_str_cold]]:
+/// - `Init`: table is empty (`ctrl.len() < 2`); caller inserts the first entry with `mixed`.
+/// - `Hit`: `index` (`< keys.len()` and `< key_limit`) is the home group's first `h2` match and
+///   equals `key`.
+/// - `Empty`: [[home_first_entry]] returned [[NO_ENTRY]] (`ms == 0` or the first `h2` match lane
+///   is outside `idx`) and `slot` is a free `0x80` lane in the home group with `TOMB_BIT` clear
+///   and `growth_left > 0`.
+/// - `Slow`: non-matching or out-of-bounds/out-of-limit first `h2` match (`e0 >= keys.len()` or
+///   `e0 >= key_limit`), full 16-lane home group, exhausted load headroom (`growth_left == 0`), or
+///   table-wide `TOMB_BIT` set on `Map.growth_left`; caller continues into its overflow probe
+///   using `mixed`.
+@derive(Copy)
+priv enum ColdStrHome {
+    Init { mixed: u64 },
+    Hit { index: u64 },
+    Empty { slot: u64, mixed: u64 },
+    Slow { mixed: u64 },
+}
+
+/// Monomorphic `@cold` hash and home-group probe for empty tables or keys longer than 16 bytes,
+/// consolidating the cold dispatch skeleton for [[ensure_str_cold_v]],
+/// [[std.Map.insert_str_view_cold]], and [[update_or_insert_str_cold]].
+@cold
+@overflow(wrap)
+priv fn probe_str_cold_home(
+    ctrl: buf<u64>, idx: buf<u32>, keys: buf<str>, growth_left: u64, key_limit: u64, key: str,
+) -> ColdStrHome {
+    let mixed: u64 = swar_mix(hash_bytes(key))
+    let nw: u64 = ctrl.len()
+    if nw < 2 {
+        return ColdStrHome.Init { mixed }
+    }
+    let e0: u64 = home_first_entry(ctrl, idx, nw, mixed)
+    if e0 == NO_ENTRY {
+        let slot: u64 = map_str_home_slot(ctrl, growth_left, mixed, nw)
+        if slot != NO_ENTRY {
+            return ColdStrHome.Empty { slot, mixed }
+        }
+        return ColdStrHome.Slow { mixed }
+    }
+    if e0 < keys.len() && e0 < key_limit && map_str_eq_slow(keys.get(e0), key) {
+        return ColdStrHome.Hit { index: e0 }
+    }
+    ColdStrHome.Slow { mixed }
+}
+
 /// Out-of-line cold path for [[std.Map.ensure_str]] on empty tables or keys longer than 16 bytes:
-/// hashes `key` once, checks the home group (returning on hit or inserting straight into a free
-/// 16-lane home slot on `ms == 0`), and continues into [[ensure_str_slow_v]] only on collision/overflow.
+/// delegates the home-group probe to [[probe_str_cold_home]], returning on hit or inserting
+/// straight into a free 16-lane home slot, and continues into [[ensure_str_slow_v]] when
+/// [[probe_str_cold_home]] returns [[ColdStrHome.Slow]] (collision, out-of-bounds or out-of-limit
+/// index, full 16-lane home group, exhausted `growth_left`, or table-wide `TOMB_BIT`).
 @cold
 @overflow(wrap)
 priv fn ensure_str_cold_v<V>(mut m: Map<str, V>, key: view str, move val: V) -> u64 {
-    let mixed: u64 = swar_mix(hash_bytes(key))
-    let nw: u64 = m.ctrl.len()
-    if nw < 2 {
-        let owned: str = key.to_owned()
-        map_init_first<str, V>(mut m, move owned, move val, mixed)
-        return 0
-    }
-    let e0: u64 = home_first_entry(m.ctrl, m.idx, nw, mixed)
-    if e0 == NO_ENTRY {
-        let slot: u64 = map_str_home_slot(m.ctrl, m.growth_left, mixed, nw)
-        if slot != NO_ENTRY {
+    match probe_str_cold_home(m.ctrl, m.idx, m.keys, m.growth_left, m.keys.len(), key) {
+        ColdStrHome.Init { mixed } => {
             let owned: str = key.to_owned()
-            return map_commit_home<str, V>(mut m, slot, mixed, move owned, move val)
-        }
-        return ensure_str_slow_v<V>(mut m, key, move val, mixed)
+            map_init_first<str, V>(mut m, move owned, move val, mixed)
+            0
+        },
+        ColdStrHome.Empty { slot, mixed } => {
+            let owned: str = key.to_owned()
+            map_commit_home<str, V>(mut m, slot, mixed, move owned, move val)
+        },
+        ColdStrHome.Hit { index } => index,
+        ColdStrHome.Slow { mixed } => ensure_str_slow_v<V>(mut m, key, move val, mixed),
     }
-    if e0 < m.keys.len() && map_str_eq_slow(m.keys.get(e0), key) { return e0 }
-    ensure_str_slow_v<V>(mut m, key, move val, mixed)
 }
 
 /// Entry index of borrowed `key` in `m`, or [[NO_ENTRY]]: resolves `0..=16`B home-group hits and
@@ -329,29 +373,18 @@ pub fn std.Map.insert_str_view<V>(mut m: Map<str, V>, key: view str, move val: V
 @cold
 @overflow(wrap)
 priv fn std.Map.insert_str_view_cold<V>(mut m: Map<str, V>, key: view str, move val: V) {
-    let mixed: u64 = swar_mix(hash_bytes(key))
-    let nw: u64 = m.ctrl.len()
-    if nw < 2 {
-        let owned: str = key.to_owned()
-        map_init_first<str, V>(mut m, move owned, move val, mixed)
-        return
-    }
-    let e0: u64 = home_first_entry(m.ctrl, m.idx, nw, mixed)
-    if e0 == NO_ENTRY {
-        let slot: u64 = map_str_home_slot(m.ctrl, m.growth_left, mixed, nw)
-        if slot != NO_ENTRY {
+    match probe_str_cold_home(m.ctrl, m.idx, m.keys, m.growth_left, m.values.len(), key) {
+        ColdStrHome.Init { mixed } => {
+            let owned: str = key.to_owned()
+            map_init_first<str, V>(mut m, move owned, move val, mixed)
+        },
+        ColdStrHome.Empty { slot, mixed } => {
             let owned: str = key.to_owned()
             let _ = map_commit_home<str, V>(mut m, slot, mixed, move owned, move val)
-            return
-        }
-        Map.insert_str_view_slow<V>(mut m, key, move val, mixed)
-        return
+        },
+        ColdStrHome.Hit { index } => m.values.set(index, move val),
+        ColdStrHome.Slow { mixed } => Map.insert_str_view_slow<V>(mut m, key, move val, mixed),
     }
-    if e0 < m.keys.len() && e0 < m.values.len() && map_str_eq_slow(m.keys.get(e0), key) {
-        m.values.set(e0, move val)
-        return
-    }
-    Map.insert_str_view_slow<V>(mut m, key, move val, mixed)
 }
 
 /// [[std.Map.insert_str_view]] once [[probe_str_home]] proved `key` is absent from its home group

@@ -1,6 +1,6 @@
 # arrow
 
-Pure-Blood, zero-`unsafe` Apache Arrow columnar arrays, validity bitmaps, O(1) zero-copy slicing,
+Pure-Blood, zero-`unsafe` Apache Arrow columnar arrays, validity bitmaps, zero-copy slicing,
 schemas, record batches, SIMD/SWAR compute kernels, and interoperable Arrow IPC (Streaming and
 Random-Access File / Feather v2 formats, with optional `LZ4_FRAME` and `ZSTD` body compression).
 No capabilities required, no FFI (`caps: []`).
@@ -25,7 +25,9 @@ No capabilities required, no FFI (`caps: []`).
   `count_set_bits`, `copy_bit_slice`
 - **Schema & Batches:** `DataType`, `TimeUnit`, `DictKeyType`, `Field`, `MetadataEntry`, `Schema`
   (`index_of`, `project`, `validate`), `RecordBatch` (`new`, `with_row_count`, `new_empty`,
-  `column`, `column_by_name`, `project`, O(1) `into_slice`, compact `slice`), `BatchLayout`
+  `column`, `column_by_name`, `project`, zero-copy `into_slice` (O(columns) with column-vector
+  allocation across top-level and nested structs, plus O(len) per partially null column
+  including nested struct children), compact `slice`), `BatchLayout`
 - **Arrays & Builders:** `Array`, `NullArray`, `BooleanArray`, `PrimitiveArray`, `BinaryArray`,
   `FixedSizeBinaryArray`, `ListArray`, `FixedSizeListArray`, `StructArray`, `DictionaryArray`,
   `PrimitiveView`, `BoolView`, `BinaryView`, `FixedSizeBinaryView`, typed builders
@@ -42,7 +44,8 @@ No capabilities required, no FFI (`caps: []`).
     zero-copy over `[u8]`), `write_stream`, `write_stream_with`, `read_stream`, `read_stream_with`
   - **File format (Feather v2):** `FileWriter`, `FileReader` (`num_batches`, `read_batch`,
     `read_batch_layout`), `write_file`, `write_file_with`, `read_file`, `read_file_with`
-  - **Options:** `IpcWriteOptions` (`alignment: 8 | 64`, `compression: .None | .Lz4Frame | .Zstd`),
+  - **Options:** `IpcWriteOptions` (`alignment: 8 | 64` (other values coerce to `8`),
+    `compression: .None | .Lz4Frame | .Zstd`),
     `IpcReadOptions` (`max_message_bytes`, `max_decompressed_bytes`)
 
 ## Scope & Limitations
@@ -50,11 +53,19 @@ No capabilities required, no FFI (`caps: []`).
 - **Supported endianness:** Little-endian Arrow IPC (`Endianness.Little`) only; big-endian schemas
   fail closed with `Error.UnsupportedType`.
 - **Omitted Arrow types:** `Float16`, `Decimal256`, `Interval`, `Map`, `Union` (dense/sparse),
-  `RunEndEncoded`, `Utf8View` / `BinaryView` / `ListView` / `LargeListView`, and `Tensor` /
-  `SparseTensor` IPC messages fail closed with `Error.UnsupportedType`.
-- **Zero-copy `BatchLayout`:** Applies to uncompressed flat columns; compressed or nested/dictionary
-  batches use owned `next_batch` / `read_batch`.
-- **Delta dictionaries:** `isDelta: true` concatenation supports primitive and binary/UTF-8
-  dictionary values; nested delta dictionaries fail closed with `Error.UnsupportedType`.
-- **Compute scope:** Provides core scan, reduction, predicate, and filter kernels for flat columns;
-  nested filter/take, hash joins, and sorting are outside this package.
+  `RunEndEncoded`, and `Utf8View` / `BinaryView` / `ListView` / `LargeListView` fail closed with
+  `Error.UnsupportedType`; `Tensor` and `SparseTensor` IPC messages fail closed with
+  `Error.InvalidHeader`.
+- **Zero-copy `BatchLayout`:** Applies to uncompressed flat columns; typed view accessors are
+  `primitive_view`, `bool_view`, and `binary_view` (there is no `fixed_size_binary_view` or
+  `null_view` — `FixedSizeBinary` and `Null` columns are exposed via `column_span`). Compressed or
+  nested/dictionary batches use owned `next_batch` / `read_batch`.
+- **Delta dictionaries:** `isDelta: true` concatenation onto an existing dictionary supports
+  primitive, boolean, fixed-size binary, and binary/UTF-8 (including large) dictionary values;
+  concatenating `Null` or nested (including dictionary-valued) values fails closed with
+  `Error.UnsupportedType`.
+- **Compute scope:** Provides core scan, reduction, predicate, and filter kernels for flat
+  columns. `filter_array` and `filter_batch` support `Null`, `Boolean`, fixed-width primitive, and
+  variable-size binary/UTF-8 (`BinaryArray`) columns; `FixedSizeBinary`, nested, and dictionary
+  columns fail closed with `Error.UnsupportedType`. Take, hash joins, and sorting are outside this
+  package.

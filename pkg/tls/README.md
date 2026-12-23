@@ -37,9 +37,9 @@ authentication, `rsa_pss_pss_*` leaf signing or OCSP/CRL checking.
 `write` sends a buffer and empties it.
 
 ```blood
-fn connect(cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Session needs { Net } fails { Error } {
+fn connect(move cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Session needs { Net } fails { Error } {
     defer Net.write(mut tx) // a step that fails leaves its alert in `tx`: send it on every way out
-    loop (hs: TlsHandshake = TlsHandshake.client(cfg, seed, now)) {
+    loop (hs: TlsHandshake = TlsHandshake.client(move cfg, seed, now)) {
         match hs.step(mut rx, mut tx)? {
             Progress.Established { session, peer } => break session
             Progress.NeedMore { hs: waiting } => {
@@ -51,6 +51,11 @@ fn connect(cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp, mut rx: s
     }
 }
 ```
+
+`TlsHandshake.client` consumes its configuration without copying the trust store. To reuse one
+configuration for several connections, build a `Client.from_config(move cfg)`, start each with
+`client.handshake(seed, now)`, and call `client.close()` when done. In-flight handshakes keep the
+shared roots alive independently of the client owner.
 
 Call `tx.reserve(tls.sealed_len(plain.len))` before `session.seal(plain, mut tx)`. Writes become
 records of at most 16,384 content bytes. The receiver checks the 16,640-byte ciphertext ceiling

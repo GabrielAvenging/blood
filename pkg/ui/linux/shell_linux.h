@@ -44,6 +44,7 @@
 #  define UI_LINUX_HAS_XRANDR 0
 #endif
 #include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #ifndef UI_LINUX_A11Y_ENABLED
@@ -86,6 +87,17 @@
 #define MOD_REPEAT  16u
 _Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
 
+// Events from blood_ui_post_event, apart from the shell's own inbox so that a producer on any
+// thread can never use up the room compositor events need. Guarded by LinuxShell.mu.
+typedef struct LinuxPosts {
+    HostEvent ring[INBOX_CAP];
+    uint32_t  head, tail;
+    uint32_t  lead; // posts to deliver before the shell's next event
+    bool      quit_pending;
+    uint32_t  quit_pending_mods;
+    uint64_t  quit_pending_ns;
+} LinuxPosts;
+
 typedef struct LinuxShell {
     UiSurfaceKind kind;
     UiGpu        *gpu;
@@ -94,7 +106,7 @@ typedef struct LinuxShell {
     float         ui_scale;
     float         min_w_pt;
     float         min_h_pt;
-    bool          fullscreen;
+    bool          fullscreen; // as last asked for; a hidden Wayland window comes back this way
     bool          animating;
     atomic_bool   dead;
     bool          focused;
@@ -169,6 +181,7 @@ typedef struct LinuxShell {
     bool                  configured;
     int32_t               pending_w, pending_h;
     bool                  pending_full;
+    bool                  acked_full; // the last acked configure was fullscreen
     double                ptr_x, ptr_y;
     bool                  axis_fine;
 
@@ -176,6 +189,8 @@ typedef struct LinuxShell {
     struct xkb_context   *xkb_ctx;
     struct xkb_keymap    *xkb_map;
     struct xkb_state     *xkb_st;
+    struct xkb_compose_state *compose; // NULL without a Compose table: keys then type as they are
+    bool                  compose_held; // the last key went into a sequence, so its repeats type nothing
     int32_t               rep_rate;
     int32_t               rep_delay_ms;
     bool                  rep_active;
@@ -196,6 +211,8 @@ typedef struct LinuxShell {
     // Latched by X11 expose/map and Wayland frame_done on skipped frames; drained as EV_RESIZE
     // with the current dimensions.
     bool              repaint_pending;
+    // Zero until a full poll leaves the repaint behind, then one more than the inbox events ahead of it.
+    uint32_t          repaint_turn; // guarded by mu
     bool              x11_has_xkb;
     bool              x11_mods_valid;
     bool              x11_mods_dirty;
@@ -224,12 +241,16 @@ typedef struct LinuxShell {
     pthread_mutex_t mu;
     bool            mu_init;
     int             wake_fds[2];
+    bool            fd_waiting; // guarded by g_fd_mu
+    bool            fd_first;
+    uint32_t        fd_next;
     UiShellCore     core;
     HostEvent inbox[INBOX_CAP];
     uint32_t  head, tail;
     bool      quit_pending;
     uint32_t  quit_pending_mods;
     uint64_t  quit_pending_ns;
+    LinuxPosts posts;
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     UiLinuxA11y *a11y;
 #endif
@@ -269,6 +290,7 @@ UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
 #endif
 UI_LINUX_INTERNAL void     ui_linux_push(LinuxShell *s, HostEvent ev);
 UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
+UI_LINUX_INTERNAL int      ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout);
 UI_LINUX_INTERNAL void     drain_wake(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_focus(LinuxShell *s, bool on);
 UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);
@@ -280,6 +302,7 @@ UI_LINUX_INTERNAL void     resize_gpu_for_shell(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
 UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
+UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
@@ -291,7 +314,7 @@ UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const
 UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
-UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, int timeout);
+UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, uint64_t host, int timeout);
 UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
@@ -313,7 +336,7 @@ UI_LINUX_INTERNAL void     sync_x11_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_x11(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_x11(LinuxShell *s);
 UI_LINUX_INTERNAL void     pump_x11(LinuxShell *s);
-UI_LINUX_INTERNAL void     x11_wait(LinuxShell *s, int timeout);
+UI_LINUX_INTERNAL void     x11_wait(LinuxShell *s, uint64_t host, int timeout);
 UI_LINUX_INTERNAL void     x11_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);

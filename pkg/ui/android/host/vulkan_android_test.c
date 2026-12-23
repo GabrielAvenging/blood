@@ -1939,7 +1939,9 @@ static VkFramebuffer g_fbs[1];
 static VkImageView g_views[1];
 static VkSemaphore g_sems[1];
 static VkFence g_img_fences[1];
-static VkQuadGpu g_vb_storage[2][4];
+static VkQuadGpu g_vb_storage[2][9];
+static uint32_t draw_first[8], draw_vertices[8];
+static bool saw_icon;
 
 BloodVkText *blood_vk_text_create(
     JavaVM *vm, float scale, uint32_t max_image_dim_2d,
@@ -1975,6 +1977,10 @@ bool blood_vk_text_prepare(
     BloodVkTextFramePrep *out) {
     (void)vt; (void)frame_idx; (void)runs; (void)nr;
     (void)bytes; (void)nb; (void)clips; (void)nc;
+    if (nr == 2 && runs[0].byte_len == 3 && runs[0].byte_off + 3 <= nb) {
+        saw_icon = !memcmp(bytes + runs[0].byte_off, "★", 3) && runs[1].byte_off == 0 &&
+            ui_run_band(runs) == 2 && nc == 2 && clips[1].rect[2] == 40;
+    }
     g_text_prepare_calls++;
     if (g_text_write_garbage && out != NULL) {
         out->has_upload = true;
@@ -2203,10 +2209,22 @@ static VKAPI_ATTR void VKAPI_CALL stub_DestroyPipeline(
     g_destroy_pipeline_calls++;
 }
 
+static VKAPI_ATTR void VKAPI_CALL stub_CmdBindDescriptorSets(
+    VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipelineLayout layout,
+    uint32_t first_set, uint32_t count, const VkDescriptorSet *sets,
+    uint32_t dyn_count, const uint32_t *dyn_offsets) {
+    (void)cmd; (void)bind_point; (void)layout; (void)first_set; (void)count;
+    (void)sets; (void)dyn_count; (void)dyn_offsets;
+}
+
 static VKAPI_ATTR void VKAPI_CALL stub_CmdDraw(
     VkCommandBuffer cmd, uint32_t vertex_count, uint32_t instance_count,
     uint32_t first_vertex, uint32_t first_instance) {
     (void)cmd; (void)first_vertex; (void)first_instance;
+    if (g_cmd_draw_calls < 8) {
+        draw_first[g_cmd_draw_calls] = first_instance;
+        draw_vertices[g_cmd_draw_calls] = vertex_count;
+    }
     g_cmd_draw_calls++;
     g_last_draw_vertices = vertex_count;
     g_last_draw_instances = instance_count;
@@ -2247,7 +2265,8 @@ static void init_renderer(struct BloodAndroidRenderer *r) {
         f->acquire_fence_pending = false;
         f->vb = FAKE_HANDLE(VkBuffer, 30u + i);
         f->vb_mapped = g_vb_storage[i];
-        f->vb_capacity = 4u;
+        f->vb_capacity = 8u;
+        f->pixel_capacity = sizeof(VkQuadGpu);
     }
     r->vk.WaitForFences = stub_WaitForFences;
     r->vk.ResetFences = stub_ResetFences;
@@ -2264,6 +2283,7 @@ static void init_renderer(struct BloodAndroidRenderer *r) {
     r->vk.CmdBindPipeline = stub_CmdBindPipeline;
     r->vk.CmdPushConstants = stub_CmdPushConstants;
     r->vk.CmdBindVertexBuffers = stub_CmdBindVertexBuffers;
+    r->vk.CmdBindDescriptorSets = stub_CmdBindDescriptorSets;
     r->vk.CmdDraw = stub_CmdDraw;
     r->vk.CreateRenderPass = stub_CreateRenderPass;
     r->vk.DestroyRenderPass = stub_DestroyRenderPass;
@@ -2401,7 +2421,7 @@ static int run_renderer_tests(void) {
     CHECK(g_present_calls == present_before);
     g_acquire_rc = VK_SUCCESS;
 
-    // 7. Three consecutive failures latch quad-only fallthrough on the third;
+    // 7. Three consecutive failures latch geometry-only fallthrough on the third;
     //    garbage written by a failed prepare must be cleared by memset.
     g_text_ok = false;
     g_text_device_lost = false;
@@ -2686,8 +2706,66 @@ static int run_renderer_tests(void) {
     return 0;
 }
 
+static int run_scene_tests(void) {
+    AndroidImages store = {0};
+    uint8_t rgba[4] = { 250, 140, 20, 255 };
+    CHECK(!android_image_put(&store, 0, rgba, 3, 1, 1));
+    CHECK(!android_image_put(&store, 0, rgba, 4, UINT64_MAX, 1));
+    CHECK(android_image_put(&store, 0, rgba, 4, 1, 1) == 1);
+    CHECK(!android_image_put(&store, 1, rgba, 4096 * 4096 * 4, 4096, 4096));
+    rgba[0] = 4;
+    CHECK(store.slots[0].rgba[0] == 250);
+    QuadInst q = make_valid_quad();
+    q.kind = VK_IMAGE; // A custom quad material must not access the image buffer.
+    TriInst tri[2] = { { .meta = {0, UI_FLAG_OVERLAY} }, { .meta = {UI_NO_CLIP, 0} } };
+    tri[1].c = (blood_f32x2){ 12, 20 };
+    set_f16_ones(&tri[1].ink_c);
+    ClipRect clip = { .rect = {0, 0, 20, 20}, .radii = {3, 4, 5, 6} };
+    ImageInst image = { .image = 1, .rect = {0, 0, 20, 20}, .uv = {0.25f, 0, 0.75f, 1}, .flags = UI_FLAG_CLIP_INDEX };
+    set_f16_ones(&image.tint);
+    StrokeInst lines[2] = { { .meta = {0, 120, 16, 2} }, { .meta = {1} } };
+    IconRun icon = { .rect = {0, 0, 50, 50}, .kind = 2 << UI_ICON_BAND_LO_SHIFT,
+        .clip = {0, 0, 40, 40}, .byte_len = 9, .rgba = {1, 2, 3, 255} };
+    TextRun text = { .byte_len = 9 };
+    g_text_ok = true;
+    g_text_device_lost = false;
+    g_text_total_quads = g_text_band0 = 0;
+    g_acquire_rc = VK_SUCCESS;
+    for (int pass = 0; pass < 2; pass++) {
+        BloodAndroidRenderer r;
+        init_renderer(&r);
+        blood_vk_set_images(&r, &store);
+        memset(g_vb_storage, 0, sizeof(g_vb_storage));
+        g_cmd_draw_calls = 0;
+        CHECK(blood_vk_present(&r, &q, 1, tri, 2, &icon, 1, &text, 1, (const uint8_t *)"star.fill", 9,
+                               lines, 2, &image, 1, &clip, 1, false));
+        CHECK(g_cmd_draw_calls == 5 && saw_icon);
+        CHECK(draw_first[0] == 0 && draw_first[1] == 1 && draw_first[2] == 3);
+        CHECK(draw_first[3] == 4 && draw_first[4] == 2 && draw_vertices[1] == 3 && draw_vertices[4] == 3);
+        CHECK(*(uint8_t *)g_vb_storage[0] == (pass ? 4 : 250));
+        VkQuadGpu *g = g_vb_storage[0] + 1;
+        CHECK(g[0].meta[0] == 0);
+        CHECK(g[1].meta[0] == VK_TRI && g[1].radii[1] == 20 && g[1].shadow[3] == 1);
+        CHECK(g[3].meta[0] == VK_IMAGE && g[3].radii[0] == 0.25f && g[3].fill[3] == 1);
+        CHECK(g[3].clip_radii[3] == 6 && g[4].clip_radii[1] == 4);
+        CHECK(g[4].meta[0] == VK_STROKE && g[4].shadow[0] == 120 && g[4].shadow[1] == 2);
+        CHECK(android_image_put(&store, 1, rgba, 4, 1, 1) == 1);
+        vk_upload_images(&r.frames[0], &store);
+        CHECK(*(uint8_t *)g_vb_storage[0] == 4);
+        free(r.quad_scratch);
+    }
+    CHECK(android_image_release(&store, 1) && !android_image_release(&store, 1));
+    CHECK(!store.bytes);
+    for (uint32_t i = 1; i <= ANDROID_IMAGE_SLOTS; i++) CHECK(android_image_put(&store, 0, rgba, 4, 1, 1) == i);
+    CHECK(!android_image_put(&store, 0, rgba, 4, 1, 1));
+    for (uint32_t i = 1; i <= ANDROID_IMAGE_SLOTS; i++) CHECK(android_image_release(&store, i));
+    printf("vulkan_android_test[scene]: ok\n");
+    return 0;
+}
+
 int main(void) {
-    return run_renderer_tests();
+    if (run_renderer_tests()) return 1;
+    return run_scene_tests();
 }
 
 #else

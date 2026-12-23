@@ -362,7 +362,7 @@ priv fn write_subframe_into(mut w: Writer, samples: [i32], depth: u64, mut error
     write_bits(mut w, 2, plan.parameter_bits - 4)
     write_bits(mut w, 4, plan.partition_order)
     let count = samples.len() >> plan.partition_order
-    assert out.len() == BLOCK_SAMPLES * 4
+    assert out.len() == RICE_STAGE_LEN
     for part in 0..(1u64 << plan.partition_order) {
         let k = plan.rice[part].to_u64()
         write_bits(mut w, plan.parameter_bits, k)
@@ -385,47 +385,219 @@ priv fn write_long_rice(mut w: Writer, buf: [u8], pos: u64, used: u64, word: u64
     (held, rem)
 }
 
-/// Write a single Rice partition into a caller-owned staging slice to avoid
-/// per-word Vec append calls inside the tight sample loop. Kept out-of-line
-/// so loop bounds stay in registers. Caller guarantees k <= 30,
-/// codes.len() <= BLOCK_SAMPLES, buf.len() == BLOCK_SAMPLES * 4, and w.used < 8.
+@derive(Copy)
+priv struct RiceScan {
+    done: u64
+    pos: u64
+    word: u64
+    used: u64
+}
+
+priv const RICE_STAGE_LEN: u64 = BLOCK_SAMPLES * 4
+priv const RICE_STAGE_MAX_POS: u64 = RICE_STAGE_LEN - 8
+priv const RICE_MAX_BITS: u64 = 56
+// Chosen to leave 12 unary quotient bits for quads (4 * 11 = 44) and 8 for
+// triples (3 * 16 = 48) inside `RICE_MAX_BITS` (56).
+priv const RICE_QUAD_MAX_K: u64 = 10
+priv const RICE_TRIPLE_MAX_K: u64 = 15
+
+/// Append `bits` (`1..=RICE_MAX_BITS`) from `packed` (`packed < 1 << bits`) to
+/// `(word, used)` and flush whole bytes into `buf[pos..pos + 8]` with a
+/// big-endian store. Since `used < 8` on entry and `bits <= 56`, `used + bits`
+/// stays in `1..=63` so `64 - used` is always in `1..=63` and shifts out any
+/// stale high bits left in `word` above `used`. Only `used >> 3` (`0..=7`)
+/// bytes are committed; remaining bytes are overwritten on the next flush or
+/// ignored past `buf[..pos]`. Caller guarantees `buf.len() == RICE_STAGE_LEN`,
+/// `pos <= RICE_STAGE_MAX_POS`, `used < 8`, and `1 <= bits <= RICE_MAX_BITS`.
+@inline(always)
+@overflow(wrap)
+priv fn stage_rice_bits(mut word: u64, mut used: u64, mut pos: u64, mut buf: [u8], bits: u64, packed: u64) {
+    word = (word << bits) | packed
+    used += bits
+    std.bytes.store_u64_be_slice(mut buf, pos, word << (64 - used))
+    pos += used >> 3
+    used &= 7
+}
+
+/// Emit one folded 32-bit Rice code if `(folded.to_u64() >> k) + prefix <= RICE_MAX_BITS`.
+/// Returns `false` without modifying `(word, used, pos, buf)` when wider.
+/// Caller guarantees `k <= 30`, `stop == 1 << k`, `mask == stop - 1`,
+/// `prefix == k + 1`, `buf.len() == RICE_STAGE_LEN`, `pos <= RICE_STAGE_MAX_POS`,
+/// and `used < 8`.
+@inline(always)
+@overflow(wrap)
+priv fn stage_rice_one(
+    mut word: u64, mut used: u64, mut pos: u64, mut buf: [u8],
+    folded: u32, k: u64, stop: u64, mask: u64, prefix: u64,
+) -> bool {
+    let f = folded.to_u64()
+    let bits = (f >> k) + prefix
+    if bits > RICE_MAX_BITS { return false }
+    stage_rice_bits(mut word, mut used, mut pos, mut buf, bits, stop | (f & mask))
+    true
+}
+
+/// Quad-packing scanner for `k <= RICE_QUAD_MAX_K`. Packs four
+/// codes per `u64` store whenever their combined width is at most `RICE_MAX_BITS`,
+/// breaking the serial shift dependency on `word`. On a wider quad or the final
+/// `1..=3` codes, emits one code up to `RICE_MAX_BITS` and resumes quad packing.
+/// Exits only at end-of-partition, when `pos > RICE_STAGE_MAX_POS`, or on a
+/// single code wider than `RICE_MAX_BITS`.
 @inline(never)
 @overflow(wrap)
-priv fn write_partition_into(mut w: Writer, codes: [u32], k: u64, mut buf: [u8]) {
+priv fn write_partition_scan_4(codes: [u32], k: u64, mut buf: [u8], word0: u64, used0: u64) -> RiceScan {
+    assert codes.len() <= BLOCK_SAMPLES && buf.len() == RICE_STAGE_LEN && k <= RICE_QUAD_MAX_K && used0 < 8
     let stop = 1u64 << k
     let mask = stop - 1
     let prefix = k + 1
-    let stage = BLOCK_SAMPLES * 4
-    let stage_mask = stage - 4
-    assert codes.len() <= BLOCK_SAMPLES && buf.len() == stage && (stage & (stage - 1)) == 0
+    let word = word0
+    let used = used0
+    let pos = 0u64
+    let n = codes.len()
+    let i = 0u64
+    let lim = if n >= 4 { n - 3 } else { 0 }
+    // `BLOCK_SAMPLES * (RICE_MAX_BITS / 8)` exceeds `RICE_STAGE_LEN` (and `scan_3`/
+    // `scan_2` share this limit), so guard `buf[pos..pos + 8]` in both loops.
+    while i < n && pos <= RICE_STAGE_MAX_POS {
+        while i < lim && pos <= RICE_STAGE_MAX_POS {
+            let f0 = codes[i].to_u64()
+            let f1 = codes[i + 1].to_u64()
+            let f2 = codes[i + 2].to_u64()
+            let f3 = codes[i + 3].to_u64()
+            let b0 = (f0 >> k) + prefix
+            let b1 = (f1 >> k) + prefix
+            let b2 = (f2 >> k) + prefix
+            let b3 = (f3 >> k) + prefix
+            let b23 = b2 + b3
+            let all = b0 + b1 + b23
+            if all > RICE_MAX_BITS { break }
+            let p01 = ((stop | (f0 & mask)) << b1) | stop | (f1 & mask)
+            let p23 = ((stop | (f2 & mask)) << b3) | stop | (f3 & mask)
+            stage_rice_bits(mut word, mut used, mut pos, mut buf, all, (p01 << b23) | p23)
+            i += 4
+        }
+        if i >= n || pos > RICE_STAGE_MAX_POS { break }
+        if !stage_rice_one(mut word, mut used, mut pos, mut buf, codes[i], k, stop, mask, prefix) { break }
+        i += 1
+    }
+    RiceScan { done: i, pos, word: word & ((1u64 << used) - 1), used }
+}
+
+/// Triple-packing scanner for `k <= RICE_TRIPLE_MAX_K` (dispatched for
+/// `RICE_QUAD_MAX_K + 1..=RICE_TRIPLE_MAX_K`). Packs three codes per `u64`
+/// store whenever their combined width is at most `RICE_MAX_BITS`. On a wider
+/// triple or the final `1..=2` codes, emits one code up to `RICE_MAX_BITS` and
+/// resumes triple packing. Exits only at end-of-partition, when
+/// `pos > RICE_STAGE_MAX_POS`, or on a single code wider than `RICE_MAX_BITS`.
+@inline(never)
+@overflow(wrap)
+priv fn write_partition_scan_3(codes: [u32], k: u64, mut buf: [u8], word0: u64, used0: u64) -> RiceScan {
+    assert codes.len() <= BLOCK_SAMPLES && buf.len() == RICE_STAGE_LEN && k <= RICE_TRIPLE_MAX_K && used0 < 8
+    let stop = 1u64 << k
+    let mask = stop - 1
+    let prefix = k + 1
+    let word = word0
+    let used = used0
+    let pos = 0u64
+    let n = codes.len()
+    let i = 0u64
+    let lim = if n >= 3 { n - 2 } else { 0 }
+    while i < n && pos <= RICE_STAGE_MAX_POS {
+        while i < lim && pos <= RICE_STAGE_MAX_POS {
+            let f0 = codes[i].to_u64()
+            let f1 = codes[i + 1].to_u64()
+            let f2 = codes[i + 2].to_u64()
+            let b0 = (f0 >> k) + prefix
+            let b1 = (f1 >> k) + prefix
+            let b2 = (f2 >> k) + prefix
+            let all = b0 + b1 + b2
+            if all > RICE_MAX_BITS { break }
+            let p01 = ((stop | (f0 & mask)) << b1) | stop | (f1 & mask)
+            stage_rice_bits(mut word, mut used, mut pos, mut buf, all, (p01 << b2) | stop | (f2 & mask))
+            i += 3
+        }
+        if i >= n || pos > RICE_STAGE_MAX_POS { break }
+        if !stage_rice_one(mut word, mut used, mut pos, mut buf, codes[i], k, stop, mask, prefix) { break }
+        i += 1
+    }
+    RiceScan { done: i, pos, word: word & ((1u64 << used) - 1), used }
+}
+
+/// Pair-packing scanner for `k <= 30` (dispatched for
+/// `RICE_TRIPLE_MAX_K + 1..=30`). Packs two codes per `u64` store whenever
+/// their combined width is at most `RICE_MAX_BITS` (covering `k <= 27`; `k` in
+/// `28..=30` has `2 * (k + 1) >= 58` and emits one code per step). On a wider
+/// pair or the final code, emits one code up to `RICE_MAX_BITS` and resumes
+/// pair packing. Exits only at end-of-partition, when
+/// `pos > RICE_STAGE_MAX_POS`, or on a single code wider than `RICE_MAX_BITS`.
+@inline(never)
+@overflow(wrap)
+priv fn write_partition_scan_2(codes: [u32], k: u64, mut buf: [u8], word0: u64, used0: u64) -> RiceScan {
+    assert codes.len() <= BLOCK_SAMPLES && buf.len() == RICE_STAGE_LEN && k <= 30 && used0 < 8
+    let stop = 1u64 << k
+    let mask = stop - 1
+    let prefix = k + 1
+    let word = word0
+    let used = used0
+    let pos = 0u64
+    let n = codes.len()
+    let i = 0u64
+    let lim = if n >= 2 { n - 1 } else { 0 }
+    while i < n && pos <= RICE_STAGE_MAX_POS {
+        while i < lim && pos <= RICE_STAGE_MAX_POS {
+            let f0 = codes[i].to_u64()
+            let f1 = codes[i + 1].to_u64()
+            let b0 = (f0 >> k) + prefix
+            let b1 = (f1 >> k) + prefix
+            let both = b0 + b1
+            if both > RICE_MAX_BITS { break }
+            let c0 = stop | (f0 & mask)
+            let c1 = stop | (f1 & mask)
+            stage_rice_bits(mut word, mut used, mut pos, mut buf, both, (c0 << b1) | c1)
+            i += 2
+        }
+        if i >= n || pos > RICE_STAGE_MAX_POS { break }
+        if !stage_rice_one(mut word, mut used, mut pos, mut buf, codes[i], k, stop, mask, prefix) { break }
+        i += 1
+    }
+    RiceScan { done: i, pos, word: word & ((1u64 << used) - 1), used }
+}
+
+/// Write a single Rice partition into a caller-owned staging slice to avoid
+/// per-word Vec append calls inside the tight sample loop. Caller guarantees
+/// `k <= 30`, `codes.len() <= BLOCK_SAMPLES`, `buf.len() == RICE_STAGE_LEN`
+/// (`BLOCK_SAMPLES * 4`), and `w.used < 8`.
+@inline(never)
+@overflow(wrap)
+priv fn write_partition_into(mut w: Writer, codes: [u32], k: u64, mut buf: [u8]) {
+    assert codes.len() <= BLOCK_SAMPLES && buf.len() == RICE_STAGE_LEN && k <= 30 && w.used < 8
+    let mask = (1u64 << k) - 1
     let word = w.held
     let used = w.used
     w.held = 0
     w.used = 0
-    let pos = 0u64
-    for code in codes {
-        let folded = code.to_u64()
-        let q = folded >> k
-        let tail = folded & mask
-        let bits = q + prefix
-        if bits <= 32 {
-            // Each fast-path code advances pos by 0 or 4 bytes, so before iteration t
-            // pos is a multiple of 4 with pos <= 4 * t <= stage - 4; masking by stage_mask
-            // leaves pos unchanged and drops the per-sample bounds check. Speculative
-            // stores when used < 32 are overwritten on the next flush or ignored after buf[..pos].
-            word = (word << bits) | stop | tail
-            used += bits
-            let rem = used & 31
-            std.bytes.store_u32_le_slice(mut buf, pos & stage_mask, (word >> rem).to_u32().swap_bytes())
-            pos += (used >> 5) << 2
-            used = rem
+    let i = 0u64
+    let n = codes.len()
+    while i < n {
+        let s = if k <= RICE_QUAD_MAX_K {
+            write_partition_scan_4(codes[i..n], k, mut buf, word, used)
+        } else if k <= RICE_TRIPLE_MAX_K {
+            write_partition_scan_3(codes[i..n], k, mut buf, word, used)
         } else {
-            let (next_word, next_used) = write_long_rice(mut w, buf, pos, used, word, q, k, tail)
-            word = next_word
-            used = next_used
-            pos = 0
+            write_partition_scan_2(codes[i..n], k, mut buf, word, used)
         }
+        word = s.word
+        used = s.used
+        i += s.done
+        if i == n {
+            if s.pos != 0 { w.bytes.push_bytes(buf[..s.pos]) }
+            break
+        }
+        let folded = codes[i].to_u64()
+        let (next_word, next_used) = write_long_rice(mut w, buf, s.pos, used, word, folded >> k, k, folded & mask)
+        word = next_word
+        used = next_used
+        i += 1
     }
-    if pos != 0 { w.bytes.push_bytes(buf[..pos]) }
     write_bits(mut w, used, word)
 }

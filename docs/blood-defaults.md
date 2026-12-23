@@ -48,7 +48,7 @@ Three switches help find memory bugs. The `BLOOD_RT_` prefix is part of the name
 | Set | Effect |
 |---|---|
 | `BLOOD_RT_SCRUB=1` | Fills freed memory with `0xDD` and checks it before reuse |
-| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for ASan, `leaks` and Instruments |
+| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for `leaks` and Instruments; `--asan` implies it on Linux and macOS |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
 ## CPU
@@ -87,7 +87,7 @@ iOS and the other Apple systems ignore this variable.
 
 ## Budgets
 
-`@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)` limits a function or a test.
+`@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)` limits a `fn` or a `const` (`test` declarations do not take `@budget`).
 
 - **At compile time,** the defaults above apply without it. You can raise them to 500 million steps and
   10 million allocations.
@@ -95,8 +95,8 @@ iOS and the other Apple systems ignore this variable.
   `buffer_copy_budget_exceeded`. Only the paths that run are checked. Memory from
   `provide { std.mem.Arena }` doesn't count.
 
-A budget can keep a function from being inlined, so put it on a small test that calls your hot function,
-not on the function.
+A budget can keep a function from being inlined, so put it on a small private test wrapper `fn` that calls your hot function,
+not on the hot function itself.
 
 ## What a package may do
 

@@ -82,23 +82,51 @@ priv fn plan_is_slice(env: blood.cfg.WriteEnv, ty: blood.TyId) -> bool {
     env.module.types[bt.to_u64()] is compiler.BirTypeNode.Slice
 }
 
+/// Staged projection head shape matched by `plan_staged_place_root`.
+@derive(Copy, Eq)
+priv enum StagedRootShape {
+    /// `Deref` of a thin shared `view T` or `Element` of a slice `[T]` (non-owning pointer).
+    NonOwningPtr
+    /// `Deref` of a thin shared `view T`.
+    SharedViewDeref
+    /// `Element` of a slice `[T]`.
+    SliceElem
+    /// `Element` of a fixed array `[T; N]` with no interior mutability.
+    ConstArrayElem
+}
+
+/// Validates the common staged-place prefix for op `op_idx` reading `pid`: `op_idx` has a
+/// staging slot, `pid` is rooted at a defined `Root.Temp` with at least one projection step, its
+/// resolved BIR type and first step match `shape`, and every step is addressable with no `mut`
+/// deref. Returns that root temp when valid.
+priv fn plan_staged_place_root(
+    g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx: u64, pid: blood.cfg.PlaceId,
+    shape: StagedRootShape, mut memo: compiler.AbiMemo,
+) -> Option<blood.cfg.TempId> {
+    if op_idx >= env.ops.len() || !(env.ops[op_idx].slot is .Some(_)) { return .None }
+    let place = g.place_view(pid)
+    let .Temp { temp } = place.root else { return .None }
+    if !blood.cfg.cfg_defines(env, temp) || place.steps.len() == 0 { return .None }
+    let start = plan_bir_ty(env, g.temp_ty(temp)) ?? return .None
+    let node = env.module.types[start.to_u64()]
+    let head_ok = match (shape, place.steps[0]) {
+        (.SharedViewDeref | .NonOwningPtr, .Deref) =>
+            node is .View { elem } && !compiler.view_is_pair(env.module, elem)
+        (.SliceElem | .NonOwningPtr, .Element { .. }) =>
+            node is .Slice { .. }
+        (.ConstArrayElem, .Element { .. }) =>
+            node is .Array { .. } && !compiler.interior_mut(env.module, mut memo, start)
+        _ => false
+    }
+    if !head_ok || !plan_steps_addressable(env, start, place.steps, mut memo, false) { return .None }
+    .Some(temp)
+}
+
 /// Whether op `op_idx` reads `pid` through a staged non-owning computed pointer: either `Deref`
 /// of a thin shared `view T` or `Element` of a slice `[T]`, with every step addressable and no
 /// `mut` deref along the suffix. Returns that computed root temp when valid.
 priv fn plan_staged_borrow_shape(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx: u64, pid: blood.cfg.PlaceId, mut memo: compiler.AbiMemo) -> Option<blood.cfg.TempId> {
-    if op_idx >= env.ops.len() || !(env.ops[op_idx].slot is Option.Some) { return Option.None }
-    let place = g.place_view(pid)
-    let blood.cfg.Root.Temp { temp } = place.root else { return Option.None }
-    if !blood.cfg.cfg_defines(env, temp) || place.steps.len() == 0 { return Option.None }
-    let tty = g.temp_ty(temp)
-    let head_ok = match place.steps[0] {
-        blood.cfg.Step.Deref => plan_is_thin_shared_view(env, tty)
-        blood.cfg.Step.Element => plan_is_slice(env, tty)
-        _ => false
-    }
-    if !head_ok { return Option.None }
-    let start = plan_bir_ty(env, tty) ?? return Option.None
-    if plan_steps_addressable(env, start, place.steps, mut memo, false) { Option.Some(temp) } else { Option.None }
+    plan_staged_place_root(g, env, op_idx, pid, .NonOwningPtr, mut memo)
 }
 
 /// Whether op `op_idx` reads `pid` through the `Deref` of a computed thin shared view
@@ -107,24 +135,1315 @@ priv fn plan_staged_borrow_shape(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_i
 /// read borrows the viewed storage in place like a slot read, never a copy of it. The view is
 /// one `lent` admits (`plan_lent_views`), and every `Deref` on the way crosses a shared view.
 priv fn plan_staged_shared_view_deref(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx: u64, pid: blood.cfg.PlaceId, lent: Vec<bool>, mut memo: compiler.AbiMemo) -> bool {
-    if op_idx >= env.ops.len() || !(env.ops[op_idx].slot is Option.Some) { return false }
-    let place = g.place_view(pid)
-    let blood.cfg.Root.Temp { temp } = place.root else { return false }
+    let temp = plan_staged_place_root(g, env, op_idx, pid, .SharedViewDeref, mut memo) ?? return false
     let ti = blood.Ordinal.index(temp)
-    if ti >= lent.len() || !lent[ti] || !blood.cfg.cfg_defines(env, temp) || place.steps.len() == 0 || !(place.steps[0] is blood.cfg.Step.Deref) { return false }
-    let start = plan_bir_ty(env, g.temp_ty(temp)) ?? return false
-    plan_steps_addressable(env, start, place.steps, mut memo, false)
+    ti < lent.len() && lent[ti]
 }
 
 /// Whether op `op_idx` reads `pid` through `Element` of a computed slice `[T]`
 /// (`m.values_view()[idx].val`) staged in a scratch slot (`lower_stage_declarations`), where
 /// `lent` admits that slice (`plan_mark_lent_slices`).
 priv fn plan_staged_slice_elem(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx: u64, pid: blood.cfg.PlaceId, lent: Vec<bool>, mut memo: compiler.AbiMemo) -> bool {
-    let place = g.place_view(pid)
-    if place.steps.len() == 0 || !(place.steps[0] is blood.cfg.Step.Element) { return false }
-    let temp = plan_staged_borrow_shape(g, env, op_idx, pid, mut memo) ?? return false
+    let temp = plan_staged_place_root(g, env, op_idx, pid, .SliceElem, mut memo) ?? return false
     let ti = blood.Ordinal.index(temp)
     ti < lent.len() && lent[ti]
+}
+
+/// Whether op `op_idx` reads `pid` through `Element` of a `const` fixed array `[T; N]`
+/// (`const TABLE: [T; N] = [...]`) staged in a scratch slot (`lower_stage_declarations`),
+/// with every step addressable and no interior mutability or `mut` deref. The LLVM layer elides
+/// the staging `alloca` for baked consts (`plan_staged_consts`); the BIR staging slot and its
+/// refill remain, so `verify_bir_own` still enforces staging-slot lifetime at exits and across
+/// re-entry (`plan_const_stage_is_unsafe`).
+priv fn plan_staged_const_array_elem(
+    g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx: u64, pid: blood.cfg.PlaceId,
+    const_temps: Vec<bool>, mut memo: compiler.AbiMemo,
+) -> bool {
+    let temp = plan_staged_place_root(g, env, op_idx, pid, .ConstArrayElem, mut memo) ?? return false
+    let ti = blood.Ordinal.index(temp)
+    ti < const_temps.len() && const_temps[ti]
+}
+
+/// Lazy per-function cache of staged const-array `Op.Read` ops whose loans may escape the frame
+/// (`BorrowedReturn`) or survive re-entry into their own staging slot (`LenderKilled`).
+priv struct PlanConstStageGuard {
+    priv ready: bool = false
+    priv unsafe_ops: Vec<bool> = []
+}
+
+/// Whether a staged const-array `Op.Read` at `op_idx` requires an owned copy to avoid
+/// `BorrowedReturn` at exit or `LenderKilled` on cyclic staging-slot refill.
+priv fn plan_const_stage_is_unsafe(
+    ctx: PlanRegCtx, env: blood.cfg.WriteEnv, p: blood.cfg.Plan, ret_temps: Vec<bool>,
+    local_loans: Vec<u32>, drops: Vec<blood.cfg.Drop>, op_idx: u64,
+    mut str_idx: PlanStrViewIndex, mut memo: compiler.AbiMemo, mut cache: PlanConstStageGuard,
+) -> bool {
+    if !cache.ready {
+        cache.unsafe_ops = plan_const_stage_unsafe(ctx, env, p, ret_temps, local_loans, drops, mut str_idx, mut memo)
+        cache.ready = true
+    }
+    op_idx < cache.unsafe_ops.len() && cache.unsafe_ops[op_idx]
+}
+
+/// Summary-less verifier-aligned 64-candidate bitmask taint state.
+/// Under `flow_locals`, `masks[0..nl]` holds the current block's flow-sensitive local masks
+/// (killed on unprojected whole-slot `Op.Fill` and joined across successors via `blk_local_in`),
+/// while `masks[nl..]` holds SSA temp masks.
+priv struct StageTaintChunk {
+    priv masks: Vec<u64>
+    priv loan_free: Vec<bool>
+    priv nl: u64
+    priv flow_locals: bool
+    priv changed: bool = false
+    priv escaped: u64 = 0
+}
+
+@inline
+priv fn stage_taint_or(ent: u64, mask: u64, mut st: StageTaintChunk) {
+    if mask == 0 || st.loan_free[ent] { return }
+    let next = st.masks[ent] | mask
+    if next != st.masks[ent] {
+        st.masks[ent] = next
+        if !st.flow_locals || ent >= st.nl { st.changed = true }
+    }
+}
+
+@inline
+priv fn stage_place_mask(g: blood.cfg.Cfg, nl: u64, pid: blood.cfg.PlaceId, masks: Vec<u64>) -> u64 {
+    match g.place_view(pid).root {
+        .Local { local } => masks[blood.Ordinal.index(local)]
+        .Temp { temp } => masks[nl + blood.Ordinal.index(temp)]
+        .Arena { .. } => 0
+    }
+}
+
+@inline
+priv fn stage_arg_mask(g: blood.cfg.Cfg, nl: u64, arg: blood.cfg.Arg, masks: Vec<u64>) -> u64 {
+    match arg {
+        .Temp { temp } => masks[nl + blood.Ordinal.index(temp)]
+        .Site { site } => stage_place_mask(g, nl, g.use_site(site).place, masks)
+    }
+}
+
+@inline
+priv fn stage_taint_root_or(nl: u64, root: blood.cfg.Root, mask: u64, mut st: StageTaintChunk) {
+    if mask == 0 { return }
+    match root {
+        .Local { local } => stage_taint_or(blood.Ordinal.index(local), mask, mut st)
+        .Temp { temp } => stage_taint_or(nl + blood.Ordinal.index(temp), mask, mut st)
+        .Arena { .. } => {
+            let next = st.escaped | mask
+            if next != st.escaped {
+                st.escaped = next
+                st.changed = true
+            }
+        }
+    }
+}
+
+@inline
+priv fn stage_ty_borrows(env: blood.cfg.WriteEnv, tb: Vec<bool>, ty: blood.TyId) -> bool {
+    match plan_bir_ty(env, ty) {
+        .Some(bt) => blood.prove.own_ty_borrows(tb, bt)
+        .None => true
+    }
+}
+
+/// Capability mask carried by `arg` in `cap` (root entity for `.Site`, failing closed to
+/// `S2_CAP_UNK` on `.Arena`).
+@inline
+priv fn stage_arg_cap_mask(g: blood.cfg.Cfg, nl: u64, cap: Vec<u64>, arg: blood.cfg.Arg) -> u64 {
+    match arg {
+        .Temp { temp } => cap[nl + blood.Ordinal.index(temp)]
+        .Site { site } => match mode_root_bit(g, g.place_view(g.use_site(site).place).root) {
+            .Some(e) => cap[e]
+            .None => S2_CAP_UNK
+        }
+    }
+}
+
+/// Fixpoint state for `stage_build_cap_carriers`.
+priv struct StageCapState {
+    priv masks: Vec<u64>
+    priv changed: bool = false
+}
+
+@inline
+priv fn stage_cap_or(mut st: StageCapState, idx: u64, bits: u64) {
+    let next = st.masks[idx] | bits
+    if next != st.masks[idx] {
+        st.masks[idx] = next
+        st.changed = true
+    }
+}
+
+priv fn stage_cap_broadcast_deref(
+    g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, ent_hold: Vec<bool>, nl: u64, bits: u64, mut st: StageCapState,
+) {
+    if bits == 0 || !g.place_view(pid).steps.any(|s| s is .Deref) { return }
+    for li in 0..nl {
+        if ent_hold[li] { stage_cap_or(mut st, li, bits) }
+    }
+}
+
+@inline
+priv fn stage_cap_site_root_or(
+    g: blood.cfg.Cfg, arg: blood.cfg.Arg, ent_hold: Vec<bool>, nl: u64, bits: u64, mut st: StageCapState,
+) {
+    if bits == 0 { return }
+    if arg is .Site { site } {
+        let pid = g.use_site(site).place
+        if mode_root_bit(g, g.place_view(pid).root) is .Some(de) {
+            stage_cap_or(mut st, de, bits)
+        }
+        stage_cap_broadcast_deref(g, pid, ent_hold, nl, bits, mut st)
+    }
+}
+
+/// Propagates per-capture root-level callable capability masks (`vb_cap_map_with_defs` parity):
+/// known `Op.Closure` temps carry only their own capture bits (plus any bits on their capture
+/// roots), while callable-holding parameters, call outputs, and undefined/non-closure callable
+/// temps carry `S2_CAP_UNK`.
+priv fn stage_build_cap_carriers(
+    g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, rpo: RpoCfg, hold: Vec<bool>,
+    op_cap_gen: Vec<u64>, cap_entries: Vec<StageCapEntry>, nl: u64, nt: u64,
+) -> Vec<u64> {
+    let nent = nl + nt
+    let nops = g.ops.rows.len()
+    let pc = g.header.param_count.to_u64()
+    let zero_w: u64 = 0
+    let ent_hold = Vec.filled(nent, false)
+    for li in 0..nl {
+        ent_hold[li] = match plan_bir_ty(env, g.locals.rows[li].ty) {
+            .Some(bt) => s2_ty_holds_callable(hold, bt)
+            .None => true
+        }
+    }
+    for ti in 0..nt {
+        ent_hold[nl + ti] = match plan_bir_ty(env, g.temps.rows[ti]) {
+            .Some(bt) => s2_ty_holds_callable(hold, bt)
+            .None => true
+        }
+    }
+    let tracked_def = Vec.filled(nt, false)
+    for oi in 0..nops {
+        match g.ops.rows[oi] {
+            .Closure { dst, .. } | .Read { dst, .. } | .Make { dst, .. } | .Intrinsic { dst, .. } => {
+                tracked_def[blood.Ordinal.index(dst)] = true
+            }
+            _ => ()
+        }
+    }
+    let st = StageCapState { masks: Vec.filled(nent, zero_w), changed: true }
+    for li in 0..nl {
+        if li < pc && ent_hold[li] { st.masks[li] = S2_CAP_UNK }
+    }
+    for ti in 0..nt {
+        if !tracked_def[ti] && ent_hold[nl + ti] { st.masks[nl + ti] = S2_CAP_UNK }
+    }
+    while st.changed {
+        st.changed = false
+        for bid in rpo.order {
+            let bi = blood.Ordinal.index(bid)
+            let blk = g.blocks.rows[bi]
+            for oi_id in blk.ops {
+                let k = blood.Ordinal.index(oi_id)
+                if k >= nops { continue }
+                match g.ops.rows[k] {
+                    .Closure { dst, captures, .. } => {
+                        let bits = op_cap_gen[k]
+                        for c_u in captures {
+                            if mode_root_bit(g, g.place_view(g.use_site(c_u).place).root) is .Some(src) {
+                                bits = bits | st.masks[src]
+                            } else {
+                                bits = bits | S2_CAP_UNK
+                            }
+                        }
+                        stage_cap_or(mut st, nl + blood.Ordinal.index(dst), bits)
+                    }
+                    .Read { dst, site, .. } => {
+                        if mode_root_bit(g, g.place_view(g.use_site(site).place).root) is .Some(src) {
+                            stage_cap_or(mut st, nl + blood.Ordinal.index(dst), st.masks[src])
+                        }
+                    }
+                    .Bind { local, site, .. } => {
+                        if mode_root_bit(g, g.place_view(g.use_site(site).place).root) is .Some(src) {
+                            stage_cap_or(mut st, blood.Ordinal.index(local), st.masks[src])
+                        }
+                    }
+                    .Fill { dst, src, .. } => {
+                        let bits = st.masks[nl + blood.Ordinal.index(src)]
+                        if bits != 0 {
+                            if mode_root_bit(g, g.place_view(dst).root) is .Some(d) {
+                                stage_cap_or(mut st, d, bits)
+                            }
+                            stage_cap_broadcast_deref(g, dst, ent_hold, nl, bits, mut st)
+                        }
+                    }
+                    .Make { dst, shape, parts, .. } => {
+                        let d = nl + blood.Ordinal.index(dst)
+                        let is_fixed_arr = match plan_bir_ty(env, g.temp_ty(dst)) {
+                            .Some(bt) => env.module.types[bt.to_u64()] is .Array { .. }
+                            .None => false
+                        }
+                        let bits: u64 = if shape is .Array && !is_fixed_arr && ent_hold[d] { S2_CAP_UNK } else { 0 }
+                        for part in parts { bits = bits | st.masks[nl + blood.Ordinal.index(part)] }
+                        stage_cap_or(mut st, d, bits)
+                    }
+                    .Call { dst, callee, args, conventions, .. } => {
+                        let d = nl + blood.Ordinal.index(dst)
+                        if ent_hold[d] { stage_cap_or(mut st, d, S2_CAP_UNK) }
+                        let deref_mut = false
+                        for j in 0..args.len() {
+                            if j < conventions.len() && !(conventions[j] is .View) {
+                                match args[j] {
+                                    .Temp { temp } => {
+                                        let te = nl + blood.Ordinal.index(temp)
+                                        if conventions[j] is .Mut && ent_hold[te] {
+                                            stage_cap_or(mut st, te, S2_CAP_UNK)
+                                        }
+                                    }
+                                    .Site { site } => {
+                                        let pid = g.use_site(site).place
+                                        if mode_root_bit(g, g.place_view(pid).root) is .Some(de) && ent_hold[de] {
+                                            stage_cap_or(mut st, de, S2_CAP_UNK)
+                                        }
+                                        if g.place_view(pid).steps.any(|s| s is .Deref) { deref_mut = true }
+                                    }
+                                }
+                            }
+                        }
+                        let cm = stage_call_raw_cap_mask(g, nl, st.masks, callee, args)
+                        if cm != 0 {
+                            let all_unk = (cm & S2_CAP_UNK) != 0
+                            for ci in 0..cap_entries.len() {
+                                if cap_entries[ci].mutates && (all_unk || (cm & stage_cap_bit(ci)) != 0) {
+                                    if cap_entries[ci].ent is .Some(ent) && ent_hold[ent] {
+                                        stage_cap_or(mut st, ent, S2_CAP_UNK)
+                                    }
+                                }
+                            }
+                            if deref_mut {
+                                for li in 0..nl {
+                                    if ent_hold[li] { stage_cap_or(mut st, li, cm) }
+                                }
+                            }
+                        }
+                    }
+                    .Intrinsic { dst, row, args, .. } => {
+                        let d = nl + blood.Ordinal.index(dst)
+                        match row {
+                            .Lend | .SliceSub | .BufSlice | .BufSliceMut | .SliceSplitAtMut
+                            | .RtSliceFromParts | .BufGet | .BufTake | .BufPop
+                            | .SimdFromArray | .SimdToArray | .AtomicIntoInner => {
+                                if args.len() >= 1 {
+                                    stage_cap_or(mut st, d, stage_arg_cap_mask(g, nl, st.masks, args[0]))
+                                }
+                            }
+                            .RtBindBorrow => {
+                                let bits: u64 = 0
+                                if args.len() >= 1 { bits = bits | stage_arg_cap_mask(g, nl, st.masks, args[0]) }
+                                if args.len() >= 2 { bits = bits | stage_arg_cap_mask(g, nl, st.masks, args[1]) }
+                                stage_cap_or(mut st, d, bits)
+                            }
+                            .BufFilled | .RegionSliceNew => {
+                                if args.len() >= 2 {
+                                    stage_cap_or(mut st, d, stage_arg_cap_mask(g, nl, st.masks, args[1]))
+                                }
+                            }
+                            .BufPush => {
+                                if args.len() >= 2 {
+                                    stage_cap_site_root_or(g, args[0], ent_hold, nl, stage_arg_cap_mask(g, nl, st.masks, args[1]), mut st)
+                                }
+                            }
+                            .BufPushWithinCap => {
+                                if args.len() >= 2 {
+                                    let bits = stage_arg_cap_mask(g, nl, st.masks, args[1])
+                                    stage_cap_or(mut st, d, bits)
+                                    stage_cap_site_root_or(g, args[0], ent_hold, nl, bits, mut st)
+                                }
+                            }
+                            .BufSet => {
+                                if args.len() >= 3 {
+                                    stage_cap_site_root_or(g, args[0], ent_hold, nl, stage_arg_cap_mask(g, nl, st.masks, args[2]), mut st)
+                                }
+                            }
+                            .BufCopyBytes => {
+                                if args.len() >= 5 {
+                                    stage_cap_site_root_or(g, args[0], ent_hold, nl, stage_arg_cap_mask(g, nl, st.masks, args[2]), mut st)
+                                }
+                            }
+                            .BufSwap | .SliceSwap => {
+                                if args.len() >= 1 && args[0] is .Site { site } {
+                                    let pid = g.use_site(site).place
+                                    stage_cap_broadcast_deref(g, pid, ent_hold, nl, stage_arg_cap_mask(g, nl, st.masks, args[0]), mut st)
+                                }
+                            }
+                            _ => {
+                                if ent_hold[d] { stage_cap_or(mut st, d, S2_CAP_UNK) }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            for ea in blk.edge_args {
+                let e = ea.edge.to_u64()
+                if e >= rpo.succs[bi].len() { continue }
+                let tb_idx = blood.Ordinal.index(rpo.succs[bi][e])
+                let params = g.blocks.rows[tb_idx].params
+                let lim = if ea.args.len() < params.len() { ea.args.len() } else { params.len() }
+                for k in 0..lim {
+                    stage_cap_or(mut st, nl + blood.Ordinal.index(params[k].temp), st.masks[nl + blood.Ordinal.index(ea.args[k])])
+                }
+            }
+        }
+    }
+    st.masks
+}
+
+/// Unfiltered capability mask gathered from a call's `callee` and `args` (matching
+/// `vb_cap_map_with_defs`'s `cm` in `effects.blood:561-584`).
+priv fn stage_call_raw_cap_mask(
+    g: blood.cfg.Cfg, nl: u64, cap_masks: Vec<u64>, callee: blood.Callee, args: Vec<blood.cfg.Arg>,
+) -> u64 {
+    let cm: u64 = match callee {
+        .Local { local } => if local.to_u64() < nl { cap_masks[local.to_u64()] } else { S2_CAP_UNK }
+        _ => 0
+    }
+    for arg in args { cm = cm | stage_arg_cap_mask(g, nl, cap_masks, arg) }
+    cm
+}
+
+/// Whether capture entry `ci` is both reachable at op `oi` (`op_caps_made`) and activated by
+/// the call's capability mask `cm` (individual bit for `ci < 63`, or `S2_CAP_UNK`).
+@inline
+priv fn stage_cap_active(cm: u64, op_caps_made: Vec<u64>, cap_words: u64, oi: u64, ci: u64) -> bool {
+    if cm == 0 || cap_words == 0 { return false }
+    if (cm & S2_CAP_UNK) == 0 && (cm & stage_cap_bit(ci)) == 0 { return false }
+    own_bit(op_caps_made, oi * cap_words, ci)
+}
+
+/// One captured slot recorded for per-capture creation reachability (`stage_build_op_caps_made`).
+@derive(Copy)
+priv struct StageCapEntry {
+    priv root: blood.cfg.Root
+    priv ent: Option<u64>
+    priv mutates: bool
+    priv is_mut_target: bool
+    priv src_ty: Option<u32>
+    priv tgt_ty: Option<u32>
+    priv keep_plain: bool
+}
+
+/// Capability bit for capture entry index `ci`: a distinct bit for `ci < 63`; `ci >= 63`
+/// saturates to `S2_CAP_UNK` (bit 63), which selects every capture already made (`stage_cap_active`).
+@inline
+priv fn stage_cap_bit(ci: u64) -> u64 {
+    let one: u64 = 1
+    if ci < 63 { one << ci } else { S2_CAP_UNK }
+}
+
+/// Computes per-op multi-word bitsets of captures whose creating `Op.Closure` can have executed
+/// on a path reaching that op (exact per-capture reachability even past 63 captures, matching
+/// `s2_stack_cap_entry_made` and `verify_bir_own`).
+priv fn stage_build_op_caps_made(
+    g: blood.cfg.Cfg, rpo: RpoCfg, op_cap_lo: Vec<u32>, op_cap_hi: Vec<u32>, cap_words: u64,
+) -> Vec<u64> {
+    let nb = g.blocks.rows.len()
+    let nops = g.ops.rows.len()
+    let zero_w: u64 = 0
+    if cap_words == 0 { return [] }
+    let blk_in = Vec.filled(nb * cap_words, zero_w)
+    let blk_gen = Vec.filled(nb * cap_words, zero_w)
+    for bi in 0..nb {
+        if !rpo.reached[bi] { continue }
+        let base = bi * cap_words
+        for oi_id in g.blocks.rows[bi].ops {
+            let oi = blood.Ordinal.index(oi_id)
+            if oi >= nops { continue }
+            let lo = op_cap_lo[oi].to_u64()
+            let hi = op_cap_hi[oi].to_u64()
+            for ci in lo..hi { own_set(mut blk_gen, base, ci) }
+        }
+    }
+    let ch = true
+    while ch {
+        ch = false
+        for bid in rpo.order {
+            let bi = blood.Ordinal.index(bid)
+            let bbase = bi * cap_words
+            for s in rpo.succs[bi] {
+                let sbase = blood.Ordinal.index(s) * cap_words
+                for w in 0..cap_words {
+                    let out_w = blk_in[bbase + w] | blk_gen[bbase + w]
+                    let next = blk_in[sbase + w] | out_w
+                    if next != blk_in[sbase + w] {
+                        blk_in[sbase + w] = next
+                        ch = true
+                    }
+                }
+            }
+        }
+    }
+    let op_made = Vec.filled(nops * cap_words, zero_w)
+    let cur = Vec.filled(cap_words, zero_w)
+    for bi in 0..nb {
+        if !rpo.reached[bi] { continue }
+        let bbase = bi * cap_words
+        for w in 0..cap_words { cur[w] = blk_in[bbase + w] }
+        for oi_id in g.blocks.rows[bi].ops {
+            let oi = blood.Ordinal.index(oi_id)
+            if oi >= nops { continue }
+            let obase = oi * cap_words
+            for w in 0..cap_words { op_made[obase + w] = cur[w] }
+            let lo = op_cap_lo[oi].to_u64()
+            let hi = op_cap_hi[oi].to_u64()
+            for ci in lo..hi { own_set(mut cur, 0, ci) }
+        }
+    }
+    op_made
+}
+
+/// Memoized wrapper over `blood.prove.own_arg_can_lend(..., true)` keyed by `(src_ty << 32) | dst_ty`.
+priv fn stage_can_lend_cached(
+    m: compiler.BirModule, memo: compiler.AbiMemo, src_ty: u32, dst_ty: u32, mut cache: Map<u64, bool>,
+) -> bool {
+    if src_ty == dst_ty { return true }
+    let key = (src_ty.to_u64() << 32) | dst_ty.to_u64()
+    if cache.get_cloned(key) is .Some(v) { return v }
+    let res = blood.prove.own_arg_can_lend(m, memo, src_ty, dst_ty, true)
+    cache.insert(key, res)
+    res
+}
+
+/// Memoized typed `s2_inout_can_copy` check (used when `typed == true` and `has_handle` is empty).
+priv fn stage_inout_can_copy_cached(
+    m: compiler.BirModule, memo: compiler.AbiMemo, tb: Vec<bool>, keep_plain: bool,
+    src_ty: u32, dst_ty: u32, mut cache: Map<u64, bool>,
+) -> bool {
+    if !keep_plain && s2_is_plain_slice(m, tb, src_ty) { return false }
+    stage_can_lend_cached(m, memo, src_ty, dst_ty, mut cache)
+}
+
+/// Read-only call-site inputs shared by `stage_inout_target_mask` across explicit `.Mut`
+/// arguments and active `mut` stack-closure capture targets.
+priv struct StageInoutCallCtx {
+    priv g: view blood.cfg.Cfg
+    priv env: view blood.cfg.WriteEnv
+    priv tb: view Vec<bool>
+    priv empty_handle: view Vec<bool>
+    priv args: view Vec<blood.cfg.Arg>
+    priv conventions: view Vec<blood.Binder>
+    priv cap_entries: view Vec<StageCapEntry>
+    priv op_caps_made: view Vec<u64>
+    priv masks: view Vec<u64>
+    priv nl: u64
+    priv oi: u64
+    priv cap_words: u64
+    priv callee_m: u64
+    priv call_cm: u64
+}
+
+/// Computes the typed loan mask flowing from call arguments and active stack-closure captures into
+/// one borrow-bearing inout target `(tgt_ty, keep_plain)` already holding `cur_tgt`.
+priv fn stage_inout_target_mask(
+    c: StageInoutCallCtx, tgt_ty: u32, keep_plain: bool, cur_tgt: u64,
+    mut memo: compiler.AbiMemo, mut cache: Map<u64, bool>, mut leaf_memo: Vec<u8>,
+) -> u64 {
+    let acc = c.callee_m
+    for a_idx in 0..c.args.len() {
+        let am = stage_arg_mask(c.g, c.nl, c.args[a_idx], c.masks)
+        if (am & ~(acc | cur_tgt)) == 0 { continue }
+        let loaded_plain = match c.args[a_idx] {
+            .Site { site: asite } if a_idx < c.conventions.len() => {
+                let apl = c.g.place_view(c.g.use_site(asite).place)
+                blood.cfg.call_site_needs_value_in(c.env, .None, apl.ty, c.conventions[a_idx], a_idx, mut memo)
+                    && !stage_loaded_site_carries(c.env, c.tb, c.empty_handle, apl)
+            }
+            _ => false
+        }
+        let can = if loaded_plain { false } else {
+            match stage_call_arg_src_ty(c.g, c.env, memo, c.tb, c.args[a_idx], mut leaf_memo) {
+                .Some(sty) => stage_inout_can_copy_cached(c.env.module, memo, c.tb, keep_plain, sty, tgt_ty, mut cache)
+                .None => true
+            }
+        }
+        if can { acc = acc | am }
+    }
+    if c.call_cm != 0 && c.cap_words > 0 {
+        for ci in 0..c.cap_entries.len() {
+            if !stage_cap_active(c.call_cm, c.op_caps_made, c.cap_words, c.oi, ci) { continue }
+            let .Some(cent) = c.cap_entries[ci].ent else { continue }
+            let cm_s = c.masks[cent]
+            if (cm_s & ~(acc | cur_tgt)) == 0 { continue }
+            let can = match c.cap_entries[ci].src_ty {
+                .Some(sty) => stage_inout_can_copy_cached(c.env.module, memo, c.tb, keep_plain, sty, tgt_ty, mut cache)
+                .None => true
+            }
+            if can { acc = acc | cm_s }
+        }
+    }
+    acc
+}
+
+/// Memoized recursive leaf count matching `verify_bir_own`'s `own_leaf_count`: `leaf_memo[tu]`
+/// stores `0` (unvisited), `255` (active cycle guard), or `1..=64` (cached count; aggregates
+/// exceeding 64 leaves or containing a cycle collapse to `1`). Returns `0` only on an active
+/// cycle back-edge. Used by `stage_split_place_ty`.
+priv fn stage_leaf_count(
+    m: compiler.BirModule, memo: compiler.AbiMemo, tb: Vec<bool>, ty: u32, mut leaf_memo: Vec<u8>,
+) -> u8 {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return 1 }
+    if leaf_memo.len() == 0 {
+        let zero: u8 = 0
+        leaf_memo = Vec.filled(m.types.len(), zero)
+    }
+    let cached = leaf_memo[tu]
+    if cached == 255 { return 0 }
+    if cached != 0 { return cached }
+    if !blood.prove.own_ty_borrows(tb, ty) {
+        leaf_memo[tu] = 1
+        return 1
+    }
+    leaf_memo[tu] = 255
+    let fields: Vec<u32> = []
+    let splittable = match m.types[tu] {
+        .Struct { def } => match compiler.memo_struct_row(memo, def) {
+            .Some(si) => {
+                let sd = m.structs[si.to_u64()]
+                if sd.repr is .Union || sd.fields.len() == 0 || sd.fields.len() > 64 { false }
+                else { for fd in sd.fields { fields.push(fd.ty) }; true }
+            }
+            .None => false
+        }
+        .Tuple { items } => {
+            if items.len() == 0 || items.len() > 64 { false }
+            else { for it in items { fields.push(it) }; true }
+        }
+        _ => false
+    }
+    if splittable {
+        let sum: u64 = 0
+        let ok = for fty in fields {
+            let c = stage_leaf_count(m, memo, tb, fty, mut leaf_memo)
+            if c == 0 || sum + c.to_u64() > 64 { break false }
+            sum += c.to_u64()
+        } else { true }
+        if ok && sum > 1 {
+            let out = sum.to_u8()
+            leaf_memo[tu] = out
+            return out
+        }
+    }
+    leaf_memo[tu] = 1
+    1
+}
+
+/// Whether `stage_split_place_ty` also unwraps 1-field non-union wrappers (`AllowUnary`,
+/// matching `own_push_inout_target`) or splits only multi-leaf aggregates (`MultiLeafOnly`,
+/// matching `own_place_leaves_ty` / `own_push_inout_snap`).
+@derive(Copy, Eq)
+priv enum StageSplitMode { AllowUnary, MultiLeafOnly }
+
+/// Resolves the projected BIR type for a place across split `.Field` steps matching
+/// `verify_bir_own` (`own_leaf_count` in `2..=64`, plus 1-field non-union wrappers under
+/// `AllowUnary`). Stops at the first unsplittable step and returns the narrowed prefix `cur`
+/// (matching `own_place_leaves_ty` for both `own_push_inout_snap` and `own_push_inout_target`).
+priv fn stage_split_place_ty(
+    m: compiler.BirModule, memo: compiler.AbiMemo, tb: Vec<bool>,
+    root_ty: u32, steps: Vec<blood.cfg.Step>, mode: StageSplitMode, mut leaf_memo: Vec<u8>,
+) -> u32 {
+    if steps.len() == 0 { return root_ty }
+    let allow_unary = mode is .AllowUnary
+    let cur = root_ty
+    for step in steps {
+        let .Field { index } = step else { return cur }
+        let cu = cur.to_u64()
+        if cu >= m.types.len() || !blood.prove.own_ty_borrows(tb, cur) { return cur }
+        let leaves = stage_leaf_count(m, memo, tb, cur, mut leaf_memo)
+        let next_opt: Option<u32> = match m.types[cu] {
+            .Struct { def } => match compiler.memo_struct_row(memo, def) {
+                .Some(si) => {
+                    let sd = m.structs[si.to_u64()]
+                    let idx = index.to_u64()
+                    if sd.repr is .Union || idx >= sd.fields.len() { .None }
+                    else if leaves > 1 || (allow_unary && sd.fields.len() == 1) { .Some(sd.fields[idx].ty) }
+                    else { .None }
+                }
+                .None => .None
+            }
+            .Tuple { items } => {
+                let idx = index.to_u64()
+                if idx >= items.len() { .None }
+                else if leaves > 1 || (allow_unary && items.len() == 1) { .Some(items[idx]) }
+                else { .None }
+            }
+            _ => .None
+        }
+        let .Some(next) = next_opt else { return cur }
+        cur = next
+    }
+    cur
+}
+
+/// Load-origin context for `stage_load_sheds_loan`.
+@derive(Copy)
+priv enum StageLoadRole {
+    Read { is_ret: bool, release: blood.Release }
+    Bind
+}
+
+/// Whether an `Op.Read` or `Op.Bind` sheds non-stack staging loans in `verify_bir_own`:
+/// - a non-computed `Op.Read` (`!plan_computed_id`) that lowers to an owned counted copy
+///   (planned `Release.Copy`, or directly returned when `!view_ret`, forced to `Release.Copy` by
+///   `plan_reg_temp_own`), into a non-borrowing register (`own_reg_carries == false`), or
+/// - a projected load (`pl.steps.len() > 0`) into a non-borrowing, non-owning register
+///   (`own_dst_all_loans == false`, `verify_bir_own:2058-2062,2676-2681`).
+priv fn stage_load_sheds_loan(
+    g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, tb: Vec<bool>, has_rt_bind_borrow: bool,
+    view_ret: bool, pid: blood.cfg.PlaceId, dst_ty: blood.TyId,
+    role: StageLoadRole, mut memo: compiler.AbiMemo,
+) -> bool {
+    if has_rt_bind_borrow { return false }
+    let .Some(dty) = plan_bir_ty(env, dst_ty) else { return false }
+    if blood.prove.own_ty_borrows(tb, dty) { return false }
+    let counted = compiler.owns_buf(env.module, dty, mut memo)
+    let owned_copy = match role {
+        .Read { is_ret, release } => !plan_computed_id(g, env, pid) && (release is .Copy || (!view_ret && is_ret))
+        .Bind => false
+    }
+    (owned_copy && counted) || (g.place_view(pid).steps.len() > 0 && !counted)
+}
+
+/// Whether a by-value loaded `.Site` call argument can carry a non-stack staging loan into the
+/// call (`own_ty_borrows`, or unprojected `Bool` via `s2_loaded_val_carries`; projected `Bool`
+/// loads copy only stack loans in `verify_bir_own:2676-2681`).
+@inline
+priv fn stage_loaded_site_carries(
+    env: blood.cfg.WriteEnv, tb: Vec<bool>, empty_handle: Vec<bool>, pl: blood.cfg.Place,
+) -> bool {
+    match plan_bir_ty(env, pl.ty) {
+        .Some(pty) => blood.prove.own_ty_borrows(tb, pty)
+            || (pl.steps.len() == 0 && s2_loaded_val_carries(env.module, empty_handle, pty))
+        .None => true
+    }
+}
+
+/// Resolves the verifier-side BIR source type of a call argument for `s2_inout_can_copy`:
+/// resolves the root slot type for `.Site` (including `g.temp_ty(temp)` for staged CFG-defined
+/// temps) and narrows through multi-leaf split `.Field` projections (`StageSplitMode.MultiLeafOnly`,
+/// matching `own_push_inout_snap` / `own_place_leaves_ty`), or returns the temp BIR type for `.Temp`.
+priv fn stage_call_arg_src_ty(
+    g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, memo: compiler.AbiMemo, tb: Vec<bool>,
+    arg: blood.cfg.Arg, mut leaf_memo: Vec<u8>,
+) -> Option<u32> {
+    match arg {
+        .Temp { temp } => plan_bir_ty(env, g.temp_ty(temp))
+        .Site { site } => {
+            let pid = g.use_site(site).place
+            let pl = g.place_view(pid)
+            let root_ty: Option<u32> = match pl.root {
+                .Local { local } => {
+                    let li = blood.Ordinal.index(local)
+                    if li < env.header.slots.len() { .Some(env.header.slots[li].ty) } else { plan_bir_ty(env, pl.ty) }
+                }
+                .Temp { temp } => {
+                    if plan_root_slot_fast(env, pl.root) is .Some(s) && s < env.header.slots.len() {
+                        .Some(env.header.slots[s].ty)
+                    } else {
+                        plan_bir_ty(env, g.temp_ty(temp))
+                    }
+                }
+                .Arena { .. } => plan_bir_ty(env, pl.ty)
+            }
+            match root_ty {
+                .Some(rt) => .Some(stage_split_place_ty(env.module, memo, tb, rt, pl.steps, .MultiLeafOnly, mut leaf_memo))
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Whether any entity bit set in `live_w` (word `w`) carries `bit` in `masks`.
+@inline
+priv fn stage_live_word_tainted(live_w: u64, w: u64, nent: u64, masks: Vec<u64>, bit: u64) -> bool {
+    let rem = live_w
+    while rem != 0 {
+        let ent = (w << 6) + rem.trailing_zeros()
+        rem = rem & (rem - 1)
+        if ent < nent && (masks[ent] & bit) != 0 { return true }
+    }
+    false
+}
+
+/// Marks projected drops (`steps.len() > 0`) scheduled at `pk` as entity uses, matching
+/// `verify_bir_own`'s `own_slot_liveness` (`own_proj_drop_root`).
+priv fn stage_proj_drops_at(
+    didx: PlanDropIndex, drops: Vec<blood.cfg.Drop>, slot_ent: Vec<u32>, pk: u64, mut gen: Vec<u64>,
+) {
+    if pk >= didx.head.len() { return }
+    let cur = didx.head[pk]
+    while cur != std.u32.MAX {
+        let di = cur.to_u64()
+        cur = didx.next[di]
+        if drops[di].steps.len() == 0 { continue }
+        let su = drops[di].slot.to_u64()
+        if su < slot_ent.len() && slot_ent[su] != std.u32.MAX {
+            own_set(mut gen, 0, slot_ent[su].to_u64())
+        }
+    }
+}
+
+/// Applies canonical `own_build_op_touches` reverse gen/kill for op `oi`, plus param-local
+/// `Callee.Local` reads and captured-slot uses on closure-invoking calls.
+priv fn stage_reverse_op_live(
+    g: blood.cfg.Cfg, nl: u64, pc: u64, oi: u64, touch_off: Vec<u32>,
+    touches: Vec<blood.cfg.Touch>, op_caps_made: Vec<u64>, cap_words: u64, cap_masks: Vec<u64>,
+    cap_entries: Vec<StageCapEntry>, mut kill: Vec<u64>, mut gen: Vec<u64>,
+) {
+    let track_kill = kill.len() > 0
+    let lo = touch_off[oi].to_u64()
+    let hi = touch_off[oi + 1].to_u64()
+    for ti in lo..hi {
+        if mode_root_kill_bit(g, touches[ti]) is .Some(b) {
+            if track_kill { own_set(mut kill, 0, b) }
+            own_clear(mut gen, 0, b)
+        }
+    }
+    for ti in lo..hi { mode_root_gen_touch(g, touches[ti], mut gen) }
+    if g.ops.rows[oi] is .Call { callee, args, .. } {
+        if callee is .Local { local } && local.to_u64() < pc && local.to_u64() < nl {
+            own_set(mut gen, 0, local.to_u64())
+        }
+        if cap_words > 0 && cap_masks.len() > 0 {
+            let cm = stage_call_raw_cap_mask(g, nl, cap_masks, callee, args)
+            if cm != 0 {
+                for ci in 0..cap_entries.len() {
+                    if stage_cap_active(cm, op_caps_made, cap_words, oi, ci) {
+                        if cap_entries[ci].ent is .Some(ent) { own_set(mut gen, 0, ent) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Computes per-op whether a staged const-array `Op.Read` can either:
+/// 1. escape the function via `Return`/`Raise` (including lowered fallible `Op.Make` wrappers) or
+///    a borrow-bearing `ParamInout` parameter (`BorrowedReturn`), or
+/// 2. lie in a CFG cycle with a verifier-tracked loan of its staging slot live across re-entry
+///    into that op (`LenderKilled`), including through `mut` call targets and `mut` stack-closure
+///    captures (`own_call_inout_loans`).
+/// Runs one CFG taint fixpoint per 64 candidates over `rpo.order`, and runs backward liveness
+/// (`mode_solve_backward` over canonical `own_build_op_touches`) only when cyclic candidates exist.
+priv fn plan_const_stage_unsafe(
+    ctx: PlanRegCtx, env: blood.cfg.WriteEnv, p: blood.cfg.Plan, ret_temps: Vec<bool>,
+    local_loans: Vec<u32>, drops: Vec<blood.cfg.Drop>, mut str_idx: PlanStrViewIndex,
+    mut memo: compiler.AbiMemo,
+) -> Vec<bool> {
+    let g = ctx.g
+    let const_temps = ctx.mode.const_temps
+    let nops = g.ops.rows.len()
+    let nb = g.blocks.rows.len()
+    if nops == 0 || nb == 0 { return Vec.filled(nops, nb == 0) }
+    let rpo = mode_graph(g)
+    let cyclic = mode_cyclic(rpo)
+    let cand_ops: Vec<(u64, u32)> = []
+    let cand_blocks = Vec.filled(nb, false)
+    let n_cyc: u64 = 0
+    for bi in 0..nb {
+        if !rpo.reached[bi] { continue }
+        let is_cyc = cyclic[bi]
+        for oi_id in g.blocks.rows[bi].ops {
+            let oi = blood.Ordinal.index(oi_id)
+            if oi >= nops || oi >= env.ops.len() || !(env.ops[oi].slot is .Some(_)) { continue }
+            let .Read { dst, site, .. } = g.ops.rows[oi] else { continue }
+            let si = blood.Ordinal.index(site)
+            if si >= p.release.rows.len() || !(p.release.rows[si] is .Read) { continue }
+            let place = g.place_view(g.use_site(site).place)
+            if !(place.root is .Temp { temp } && blood.Ordinal.index(temp) < const_temps.len() && const_temps[blood.Ordinal.index(temp)]) { continue }
+            let counted = match plan_bir_ty(env, g.temp_ty(dst)) {
+                .Some(dty) => compiler.owns_buf(env.module, dty, mut memo)
+                .None => false
+            }
+            if counted {
+                let cyc_idx = if is_cyc {
+                    let idx = n_cyc.to_u32()
+                    n_cyc += 1
+                    cand_blocks[bi] = true
+                    idx
+                } else { std.u32.MAX }
+                cand_ops.push((oi, cyc_idx))
+            }
+        }
+    }
+    let out = Vec.filled(nops, false)
+    if cand_ops.len() == 0 { return out }
+
+    let nl = g.locals.rows.len()
+    let nt = g.temps.rows.len()
+    let nent = nl + nt
+    let words = if nent == 0 { 0 } else { (nent + 63) / 64 }
+    if words == 0 { return out }
+    let pc = g.header.param_count.to_u64()
+    let zero_w: u64 = 0
+
+    // Precompute once which entities are loan-free (`Scalar`/`Unit`, matching `own_reg_carries`),
+    // whether `RtBindBorrow` widens borrow types, borrow-type table `tb`, and stack-closure
+    // capture roots (for `own_call_inout_loans` parity).
+    let loan_free = Vec.with_capacity<bool>(nent)
+    for li in 0..nl { loan_free.push(plan_loan_free_bits(env, g.locals.rows[li].ty)) }
+    for ti in 0..nt { loan_free.push(plan_loan_free_bits(env, g.temps.rows[ti])) }
+
+    let has_rt_bind_borrow = for oi in 0..nops {
+        if g.ops.rows[oi] is .Intrinsic { row: .RtBindBorrow, .. } { break true }
+    } else { false }
+    let tb: Vec<bool> = if has_rt_bind_borrow { [] } else { blood.prove.own_borrow_types(env.module, memo) }
+
+    let leaf_memo: Vec<u8> = []
+    let cap_entries: Vec<StageCapEntry> = []
+    let op_cap_gen = Vec.filled(nops, zero_w)
+    let zero_u32: u32 = 0
+    let op_cap_lo = Vec.filled(nops, zero_u32)
+    let op_cap_hi = Vec.filled(nops, zero_u32)
+    for bi in s2_cold_last_order(g) {
+        if !rpo.reached[bi] { continue }
+        for oi_id in g.blocks.rows[bi].ops {
+            let oi = blood.Ordinal.index(oi_id)
+            if oi >= nops { continue }
+            let .Closure { captures, .. } = g.ops.rows[oi] else { continue }
+            let lo = cap_entries.len()
+            let mask: u64 = 0
+            for cap in captures {
+                let u = g.use_site(cap)
+                let root = g.place_view(u.place).root
+                let mutates = !(u.how is .View)
+                let tgt_opt: Option<S2InoutTarget> = if mutates && !has_rt_bind_borrow {
+                    s2_place_inout_target(g, env, tb, u.place)
+                } else { .None }
+                let is_mut_target = mutates && (has_rt_bind_borrow || tgt_opt is .Some(_))
+                let (tgt_ty, keep_plain): (Option<u32>, bool) = match tgt_opt {
+                    .Some(t) => (.Some(stage_split_place_ty(env.module, memo, tb, t.ty, g.place_view(u.place).steps, .AllowUnary, mut leaf_memo)), t.keep_plain)
+                    .None => (.None, false)
+                }
+                let src_ty: Option<u32> = if plan_root_slot_fast(env, root) is .Some(s) && s < env.header.slots.len() {
+                    .Some(stage_split_place_ty(env.module, memo, tb, env.header.slots[s].ty, g.place_view(u.place).steps, .MultiLeafOnly, mut leaf_memo))
+                } else { plan_bir_ty(env, g.place_view(u.place).ty) }
+                let ci = cap_entries.len()
+                cap_entries.push(StageCapEntry { root, ent: mode_root_bit(g, root), mutates, is_mut_target, src_ty, tgt_ty, keep_plain })
+                mask = mask | stage_cap_bit(ci)
+            }
+            op_cap_lo[oi] = lo.to_u32()
+            op_cap_hi[oi] = cap_entries.len().to_u32()
+            op_cap_gen[oi] = mask
+        }
+    }
+    let cap_words: u64 = if cap_entries.len() == 0 { 0 } else { (cap_entries.len() + 63) / 64 }
+    let op_caps_made: Vec<u64> = if cap_words > 0 { stage_build_op_caps_made(g, rpo, op_cap_lo, op_cap_hi, cap_words) } else { [] }
+    let cap_masks: Vec<u64> = if cap_entries.len() > 0 {
+        let hold = blood.prove.own_callable_carrier_types(env.module, memo)
+        stage_build_cap_carriers(g, env, rpo, hold, op_cap_gen, cap_entries, nl, nt)
+    } else { [] }
+    let can_lend_cache: Map<u64, bool> = Map.new()
+    let empty_handle: Vec<bool> = []
+    let view_ret = ctx.view_return
+
+    // Build backward liveness (`cand_live`) and `cand_pos` ONLY when cyclic candidates exist,
+    // reusing `own_build_op_touches`, `mode_root_kill_bit`, `mode_root_gen_touch`, `mode_term_gen`,
+    // `plan_build_drop_index`, and `mode_solve_backward`.
+    let cand_pos: Vec<u32> = if n_cyc > 0 { Vec.filled(nops, std.u32.MAX) } else { [] }
+    let cand_live: Vec<u64> = []
+    if n_cyc > 0 {
+        let (touch_off, touches, _) = own_build_op_touches(g)
+        let has_proj_drops = for d in drops {
+            if d.steps.len() > 0 { break true }
+        } else { false }
+        let didx = if has_proj_drops { plan_build_drop_index(nb, nops, drops) } else { PlanDropIndex { nb: 0, no: 0, head: [], next: [] } }
+        let slot_ent: Vec<u32> = []
+        if has_proj_drops {
+            let ns = env.header.slots.len()
+            slot_ent = Vec.filled(ns, std.u32.MAX)
+            for li in 0..nl {
+                if li < ns { slot_ent[li] = li.to_u32() }
+            }
+            for ti in 0..nt {
+                let tid: blood.cfg.TempId = blood.Ordinal.of(ti)
+                if env.temp_slots.get_cloned(tid) is .Some(s) && s.to_u64() < ns {
+                    slot_ent[s.to_u64()] = (nl + ti).to_u32()
+                }
+            }
+        }
+        let b_use = Vec.filled(nb * words, zero_w)
+        let b_kill = Vec.filled(nb * words, zero_w)
+        let gen = Vec.filled(words, zero_w)
+        let kill = Vec.filled(words, zero_w)
+        for bi in 0..nb {
+            if !rpo.reached[bi] { continue }
+            for w in 0..words { gen[w] = 0; kill[w] = 0 }
+            let blk = g.blocks.rows[bi]
+            mode_term_gen(g, blk, mut gen)
+            if has_proj_drops { stage_proj_drops_at(didx, drops, slot_ent, nb + bi, mut gen) }
+            let i = blk.ops.len()
+            while i > 0 {
+                i -= 1
+                let oi = blood.Ordinal.index(blk.ops[i])
+                if oi >= nops { continue }
+                if has_proj_drops { stage_proj_drops_at(didx, drops, slot_ent, 2 * nb + nops + oi, mut gen) }
+                stage_reverse_op_live(g, nl, pc, oi, touch_off, touches, op_caps_made, cap_words, cap_masks, cap_entries, mut kill, mut gen)
+                if has_proj_drops { stage_proj_drops_at(didx, drops, slot_ent, 2 * nb + oi, mut gen) }
+            }
+            if has_proj_drops { stage_proj_drops_at(didx, drops, slot_ent, bi, mut gen) }
+            for bp in blk.params {
+                let b = nl + blood.Ordinal.index(bp.temp)
+                own_set(mut kill, 0, b)
+                own_clear(mut gen, 0, b)
+            }
+            let base = bi * words
+            for w in 0..words {
+                b_use[base + w] = gen[w]
+                b_kill[base + w] = kill[w]
+            }
+        }
+
+        let (_, live_out) = mode_solve_backward(rpo, nb, words, b_kill, b_use)
+
+        for ci in 0..cand_ops.len() {
+            if cand_ops[ci].1 != std.u32.MAX { cand_pos[cand_ops[ci].0] = cand_ops[ci].1 }
+        }
+        cand_live = Vec.filled(n_cyc * words, zero_w)
+        let no_kill: Vec<u64> = []
+        for bi in 0..nb {
+            if !cand_blocks[bi] { continue }
+            let base = bi * words
+            for w in 0..words { gen[w] = live_out[base + w] }
+            let blk = g.blocks.rows[bi]
+            mode_term_gen(g, blk, mut gen)
+            if has_proj_drops { stage_proj_drops_at(didx, drops, slot_ent, nb + bi, mut gen) }
+            let i = blk.ops.len()
+            while i > 0 {
+                i -= 1
+                let oi = blood.Ordinal.index(blk.ops[i])
+                if oi >= nops { continue }
+                if has_proj_drops { stage_proj_drops_at(didx, drops, slot_ent, 2 * nb + nops + oi, mut gen) }
+                stage_reverse_op_live(g, nl, pc, oi, touch_off, touches, op_caps_made, cap_words, cap_masks, cap_entries, mut no_kill, mut gen)
+                if has_proj_drops { stage_proj_drops_at(didx, drops, slot_ent, 2 * nb + oi, mut gen) }
+                let ci = cand_pos[oi]
+                if ci != std.u32.MAX {
+                    let cbase = ci.to_u64() * words
+                    for w in 0..words { cand_live[cbase + w] = gen[w] }
+                }
+            }
+        }
+    }
+
+    // Precompute which `Binder.Mut` params can carry loans at function exits, and allocate the
+    // per-op candidate bit of the current chunk (`cand_pos` holds each op's `cand_live` row).
+    let exit_mut_params: Vec<u64> = []
+    for pi in 0..pc {
+        if pi < nl && g.locals.rows[pi].binder is .Mut
+            && (has_rt_bind_borrow || stage_ty_borrows(env, tb, g.locals.rows[pi].ty)) {
+            exit_mut_params.push(pi)
+        }
+    }
+    let op_chunk_bit: Vec<u64> = if n_cyc > 0 { Vec.filled(nops, zero_w) } else { [] }
+
+    // Propagate verifier-visible loans in 64-candidate bitmask chunks over `rpo.order`
+    // (one CFG fixpoint per 64 candidates). When `nb * nl <= 32768`, local masks are tracked
+    // flow-sensitively per block (`blk_local_in`) with exact whole-slot `Op.Fill` kills
+    // (`verify_bir_own:1306`); larger functions fall back conservatively to flow-insensitive locals.
+    let flow_locals = nl > 0 && nb * nl <= 32768
+    let blk_local_in: Vec<u64> = if flow_locals { Vec.filled(nb * nl, zero_w) } else { [] }
+    let one: u64 = 1
+    let chunk_lo: u64 = 0
+    while chunk_lo < cand_ops.len() {
+        let chunk_hi = if chunk_lo + 64 < cand_ops.len() { chunk_lo + 64 } else { cand_ops.len() }
+        if flow_locals {
+            for slot in mut blk_local_in { slot = 0 }
+        }
+        let st = StageTaintChunk { masks: Vec.filled(nent, zero_w), loan_free: move loan_free, nl, flow_locals, changed: true }
+        let chunk_all: u64 = 0
+        for ci in chunk_lo..chunk_hi {
+            let (oi, cyc_idx) = cand_ops[ci]
+            let .Read { dst, .. } = g.ops.rows[oi] else { continue }
+            let bit = one << (ci - chunk_lo)
+            st.masks[nl + blood.Ordinal.index(dst)] = st.masks[nl + blood.Ordinal.index(dst)] | bit
+            chunk_all = chunk_all | bit
+            if cyc_idx != std.u32.MAX { op_chunk_bit[oi] = bit }
+        }
+        let exit_mask: u64 = 0
+        let cyc_unsafe: u64 = 0
+        while st.changed {
+            st.changed = false
+            exit_mask = st.escaped
+            cyc_unsafe = 0
+            for bid in rpo.order {
+                let bi = blood.Ordinal.index(bid)
+                if flow_locals {
+                    let bbase = bi * nl
+                    for l in 0..nl { st.masks[l] = blk_local_in[bbase + l] }
+                }
+                let blk = g.blocks.rows[bi]
+                for oi_id in blk.ops {
+                    let k = blood.Ordinal.index(oi_id)
+                    if k >= nops { continue }
+                    if n_cyc > 0 && op_chunk_bit[k] != 0 {
+                        let bit = op_chunk_bit[k]
+                        if (cyc_unsafe & bit) == 0 {
+                            let cbase = cand_pos[k].to_u64() * words
+                            let hit_cyc = for w in 0..words {
+                                if stage_live_word_tainted(cand_live[cbase + w], w, nent, st.masks, bit) { break true }
+                            } else { false }
+                            if hit_cyc { cyc_unsafe = cyc_unsafe | bit }
+                        }
+                    }
+                    match g.ops.rows[k] {
+                        .Read { dst: rd, site, .. } => {
+                            let u = g.use_site(site)
+                            let m = stage_place_mask(g, nl, u.place, st.masks)
+                            let rdi = blood.Ordinal.index(rd)
+                            let is_ret = rdi < ret_temps.len() && ret_temps[rdi]
+                            let rel = blood.at(p.release, site)
+                            if m != 0 && !stage_load_sheds_loan(g, env, tb, has_rt_bind_borrow, view_ret, u.place, g.temp_ty(rd), .Read { is_ret, release: rel }, mut memo) {
+                                stage_taint_or(nl + rdi, m, mut st)
+                            }
+                        }
+                        .Fill { dst: fd, src, .. } => {
+                            let dp = g.place_view(fd)
+                            let m = st.masks[nl + blood.Ordinal.index(src)]
+                            if flow_locals && dp.steps.len() == 0 && dp.root is .Local { local } {
+                                let li = blood.Ordinal.index(local)
+                                if li < nl {
+                                    st.masks[li] = if st.loan_free[li] { 0 } else { m }
+                                }
+                            } else {
+                                stage_taint_root_or(nl, dp.root, m, mut st)
+                            }
+                        }
+                        .Bind { local, site, .. } => {
+                            let u = g.use_site(site)
+                            let m = stage_place_mask(g, nl, u.place, st.masks)
+                            let li = blood.Ordinal.index(local)
+                            if m != 0 && !stage_load_sheds_loan(g, env, tb, has_rt_bind_borrow, view_ret, u.place, g.locals.rows[li].ty, .Bind, mut memo) {
+                                stage_taint_or(li, m, mut st)
+                            }
+                        }
+                        .Make { dst: md, parts, .. } => {
+                            let m: u64 = 0
+                            for part in parts { m = m | st.masks[nl + blood.Ordinal.index(part)] }
+                            stage_taint_or(nl + blood.Ordinal.index(md), m, mut st)
+                        }
+                        .Call { dst: cd, callee, args, conventions, .. } => {
+                            let callee_m: u64 = match callee {
+                                .Local { local } => if local.to_u64() < nl { st.masks[local.to_u64()] } else {
+                                    if st.escaped != chunk_all { st.escaped = chunk_all; st.changed = true }
+                                    chunk_all
+                                }
+                                _ => 0
+                            }
+                            let m = callee_m
+                            for arg in args { m = m | stage_arg_mask(g, nl, arg, st.masks) }
+                            let call_cm: u64 = if cap_words > 0 && cap_masks.len() > 0 {
+                                stage_call_raw_cap_mask(g, nl, cap_masks, callee, args)
+                            } else { 0 }
+                            let cap_src_m: u64 = 0
+                            if call_cm != 0 {
+                                for ci in 0..cap_entries.len() {
+                                    if stage_cap_active(call_cm, op_caps_made, cap_words, k, ci) {
+                                        if cap_entries[ci].ent is .Some(ent) { cap_src_m = cap_src_m | st.masks[ent] }
+                                    }
+                                }
+                                m = m | cap_src_m
+                            }
+                            if m != 0 {
+                                let typed = !has_rt_bind_borrow && !env.op_has_extern(oi_id)
+                                // Collect all inout target updates against unchanged pre-call
+                                // `st.masks` (`verify_bir_own:2361-2373`), commit them together,
+                                // then compute call-result taint from post-inout `st.masks`
+                                // (`verify_bir_own:2755-2757`).
+                                let inout_updates: Vec<(blood.cfg.Root, u64)> = []
+                                let ic = StageInoutCallCtx { g, env, tb, empty_handle, args, conventions, cap_entries, op_caps_made, masks: st.masks, nl, oi: k, cap_words, callee_m, call_cm }
+                                for j in 0..args.len() {
+                                    if j < conventions.len() && conventions[j] is .Mut {
+                                        match args[j] {
+                                            .Temp { temp } => {
+                                                if has_rt_bind_borrow || stage_ty_borrows(env, tb, g.temp_ty(temp)) {
+                                                    inout_updates.push((.Temp { temp }, m))
+                                                }
+                                            }
+                                            .Site { site } => {
+                                                let pid = g.use_site(site).place
+                                                let root = g.place_view(pid).root
+                                                let tgt_opt: Option<S2InoutTarget> = if has_rt_bind_borrow { .None } else { s2_place_inout_target(g, env, tb, pid) }
+                                                let staged_temp_tgt = tgt_opt is .None && root is .Temp { temp } && blood.cfg.cfg_defines(env, temp)
+                                                    && (has_rt_bind_borrow || stage_ty_borrows(env, tb, g.place_view(pid).ty))
+                                                if has_rt_bind_borrow || tgt_opt is .Some(_) || staged_temp_tgt {
+                                                    let cur_tgt = stage_place_mask(g, nl, pid, st.masks)
+                                                    if (m & ~cur_tgt) == 0 { continue }
+                                                    let tm: u64 = match tgt_opt {
+                                                        .Some(tgt) if typed => {
+                                                            let tgt_ty = stage_split_place_ty(env.module, memo, tb, tgt.ty, g.place_view(pid).steps, .AllowUnary, mut leaf_memo)
+                                                            stage_inout_target_mask(ic, tgt_ty, tgt.keep_plain, cur_tgt, mut memo, mut can_lend_cache, mut leaf_memo)
+                                                        }
+                                                        _ => m
+                                                    }
+                                                    if (tm & ~cur_tgt) != 0 { inout_updates.push((root, tm)) }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if call_cm != 0 {
+                                    for ci in 0..cap_entries.len() {
+                                        if !cap_entries[ci].is_mut_target || !stage_cap_active(call_cm, op_caps_made, cap_words, k, ci) { continue }
+                                        let cur_tgt: u64 = match cap_entries[ci].ent { .Some(e) => st.masks[e], .None => 0 }
+                                        if (m & ~cur_tgt) == 0 { continue }
+                                        let tm: u64 = match cap_entries[ci].tgt_ty {
+                                            .Some(tgt_ty) if typed => stage_inout_target_mask(ic, tgt_ty, cap_entries[ci].keep_plain, cur_tgt, mut memo, mut can_lend_cache, mut leaf_memo)
+                                            _ => m
+                                        }
+                                        if (tm & ~cur_tgt) != 0 { inout_updates.push((cap_entries[ci].root, tm)) }
+                                    }
+                                }
+                                for (root, tm) in inout_updates { stage_taint_root_or(nl, root, tm, mut st) }
+                                let cd_ent = nl + blood.Ordinal.index(cd)
+                                if (has_rt_bind_borrow || stage_ty_borrows(env, tb, g.temp_ty(cd))) && (m & ~st.masks[cd_ent]) != 0 {
+                                    let post_callee_m: u64 = match callee {
+                                        .Local { local } if local.to_u64() < nl => st.masks[local.to_u64()]
+                                        _ => callee_m
+                                    }
+                                    let rm: u64 = if !typed { m } else {
+                                        match plan_bir_ty(env, g.temp_ty(cd)) {
+                                            .Some(dty) => {
+                                                let acc = post_callee_m
+                                                let known = st.masks[cd_ent]
+                                                for a_idx in 0..args.len() {
+                                                    let am = stage_arg_mask(g, nl, args[a_idx], st.masks)
+                                                    if (am & ~(acc | known)) == 0 { continue }
+                                                    let can = match args[a_idx] {
+                                                        .Site { site } if !(g.use_site(site).how is .Move)
+                                                            && a_idx < conventions.len() && !(conventions[a_idx] is .Move) => {
+                                                            let pl = g.place_view(g.use_site(site).place)
+                                                            if blood.cfg.call_site_needs_value_in(env, .None, pl.ty, conventions[a_idx], a_idx, mut memo) {
+                                                                stage_loaded_site_carries(env, tb, empty_handle, pl)
+                                                            } else {
+                                                                match plan_bir_ty(env, pl.ty) {
+                                                                    .Some(pty) => stage_can_lend_cached(env.module, memo, pty, dty, mut can_lend_cache)
+                                                                    .None => true
+                                                                }
+                                                            }
+                                                        }
+                                                        _ => true
+                                                    }
+                                                    if can { acc = acc | am }
+                                                }
+                                                acc
+                                            }
+                                            .None => m
+                                        }
+                                    }
+                                    stage_taint_or(cd_ent, rm, mut st)
+                                }
+                            }
+                        }
+                        .Intrinsic { dst: id, row, args, .. } => {
+                            if row is .BufCopyBytes {
+                                if args.len() >= 5 && args[0] is .Site { site } {
+                                    let pid = g.use_site(site).place
+                                    if has_rt_bind_borrow || stage_ty_borrows(env, tb, g.place_view(pid).ty) {
+                                        let m = stage_arg_mask(g, nl, args[2], st.masks)
+                                        stage_taint_root_or(nl, g.place_view(pid).root, m, mut st)
+                                    }
+                                }
+                            } else if !(intrinsic_xfer(row) is .Clear) {
+                                let m: u64 = 0
+                                for arg in args { m = m | stage_arg_mask(g, nl, arg, st.masks) }
+                                if m != 0 {
+                                    let idi = blood.Ordinal.index(id)
+                                    let dst_sheds = !has_rt_bind_borrow && match row {
+                                        .StrSliceCopy | .BufStrView => !stage_ty_borrows(env, tb, g.temp_ty(id))
+                                        .StrSlice => {
+                                            if stage_ty_borrows(env, tb, g.temp_ty(id)) { false } else {
+                                                plan_str_view_index_ensure(mut str_idx, g, ctx.facts)
+                                                !plan_temp_only_viewed_mode(g, p, ctx.facts, local_loans, str_idx, .Some(ctx.mode.rpo.use_consumer), id, false, .BorrowedStr, 6)
+                                            }
+                                        }
+                                        .BufGet => match plan_bir_ty(env, g.temp_ty(id)) {
+                                            .Some(dty) => !blood.prove.own_ty_borrows(tb, dty)
+                                                && (!compiler.owns_buf(env.module, dty, mut memo) || (idi < ret_temps.len() && ret_temps[idi]))
+                                            .None => false
+                                        }
+                                        .BufPop | .BufTake => match plan_bir_ty(env, g.temp_ty(id)) {
+                                            .Some(dty) => !blood.prove.own_ty_borrows(tb, dty)
+                                            .None => false
+                                        }
+                                        _ => false
+                                    }
+                                    if !dst_sheds { stage_taint_or(nl + idi, m, mut st) }
+                                    for arg in args {
+                                        if arg is .Site { site } && g.use_site(site).how is .Mut {
+                                            stage_taint_root_or(nl, g.place_view(g.use_site(site).place).root, m, mut st)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Closure { dst: cld, captures, .. } => {
+                            let m: u64 = 0
+                            for cap in captures { m = m | stage_place_mask(g, nl, g.use_site(cap).place, st.masks) }
+                            if m != 0 { stage_taint_or(nl + blood.Ordinal.index(cld), m, mut st) }
+                        }
+                        _ => ()
+                    }
+                }
+                for ea in blk.edge_args {
+                    let e = ea.edge.to_u64()
+                    if e >= rpo.succs[bi].len() { continue }
+                    let tb_idx = blood.Ordinal.index(rpo.succs[bi][e])
+                    let params = g.blocks.rows[tb_idx].params
+                    let lim = if ea.args.len() < params.len() { ea.args.len() } else { params.len() }
+                    for k in 0..lim {
+                        let m = st.masks[nl + blood.Ordinal.index(ea.args[k])]
+                        stage_taint_or(nl + blood.Ordinal.index(params[k].temp), m, mut st)
+                    }
+                }
+                let term = blk.term
+                match term {
+                    .Return { value } | .Raise { value } => {
+                        exit_mask = exit_mask | st.masks[nl + blood.Ordinal.index(value)]
+                    }
+                    _ => ()
+                }
+                if mode_is_exit_term(term) {
+                    for pi in exit_mut_params { exit_mask = exit_mask | st.masks[pi] }
+                }
+                if flow_locals {
+                    for s in rpo.succs[bi] {
+                        let sbase = blood.Ordinal.index(s) * nl
+                        for l in 0..nl {
+                            let next = blk_local_in[sbase + l] | st.masks[l]
+                            if next != blk_local_in[sbase + l] {
+                                blk_local_in[sbase + l] = next
+                                st.changed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let bad_mask = exit_mask | st.escaped | cyc_unsafe
+        for ci in chunk_lo..chunk_hi {
+            let (oi, cyc_idx) = cand_ops[ci]
+            let bit = one << (ci - chunk_lo)
+            if (bad_mask & bit) != 0 { out[oi] = true }
+            if cyc_idx != std.u32.MAX { op_chunk_bit[oi] = 0 }
+        }
+        loan_free = move st.loan_free
+        chunk_lo = chunk_hi
+    }
+    out
 }
 
 /// Temps an unstaged `Read` or `Bind` projects (`t.f`, no `Deref` or `Element`) where some

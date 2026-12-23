@@ -309,32 +309,69 @@ priv fn sst_load_block_verified_bufs(
 /// no 4 KiB copy into `scratch`, and the block checksum + tail tag run at most once per open table.
 @inline
 @overflow(wrap)
-priv fn block_get_slice(
+priv fn block_lookup_slice_packed(
     s: [u8], meta: TableMeta, idx: u32, bit_off: u64, mut bits: Vec<u64>,
-    key: [u8], snap_seq: u64, mut out: std.bytes.Bytes,
-) -> LookupHit fails { Error } {
-    let row: BlockIndexRow = decode_row_at(s, meta.index_off + FANOUT_BYTES + idx.to_u64() * BLOCK_INDEX_ROW_LEN, meta.filter_off)?
+    key: [u8], snap_seq: u64, mode: ProbeMode, mut out: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    let row_off: u64 = meta.index_off + FANOUT_BYTES + idx.to_u64() * BLOCK_INDEX_ROW_LEN
+    let row: BlockIndexRow = decode_row_at(s, row_off, meta.filter_off)?
     let off: u64 = row.block_off
     let flen: u64 = row.block_len.to_u64()
-    let payload_len: u64 = sst_check_plain_frame(s[off..off + flen], bit_off + idx.to_u64(), mut bits, meta.checksum)?
-    block_get_into(s[off..off + payload_len], key, snap_seq, mut out)?
+    let bit: u64 = bit_off + idx.to_u64()
+    let plen: u64 = sst_check_plain_frame(s[off..off + flen], bit, mut bits, meta.checksum)?
+    match mode {
+        .Value => block_get_packed_into(s[off..off + plen], key, snap_seq, mut out)?,
+        .Presence => block_probe_packed(s[off..off + plen], key, snap_seq)?,
+    }
 }
 
 @inline
 @overflow(wrap)
-priv fn block_get_backing(
+priv fn block_lookup_backing_packed(
     b: TableBacking, meta: TableMeta, idx: u32, bit_off: u64, mut bits: Vec<u64>,
-    key: [u8], snap_seq: u64, mut out: std.bytes.Bytes,
-) -> LookupHit fails { Error } {
+    key: [u8], snap_seq: u64, mode: ProbeMode, mut out: std.bytes.Bytes,
+) -> u64 fails { Error } {
     let s: [u8] = match b.kind {
         TableBackingKind.Mapped => b.map.view_of(),
         TableBackingKind.Mem => b.bytes.view_of(),
         TableBackingKind.Pread => fail Error.Corrupt,
     }
-    block_get_slice(s, meta, idx, bit_off, mut bits, key, snap_seq, mut out)?
+    block_lookup_slice_packed(s, meta, idx, bit_off, mut bits, key, snap_seq, mode, mut out)?
 }
 
 /// Slow fallback for `Pread`, `Zstd`, `Mem`, or split-key verified point lookups.
+@cold
+priv fn sst_lookup_slow_packed_bufs(
+    b: TableBacking, meta: TableMeta, bit_off: u64, mut bits: Vec<u64>,
+    key: [u8], key_hash: u64, target_be: u64, snap_seq: u64, mode: ProbeMode,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+    mut dscratch: std.compress.zstd.DecompressScratch, mut decoded: Vec<u8>,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let first = locate_first_block_hashed(b, meta, key, key_hash, target_be, mut scratch)?
+    let .Some(start) = first else { return HIT_MISSING }
+    let in_place: bool = (meta.compression is CompressionKind.None) && !backing_is_pread(b)
+    let bi: u32 = start
+    loop {
+        let packed: u64 = if in_place {
+            block_lookup_backing_packed(
+                b, meta, bi, bit_off, mut bits, key, snap_seq, mode, mut out,
+            )?
+        } else {
+            let plen: u64 = sst_load_block_verified_bufs(
+                b, meta, bi, bit_off, mut bits, mut scratch, mut dscratch, mut decoded,
+            )?
+            let view = scratch.view_range(0, plen)
+            match mode {
+                .Value => block_get_packed_into(view, key, snap_seq, mut out)?,
+                .Presence => block_probe_packed(view, key, snap_seq)?,
+            }
+        }
+        if packed != HIT_MISSING { return packed }
+        if !has_next_split(b, meta, bi, key, target_be, mut scratch)? { return HIT_MISSING }
+        bi = bi + 1
+    }
+}
+
 @cold
 priv fn sst_get_into_verified_slow_bufs(
     b: TableBacking, meta: TableMeta, bit_off: u64, mut bits: Vec<u64>,
@@ -342,22 +379,11 @@ priv fn sst_get_into_verified_slow_bufs(
     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
     mut dscratch: std.compress.zstd.DecompressScratch, mut decoded: Vec<u8>,
 ) -> LookupHit needs { std.sys.Fs } fails { Error } {
-    let .Some(start) = locate_first_block_hashed(b, meta, key, key_hash, target_be, mut scratch)? else {
-        return LookupHit.Missing
-    }
-    let in_place: bool = (meta.compression is CompressionKind.None) && !backing_is_pread(b)
-    let bi: u32 = start
-    loop {
-        let hit: LookupHit = if in_place {
-            block_get_backing(b, meta, bi, bit_off, mut bits, key, snap_seq, mut out)?
-        } else {
-            let plen: u64 = sst_load_block_verified_bufs(b, meta, bi, bit_off, mut bits, mut scratch, mut dscratch, mut decoded)?
-            block_get_into(scratch.view_range(0u64, plen), key, snap_seq, mut out)?
-        }
-        if !(hit is LookupHit.Missing) { return hit }
-        if !has_next_split(b, meta, bi, key, target_be, mut scratch)? { return LookupHit.Missing }
-        bi = bi + 1u32
-    }
+    let packed: u64 = sst_lookup_slow_packed_bufs(
+        b, meta, bit_off, mut bits, key, key_hash, target_be, snap_seq, .Value,
+        mut scratch, mut out, mut dscratch, mut decoded,
+    )?
+    unpack_lookup_hit(packed, out.view_of())?
 }
 
 @cold
@@ -405,16 +431,17 @@ priv fn sst_find_lower_unindexed(s: [u8], meta: TableMeta, key: [u8]) -> (u32, b
 
 /// Packed-code point lookup on an uncompressed, non-split `Mapped` table (no 40-byte `LookupHit`).
 /// Takes `OpenTable` directly to keep the call ABI in registers instead of spilling unpacked slices.
+@inline
 @overflow(wrap)
-priv fn sst_get_mapped_packed(
-    t: OpenTable, mut bits: Vec<u64>, key: [u8], key_hash: u64, snap_seq: u64, mut out: std.bytes.Bytes,
-) -> u64 fails { Error } {
+priv fn sst_locate_mapped_block(
+    t: OpenTable, mut bits: Vec<u64>, key: [u8], key_hash: u64,
+) -> Option<(u64, u64)> fails { Error } {
     let bc: u64 = t.meta.block_count.to_u64()
-    if bc == 0u64 { return HIT_MISSING }
+    if bc == 0 { return .None }
     let s: [u8] = t.backing.map.view_of()
     if s.len != t.meta.file_len { fail Error.Corrupt }
     if !bloom_may_contain_slice_hashed(s, t.meta.filter_off, t.meta.filter_blocks, key_hash)? {
-        return HIT_MISSING
+        return .None
     }
     let idx_table: [u64] = t.idx_prefixes.view_of()
     let (p, p_eq) = if idx_has_prefixes(idx_table, bc) {
@@ -422,11 +449,33 @@ priv fn sst_get_mapped_packed(
     } else {
         sst_find_lower_unindexed(s, t.meta, key)?
     }
-    if p == 0u32 && !p_eq { return HIT_MISSING }
-    let bi: u64 = if p_eq { p.to_u64() } else { (p - 1u32).to_u64() }
+    if p == 0 && !p_eq { return .None }
+    let bi: u64 = if p_eq { p.to_u64() } else { (p - 1).to_u64() }
     let (off, flen) = idx_block_span(s, t.meta, idx_table, bc, bi)?
-    let payload_len: u64 = sst_check_plain_frame(s[off..off + flen], t.bit_off + bi, mut bits, t.meta.checksum)?
-    block_get_packed_into(s[off..off + payload_len], key, snap_seq, mut out)?
+    let bit: u64 = t.bit_off + bi
+    let plen: u64 = sst_check_plain_frame(s[off..off + flen], bit, mut bits, t.meta.checksum)?
+    .Some((off, plen))
+}
+
+@overflow(wrap)
+priv fn sst_get_mapped_packed(
+    t: OpenTable, mut bits: Vec<u64>, key: [u8], key_hash: u64, snap_seq: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    let .Some((off, plen)) = sst_locate_mapped_block(t, mut bits, key, key_hash)? else {
+        return HIT_MISSING
+    }
+    block_get_packed_into(t.backing.map.view_of()[off..off + plen], key, snap_seq, mut out)?
+}
+
+@overflow(wrap)
+priv fn sst_probe_mapped_packed(
+    t: OpenTable, mut bits: Vec<u64>, key: [u8], key_hash: u64, snap_seq: u64,
+) -> u64 fails { Error } {
+    let .Some((off, plen)) = sst_locate_mapped_block(t, mut bits, key, key_hash)? else {
+        return HIT_MISSING
+    }
+    block_probe_packed(t.backing.map.view_of()[off..off + plen], key, snap_seq)?
 }
 
 @overflow(wrap)

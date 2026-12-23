@@ -8,6 +8,8 @@
 #endif
 
 #include "text_android.h"
+#include "font_assets.h"
+#include <stdio.h>
 
 #include <limits.h>
 #include <math.h>
@@ -23,6 +25,7 @@
 #endif
 
 #define BLOOD_TEXT_LOG_TAG             "BloodAndroid"
+#define BLOOD_TEXT_FACE_SLOTS          7u
 #define BLOOD_TEXT_MAX_BYTES           1048576u
 #define BLOOD_TEXT_MAX_FAMILY_BYTES    4096u
 #define BLOOD_TEXT_STACK_UTF16         256u
@@ -34,6 +37,8 @@
 #define BLOOD_PAINT_LINEAR_TEXT_FLAG   64
 #define BLOOD_PAINT_SUBPIXEL_TEXT_FLAG 128
 
+static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
+
 struct BloodAndroidText {
     pthread_mutex_t mu;
     bool mu_init;
@@ -44,6 +49,7 @@ struct BloodAndroidText {
     jobject paint, fm, rect, argb_8888, default_tf;
     jstring tnum_str, cap_h_str;
     jobject typefaces[BLOOD_TEXT_FACE_SLOTS];
+    BloodAndroidFonts *fonts;
 
     // Cached method and field IDs (not object references; never freed).
     jmethodID paint_init, paint_set_color, paint_set_text_size, paint_set_typeface;
@@ -343,7 +349,7 @@ static bool text_init_objects(BloodAndroidText *t, JNIEnv *env) {
     if (jni_clear_exc(env) || mono == NULL) goto done;
 
     for (uint32_t i = 0u; i < BLOOD_TEXT_FACE_SLOTS; ++i) {
-        jobject base = blood_android_face_mono(i) ? mono : sans;
+        jobject base = (i == 4u || i == 6u) ? mono : sans;
         jobject tf = (*env)->CallStaticObjectMethod(
             env, t->cls_typeface, t->tf_create_weight, base, k_face_weights[i], (jint)JNI_FALSE);
         if (!(t->typefaces[i] = jni_take_global(env, tf))) goto done;
@@ -368,6 +374,60 @@ static bool ascii_eq_ci(const uint8_t *s, size_t len, const char *lit) {
     return lit[len] == '\0';
 }
 
+void blood_android_text_set_fonts(BloodAndroidText *t, BloodAndroidFonts *fonts) {
+    t->fonts = fonts;
+}
+
+// Builder reads directly from the APK's AssetManager and keeps system fallback.
+// All temporary Java objects live in the caller's local frame.
+static jobject build_asset(JNIEnv *env, jobject context, BloodFontAsset *asset) {
+    jclass ctx = (*env)->FindClass(env, "android/content/Context");
+    jmethodID get_assets, init, build, variation, create, get_weight;
+    if (!ctx || !jni_mid(env, ctx, "getAssets", "()Landroid/content/res/AssetManager;", &get_assets)) return NULL;
+    jobject assets = (*env)->CallObjectMethod(env, context, get_assets);
+    if (jni_clear_exc(env) || !assets) return NULL;
+
+    jclass cls = (*env)->FindClass(env, "android/graphics/Typeface$Builder");
+    if (!cls || !jni_mid(env, cls, "<init>", "(Landroid/content/res/AssetManager;Ljava/lang/String;)V", &init)
+        || !jni_mid(env, cls, "build", "()Landroid/graphics/Typeface;", &build)) return NULL;
+    jstring path = jni_new_string_utf8(env, asset->path, asset->len, NULL);
+    if (!path) return NULL;
+    jobject builder = (*env)->NewObject(env, cls, init, assets, path);
+    if (jni_clear_exc(env) || !builder) return NULL;
+    if (asset->weight) {
+        if (!jni_mid(env, cls, "setFontVariationSettings",
+            "(Ljava/lang/String;)Landroid/graphics/Typeface$Builder;", &variation)) return NULL;
+        char axis[16];
+        int n = snprintf(axis, sizeof axis, "'wght' %u", (unsigned)asset->weight);
+        jstring settings = jni_new_string_utf8(env, (const uint8_t *)axis, (size_t)n, NULL);
+        if (!settings) return NULL;
+        (*env)->CallObjectMethod(env, builder, variation, settings);
+        if (jni_clear_exc(env)) return NULL;
+    }
+    jobject base = (*env)->CallObjectMethod(env, builder, build);
+    if (jni_clear_exc(env) || !base || !asset->italic) return base;
+    jclass tf = (*env)->FindClass(env, "android/graphics/Typeface");
+    if (!tf || !jni_smid(env, tf, "create", "(Landroid/graphics/Typeface;IZ)Landroid/graphics/Typeface;", &create)
+        || !jni_mid(env, tf, "getWeight", "()I", &get_weight)) return NULL;
+    jint weight = asset->weight ? asset->weight : (*env)->CallIntMethod(env, base, get_weight);
+    if (jni_clear_exc(env)) return NULL;
+    return (*env)->CallStaticObjectMethod(env, tf, create, base, weight, (jint)1);
+}
+
+jobject blood_android_typeface(JNIEnv *env, BloodAndroidFonts *fonts, uint32_t face) {
+    if (!fonts || face > 255 || !fonts->slots[face]) return NULL;
+    BloodFontAsset *asset = fonts->slots[face];
+    if (!asset->tried) {
+        asset->tried = true;
+        if ((*env)->PushLocalFrame(env, 12) == 0) {
+            asset->typeface = jni_take_global(env, build_asset(env, fonts->context, asset));
+            (*env)->PopLocalFrame(env, NULL);
+        }
+        jni_clear_exc(env);
+    }
+    return asset->typeface;
+}
+
 static bool apply_paint(
     BloodAndroidText *t, JNIEnv *env, float size, uint32_t face,
     const uint8_t *family, uint64_t family_len) {
@@ -375,7 +435,8 @@ static bool apply_paint(
     (*env)->CallVoidMethod(env, t->paint, t->paint_set_text_size, (jfloat)size);
     if (jni_clear_exc(env)) return false;
 
-    jobject chosen = t->typefaces[slot], custom = NULL;
+    jobject chosen = blood_android_typeface(env, t->fonts, face), custom = NULL;
+    if (!chosen) chosen = t->typefaces[slot];
     if (family != NULL && family_len > 0u && family_len <= BLOOD_TEXT_MAX_FAMILY_BYTES &&
         memchr(family, 0, (size_t)family_len) == NULL) {
         // AOSP Typeface.create(String, int) returns Typeface.DEFAULT (never NULL) when a

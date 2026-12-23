@@ -1196,6 +1196,70 @@ check_select r32 "test_plan_k2.blood selects test_run/plan_tests.blood" HEAD~1 H
 compiler/drive/test_run/plan_tests.blood
 EOF
 
+# 32b. Editing only compiler/drive/test_run/exec/entry.blood selects concurrent_tests.blood and plan_tests.blood.
+init_repo r32b
+put_file r32b compiler/drive/test_run/exec/entry.blood 'fn entry() -> u32 { 1 }'
+put_file r32b compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32b compiler/drive/test_run/plan_tests.blood 'test "p" {}'
+commit_all r32b base
+put_file r32b compiler/drive/test_run/exec/entry.blood 'fn entry() -> u32 { 2 }'
+commit_all r32b edit
+check_select r32b "test_run/exec/entry.blood selects concurrent_tests.blood and plan_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+compiler/drive/test_run/plan_tests.blood
+EOF
+
+# 32c. Editing only compiler/drive/test_run/replay.blood selects qv2/staged_tests.blood and concurrent_tests.blood.
+init_repo r32c
+put_file r32c compiler/drive/test_run/replay.blood 'fn replay() -> u32 { 1 }'
+put_file r32c compiler/drive/qv2/staged_tests.blood 'test "s" {}'
+put_file r32c compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+commit_all r32c base
+put_file r32c compiler/drive/test_run/replay.blood 'fn replay() -> u32 { 2 }'
+commit_all r32c edit
+check_select r32c "test_run/replay.blood selects qv2/staged_tests.blood and concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/qv2/staged_tests.blood
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+
+# 32d. Editing only compiler/drive/test_run/exec/lock.blood selects concurrent_tests.blood and plan_tests.blood.
+init_repo r32d
+put_file r32d compiler/drive/test_run/exec/lock.blood 'fn lock() -> u32 { 1 }'
+put_file r32d compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32d compiler/drive/test_run/plan_tests.blood 'test "p" {}'
+commit_all r32d base
+put_file r32d compiler/drive/test_run/exec/lock.blood 'fn lock() -> u32 { 2 }'
+commit_all r32d edit
+check_select r32d "test_run/exec/lock.blood selects concurrent_tests.blood and plan_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+compiler/drive/test_run/plan_tests.blood
+EOF
+
+# 32e. Editing only compiler/drive/test_run/exec/{run,batch,core}.blood selects concurrent_tests.blood (and scalpel_tests.blood for core.blood).
+init_repo r32e
+put_file r32e compiler/drive/test_run/exec/run.blood 'fn run() -> u32 { 1 }'
+put_file r32e compiler/drive/test_run/exec/batch.blood 'fn batch() -> u32 { 1 }'
+put_file r32e compiler/drive/test_run/exec/core.blood 'fn core() -> u32 { 1 }'
+put_file r32e compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32e compiler/drive/scalpel_tests.blood 'test "s" {}'
+commit_all r32e base
+put_file r32e compiler/drive/test_run/exec/run.blood 'fn run() -> u32 { 2 }'
+commit_all r32e edit-run
+check_select r32e "test_run/exec/run.blood selects concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+put_file r32e compiler/drive/test_run/exec/batch.blood 'fn batch() -> u32 { 2 }'
+commit_all r32e edit-batch
+check_select r32e "test_run/exec/batch.blood selects concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+put_file r32e compiler/drive/test_run/exec/core.blood 'fn core() -> u32 { 2 }'
+commit_all r32e edit-core
+check_select r32e "test_run/exec/core.blood selects scalpel_tests.blood and concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/scalpel_tests.blood
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+
 # 33. Editing only compiler/lint/rules/unused/needs.blood selects lint_tests.blood, rules_tests.blood and unused_needs_tests.blood.
 init_repo r33
 put_file r33 compiler/lint/rules/unused/needs.blood 'fn needs() -> u32 { 1 }'

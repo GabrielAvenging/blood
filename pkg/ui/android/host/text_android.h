@@ -40,13 +40,6 @@ extern "C" {
 
 typedef struct BloodAndroidText BloodAndroidText;
 
-// The Paint backend and the native EditText must use the same faces.
-#define BLOOD_TEXT_FACE_SLOTS 7u
-static const int32_t k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
-static inline bool blood_android_face_mono(uint32_t face) {
-    return face == 4u || face == 6u;
-}
-
 typedef struct BloodAndroidTextBitmap {
     uint32_t width;      // Physical pixel width.
     uint32_t height;     // Physical pixel height.
@@ -55,6 +48,13 @@ typedef struct BloodAndroidTextBitmap {
     float advance_dp;    // Horizontal advance in logical dp.
     uint8_t *alpha;      // Tightly packed `width * height` R8 coverage (0..255).
 } BloodAndroidTextBitmap;
+
+// Bind before rendering. Resolve fonts on the host UI thread. A native editor
+// may borrow the same global Typeface until fonts_close; NULL means use its
+// ordinary system face. Never delete the returned reference.
+struct BloodAndroidFonts;
+void blood_android_text_set_fonts(BloodAndroidText *t, struct BloodAndroidFonts *fonts);
+jobject blood_android_typeface(JNIEnv *env, struct BloodAndroidFonts *fonts, uint32_t face);
 
 // Create a text backend bound to `vm` (API 28+). Caches class, method, field, and
 // default typeface references. Returns `NULL` on failure or pending JNI exception.

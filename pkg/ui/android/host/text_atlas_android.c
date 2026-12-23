@@ -14,7 +14,6 @@
 #define UI_RUN_OVERLAY 0x80u
 #endif
 
-#define BLOOD_ATLAS_FACE_SLOTS    7u
 #define BLOOD_ATLAS_HASH_CAP      4096u
 #define BLOOD_ATLAS_HASH_MASK     (BLOOD_ATLAS_HASH_CAP - 1u)
 #define BLOOD_ATLAS_MAX_LOAD      2867u
@@ -506,7 +505,7 @@ restart:
         if (!resolve_run_clip(tr, clips, fb_cn, rx, ry, rw, rh,
                               clip_box, clip_radii, &fade_y, fade_clip_y)) continue;
 
-        uint8_t face_slot = tr->face < BLOOD_ATLAS_FACE_SLOTS ? tr->face : 0u;
+        uint8_t face_slot = tr->face;
         const AtlasEntry *entry = NULL;
         LookupStatus st = atlas_get_or_insert(
             a, face_slot, size_milli, text_bytes + byte_off, byte_len, &entry);

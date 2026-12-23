@@ -24,6 +24,7 @@ extern "C" {
 typedef struct ANativeWindow ANativeWindow;
 typedef struct BloodAndroidRenderer BloodAndroidRenderer;
 struct AndroidImages;
+struct BloodAndroidFonts;
 
 // The host retains `window` via `ANativeWindow_acquire` for the entire lifetime of the
 // returned renderer until `destroy(r)` returns (even if `onNativeWindowDestroyed` fires
@@ -76,6 +77,7 @@ typedef struct BloodAndroidRendererOps {
     // Optional; invoked by `ANativeActivity_onCreate` when `activity->vm != NULL`.
     void (*on_activity_create)(JavaVM *vm);
     // Borrowed until destroy. The activity retains uploads across window changes.
+    void (*set_fonts)(BloodAndroidRenderer *r, struct BloodAndroidFonts *fonts);
     void (*set_images)(BloodAndroidRenderer *r, const struct AndroidImages *images);
 } BloodAndroidRendererOps;
 

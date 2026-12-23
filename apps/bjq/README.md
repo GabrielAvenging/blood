@@ -93,8 +93,8 @@ effort.
   block-buffered jq. Use `jq --unbuffered` for the same ordering.
 - Destructuring patterns inside `path(...)` bind variables without adding keys to
   the tracked path, matching upstream `jqlang/jq#3602` (which fixes `jqlang/jq#3128`;
-  in jq 1.8.2, destructuring inside `path(...)` rejects non-`null` inputs with
-  `Invalid path expression`).
+  in jq 1.8.2, destructuring inside `path(...)` can reject non-`null` inputs with
+  `Invalid path expression`, e.g. `path(. as {("a","b"):$x} | .)`).
 - Version, help, build information and some diagnostics identify `bjq`. Diagnostic
   wording can differ from the installed jq build.
 

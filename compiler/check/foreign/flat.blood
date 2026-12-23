@@ -52,9 +52,12 @@ priv fn foreign_memo_put(mut seen: ForeignWalk, key: u64, depth: u32, flat: Flat
 priv struct ForeignTiAt { arena: u64, ty: u64 }
 
 /// Exact, order-independent O(V + E) reachability: whether `ty` is or transitively contains one of
-/// `C_TARGET_INTS` (`CLong..COff`), failing closed on out-of-range ids, unresolved slots, or
-/// unknown nodes. Typed pointers erase their type argument to `u64` in BIR, so emit-time target-width
-/// checks cannot inspect a data pointee. (`FOREIGN_DEPTH` stays enforced by `flat_class_at_seen`.)
+/// `C_TARGET_INTS` (`CLong..COff`) outside direct parameter and return slots of `std.ffi.CFn<F>`
+/// handles, failing closed on out-of-range ids, unresolved slots, or unknown nodes. Data pointers
+/// erase their pointee type to `u64` in BIR, so emit-time target-width checks cannot inspect a
+/// pointee; nested `CFn<F>` handles share the same direct-slot exemption as
+/// `foreign_cfn_has_nested_target_int` via `foreign_cfn_queue_sig`. (`FOREIGN_DEPTH` stays enforced
+/// by `flat_class_at_seen`.)
 priv fn foreign_has_target_int(env: blood.Sigs, root_row: u32, root_types: blood.Types, root_ty: blood.TyId) -> bool {
     let root_idx = blood.Ordinal.index(root_ty)
     if root_idx >= root_types.nodes.len() { return true }
@@ -62,12 +65,15 @@ priv fn foreign_has_target_int(env: blood.Sigs, root_row: u32, root_types: blood
         blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int { .. } | blood.TyNode.Float { .. } | blood.TyNode.Str | blood.TyNode.Param { .. } => return false
         _ => ()
     }
+    let seen_cfn = Set.new<ForeignTiAt>()
     let work: Vec<ForeignTiAt> = [ForeignTiAt { arena: 0u64, ty: root_idx }]
-    foreign_has_target_int_work(env, root_row, root_types, mut work)
+    foreign_has_target_int_work(env, root_row, root_types, mut seen_cfn, mut work)
 }
 
 /// Shared worklist for target-integer reachability, with each caller choosing its root slots.
-priv fn foreign_has_target_int_work(env: blood.Sigs, root_row: u32, root_types: blood.Types, mut work: Vec<ForeignTiAt>) -> bool {
+/// `seen_cfn` deduplicates callable nodes entered through `CFn<F>` without suppressing a bare
+/// `Fn`/`Closure` visit of the same node.
+priv fn foreign_has_target_int_work(env: blood.Sigs, root_row: u32, root_types: blood.Types, mut seen_cfn: Set<ForeignTiAt>, mut work: Vec<ForeignTiAt>) -> bool {
     let seen_rows = Set.new<u32>()
     let visited = Set.new<ForeignTiAt>()
     while work.len() > 0 {
@@ -75,46 +81,67 @@ priv fn foreign_has_target_int_work(env: blood.Sigs, root_row: u32, root_types: 
         if !visited.insert(at) { continue }
         let row = if at.arena == 0u64 { root_row } else { (at.arena - 1u64).to_u32() }
         if at.arena == 0u64 {
-            if foreign_target_int_step(env, row, root_types.nodes, at, mut seen_rows, mut work) { return true }
+            if foreign_target_int_step(env, row, root_types.nodes, at, mut seen_rows, mut seen_cfn, mut work) { return true }
         } else {
             let sig = env.sig_view(at.arena - 1u64)
-            if foreign_target_int_step(env, row, sig.types.nodes, at, mut seen_rows, mut work) { return true }
+            if foreign_target_int_step(env, row, sig.types.nodes, at, mut seen_rows, mut seen_cfn, mut work) { return true }
         }
     }
     false
 }
 
 /// Whether a CFn signature reaches a target-sized C integer anywhere except a direct parameter or
-/// return slot. Direct slots carry `CTargetIntKind` in their checked C signature; nested occurrences
-/// remain erased with `CFn<F>` and stay refused. The single shared worklist keeps this O(V + E).
+/// return slot of this or any nested `std.ffi.CFn<F>` handle. Direct slots carry `CTargetIntKind`
+/// in their checked C signature; nested occurrences remain erased with `CFn<F>` and stay refused.
+/// The single shared worklist keeps this O(V + E).
 pub fn foreign_cfn_has_nested_target_int(env: blood.Sigs, root_row: u32, root_types: blood.Types, root_ty: blood.TyId) -> bool {
     let root_idx = blood.Ordinal.index(root_ty)
     if root_idx >= root_types.nodes.len() { return true }
-    let blood.TyNode.Fn { params, ret } | blood.TyNode.Closure { params, ret, .. } = root_types.nodes[root_idx] else {
+    if !(root_types.nodes[root_idx] is .Fn { .. } | .Closure { .. }) {
         return foreign_has_target_int(env, root_row, root_types, root_ty)
     }
+    let seen_cfn = Set.new<ForeignTiAt>()
     let work: Vec<ForeignTiAt> = Vec.new()
-    for p in params { foreign_cfn_slot(env, root_row, root_types, p.ty, mut work) }
-    foreign_cfn_slot(env, root_row, root_types, ret, mut work)
-    foreign_has_target_int_work(env, root_row, root_types, mut work)
+    foreign_cfn_queue_sig(env, root_row, root_types.nodes, 0u64, root_ty, mut seen_cfn, mut work)
+    foreign_has_target_int_work(env, root_row, root_types, mut seen_cfn, mut work)
 }
 
-/// Queue one non-direct CFn parameter or return slot, leaving a direct target-sized integer out of
-/// the nested reachability walk. Invalid ids are queued so the walk fails closed.
-priv fn foreign_cfn_slot(env: blood.Sigs, root_row: u32, root_types: blood.Types, ty: blood.TyId, mut work: Vec<ForeignTiAt>) {
+/// Queue a `CFn<F>` argument read from `nodes` (at `row` / `arena`): when `F` is a `Fn` or
+/// `Closure`, pass its direct parameter and return slots through `foreign_cfn_slot` once per node;
+/// otherwise queue `ty` itself so non-callable arguments resume ordinary traversal (allowing e.g.
+/// `CFn<u64>`, while reachable target-sized integers and invalid ids fail closed).
+priv fn foreign_cfn_queue_sig(env: blood.Sigs, row: u32, nodes: Vec<blood.TyNode>, arena: u64, ty: blood.TyId, mut seen_cfn: Set<ForeignTiAt>, mut work: Vec<ForeignTiAt>) {
     let idx = blood.Ordinal.index(ty)
-    if idx < root_types.nodes.len() && root_types.nodes[idx] is blood.TyNode.Named { slot, args } && args.len() == 0u64 {
-        if flat_target(env, root_row, slot) is .Some(target) && target.to_u64() < env.sig_count() && foreign_target_int(env, target) is .Some {
+    if idx >= nodes.len() {
+        work.push(ForeignTiAt { arena, ty: idx })
+        return
+    }
+    let .Fn { params, ret } | .Closure { params, ret, .. } = nodes[idx] else {
+        work.push(ForeignTiAt { arena, ty: idx })
+        return
+    }
+    if !seen_cfn.insert(ForeignTiAt { arena, ty: idx }) { return }
+    for p in params { foreign_cfn_slot(env, row, nodes, arena, p.ty, mut work) }
+    foreign_cfn_slot(env, row, nodes, arena, ret, mut work)
+}
+
+/// Queue one non-direct CFn parameter or return slot read from `nodes` (at `row` / `arena`),
+/// leaving a direct target-sized integer out of the nested reachability walk. Invalid ids are
+/// queued so the walk fails closed.
+priv fn foreign_cfn_slot(env: blood.Sigs, row: u32, nodes: Vec<blood.TyNode>, arena: u64, ty: blood.TyId, mut work: Vec<ForeignTiAt>) {
+    let idx = blood.Ordinal.index(ty)
+    if idx < nodes.len() && nodes[idx] is .Named { slot, args } && args.len() == 0u64 {
+        if flat_target(env, row, slot) is .Some(target) && target.to_u64() < env.sig_count() && foreign_target_int(env, target) is .Some(_) {
             return
         }
     }
-    work.push(ForeignTiAt { arena: 0u64, ty: idx })
+    work.push(ForeignTiAt { arena, ty: idx })
 }
 
 /// One `foreign_has_target_int` work item, read from `nodes` (the type table of row `row`): true
 /// when it reaches a target-sized C int or a type it cannot judge, otherwise false after queueing
 /// what the type holds on `work`.
-priv fn foreign_target_int_step(env: blood.Sigs, row: u32, nodes: Vec<blood.TyNode>, at: ForeignTiAt, mut seen_rows: Set<u32>, mut work: Vec<ForeignTiAt>) -> bool {
+priv fn foreign_target_int_step(env: blood.Sigs, row: u32, nodes: Vec<blood.TyNode>, at: ForeignTiAt, mut seen_rows: Set<u32>, mut seen_cfn: Set<ForeignTiAt>, mut work: Vec<ForeignTiAt>) -> bool {
     if at.ty >= nodes.len() { return true }
     match nodes[at.ty] {
         blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int { .. } | blood.TyNode.Float { .. } | blood.TyNode.Str | blood.TyNode.Param { .. } => ()
@@ -131,8 +158,12 @@ priv fn foreign_target_int_step(env: blood.Sigs, row: u32, nodes: Vec<blood.TyNo
         blood.TyNode.Named { slot, args } => {
             let .Some(target) = flat_target(env, row, slot) else { return true }
             if target.to_u64() >= env.sig_count() { return true }
-            if foreign_target_int(env, target) is Option.Some { return true }
-            for a in args { work.push(ForeignTiAt { arena: at.arena, ty: blood.Ordinal.index(a) }) }
+            if foreign_target_int(env, target) is .Some(_) { return true }
+            if args.len() == 1u64 && foreign_cfn_ptr(env, target) && foreign_typed_ptr(env, target) {
+                foreign_cfn_queue_sig(env, row, nodes, at.arena, args[0], mut seen_cfn, mut work)
+            } else {
+                for a in args { work.push(ForeignTiAt { arena: at.arena, ty: blood.Ordinal.index(a) }) }
+            }
             if !seen_rows.insert(target) { return false }
             let next_arena = target.to_u64() + 1u64
             let target_sig = env.sig_view(target.to_u64())

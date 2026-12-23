@@ -84,7 +84,7 @@ fn connect(cfg: ClientConfig, mut rx: std.bytes.Bytes) -> tls.Session
   `now: std.time.Timestamp` explicitly per handshake.
 - **Explicit FFI boundaries:** A package may use `extern service`, `@export`, `@c_fn`, or
   `std.os.Libc` only when its `package.blood` declares `ffi: Ffi { symbols: [...] }` (exact symbol
-  names or trailing `*`) with optional per-OS link blocks (`common`, `macos`, `linux`, `windows`).
+  names or trailing `*`) with optional per-OS link blocks (`common`, `macos`, `linux`, `windows`, `none`).
   External dependencies that use FFI require `allow_ffi: true` (and `allow_callbacks` for exported
   callbacks) in the dependent's `Dep` entry, plus a root-only
   `Grant { via, caps, allow_ffi, allow_callbacks }` (matching by package name and `via` chain; exact

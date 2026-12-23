@@ -1,0 +1,455 @@
+/// Bounded protobuf wire decoder with fasttable dispatch and centralized alias/copy policy.
+namespace proto.upb
+
+priv const MAX_BUFFER_SIZE: u64 = 0x7fff_ffff
+
+@derive(Copy, Eq)
+priv enum DecodeFault {
+    Malformed,
+    MaxDepthExceeded,
+    BadUtf8,
+    MissingRequired,
+    BufferTooLarge,
+}
+
+priv fn DecodeFault.status(f: DecodeFault) -> DecodeStatus {
+    match f {
+        .Malformed => .Malformed,
+        .MaxDepthExceeded => .MaxDepthExceeded,
+        .BadUtf8 => .BadUtf8,
+        .MissingRequired => .MissingRequired,
+        .BufferTooLarge => .BufferTooLarge,
+    }
+}
+
+/// Owns the partially decoded message and arena on every path, including malformed input.
+pub struct DecodeResult {
+    pub status: DecodeStatus
+    pub message: Message
+    pub arena: Arena
+}
+
+@overflow(wrap)
+priv fn read_varint(input: [u8], mut pos: u64, limit: u64) -> u64 fails { DecodeFault } {
+    let value: u64 = 0
+    for i in 0..10 {
+        if pos >= limit || pos >= input.len { fail .Malformed }
+        let byte = input[pos]
+        pos += 1
+        if i == 9 && byte > 1 { fail .Malformed }
+        value |= (byte & 0x7f).to_u64() << (i * 7)
+        if byte < 0x80 { return value }
+    }
+    fail .Malformed
+}
+
+priv fn read_length(input: [u8], mut pos: u64, limit: u64) -> u64 fails { DecodeFault } {
+    let len = read_varint(input, mut pos, limit)?
+    if len > MAX_BUFFER_SIZE { fail .BufferTooLarge }
+    if len > limit - pos || len > input.len - pos { fail .Malformed }
+    len
+}
+
+priv fn read_fixed32(input: [u8], mut pos: u64, limit: u64) -> u32 fails { DecodeFault } {
+    if pos > limit || limit - pos < 4 || pos > input.len || input.len - pos < 4 { fail .Malformed }
+    let value = std.bytes.load_u32_le(input, pos)
+    pos += 4
+    value
+}
+
+priv fn read_fixed64(input: [u8], mut pos: u64, limit: u64) -> u64 fails { DecodeFault } {
+    if pos > limit || limit - pos < 8 || pos > input.len || input.len - pos < 8 { fail .Malformed }
+    let value = std.bytes.load_u64_le(input, pos)
+    pos += 8
+    value
+}
+
+/// The only string-read policy branch in the decoder. Validation precedes allocation and any
+/// oneof case update, so an error leaves the previous oneof member intact.
+priv fn read_string(
+    input: [u8],
+    mut pos: u64,
+    limit: u64,
+    mut arena: Arena,
+    options: DecodeOptions,
+    validate: bool,
+) -> StringRef fails { DecodeFault } {
+    let len = read_length(input, mut pos, limit)?
+    let start = pos
+    let end = start + len
+    if validate && !std.bytes.is_valid_utf8(input[start..end]) { fail .BadUtf8 }
+    pos = end
+    if options.alias_string {
+        .Aliased(Span { start, len })
+    } else {
+        .Arena(arena.copy_bytes(input[start..end]))
+    }
+}
+
+@overflow(wrap)
+priv fn zigzag32(raw: u64) -> i32 {
+    let v = raw.to_u32()
+    ((v >> 1) ^ (0 - (v & 1))).to_i32()
+}
+
+@overflow(wrap)
+priv fn zigzag64(raw: u64) -> i64 {
+    ((raw >> 1) ^ (0 - (raw & 1))).to_i64()
+}
+
+priv fn read_scalar(
+    input: [u8],
+    mut pos: u64,
+    limit: u64,
+    desc_type: DescriptorType,
+) -> Value fails { DecodeFault } {
+    match desc_type {
+        .Double => .F64(std.f64.from_bits(read_fixed64(input, mut pos, limit)?)),
+        .Float => .F32(std.f32.from_bits(read_fixed32(input, mut pos, limit)?)),
+        .Int64 => .I64(read_varint(input, mut pos, limit)?.to_i64()),
+        .Uint64 => .U64(read_varint(input, mut pos, limit)?),
+        .Int32 | .Enum => .I32(read_varint(input, mut pos, limit)?.to_i32()),
+        .Fixed64 => .U64(read_fixed64(input, mut pos, limit)?),
+        .Fixed32 => .U32(read_fixed32(input, mut pos, limit)?),
+        .Bool => .Bool(read_varint(input, mut pos, limit)? != 0),
+        .Uint32 => .U32(read_varint(input, mut pos, limit)?.to_u32()),
+        .Sfixed32 => read_sfixed32(input, mut pos, limit)?,
+        .Sfixed64 => read_sfixed64(input, mut pos, limit)?,
+        .Sint32 => .I32(zigzag32(read_varint(input, mut pos, limit)?)),
+        .Sint64 => .I64(zigzag64(read_varint(input, mut pos, limit)?)),
+        _ => fail .Malformed,
+    }
+}
+
+priv fn read_sfixed32(input: [u8], mut pos: u64, limit: u64) -> Value fails { DecodeFault } {
+    if pos > limit || limit - pos < 4 || pos > input.len || input.len - pos < 4 { fail .Malformed }
+    let value = std.bytes.load_i32_le(input, pos)
+    pos += 4
+    .I32(value)
+}
+
+priv fn read_sfixed64(input: [u8], mut pos: u64, limit: u64) -> Value fails { DecodeFault } {
+    if pos > limit || limit - pos < 8 || pos > input.len || input.len - pos < 8 { fail .Malformed }
+    let value = std.bytes.load_i64_le(input, pos)
+    pos += 8
+    .I64(value)
+}
+
+priv fn default_value(field: MiniTableField, registry: TableRegistry) -> Value fails { DecodeFault } {
+    match field.desc_type {
+        .Double => .F64(0.0f64),
+        .Float => .F32(0.0f32),
+        .Int64 | .Sfixed64 | .Sint64 => .I64(0),
+        .Uint64 | .Fixed64 => .U64(0),
+        .Int32 | .Enum | .Sfixed32 | .Sint32 => .I32(0),
+        .Fixed32 | .Uint32 => .U32(0),
+        .Bool => .Bool(false),
+        .String | .Bytes => .String(StringRef.empty()),
+        .Message | .Group => {
+            if registry.get(field.sub_idx) is .None { fail .Malformed }
+            let sub = registry.get(field.sub_idx) ?? fail .Malformed
+            .Message(Message.new(sub))
+        },
+    }
+}
+
+priv fn read_value(
+    input: [u8],
+    mut pos: u64,
+    limit: u64,
+    registry: TableRegistry,
+    mt: MiniTable,
+    field: MiniTableField,
+    mut arena: Arena,
+    options: DecodeOptions,
+    depth: u64,
+    op: DecodeOp,
+) -> Value fails { DecodeFault } {
+    match field.desc_type {
+        .String | .Bytes => {
+            let validate = field.flags.validate_utf8
+                || (field.flags.is_alternate && options.always_validate_utf8)
+            .String(read_string(input, mut pos, limit, mut arena, options, validate)?)
+        },
+        .Message | .Group => {
+            if depth >= options.max_depth { fail .MaxDepthExceeded }
+            if registry.get(field.sub_idx) is .None { fail .Malformed }
+            let sub_mt = registry.get(field.sub_idx) ?? fail .Malformed
+            let child = Message.new(sub_mt)
+            if field.desc_type == .Group {
+                pos = decode_message(input, pos, limit, registry, sub_mt, mut child, mut arena, options, depth + 1, field.number)?
+            } else {
+                let len = read_length(input, mut pos, limit)?
+                let end = pos + len
+                let next = decode_message(input, pos, end, registry, sub_mt, mut child, mut arena, options, depth + 1, 0)?
+                if next != end { fail .Malformed }
+                pos = end
+            }
+            .Message(move child)
+        },
+        .Sfixed32 => read_sfixed32(input, mut pos, limit)?,
+        .Sfixed64 => read_sfixed64(input, mut pos, limit)?,
+        _ => read_scalar(input, mut pos, limit, field.desc_type)?,
+    }
+}
+
+priv fn skip_value(
+    input: [u8],
+    mut pos: u64,
+    limit: u64,
+    field_number: u32,
+    wire_type: u8,
+    options: DecodeOptions,
+    depth: u64,
+) fails { DecodeFault } {
+    match wire_type {
+        0 => { let _ = read_varint(input, mut pos, limit)? },
+        1 => { let _ = read_fixed64(input, mut pos, limit)? },
+        2 => {
+            let len = read_length(input, mut pos, limit)?
+            pos += len
+        },
+        3 => {
+            if depth >= options.max_depth { fail .MaxDepthExceeded }
+            loop {
+                if pos >= limit { fail .Malformed }
+                let tag = read_varint(input, mut pos, limit)?
+                if tag > 0xffff_ffff { fail .Malformed }
+                let number = (tag >> 3).to_u32()
+                let wt = (tag & 7).to_u8()
+                if number == 0 || wt > 5 { fail .Malformed }
+                if wt == 4 {
+                    if number != field_number { fail .Malformed }
+                    return
+                }
+                skip_value(input, mut pos, limit, number, wt, options, depth + 1)?
+            }
+        },
+        4 => fail .Malformed,
+        5 => { let _ = read_fixed32(input, mut pos, limit)? },
+        _ => fail .Malformed,
+    }
+}
+
+priv fn capture_unknown(
+    input: [u8],
+    start: u64,
+    end: u64,
+    mut message: Message,
+    mut arena: Arena,
+    alias: bool,
+) {
+    let sp = Span { start, len: end - start }
+    if alias {
+        message.add_unknown(.Aliased(sp))
+    } else {
+        message.add_unknown(.Arena(arena.copy_bytes(input[start..end])))
+    }
+}
+
+priv fn closed_enum_contains(mt: MiniTable, field: MiniTableField, value: i32) -> bool fails { DecodeFault } {
+    if field.sub_idx.to_u64() >= mt.closed_enum_sets.len() { fail .Malformed }
+    let values = mt.closed_enum_sets[field.sub_idx.to_u64()]
+    values.contains(value)
+}
+
+priv fn decode_known(
+    input: [u8],
+    mut pos: u64,
+    limit: u64,
+    registry: TableRegistry,
+    mt: MiniTable,
+    field: MiniTableField,
+    wire_type: u8,
+    mut message: Message,
+    mut arena: Arena,
+    options: DecodeOptions,
+    depth: u64,
+    op: DecodeOp,
+    mut pending_hasbits: u64,
+) -> bool fails { DecodeFault } {
+    if field.mode == .Map {
+        let value = read_value(input, mut pos, limit, registry, mt, field, mut arena, options, depth, op)?
+        if value is .Message(child) {
+            if registry.get(field.sub_idx) is .None { fail .Malformed }
+            let entry_mt = registry.get(field.sub_idx) ?? fail .Malformed
+            if entry_mt.fields.len() < 2 { fail .Malformed }
+            let raw_key: Value = if child.slots.len() > 0 {
+                std.mem.replace(mut child.slots[0], .Empty)
+            } else {
+                .Empty
+            }
+            let key = if raw_key is .Empty {
+                default_value(entry_mt.fields[0], registry)?
+            } else {
+                move raw_key
+            }
+            let raw_val: Value = if child.slots.len() > 1 {
+                std.mem.replace(mut child.slots[1], .Empty)
+            } else {
+                .Empty
+            }
+            let val = if raw_val is .Empty {
+                default_value(entry_mt.fields[1], registry)?
+            } else {
+                move raw_val
+            }
+            let _ = message.map_set(mt, field.number, move key, move val, input, arena)
+            return true
+        }
+        fail .Malformed
+    }
+
+    if field.mode == .Array {
+        if wire_type == 2 && field.desc_type.is_packable() {
+            let len = read_length(input, mut pos, limit)?
+            let end = pos + len
+            while pos < end {
+                let item = read_value(input, mut pos, end, registry, mt, field, mut arena, options, depth, op)?
+                let _ = message.push(mt, field.number, move item)
+            }
+            if pos != end { fail .Malformed }
+        } else {
+            let item = read_value(input, mut pos, limit, registry, mt, field, mut arena, options, depth, op)?
+            let _ = message.push(mt, field.number, move item)
+        }
+        return true
+    }
+
+    let value = read_value(input, mut pos, limit, registry, mt, field, mut arena, options, depth, op)?
+    if op == .ClosedEnum {
+        let raw = match value { .I32(x) => x, _ => 0 }
+        if !closed_enum_contains(mt, field, raw)? { return false }
+    }
+    let _ = message.set_value_deferred(mt, field.number, move value, mut pending_hasbits)
+    true
+}
+
+priv fn wire_accepted(mt: MiniTable, field: MiniTableField, wire_type: u8) -> bool {
+    if field.mode == .Array && field.desc_type.is_packable() && wire_type == 2 { return true }
+    if field.mode == .Map { return wire_type == 2 }
+    if field.mode == .Array && field.flags.is_packed {
+        let expected = match field.desc_type {
+            .Double | .Fixed64 | .Sfixed64 => 1,
+            .Float | .Fixed32 | .Sfixed32 => 5,
+            _ => 0,
+        }
+        return wire_type == expected
+    }
+    wire_type == mt.wire_type(field)
+}
+
+priv fn decode_loop(
+    input: [u8],
+    start: u64,
+    limit: u64,
+    registry: TableRegistry,
+    mt: MiniTable,
+    mut message: Message,
+    mut arena: Arena,
+    options: DecodeOptions,
+    depth: u64,
+    group_number: u32,
+    mut pending_hasbits: u64,
+) -> u64 fails { DecodeFault } {
+    let pos = start
+    while pos < limit {
+        let field_start = pos
+        let tag = read_varint(input, mut pos, limit)?
+        if tag > 0xffff_ffff { fail .Malformed }
+        let number = (tag >> 3).to_u32()
+        let wire_type = (tag & 7).to_u8()
+        if number == 0 || wire_type > 5 { fail .Malformed }
+        if wire_type == 4 {
+            if group_number != 0 && number == group_number { return pos }
+            fail .Malformed
+        }
+
+        let decoded = false
+        let accepted = true
+        if !options.disable_fasttable && mt.table_mask != 255 && tag <= 0xff {
+            let slot = ((tag & 0xf8) >> 3) & mt.table_mask.to_u64()
+            if slot < mt.fasttable.len() {
+                let entry = mt.fasttable[slot]
+                if entry.op != 0 && entry.expected_tag().to_u64() == tag {
+                    let idx = entry.slot_idx().to_u64()
+                    if idx < mt.fields.len() {
+                        let field = mt.fields[idx]
+                        accepted = decode_known(input, mut pos, limit, registry, mt, field, wire_type, mut message, mut arena, options, depth, entry.decode_op(), mut pending_hasbits)?
+                        decoded = true
+                    }
+                }
+            }
+        }
+        if !decoded {
+            if mt.find_field(number) is .Some(field) {
+                if wire_accepted(mt, field, wire_type) {
+                    accepted = decode_known(input, mut pos, limit, registry, mt, field, wire_type, mut message, mut arena, options, depth, mt.decode_op(field), mut pending_hasbits)?
+                    decoded = true
+                }
+            }
+        }
+        if !decoded {
+            skip_value(input, mut pos, limit, number, wire_type, options, depth)?
+        }
+        if !decoded || !accepted {
+            capture_unknown(input, field_start, pos, mut message, mut arena, options.alias_string)
+        }
+    }
+    if group_number != 0 { fail .Malformed }
+    if message.hasbits.len() == 0 && pending_hasbits != 0 { message.hasbits.push(0) }
+    if message.hasbits.len() > 0 { message.hasbits[0] |= pending_hasbits }
+    pending_hasbits = 0
+    if options.check_required && !message.required_ok(mt) { fail .MissingRequired }
+    pos
+}
+
+priv fn decode_message(
+    input: [u8],
+    start: u64,
+    limit: u64,
+    registry: TableRegistry,
+    mt: MiniTable,
+    mut message: Message,
+    mut arena: Arena,
+    options: DecodeOptions,
+    depth: u64,
+    group_number: u32,
+) -> u64 fails { DecodeFault } {
+    let pending: u64 = 0
+    let result = try decode_loop(input, start, limit, registry, mt, mut message, mut arena, options, depth, group_number, mut pending)
+    if message.hasbits.len() == 0 { message.hasbits.push(0) }
+    message.hasbits[0] |= pending
+    result?
+}
+
+/// Decodes into an existing message and arena. Previously decoded fields survive a later error.
+pub fn decode_into(
+    input: [u8],
+    registry: TableRegistry,
+    root: u32,
+    mut message: Message,
+    mut arena: Arena,
+    options: DecodeOptions,
+) -> DecodeStatus {
+    if input.len > MAX_BUFFER_SIZE { return .BufferTooLarge }
+    if registry.get(root) is .None { return .Malformed }
+    let mt = registry.get(root) ?? return .Malformed
+    message.ensure_capacity(mt)
+    let result = try decode_message(input, 0, input.len, registry, mt, mut message, mut arena, options, 0, 0)
+    match result {
+        .Ok(_) => .Ok,
+        .Err(err) => err.status(),
+    }
+}
+
+pub fn decode(input: [u8], registry: TableRegistry, root: u32, options: DecodeOptions) -> DecodeResult {
+    let arena = Arena.new()
+    if registry.get(root) is .None {
+        return DecodeResult { status: .Malformed, message: Message.empty(), arena }
+    }
+    let mt = registry.get(root) ?? return DecodeResult { status: .Malformed, message: Message.empty(), arena }
+    let message = Message.new(mt)
+    let status = decode_into(input, registry, root, mut message, mut arena, options)
+    DecodeResult { status, message, arena }
+}

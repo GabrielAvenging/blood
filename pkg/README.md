@@ -16,7 +16,7 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 - `msgpack` (early): MessagePack encoding and decoding
 - `parquet` (early): reads Apache Parquet files
 - `pdf`: reads, splits and merges PDFs, and extracts raw text
-- `proto`, `proto.gen`: Protobuf encoding, decoding and code generation
+- `proto`, `proto.gen`, `proto.upb`: Protobuf encoding, decoding, extensions and code generation
 - `semver` (early): semantic versions and version requirements
 - `toml`: parses, edits and formats TOML, keeping comments
 - `xml`: scans XML 1.0 a chunk at a time

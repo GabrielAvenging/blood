@@ -299,8 +299,9 @@ priv fn probe_table_packed_into(
     probe_table_packed_slow(t, key, key_hash, key_be, snap_seq, mut cache, use_cache, mut bits, mut scratch, mut out)?
 }
 
+/// Presence-only packed-code lookup on one table without copying values or using the block cache.
 @inline
-priv fn probe_table_packed_exists(
+priv fn table_packed_presence(
     t: OpenTable, key: [u8], key_hash: u64, key_be: u64, snap_seq: u64,
     mut cache: BlockCache, mut bits: Vec<u64>, mut scratch: std.bytes.Bytes,
 ) -> u64 needs { std.sys.Fs } fails { Error } {
@@ -308,7 +309,7 @@ priv fn probe_table_packed_exists(
         && (t.meta.compression is CompressionKind.None)
         && !t.meta.has_split_key
     {
-        return sst_probe_mapped_packed(t, mut bits, key, key_hash, snap_seq)?
+        return sst_mapped_packed_presence(t, mut bits, key, key_hash, snap_seq)?
     }
     let empty: std.bytes.Bytes = std.bytes.Bytes.new()
     sst_lookup_slow_packed_bufs(
@@ -317,11 +318,28 @@ priv fn probe_table_packed_exists(
     )?
 }
 
+/// Maps a packed probe code to presence (`.None` on `HIT_MISSING`).
 @inline(always)
 priv fn packed_presence(packed: u64) -> Option<bool> {
     let kb: u64 = packed & 255
     if kb == HIT_PUT || kb == HIT_BLOB { return .Some(true) }
     if kb == HIT_DELETED { return .Some(false) }
+    .None
+}
+
+/// Resolves a packed probe code for `mode`, returning `.None` on `HIT_MISSING`.
+@inline(always)
+priv fn resolve_packed_hit(
+    blobs: [OpenBlob], blob_slots: std.Map<u32, u64>, packed: u64,
+    mut bscratch: std.bytes.Bytes, mode: ProbeMode, mut out: std.bytes.Bytes,
+) -> Option<bool> needs { std.sys.Fs } fails { Error } {
+    if mode is .Presence { return packed_presence(packed) }
+    let kb: u64 = packed & 255
+    if kb == HIT_PUT { return .Some(true) }
+    if kb == HIT_DELETED { out.clear(); return .Some(false) }
+    if kb == HIT_BLOB {
+        return .Some(resolve_blob_from_out(blobs, blob_slots, mut bscratch, mut out)?)
+    }
     .None
 }
 
@@ -395,25 +413,30 @@ priv fn find_in_level_slots(lvl: [LevelSlot], row: [SstFileMeta], key: [u8], key
     cand.slot.to_u64()
 }
 
-/// Fast point lookup using precomputed 8-byte key-prefix level bounds, direct table slots,
-/// highest-non-empty-level cutoff, and packed `u64` probe results (zero 40-byte `LookupHit` copies).
+/// Dispatches one packed table lookup by `mode`: `.Value` copies into `out`, while `.Presence`
+/// skips value copying and block-cache lookups (requires `!use_cache` when `mode` is `.Presence`).
 @inline(always)
-priv fn probe_table_fast_mode(
+priv fn probe_table_packed(
     t: OpenTable, key: [u8], key_hash: u64, key_be: u64, snap_seq: u64,
     mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
     mut scratch: std.bytes.Bytes, mode: ProbeMode, mut out: std.bytes.Bytes,
-) -> u64 needs { std.sys.Fs } fails { Error } {
+) -> u64 needs { std.sys.Fs } fails { Error }
+    requires !(mode is .Presence && use_cache)
+{
     match mode {
         .Value => probe_table_packed_into(
             t, key, key_hash, key_be, snap_seq, mut cache, use_cache, mut bits, mut scratch,
             mut out,
         )?,
-        .Presence => probe_table_packed_exists(
+        .Presence => table_packed_presence(
             t, key, key_hash, key_be, snap_seq, mut cache, mut bits, mut scratch,
         )?,
     }
 }
 
+/// Fast point lookup using precomputed 8-byte key-prefix level bounds, direct table slots,
+/// highest-non-empty-level cutoff, and packed `u64` probe results (no 40-byte `LookupHit` copies).
+/// Requires `!use_cache` when `mode` is `.Presence`.
 @inline(always)
 priv fn db_probe_fast_into(
     mem: MemTable, st: ManifestState, tables: [OpenTable], lvl_slots: [LevelSlot],
@@ -421,21 +444,18 @@ priv fn db_probe_fast_into(
     key: [u8], snap_seq: u64, mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
     mut scratch: std.bytes.Bytes, mut bscratch: std.bytes.Bytes,
     mode: ProbeMode, mut out: std.bytes.Bytes,
-) -> bool needs { std.sys.Fs } fails { Error } {
+) -> bool needs { std.sys.Fs } fails { Error }
+    requires !(mode is .Presence && use_cache)
+{
     let kh: u64 = key_hash(key)
     let key_be: u64 = key_prefix_be(key)
     if !mem.is_empty() {
         let mp: u64 = match mode {
             .Value => mem_get_packed_into(mem, key, kh, key_be, snap_seq, mut out)?,
-            .Presence => mem_probe_packed(mem, key, kh, key_be, snap_seq)?,
+            .Presence => mem_packed_presence(mem, key, kh, key_be, snap_seq)?,
         }
-        let mk: u64 = mp & 255
-        if mk == HIT_PUT { return true }
-        if mk == HIT_DELETED { out.clear(); return false }
-        if mk == HIT_BLOB {
-            if mode is .Presence { return true }
-            return resolve_blob_from_out(blobs, blob_slots, mut bscratch, mut out)?
-        }
+        let resolved = resolve_packed_hit(blobs, blob_slots, mp, mut bscratch, mode, mut out)?
+        if resolved is .Some(found) { return found }
     }
     let l0_end: u64 = lvl_off[1u64].to_u64()
     if l0_end > 0u64 {
@@ -445,17 +465,12 @@ priv fn db_probe_fast_into(
             let i: u64 = ri - 1u64; ri = i
             let ls: LevelSlot = lvl_slots[i]
             if !level_slot_in_range(ls, l0_row, key, key_be) { continue }
-            let p: u64 = probe_table_fast_mode(
+            let p: u64 = probe_table_packed(
                 tables[ls.slot.to_u64()], key, kh, key_be, snap_seq, mut cache, use_cache,
                 mut bits, mut scratch, mode, mut out,
             )?
-            let pk: u64 = p & 255
-            if pk == HIT_PUT { return true }
-            if pk == HIT_DELETED { out.clear(); return false }
-            if pk == HIT_BLOB {
-                if mode is .Presence { return true }
-                return resolve_blob_from_out(blobs, blob_slots, mut bscratch, mut out)?
-            }
+            let resolved = resolve_packed_hit(blobs, blob_slots, p, mut bscratch, mode, mut out)?
+            if resolved is .Some(found) { return found }
         }
     }
     if lvl_max >= 1u64 {
@@ -466,17 +481,14 @@ priv fn db_probe_fast_into(
             if a < b {
                 let slot: u64 = find_in_level_slots(lvl_slots[a..b], st.levels[l].view_of(), key, key_be)
                 if slot != 0xffff_ffff_ffff_ffffu64 {
-                    let p: u64 = probe_table_fast_mode(
+                    let p: u64 = probe_table_packed(
                         tables[slot], key, kh, key_be, snap_seq, mut cache, use_cache,
                         mut bits, mut scratch, mode, mut out,
                     )?
-                    let pk: u64 = p & 255
-                    if pk == HIT_PUT { return true }
-                    if pk == HIT_DELETED { out.clear(); return false }
-                    if pk == HIT_BLOB {
-                        if mode is .Presence { return true }
-                        return resolve_blob_from_out(blobs, blob_slots, mut bscratch, mut out)?
-                    }
+                    let resolved = resolve_packed_hit(
+                        blobs, blob_slots, p, mut bscratch, mode, mut out,
+                    )?
+                    if resolved is .Some(found) { return found }
                 }
             }
             l = l + 1u64
@@ -486,15 +498,19 @@ priv fn db_probe_fast_into(
     false
 }
 
+/// Probes one table on the indexed fallback path and resolves its outcome for `mode`.
+/// Requires `!use_cache` when `mode` is `.Presence`.
 priv fn probe_table_indexed_resolve(
     t: OpenTable, blobs: [OpenBlob], blob_slots: std.Map<u32, u64>, key: [u8], key_hash: u64,
     key_be: u64, snap_seq: u64, mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
     mut scratch: std.bytes.Bytes, mut bscratch: std.bytes.Bytes,
     mode: ProbeMode, mut out: std.bytes.Bytes,
-) -> Option<bool> needs { std.sys.Fs } fails { Error } {
+) -> Option<bool> needs { std.sys.Fs } fails { Error }
+    requires !(mode is .Presence && use_cache)
+{
     match mode {
         .Presence => {
-            let p: u64 = probe_table_packed_exists(
+            let p: u64 = table_packed_presence(
                 t, key, key_hash, key_be, snap_seq, mut cache, mut bits, mut scratch,
             )?
             packed_presence(p)
@@ -512,18 +528,21 @@ priv fn probe_table_indexed_resolve(
 /// Core point lookup across `mem`, `L0` (newest first), and binary-searched `L1..L4`.
 /// `slots` answers `table_id -> open-table index` via [[lookup_table_slot]] (an empty map below
 /// `KV_INDEX_MIN`); `bits` is the shared verified-block bitset every table's `bit_off` addresses.
+/// Requires `!use_cache` when `mode` is `.Presence`.
 priv fn db_probe_into_indexed(
     mem: MemTable, st: ManifestState, tables: [OpenTable], slots: std.Map<u32, u64>,
     blobs: [OpenBlob], blob_slots: std.Map<u32, u64>, key: [u8], snap_seq: u64,
     mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
     mut scratch: std.bytes.Bytes, mut bscratch: std.bytes.Bytes,
     mode: ProbeMode, mut out: std.bytes.Bytes,
-) -> bool needs { std.sys.Fs } fails { Error } {
+) -> bool needs { std.sys.Fs } fails { Error }
+    requires !(mode is .Presence && use_cache)
+{
     let kh: u64 = key_hash(key)
     let key_be: u64 = key_prefix_be(key)
     if !mem.is_empty() {
         let found: Option<bool> = match mode {
-            .Presence => packed_presence(mem_probe_packed(mem, key, kh, key_be, snap_seq)?),
+            .Presence => packed_presence(mem_packed_presence(mem, key, kh, key_be, snap_seq)?),
             .Value => {
                 let mh: LookupHit = mem_get_into_hashed(mem, key, kh, key_be, snap_seq, mut out)?
                 lookup_hit_resolve_indexed(blobs, blob_slots, mh, mut bscratch, mut out)?

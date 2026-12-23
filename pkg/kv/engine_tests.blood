@@ -2822,30 +2822,168 @@ test "KvDb.contains checks presence without allocating across mem, sst, and blob
             .None
         } catch { e => .Some(e) }
         et_close_res(move mdb, mfault)?
-    }
-    // 6. SimFs mapped vs pread: zero allocs mapped, blob unread on both.
-    provide { std.sim.SimDisk, std.sys.SimFs } {
-        let opts: Config = Config { blob_threshold: 1024, auto_compact: false }
-        let big: Vec<u8> = et_val(9, 65_536)
-        let db: KvDb = KvDb.open_with("/contains_sim", opts)?
-        let fault: Option<Error> = try {
-            db.put(b"in", b"small")?
-            db.put(b"blob", big.view_of())?
-            db.flush()?
-            assert db.contains(b"in")? && db.contains(b"blob")? && !db.contains(b"miss")?
-            assert db.blob_scratch.cap() == 0 && db.scratch.cap() < 65_536
-            .None
-        } catch { e => .Some(e) }
-        et_close_res(move db, fault)?
 
-        let mdb: KvDb = KvDb.open_mapped("/contains_sim", opts)?
-        let mfault: Option<Error> = try {
-            assert et_measure_contains(mut mdb, b"in")? == (true, 0, 0)
-            assert et_measure_contains(mut mdb, b"blob")? == (true, 0, 0)
-            assert et_measure_contains(mut mdb, b"miss")? == (false, 0, 0)
-            assert mdb.blob_scratch.cap() == 0
+        // 6. Compacted L1 (fast path and indexed fallback) plus an L0 tombstone masking L1.
+        let opts: Config = Config { blob_threshold: 1024, auto_compact: false }
+        let cdb: KvDb = KvDb.open_with("/contains_no_copy", opts)?
+        let cfault: Option<Error> = try {
+            cdb.compact()?
+            assert cdb.manifest.levels[1].len() > 0 && cdb.manifest.levels[0].len() == 0
+            cdb.delete(b"sst_ov_l0")?
+            cdb.flush()?
+            assert cdb.manifest.levels[0].len() == 1 && cdb.manifest.levels[1].len() > 0
             .None
         } catch { e => .Some(e) }
-        et_close_res(move mdb, mfault)?
+        et_close_res(move cdb, cfault)?
+
+        let ldb: KvDb = KvDb.open_mapped("/contains_no_copy", opts)?
+        let lfault: Option<Error> = try {
+            assert mf_kinds_are(mut ldb, true)
+            assert ldb.manifest.levels[1].len() > 0 && ldb.manifest.levels[0].len() == 1
+            for fast in [true, false] {
+                ldb.lvl_ready = fast
+                assert et_measure_contains(mut ldb, b"sst_blob")? == (true, 0, 0)
+                assert et_measure_contains(mut ldb, b"sst_ov_mem")? == (true, 0, 0)
+                assert et_measure_contains(mut ldb, b"tx_ok")? == (true, 0, 0)
+                assert et_measure_contains(mut ldb, b"sst_ov_l0")? == (false, 0, 0)
+                assert et_measure_contains(mut ldb, b"missing_l1")? == (false, 0, 0)
+            }
+            ldb.lvl_ready = true
+            assert ldb.blob_scratch.cap() == 0
+            .None
+        } catch { e => .Some(e) }
+        et_close_res(move ldb, lfault)?
     }
+}
+
+priv fn et_contains_corrupt(mut db: KvDb, key: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = db.contains(key)?
+        false
+    } catch { e => e is Error.Corrupt }
+}
+
+test "KvDb.contains handles zstd L3, split keys, and bad BlobRef lengths" {
+    // 1. Zstd-compressed L3 table on the slow presence path (fast index and fallback).
+    let sb: SstBuilder = SstBuilder.new(
+        SstOptions { block_size: 256, compression: CompressionKind.Zstd },
+    )?
+    let zval: Vec<u8> = Vec.filled<u8>(512, 0x41)
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BLOB_PTR_LEN)
+    BlobPtr.encode_into(BlobPtr { file_id: 99, len: 65_536, off: 16 }, mut pbuf)
+    for i in 0..16 {
+        let zk: Vec<u8> = et_key("z_", i)
+        sb.add(zk.view_of(), 4 + i, ValueKind.Put, zval.view_of())?
+    }
+    sb.add(b"z_blob", 3, ValueKind.BlobRef, pbuf.view_of())?
+    sb.add(b"z_del", 2, ValueKind.Delete, b"")?
+    sb.add(b"z_live", 1, ValueKind.Put, zval.view_of())?
+    let built: BuiltSst = SstBuilder.finish_built(move sb)
+    let zmeta: TableMeta = built.meta
+    let zseal: [u8; 32] = built.seal
+    let zraw: Vec<u8> = match BuiltSst.into_memory_bytes(move built) {
+        .Some(v) => v,
+        .None => { assert false; Vec.new<u8>() },
+    }
+    let zsize: u64 = zraw.len()
+    assert (zmeta.compression is CompressionKind.Zstd) && zmeta.block_count >= 2 && zsize < 4096
+
+    provide { std.sys.MemFs } {
+        let zdb: KvDb = KvDb.open_with("/contains_zstd", Config { auto_compact: false })?
+        let zfault: Option<Error> = try {
+            zdb.tables.push_linear(OpenTable {
+                id: 7, backing: backing_from_mem(move zraw), meta: zmeta, bit_off: 0,
+            })
+            zdb.verified.push(0)
+            zdb.manifest.levels[3].push(SstFileMeta {
+                id: 7, level: 3, file_size: zsize, entries: 19, min_seq: 1, max_seq: 19,
+                min_key: owned_vec(b"z_0000"), max_key: owned_vec(b"z_live"), seal: zseal,
+            })
+            zdb.manifest.next_seq = 25
+            zdb.lvl_slots.push(LevelSlot {
+                min_be: key_prefix_be(b"z_0000"), max_be: key_prefix_be(b"z_live"),
+                slot: 0, meta_idx: 0,
+            })
+            zdb.lvl_off = [0, 0, 0, 0, 1, 1]
+            zdb.lvl_max = 3
+            zdb.lvl_ver = zdb.manifest.version_id
+            for fast in [true, false] {
+                zdb.lvl_ready = fast
+                assert zdb.contains(b"z_live")?
+                assert zdb.contains(b"z_blob")?
+                assert !zdb.contains(b"z_del")?
+                assert !zdb.contains(b"z_miss")?
+            }
+            zdb.lvl_ready = true
+            assert zdb.blob_scratch.cap() == 0
+
+            // 2. Corrupt-length BlobRef (15 and 17 bytes) fails Error.Corrupt in memtable.
+            zdb.mem.put(b"bad15", 25, ValueKind.BlobRef, b"123456789012345")
+            zdb.mem.put(b"bad17", 26, ValueKind.BlobRef, b"12345678901234567")
+            zdb.manifest.next_seq = 27
+            for fast in [true, false] {
+                zdb.lvl_ready = fast
+                assert et_contains_corrupt(mut zdb, b"bad15")
+                assert et_contains_corrupt(mut zdb, b"bad17")
+            }
+            zdb.lvl_ready = true
+            .None
+        } catch { e => .Some(e) }
+        et_close_res(move zdb, zfault)?
+    }
+
+    // 3. Corrupt-length BlobRef fails Error.Corrupt directly in block_packed_presence.
+    let bb: BlockBuilder = block_builder_new(512)
+    let bad_blk: std.bytes.Bytes = std.bytes.Bytes.new()
+    block_builder_add_with_shared(
+        mut bb, b"b15", 0, pack_trailer(1, ValueKind.BlobRef), b"123456789012345",
+    )?
+    block_builder_add_with_shared(
+        mut bb, b"b17", 0, pack_trailer(2, ValueKind.BlobRef), b"12345678901234567",
+    )?
+    let fin: BlockFinish = block_builder_finish_into(
+        mut bb, CompressionKind.None, ChecksumKind.Xxh64, mut bad_blk,
+    )
+    let pay: [u8] = bad_blk.view_range(0, fin.frame_len.to_u64() - BLOCK_TRAILER_LEN)
+    assert (try { let _ = block_packed_presence(pay, b"b15", 10)?; false }
+        catch { e => e is Error.Corrupt })
+    assert (try { let _ = block_packed_presence(pay, b"b17", 10)?; false }
+        catch { e => e is Error.Corrupt })
+
+    // 4. Split-key table crosses block boundary in .Presence mode.
+    let spb: SstBuilder = SstBuilder.new(SstOptions { block_size: 256 })?
+    let sk: Vec<u8> = Vec.filled<u8>(64, 0x6b)
+    for i in 0..40 { spb.add(sk.view_of(), 100 - i, ValueKind.Put, b"")? }
+    let sp_built: BuiltSst = SstBuilder.finish_built(move spb)
+    let sp_meta: TableMeta = sp_built.meta
+    let sp_raw: Vec<u8> = match BuiltSst.into_memory_bytes(move sp_built) {
+        .Some(v) => v,
+        .None => { assert false; Vec.new<u8>() },
+    }
+    assert sp_meta.has_split_key && sp_meta.block_count >= 2
+    let sp_back: TableBacking = backing_from_mem(move sp_raw)
+    let sp_bits: Vec<u64> = Vec.filled<u64>(4, 0)
+    let sp_sc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sp_empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sp_ds = std.compress.zstd.DecompressScratch.new()
+    let sp_dec: Vec<u8> = Vec.new<u8>()
+    let sp_ok: Result<bool, Error> = provide { std.sys.Fs.Empty } {
+        try {
+            let p_old: u64 = sst_lookup_slow_packed_bufs(
+                sp_back, sp_meta, 0, mut sp_bits, sk.view_of(), key_hash(sk.view_of()),
+                key_prefix_be(sk.view_of()), 61, .Presence, mut sp_sc, mut sp_empty,
+                mut sp_ds, mut sp_dec,
+            )?
+            let p_miss: u64 = sst_lookup_slow_packed_bufs(
+                sp_back, sp_meta, 0, mut sp_bits, sk.view_of(), key_hash(sk.view_of()),
+                key_prefix_be(sk.view_of()), 60, .Presence, mut sp_sc, mut sp_empty,
+                mut sp_ds, mut sp_dec,
+            )?
+            .Ok((p_old & 255) == HIT_PUT && p_miss == HIT_MISSING)
+        } catch { e => .Err(e) }
+    }
+    let sp_tbls: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    sp_tbls.push_linear(OpenTable { id: 1, backing: move sp_back, meta: sp_meta, bit_off: 0 })
+    provide { std.sys.Fs.Empty } { close_all_tables(move sp_tbls) }
+    assert sp_ok is .Ok(true)
 }

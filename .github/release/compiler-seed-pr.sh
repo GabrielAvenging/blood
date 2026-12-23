@@ -130,19 +130,7 @@ stamp_doc_file() {
   stamp_doc_tmp=$tmp_out
   if [ "$kind" = skill ]; then
     rewrite_pins "$ver" "$in" "$tmp_out" "${skill_pins[@]}"
-    awk -v want="ver=$ver" '
-      {
-        line = $0
-        sub(/^[ \t\r]+/, "", line)
-        sub(/[ \t\r]+$/, "", line)
-        if (line ~ /^ver=/) {
-          count++
-          if (line != want) bad = 1
-        }
-      }
-      END { if (count < 1 || bad) exit 1 }
-    ' "$tmp_out" ||
-      die "Stamped $out does not pin ver=$ver on every ver= line."
+    check_skill_ver_lines "$tmp_out" "$ver"
   else
     cat < "$in" > "$tmp_out" || die "Could not copy $in to $out."
   fi
@@ -217,59 +205,16 @@ trap 'rm -rf "$tmp"; if [ -n "${stamp_doc_tmp:-}" ]; then rm -f -- "$stamp_doc_t
 seed_path=.github/release/seed.json
 paths=("$seed_path" skills/blood/SKILL.md)
 
-# semver_cmp <a> <b>: compare two X.Y.Z strings, printing -1, 0 or 1.
-semver_cmp() {
-  local -a a b
-  local i x y
-  IFS=. read -r -a a <<< "$1"
-  IFS=. read -r -a b <<< "$2"
-  for i in 0 1 2; do
-    x=$((10#${a[i]:-0}))
-    y=$((10#${b[i]:-0}))
-    if [ "$x" -lt "$y" ]; then
-      printf '%s\n' -1
-      return 0
-    fi
-    if [ "$x" -gt "$y" ]; then
-      printf '%s\n' 1
-      return 0
-    fi
-  done
-  printf '%s\n' 0
-}
-
 # fetch_file <path> <ref> <out>: write <path>'s exact bytes at <ref> to <out>; print its blob SHA.
 fetch_file() {
-  local meta
-  meta=$(gh api "repos/$repo/contents/$1?ref=$2") || return 1
-  jq -e '.type == "file" and .encoding == "base64"' <<< "$meta" > /dev/null || return 1
-  jq -r '.content' <<< "$meta" | tr -d '\n\r' | base64 -d > "$3" || return 1
-  jq -er '.sha' <<< "$meta"
+  fetch_repo_regular_file "$repo" "$2" "$1" "$3" "$tmp/fetch.err"
 }
 
 # fetch_file_opt <path> <ref> <out>: like fetch_file, but returns 1 when the file is confirmed
-# absent (HTTP 404 with JSON status 404), 2 on any other API or decode error, and 0 when present.
-# On 404 or error, diagnostics stay in $tmp/opt.meta and $tmp/opt.err for the caller.
+# absent, 2 on any other API, symlink/non-regular, or decode error, and 0 when present.
+# On absence or error, diagnostics stay in $tmp/opt.err for the caller.
 fetch_file_opt() {
-  local rc sha
-  if gh api "repos/$repo/contents/$1?ref=$2" > "$tmp/opt.meta" 2> "$tmp/opt.err"; then
-    rc=0
-  else
-    rc=$?
-  fi
-  if [ "$rc" -eq 0 ]; then
-    jq -e '.type == "file" and .encoding == "base64"' "$tmp/opt.meta" > /dev/null 2>&1 || return 2
-    if ! jq -r '.content' "$tmp/opt.meta" | tr -d '\n\r' | base64 -d > "$3"; then
-      return 2
-    fi
-    sha=$(jq -er '.sha' "$tmp/opt.meta" 2> /dev/null) || return 2
-    printf '%s\n' "$sha"
-    return 0
-  fi
-  if grep -q 'HTTP 404' "$tmp/opt.err" && jq -e '.status == "404"' "$tmp/opt.meta" > /dev/null 2>&1; then
-    return 1
-  fi
-  return 2
+  fetch_repo_regular_file "$repo" "$2" "$1" "$3" "$tmp/opt.err"
 }
 
 # install_versions <file>: the distinct values of its `ver=` install lines.
@@ -294,7 +239,7 @@ main_sha=$(gh api "repos/$repo/git/matching-refs/heads/dev" |
 main_blob=()
 for i in "${!paths[@]}"; do
   main_blob[i]=$(fetch_file "${paths[i]}" "$main_sha" "$tmp/main.$i") ||
-    die "Could not read ${paths[i]} at $main_sha."
+    die "Could not read ${paths[i]} at $main_sha: $(cat "$tmp/fetch.err")"
 done
 cur_tag=$(jq -er '.tag' "$tmp/main.0") || die "Could not read the tag of $seed_path at $main_sha."
 [[ "$cur_tag" == v* ]] && is_semver "${cur_tag#v}" || die "Invalid tag '$cur_tag' in $seed_path at $main_sha."
@@ -329,10 +274,6 @@ done <<< "$found"
 
 stamp_doc_file skill "$version" "$tmp/main.1" "$tmp/want.1"
 
-# The same lines skill_drift_tests.blood checks, so the PR never opens with a doc it would reject.
-[ "$(install_versions "$tmp/want.1")" = "$version" ] && grep -qF "\`v$version\`" "$tmp/want.1" ||
-  die "skills/blood/SKILL.md at $main_sha does not have the pinned-seed lines this script rewrites; update it to $tag by hand."
-
 repo_private=$(gh api "repos/$repo" --jq '.private') ||
   die "Could not query repository metadata for $repo."
 case "$repo_private" in
@@ -347,14 +288,22 @@ fi
 pending_path="releases/pending/${tag}.md"
 
 jq -j '.body // ""' <<< "$rel_json" > "$tmp/raw.notes"
-LC_ALL=C tr -d '\000' < "$tmp/raw.notes" | cmp -s - "$tmp/raw.notes" ||
+LC_ALL=C tr -d '\000' < "$tmp/raw.notes" | cmp -s -- - "$tmp/raw.notes" ||
   die "Published release $tag body contains NUL bytes."
 normalize_crlf "$tmp/raw.notes" "$tmp/want.notes"
-[ -s "$tmp/want.notes" ] && grep -q '[^[:space:]]' "$tmp/want.notes" ||
+[ -s "$tmp/want.notes" ] && grep -q -- '[^[:space:]]' "$tmp/want.notes" ||
   die "Published release $tag has an empty body; cannot archive release notes to $notes_path."
 got_body_sha=$(sha256_of "$tmp/want.notes")
 [ "$got_body_sha" = "$release_body_sha" ] ||
   die "Published release $tag body digest mismatch: got $got_body_sha, expected $release_body_sha."
+
+# The same lines skill_drift_tests.blood checks, so the PR never opens with a doc it would reject.
+(check_release_metadata_parity \
+  --version "$version" \
+  --seed "$tmp/want.0" \
+  --skill "$tmp/want.1" \
+  --notes "$tmp/want.notes") ||
+  die "Staged seed PR metadata for $tag failed parity check (if skills/blood/SKILL.md at $main_sha does not have the pinned-seed lines this script rewrites, update it to $tag by hand)."
 
 set +e
 main_notes_blob=$(fetch_file_opt "$notes_path" "$main_sha" "$tmp/main.notes")
@@ -494,7 +443,7 @@ if [ "${#changed[@]}" -gt 0 ]; then
   for i in "${changed[@]}"; do
     path=${paths[i]}
     branch_blob=$(fetch_file "$path" "$branch" "$tmp/branch.$i") ||
-      die "Could not read $path on branch $branch."
+      die "Could not read $path on branch $branch: $(cat "$tmp/fetch.err")"
     if cmp -s "$tmp/branch.$i" "$tmp/want.$i"; then
       echo "$path on branch $branch already matches $tag."
       continue

@@ -23,7 +23,6 @@
 #endif
 
 #define BLOOD_TEXT_LOG_TAG             "BloodAndroid"
-#define BLOOD_TEXT_FACE_SLOTS          7u
 #define BLOOD_TEXT_MAX_BYTES           1048576u
 #define BLOOD_TEXT_MAX_FAMILY_BYTES    4096u
 #define BLOOD_TEXT_STACK_UTF16         256u
@@ -34,8 +33,6 @@
 #define BLOOD_PAINT_ANTI_ALIAS_FLAG    1
 #define BLOOD_PAINT_LINEAR_TEXT_FLAG   64
 #define BLOOD_PAINT_SUBPIXEL_TEXT_FLAG 128
-
-static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
 
 struct BloodAndroidText {
     pthread_mutex_t mu;
@@ -346,7 +343,7 @@ static bool text_init_objects(BloodAndroidText *t, JNIEnv *env) {
     if (jni_clear_exc(env) || mono == NULL) goto done;
 
     for (uint32_t i = 0u; i < BLOOD_TEXT_FACE_SLOTS; ++i) {
-        jobject base = (i == 4u || i == 6u) ? mono : sans;
+        jobject base = blood_android_face_mono(i) ? mono : sans;
         jobject tf = (*env)->CallStaticObjectMethod(
             env, t->cls_typeface, t->tf_create_weight, base, k_face_weights[i], (jint)JNI_FALSE);
         if (!(t->typefaces[i] = jni_take_global(env, tf))) goto done;

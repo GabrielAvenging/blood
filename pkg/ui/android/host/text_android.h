@@ -40,6 +40,13 @@ extern "C" {
 
 typedef struct BloodAndroidText BloodAndroidText;
 
+// The Paint backend and the native EditText must use the same faces.
+#define BLOOD_TEXT_FACE_SLOTS 7u
+static const int32_t k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
+static inline bool blood_android_face_mono(uint32_t face) {
+    return face == 4u || face == 6u;
+}
+
 typedef struct BloodAndroidTextBitmap {
     uint32_t width;      // Physical pixel width.
     uint32_t height;     // Physical pixel height.

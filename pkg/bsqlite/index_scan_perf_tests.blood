@@ -2135,3 +2135,276 @@ test "DML prefix seeks: untrusted NUMERIC single-column Int index and WITHOUT RO
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn check_trim_unique_zero_alloc(mut ts: TrimSeen) fails { Error } {
+    trim_seen_check_unique(mut ts, .None)?
+}
+
+priv fn check_trim_scan_budget(mut p: Pager, s: Schema, t: TableRef, sql: str, untrimmed_sql: str, want_rows: u64, slot_bytes: u64) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
+    let q = parse_read(sql, [], .None)?
+    bind_query(mut q, t)?
+    let .Some(plan) = choose_index(s, q, t)? else { fail .Corrupt }
+    let .Some((lim, rev)) = trim_index_order(s, q, t, plan, std.u64.MAX) else { fail .Corrupt }
+    assert lim == want_rows
+    let qu = parse_read(untrimmed_sql, [], .None)?
+    bind_query(mut qu, t)?
+    let .Some(pu) = choose_index(s, qu, t)? else { fail .Corrupt }
+    let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+
+    let base_acc = accumulator(q, false)
+    let _ = scan_secondary(mut p, q, t, s, plan, mut base_acc, mut out)?
+    let rows_ret = base_acc.results.retained
+    assert base_acc.results.rows.len() == want_rows && rows_ret > 0 && rows_ret % want_rows == 0
+    assert base_acc.seen == want_rows
+
+    // Table has want_rows + 1 matching rows (4 vs LIMIT 3). At exact want_rows headroom
+    // (no room left for TrimSeen alongside rows), LIMIT 3 verifies the 3-hit prefix in
+    // .VerifyOnly, drops TrimSeen, and emits the 3 rows in .EmitOnly without scanning row 4.
+    let row1 = rows_ret / want_rows
+    let exact_rows_seed = MAX_RETAINED - rows_ret
+    let trimmed_exact = accumulator(q, false)
+    trimmed_exact.results.retained = exact_rows_seed
+    let _ = scan_secondary(mut p, q, t, s, plan, mut trimmed_exact, mut out)?
+    assert trimmed_exact.results.rows.len() == want_rows && trimmed_exact.results.retained == MAX_RETAINED && trimmed_exact.seen == want_rows
+    // Untrimmed LIMIT (MAX_INDEX_IDS + 1) needs want_rows + 1 rows of headroom: it fails at
+    // exact want_rows headroom and succeeds at want_rows + 1 headroom.
+    let untrimmed_tight = accumulator(qu, false)
+    untrimmed_tight.results.retained = exact_rows_seed
+    assert (try scan_secondary(mut p, qu, t, s, pu, mut untrimmed_tight, mut out)) is .Err(.ResourceLimit)
+    let untrimmed_exact = accumulator(qu, false)
+    untrimmed_exact.results.retained = exact_rows_seed - row1
+    let _ = scan_secondary(mut p, qu, t, s, pu, mut untrimmed_exact, mut out)?
+    assert untrimmed_exact.results.rows.len() == want_rows + 1 && untrimmed_exact.results.retained == MAX_RETAINED
+    // One byte short of want_rows headroom: both queries fail identically.
+    let short_rows_seed = MAX_RETAINED - rows_ret + 1
+    let trimmed_short = accumulator(q, false)
+    trimmed_short.results.retained = short_rows_seed
+    assert (try scan_secondary(mut p, q, t, s, plan, mut trimmed_short, mut out)) is .Err(.ResourceLimit)
+    let untrimmed_short = accumulator(qu, false)
+    untrimmed_short.results.retained = short_rows_seed
+    assert (try scan_secondary(mut p, qu, t, s, pu, mut untrimmed_short, mut out)) is .Err(.ResourceLimit)
+    assert trimmed_short.results.rows.len() == untrimmed_short.results.rows.len()
+    assert trimmed_short.results.retained == untrimmed_short.results.retained
+
+    // Mid-scan emit fallback: room for TrimSeen plus want_rows - 1 rows, 1 byte short of
+    // holding TrimSeen alongside the want_rows-th row; drops buffered rows into .VerifyOnly,
+    // releases TrimSeen, and emits all want_rows in .EmitOnly.
+    let mid_seed = MAX_RETAINED - rows_ret - slot_bytes + 1
+    let mid_acc = accumulator(q, false)
+    mid_acc.results.retained = mid_seed
+    let _ = scan_secondary(mut p, q, t, s, plan, mut mid_acc, mut out)?
+    assert mid_acc.results.rows.len() == want_rows && mid_acc.seen == want_rows && mid_acc.results.retained == mid_seed + rows_ret
+
+    // Zero-retained-row scan (plan.all_stripped with emit rejecting every hit) fails Corrupt
+    // when TrimSeen fits and releases its charge via defer.
+    q.filter = .Some(push_node(mut q, .Lit(.Int(0))))
+    let filt_acc = accumulator(q, false)
+    assert (try scan_secondary(mut p, q, t, s, plan, mut filt_acc, mut out)) is .Err(.Corrupt)
+    assert filt_acc.results.retained == 0 && filt_acc.seen == 0
+    (rows_ret, rev)
+}
+
+test "trimmed WITHOUT ROWID secondary scan charges TrimSeen from Vec.cap and re-verifies in two passes" {
+    let c0 = TableCell { rowid: 0, payload_off: 16, total: 4, local: 4 }
+    let h1 = PrimaryHit { page: 2, cell: c0 }
+    let h2 = PrimaryHit { page: 2, cell: TableCell { rowid: 0, payload_off: 32, total: 4, local: 4 } }
+    let h3 = PrimaryHit { page: 3, cell: c0 }
+    let dummy_q = parse_read("SELECT 1", [], .None)?
+    // Untrimmed and LIMIT <= 1 skip tracking even with zero headroom.
+    let idle_limits: [Option<u64>; 3] = [.None, .Some(0), .Some(1)]
+    for lim in idle_limits {
+        let idle_acc = accumulator(dummy_q, false)
+        idle_acc.results.retained = MAX_RETAINED
+        let idle = trim_seen_new(lim, MAX_RETAINED)
+        trim_seen_record(mut idle, h1, mut idle_acc)?
+        assert idle.locators.len() == 0 && idle.charged == 0 && idle_acc.results.retained == MAX_RETAINED
+    }
+    // Distinct hits charge live Vec.cap() * 8 on native (reserved minimum on VM); duplicates fail Corrupt.
+    let ts_acc = accumulator(dummy_q, false)
+    let ts = trim_seen_new(.Some(3), 0)
+    trim_seen_record(mut ts, h1, mut ts_acc)?
+    let slot_bytes = ts.charged
+    assert slot_bytes >= 24 && ts_acc.results.retained == slot_bytes
+    if std.perf.steps() == 0 {
+        assert slot_bytes == ts.locators.cap() * 8
+    } else {
+        assert slot_bytes == 24
+    }
+    trim_seen_record(mut ts, h2, mut ts_acc)?
+    trim_seen_record(mut ts, h1, mut ts_acc)?
+    assert (try trim_seen_finish_pass(mut ts, 3, 3, mut ts_acc.results.retained)) is .Err(.Corrupt)
+    trim_seen_release(mut ts, mut ts_acc.results.retained)
+    assert ts_acc.results.retained == 0 && ts.charged == 0 && ts.locators.len() == 0
+
+    // Duplicate caught before failing ResourceLimit when a resize would exceed MAX_RETAINED with no rows to drop.
+    let dup_acc = accumulator(dummy_q, false)
+    let dup = trim_seen_new(.Some(20), 0)
+    let first_hit = PrimaryHit { page: 10, cell: c0 }
+    trim_seen_record(mut dup, first_hit, mut dup_acc)?
+    let initial_cap = dup.charged / 8
+    assert initial_cap >= 8
+    for i in 1u64..initial_cap {
+        trim_seen_record(mut dup, PrimaryHit { page: (10 + i).to_u32(), cell: c0 }, mut dup_acc)?
+    }
+    let dup_charged = dup.charged
+    let tight_acc = accumulator(dummy_q, false)
+    tight_acc.results.retained = MAX_RETAINED - 1
+    dup.base_retained = MAX_RETAINED - 1 - dup_charged
+    assert (try trim_seen_record(mut dup, first_hit, mut tight_acc)) is .Err(.Corrupt)
+    trim_seen_release(mut dup, mut dup_acc.results.retained)
+    assert dup_acc.results.retained == 0 && dup_charged == initial_cap * 8
+
+    // Distinct hit with insufficient headroom and no buffered rows fails ResourceLimit cleanly.
+    let fb_seed = MAX_RETAINED - 16
+    let fb_acc = accumulator(dummy_q, false)
+    fb_acc.results.retained = fb_seed
+    let fb = trim_seen_new(.Some(20), fb_seed)
+    assert (try trim_seen_record(mut fb, h3, mut fb_acc)) is .Err(.ResourceLimit)
+    assert fb.charged == 0 && fb.locators.len() == 0 && fb_acc.results.retained == fb_seed
+
+    // Uniqueness check above 16,384 shuffled locators runs with zero heap allocations.
+    let big_n: u64 = 20_000
+    let big_locs: Vec<u64> = Vec.with_capacity(big_n)
+    for i in 0u64..big_n {
+        big_locs.push(((i * 2_654_435_761u64) & 0xFFFF_FFFFu64) | 1u64 << 33)
+    }
+    let big_dup_locs = big_locs.clone()
+    let repeat_val = big_dup_locs[0]
+    big_dup_locs[big_n - 1] = repeat_val
+    let big_ts = TrimSeen { locators: move big_locs, limit: big_n, phase: .Combined }
+    check_trim_unique_zero_alloc(mut big_ts)?
+    let big_dup_ts = TrimSeen { locators: move big_dup_locs, limit: big_n, phase: .Combined }
+    assert (try check_trim_unique_zero_alloc(mut big_dup_ts)) is .Err(.Corrupt)
+
+    let row1_bytes: u64 = 0
+    provide { std.sys.MemFs } {
+        {
+            let w = Database.open_writer("/isp_trim_budget.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("CREATE TABLE tb(id INT PRIMARY KEY, b INT) WITHOUT ROWID; CREATE INDEX ixb ON tb(b); INSERT INTO tb VALUES (1, 10), (2, 20), (3, 30), (4, 40);")?
+        }
+        {
+            let p: Pager = Pager.open("/isp_trim_budget.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tb") else { fail Error.Corrupt }
+            let t: TableRef = table_ref_of(s.tables[ti])
+            let (asc_ret, asc_rev) = check_trim_scan_budget(mut p, s, t, "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 3", "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 1048577", 3, slot_bytes)?
+            let (desc_ret, desc_rev) = check_trim_scan_budget(mut p, s, t, "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 3", "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 1048577", 3, slot_bytes)?
+            assert !asc_rev && desc_rev && asc_ret == desc_ret
+            // LIMIT 1 leaves room only for its single emitted row (zero TrimSeen charge).
+            let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+            let q1 = parse_read("SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 1", [], .None)?
+            bind_query(mut q1, t)?
+            let .Some(p1) = choose_index(s, q1, t)? else { fail Error.Corrupt }
+            row1_bytes = asc_ret / 3
+            let a1 = accumulator(q1, false)
+            a1.results.retained = MAX_RETAINED - row1_bytes
+            let _ = scan_secondary(mut p, q1, t, s, p1, mut a1, mut out)?
+            assert a1.results.rows.len() == 1 && a1.results.retained == MAX_RETAINED
+        }
+        // Corrupt duplicate locator fails Corrupt when emit hits MAX_RETAINED and transitions to .VerifyOnly.
+        {
+            let w = Database.open_writer("/isp_trim_budget_dup.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE tb(id INT PRIMARY KEY, b INT) WITHOUT ROWID; CREATE INDEX ixb ON tb(b); INSERT INTO tb VALUES (1, 10), (2, 20);")?
+        }
+        let droot = isp_index_root("/isp_trim_budget_dup.db", "ixb")?
+        let dimg = std.sys.Fs.read("/isp_trim_budget_dup.db")?
+        let drows: Vec<WriteRow> = [
+            WriteRow { id: 0, vals: [.Int(10), .Int(1)] },
+            WriteRow { id: 0, vals: [.Int(20), .Int(1)] },
+        ]
+        pack_tree(mut dimg, 512, droot, .Index, drows, [], [0, 1])?
+        std.sys.Fs.write("/isp_trim_budget_dup.db", dimg)?
+        {
+            let p: Pager = Pager.open("/isp_trim_budget_dup.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tb") else { fail Error.Corrupt }
+            let t: TableRef = table_ref_of(s.tables[ti])
+            let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+            for sql in [
+                "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 2",
+                "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 2",
+            ] {
+                let q = parse_read(sql, [], .None)?
+                bind_query(mut q, t)?
+                let .Some(plan) = choose_index(s, q, t)? else { fail Error.Corrupt }
+                let seed = MAX_RETAINED - row1_bytes - slot_bytes
+                let acc = accumulator(q, false)
+                acc.results.retained = seed
+                assert (try scan_secondary(mut p, q, t, s, plan, mut acc, mut out)) is .Err(.Corrupt)
+                assert acc.results.retained == seed
+            }
+        }
+        // LIMIT 18 at exact 18-row headroom forces the 16->32 resize at hit 17 into .VerifyOnly.
+        // A clean 20-row table succeeds with 18 rows; a duplicate at hit 18 (matching pre-drop
+        // hit 1 or post-drop hit 17) still fails Corrupt in both ASC and DESC order.
+        {
+            let w = Database.open_writer("/isp_trim_budget_18.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=4096; CREATE TABLE tb(id INT PRIMARY KEY, b INT) WITHOUT ROWID; CREATE INDEX ixb ON tb(b);")?
+            for i in 1i64..21i64 {
+                let _ = w.exec("INSERT INTO tb VALUES (${i}, ${i * 10});")?
+            }
+        }
+        let seed18 = MAX_RETAINED - 18u64 * row1_bytes
+        {
+            let p: Pager = Pager.open("/isp_trim_budget_18.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tb") else { fail Error.Corrupt }
+            let t: TableRef = table_ref_of(s.tables[ti])
+            let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+            for sql in [
+                "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 18",
+                "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 18",
+            ] {
+                let q = parse_read(sql, [], .None)?
+                bind_query(mut q, t)?
+                let .Some(plan) = choose_index(s, q, t)? else { fail Error.Corrupt }
+                let ok_acc = accumulator(q, false)
+                ok_acc.results.retained = seed18
+                let _ = scan_secondary(mut p, q, t, s, plan, mut ok_acc, mut out)?
+                assert ok_acc.results.rows.len() == 18 && ok_acc.seen == 18 && ok_acc.results.retained == MAX_RETAINED
+                let short_acc = accumulator(q, false)
+                short_acc.results.retained = seed18 + 1
+                assert (try scan_secondary(mut p, q, t, s, plan, mut short_acc, mut out)) is .Err(.ResourceLimit)
+                assert short_acc.results.rows.len() == 17
+            }
+        }
+        let root18 = isp_index_root("/isp_trim_budget_18.db", "ixb")?
+        let base_img18 = std.sys.Fs.read("/isp_trim_budget_18.db")?
+        let dup_cases: [(i64, i64, str); 4] = [
+            (18, 1, "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 18"),
+            (18, 17, "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 18"),
+            (3, 20, "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 18"),
+            (3, 4, "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 18"),
+        ]
+        for (bad_pos, target_id, sql) in dup_cases {
+            let img = base_img18.clone()
+            let rows: Vec<WriteRow> = Vec.with_capacity(20)
+            for i in 1i64..21i64 {
+                let pk = if i == bad_pos { target_id } else { i }
+                rows.push(WriteRow { id: 0, vals: [.Int(i * 10), .Int(pk)] })
+            }
+            pack_tree(mut img, 4096, root18, .Index, rows, [], [0, 1])?
+            std.sys.Fs.write("/isp_trim_budget_18_dup.db", img)?
+            let p: Pager = Pager.open("/isp_trim_budget_18_dup.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tb") else { fail Error.Corrupt }
+            let t: TableRef = table_ref_of(s.tables[ti])
+            let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+            let q = parse_read(sql, [], .None)?
+            bind_query(mut q, t)?
+            let .Some(plan) = choose_index(s, q, t)? else { fail Error.Corrupt }
+            let acc = accumulator(q, false)
+            acc.results.retained = seed18
+            assert (try scan_secondary(mut p, q, t, s, plan, mut acc, mut out)) is .Err(.Corrupt)
+            assert acc.results.retained == seed18 && acc.results.rows.len() == 0
+        }
+    }
+}

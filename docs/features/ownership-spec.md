@@ -9,8 +9,7 @@ into and which places it can change. Callers are checked against that summary, s
 can make a caller fail, and the caller is rechecked in the same run.
 
 The programs named below are in [`examples/ownership-spec/`](examples/ownership-spec/). Some are refused
-on purpose, so [`docs/package.blood`](../package.blood) lists those as `unloaded`, along with a few that
-now pass.
+on purpose, so [`docs/package.blood`](../package.blood) lists those as `unloaded`.
 
 ## Words
 

@@ -1693,3 +1693,136 @@ test "budgeted_reaches_cb" { provide { C } { let _ = budgeted_take(); () } }
         }
     }
 }
+
+test "k2 wasm callback rooting respects C-call reachability and std trust (#1695)" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let std_pkg = csym_pkg("std", false)
+            let app = csym_pkg("pkg/app", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("std", std_pkg.clone()), ("app", app.clone())]
+            let std_src = """
+namespace std
+pub extern service StdHost { fn probe(n: u32) -> u32 = "std_host_probe" }
+pub fn std_ccall_helper(n: u32) -> u32 needs { StdHost } { StdHost.probe(n) }
+"""
+            let app_src = """
+namespace app
+priv extern service C { fn run(n: u32) -> u32 = "wasm_run" }
+priv fn helper(n: u32) -> u32 { n + 1 }
+@c_fn("wasm_cb") priv fn cb(n: u32) -> u32 { helper(n) }
+pub fn pure_entry() -> u32 { 7 }
+pub fn std_only_entry() -> u32 needs { std.StdHost } { std.std_ccall_helper(3) }
+pub fn main() -> u32 { provide { C } { C.run(4) } }
+test "wasm_app_ccall" { provide { C } { let _ = C.run(4); () } }
+test "wasm_std_ccall_only" { provide { std.StdHost } { let _ = std.std_ccall_helper(3); () } }
+"""
+            let (owner, ids) = csym_import(pkgs, [
+                ("std/ffi.blood", "std", CSYM_STD_FFI),
+                ("std/lib.blood", "std", std_src),
+                ("pkg/app/src/main.blood", "app", app_src),
+            ])?
+            let pure_entry = ids.get_cloned("app:app.pure_entry") ?? fail NotFound {}
+            let std_only_entry = ids.get_cloned("app:app.std_only_entry") ?? fail NotFound {}
+            let ccall_entry = ids.get_cloned("app:app.main") ?? fail NotFound {}
+            let t_app = ids.get_cloned("app:app.wasm_app_ccall") ?? fail NotFound {}
+            let t_std = ids.get_cloned("app:app.wasm_std_ccall_only") ?? fail NotFound {}
+            let cb_id = ids.get_cloned("app:app.cb") ?? fail NotFound {}
+            let helper_id = ids.get_cloned("app:app.helper") ?? fail NotFound {}
+            let target_wasm = CloseTarget {
+                triple: "wasm32-unknown-unknown",
+                ffi_packages: ["app"],
+                native_callbacks: ["wasm_cb"],
+            }
+
+            // 1. Pure wasm32 root: callback stays unrooted.
+            let pure_prod = member_product(pure_entry, .Link)
+            let pure_req = csym_req([pure_prod], pkgs, target_wasm, "/cache-wasm-pure", 1)
+            std.sys.Fs.make_dir_all(pure_req.cache_dir)?
+            let pure_cs = QuerySession.check(move owner, pure_req)?
+            assert pure_cs.is_clean()
+            let pure_link = pure_cs.selected_link(pure_prod)?
+            assert !csym_has_unit(pure_link, cb_id) && pure_link.native_roots.len() == 0
+
+            // 2. Trusted std-only UNIT_FLAG_CCALL root on wasm32: callback stays unrooted.
+            let std_prod = member_product(std_only_entry, .Link)
+            let std_req = csym_req([std_prod], pkgs, target_wasm, "/cache-wasm-std-only", 1)
+            std.sys.Fs.make_dir_all(std_req.cache_dir)?
+            let std_cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, std_req)?
+            assert std_cs.is_clean()
+            let std_link = std_cs.selected_link(std_prod)?
+            assert !csym_has_unit(std_link, cb_id) && std_link.native_roots.len() == 0
+
+            // 3. Unvouched PackageTrust.User package named "std": C calls are NOT skipped,
+            //    while a pure root still stays unrooted under the Wasm admission gate.
+            let unvouched_std = blood.PkgMeta { trust: .User, ..std_pkg }
+            let unvouched_pkgs: Vec<(str, blood.PkgMeta)> = [("std", unvouched_std), ("app", app)]
+            let uv_pure_req = csym_req(
+                [pure_prod], unvouched_pkgs, target_wasm, "/cache-wasm-uv-pure", 1,
+            )
+            std.sys.Fs.make_dir_all(uv_pure_req.cache_dir)?
+            let uv_pure_cs = QuerySession.check(
+                blood.store_v2.recover_tip("/store")?, uv_pure_req,
+            )?
+            assert uv_pure_cs.is_clean()
+            let uv_pure_link = uv_pure_cs.selected_link(pure_prod)?
+            assert !csym_has_unit(uv_pure_link, cb_id) && uv_pure_link.native_roots.len() == 0
+
+            let uv_req = csym_req([std_prod], unvouched_pkgs, target_wasm, "/cache-wasm-uv-std", 1)
+            std.sys.Fs.make_dir_all(uv_req.cache_dir)?
+            let uv_cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, uv_req)?
+            assert uv_cs.is_clean()
+            let uv_link = uv_cs.selected_link(std_prod)?
+            assert csym_has_unit(uv_link, cb_id) && uv_link.native_roots.len() == 1
+
+            // 4. C-calling wasm32 program root: callback and its helper are rooted cleanly.
+            let ccall_prod = member_product(ccall_entry, .Link)
+            let ccall_req = csym_req([ccall_prod], pkgs, target_wasm, "/cache-wasm-ccall", 1)
+            std.sys.Fs.make_dir_all(ccall_req.cache_dir)?
+            let ccall_cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, ccall_req)?
+            assert ccall_cs.is_clean()
+            let ccall_link = ccall_cs.selected_link(ccall_prod)?
+            assert csym_has_unit(ccall_link, cb_id) && csym_has_unit(ccall_link, helper_id)
+            assert ccall_link.native_roots.len() == 1
+
+            // 5. Canonical cohort vs singleton parity on wasm32: t_app attaches cb_id while t_std
+            //    (trusted std-only CCALL) never attaches cb_id, with exact TestConeSpec parity.
+            let s_app_prod = member_product(t_app, .Test)
+            let s_app_req = csym_req([s_app_prod], pkgs, target_wasm, "/cache-wasm-s-app", 1)
+            std.sys.Fs.make_dir_all(s_app_req.cache_dir)?
+            let s_app_cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, s_app_req)?
+            assert s_app_cs.is_clean()
+            let s_app_link = s_app_cs.selected_link(s_app_prod)?
+            assert csym_has_node(s_app_link, cb_id) && s_app_link.native_roots.len() == 1
+
+            let s_std_prod = member_product(t_std, .Test)
+            let s_std_req = csym_req([s_std_prod], pkgs, target_wasm, "/cache-wasm-s-std", 1)
+            std.sys.Fs.make_dir_all(s_std_req.cache_dir)?
+            let s_std_cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, s_std_req)?
+            assert s_std_cs.is_clean()
+            let s_std_link = s_std_cs.selected_link(s_std_prod)?
+            assert !csym_has_node(s_std_link, cb_id) && s_std_link.native_roots.len() == 0
+
+            let (_, d, raw) = test_cohort_roster([t_app, t_std])
+            let cprod = test_cohort_product(d)
+            let creq = csym_req([cprod], pkgs, target_wasm, "/cache-wasm-coh", 1)
+            creq.parameters.insert(test_cohort_param_key(d), move raw)
+            std.sys.Fs.make_dir_all(creq.cache_dir)?
+            let ccs = QuerySession.check(blood.store_v2.recover_tip("/store")?, creq)?
+            assert ccs.is_clean()
+            let man = ccs.test_manifest(cprod)?
+            assert man.rows.len() == 2
+            let coh_app_cone: Option<TestConeSpec> = .None
+            let coh_std_cone: Option<TestConeSpec> = .None
+            for row in man.rows {
+                if as_id(row.test_def) == t_app { coh_app_cone = .Some(row.cone) }
+                else if as_id(row.test_def) == t_std { coh_std_cone = .Some(row.cone) }
+            }
+            assert coh_app_cone is .Some(want_app) && s_app_link.cones[0] == want_app
+            assert coh_std_cone is .Some(want_std) && s_std_link.cones[0] == want_std
+            let b_app = ccs.selected_test_batch(cprod, [t_app])?
+            let b_std = ccs.selected_test_batch(cprod, [t_std])?
+            assert csym_has_node(b_app.link, cb_id)
+            assert !csym_has_node(b_std.link, cb_id)
+        }
+    }
+}

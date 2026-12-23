@@ -41,6 +41,7 @@ struct JNINativeInterface_ {
     jboolean (*CallBooleanMethod)(JNIEnv *env, jobject object, jmethodID method, ...);
     jboolean (*ExceptionCheck)(JNIEnv *env);
     void (*ExceptionClear)(JNIEnv *env);
+    void (*DeleteGlobalRef)(JNIEnv *env, jobject object);
     void (*DeleteLocalRef)(JNIEnv *env, jobject object);
 };
 

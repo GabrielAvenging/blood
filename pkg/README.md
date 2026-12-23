@@ -126,6 +126,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `jni` (early): Java Native Interface bindings
 - `log`: where `std.Log` output goes: stderr, files or memory
 - `log.otlp`: sends `std.Log` output to an OpenTelemetry collector
+- `lua` (early): sandboxed Lua 5.1 interpreter
 - `metrics` (early): Prometheus counters, gauges and histograms
 - `objc`: Objective-C interop
 - `otel` (early): OpenTelemetry tracing

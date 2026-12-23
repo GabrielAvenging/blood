@@ -325,28 +325,71 @@ priv fn sn_want_plain_bits_deps(deps: blood.Sigs, types: blood.Types, root: bloo
     if !sn_plain_bits_walk(deps, types, root, mut wants) { wants.truncate(entry) }
 }
 
+/// Outcome of lowering or classifying one layer step call.
+@derive(Copy)
+priv enum StepCall {
+    Ok { id: u32 }
+    NestedCall
+    Other
+}
+
+/// How `sn_step_call` runs across signature building and cold `Check`-stage diagnosis.
+@derive(Copy)
+priv enum StepCallMode {
+    /// Lower a `let` step into `SigValue.Call` (tracks `param_moved`, skips reason probes).
+    SignLet
+    /// Lower a cleanup step into `SigValue.Call` (propagates `wants` for variant probes).
+    SignCleanup
+    /// Classify a rejected `let` step during `Check` (no move tracking or persistent `SigValue` writes).
+    Diagnose
+}
+
 /// A step's action as the call a provider writes for it: `f(..)` or `f(..)?` on a function, each
 /// argument read or moved, and either one of the layer's constructor parameters or `made` earlier
 /// state fields, or closed data. A `let` may move a non-`PlainBits` `move` constructor parameter
 /// (recording it in `param_moved`), while `PlainBits` parameters copy on call and stay retained;
-/// earlier `let` fields stay read-only until a cleanup (`takes`) runs.
-priv fn sn_step_call(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, sig_params: Vec<blood.SigParam>, made: u64, takes: bool, mut param_moved: Vec<bool>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, mut wants: Vec<blood.SlotPath>) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
-    if e.id >= d.exprs.len() { fail sig_gap(blood.Construct.Malformed) }
-    let (call, asked): (std.meta.Expr, bool) = match d.exprs[e.id] { std.meta.ExprNode.Propagate { value } => (value, true), _ => (e, false) }
-    if call.id >= d.exprs.len() { fail sig_gap(blood.Construct.Malformed) }
-    let std.meta.ExprNode.Call { callee, type_args, has_member, args, .. } = d.exprs[call.id] else { return Option.None }
+/// earlier `let` fields stay read-only until a cleanup (`SignCleanup`) runs.
+priv fn sn_step_call(
+    d: blood.Def,
+    deps: blood.Sigs,
+    open: OpenSet,
+    patches: Vec<SealPatch>,
+    e: std.meta.Expr,
+    sig_params: Vec<blood.SigParam>,
+    made: u64,
+    mode: StepCallMode,
+    mut param_moved: Vec<bool>,
+    mut types: blood.Types,
+    mut ix: TypeInterner,
+    mut values: Vec<blood.SigValue>,
+    mut wants: Vec<blood.SlotPath>,
+) -> StepCall fails { blood.Rejected, blood.Unsupported } {
+    if e.id >= d.exprs.len() { fail sig_gap(.Malformed) }
+    let (call, asked): (std.meta.Expr, bool) = match d.exprs[e.id] {
+        .Propagate { value } => (value, true)
+        _ => (e, false)
+    }
+    if call.id >= d.exprs.len() { fail sig_gap(.Malformed) }
+    let .Call { callee, type_args, has_member, args, .. } = d.exprs[call.id] else { return .Other }
     // `SigValue.Call` keeps no type arguments, so a step that writes some is no step a provider
     // can write back as written: one inferred from the arguments is the same call.
-    if has_member || type_args.len() != 0 || callee.id >= d.refs.len() || d.refs[callee.id] is blood.DefRef.Open { return Option.None }
+    if has_member || type_args.len() != 0 || callee.id >= d.refs.len() || d.refs[callee.id] is .Open {
+        return .Other
+    }
     let path = sig_type_path(d, deps, callee)?
-    if path.slots.len() != 1 { return Option.None }
+    if path.slots.len() != 1 { return .Other }
     let sig = deps.sig_view(deps.slot[path.slots[0].to_u64()].to_u64())
-    let blood.SigNode.Fn { params, fails, defaults, .. } = sig.node else { return Option.None }
+    let .Fn { params, fails, defaults, .. } = sig.node else { return .Other }
     // Keep only written arguments. The provider fills trailing defaults after inferring types.
-    if args.len() > params.len() || args.len() < call_required_params(defaults, params.len()) { return Option.None }
+    if args.len() > params.len() || args.len() < call_required_params(defaults, params.len()) {
+        return .Other
+    }
     // `?` on a call that names no failure opens its value's shape (an `Option`, a `Result`): that
     // is no failure of the call, which is all a provider writes.
-    if asked && fails.len() == 0 { return Option.None }
+    if asked && fails.len() == 0 { return .Other }
+    let track_moves = mode is .SignLet
+    let emit = !(mode is .Diagnose)
+    let classify = !(mode is .SignLet)
     let base = sig_params.len()
     let (nv, nt) = (values.len(), types.nodes.len())
     let ids: Vec<u32> = []
@@ -354,37 +397,64 @@ priv fn sn_step_call(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, sig_param
     let failed = false
     for ai in 0..args.len() {
         let arg = args[ai]
-        let ok_conv = arg.convention is std.meta.Convention.Read || arg.convention is std.meta.Convention.Move
+        let kind = sn_classify_arg(d, arg, sig_params, made, mode)
         let wm = wants.len()
-        let val: Option<u32> = if !ok_conv { Option.None } else if sn_slot_ref(d, arg.value, base + made) is Option.Some(index) {
-            let idx = index.to_u64()
-            let is_param = idx < base
-            let param_is_move = is_param && sig_params[idx].binder is blood.Binder.Move
-            if arg.convention is std.meta.Convention.Move && is_param && sig_params[idx].binder is blood.Binder.View {
+        let val: Option<u32> = match kind {
+            .Disallowed => .None
+            .MovedViewParam { idx } => {
                 values.truncate(nv); types.nodes.truncate(nt); ty_ix_truncate(mut ix, nt)
-                fail blood.Rejected { diags: [blood.Diag { site: blood.Site.Expr { id: arg.value.id.to_u32() }, code: blood.Code.MovedReadParam, args: [blood.DiagArg.Num { n: idx }] }] }
+                let diag = blood.Diag {
+                    site: .Expr { id: arg.value.id.to_u32() },
+                    code: .MovedReadParam,
+                    args: [.Num { n: idx }],
+                }
+                fail blood.Rejected { diags: [diag] }
             }
-            if arg.convention is std.meta.Convention.Move && ((!takes && !param_is_move) || (is_param && !param_is_move)) { Option.None } else {
-                if !takes && param_is_move && params[ai].binder is blood.Binder.Move && !sn_type_is_plain_bits(types, deps, sig_params[idx].ty) {
+            .Slot { index } => {
+                let idx = index.to_u64()
+                if track_moves
+                    && idx < base
+                    && sig_params[idx].binder is .Move
+                    && params[ai].binder is .Move
+                    && !sn_type_is_plain_bits(types, deps, sig_params[idx].ty)
+                {
                     // Unread rows only ask for a retry: until they load, the parameter counts as moved.
                     sn_want_plain_bits_deps(deps, types, sig_params[idx].ty, mut wants)
                     step_moved.push(idx)
                 }
-                values.push(blood.SigValue.State { index })
-                Option.Some((values.len() - 1).to_u32())
+                if emit {
+                    values.push(.State { index })
+                    .Some((values.len() - 1).to_u32())
+                } else {
+                    .Some(0)
+                }
             }
-        } else { blood.check.sv_value(d, deps, arg.value, Option<blood.TyId>.None, mut types, mut ix, mut values, 1, mut wants)? }
-        let Option.Some(value) = val else {
+            .Value => blood.check.sv_value(
+                d, deps, arg.value, .None, mut types, mut ix, mut values, 1, mut wants,
+            )?
+        }
+        let .Some(value) = val else {
+            if wants.len() > wm { failed = true; continue }
+            let nested = classify
+                && kind is .Value
+                && !failed
+                && sn_is_call_arg(
+                    d, deps, open, patches, sn_unwrap_arg(d, arg.value),
+                    path, sig.types, params[ai].ty, mut wants,
+                )
             if wants.len() > wm { failed = true; continue }
             values.truncate(nv); types.nodes.truncate(nt); ty_ix_truncate(mut ix, nt)
-            return Option.None
+            if nested && !sn_has_disallowed_arg(d, args, ai + 1, sig_params, made, mode) {
+                return .NestedCall
+            }
+            return .Other
         }
-        ids.push(value)
+        if emit { ids.push(value) }
     }
-    if failed { values.truncate(nv); types.nodes.truncate(nt); ty_ix_truncate(mut ix, nt); return Option.None }
-    if !takes { for p in step_moved { param_moved[p] = true } }
-    values.push(blood.SigValue.Call { callee: path, args: ids })
-    Option.Some((values.len() - 1).to_u32())
+    if failed || !emit { values.truncate(nv); types.nodes.truncate(nt); ty_ix_truncate(mut ix, nt); return .Other }
+    if track_moves { for p in step_moved { param_moved[p] = true } }
+    values.push(.Call { callee: path, args: ids })
+    .Ok { id: (values.len() - 1).to_u32() }
 }
 
 /// A layer's steps as its providers read them: constructor parameters that are not moved into a
@@ -402,27 +472,48 @@ priv fn sn_layer_steps_ix(d: blood.Def, deps: blood.Sigs, sig_params: Vec<blood.
         match step {
             blood.LayerStep.Let { state: f } => {
                 let fty = blood.check.resolve_type_with(d, deps, f.ty, mut types, mut ix)?
-                let closed = blood.check.sv_value(d, deps, f.value, Option<blood.TyId>.Some(fty), mut types, mut ix, mut values, 0, mut wants)?
-                let init = if closed is Option.Some { closed } else {
+                let closed = blood.check.sv_value(d, deps, f.value, .Some(fty), mut types, mut ix, mut values, 0, mut wants)?
+                let init: Option<u32> = if closed is .Some(_) {
+                    closed
+                } else {
                     let pref = sn_step_param_ref(d, f.value, sig_params, mut param_moved, mut values)?
-                    if pref is Option.Some { pref } else { sn_step_call(d, deps, f.value, sig_params, lets.len(), false, mut param_moved, mut types, mut ix, mut values, mut wants)? }
+                    if pref is .Some(_) {
+                        pref
+                    } else {
+                        let call = sn_step_call(
+                            d, deps, OpenSet {}, [], f.value, sig_params, lets.len(), .SignLet,
+                            mut param_moved, mut types, mut ix, mut values, mut wants,
+                        )?
+                        match call {
+                            .Ok { id } => .Some(id)
+                            .NestedCall | .Other => .None
+                        }
+                    }
                 }
                 lets.push(blood.SigStateField { name: f.name.clone(), ty: fty, init })
             }
             blood.LayerStep.Cleanup { kind, action } => {
                 let ignored: Vec<bool> = Vec.filled(base, false)
                 let wm = wants.len()
-                let call = sn_step_call(d, deps, action, sig_params, lets.len(), true, mut ignored, mut types, mut ix, mut values, mut wants)?
-                let Option.Some(call_val) = call else {
-                    if wants.len() > wm { cleanup_failed = true; continue }
-                    fail blood.check.sig_gap(blood.Construct.LayerStep)
+                let call = sn_step_call(
+                    d, deps, OpenSet {}, [], action, sig_params, lets.len(), .SignCleanup,
+                    mut ignored, mut types, mut ix, mut values, mut wants,
+                )?
+                let .Ok { id: call_val } = call else {
+                    if wants.len() > wm {
+                        cleanup_failed = true
+                        continue
+                    }
+                    if cleanup_failed { continue }
+                    let rule: u32 = if call is .NestedCall { blood.LAYER_STEP_NESTED_CALL } else { 0 }
+                    fail blood.Unsupported { feature: .Construct { what: .LayerStep }, site: .Whole, rule }
                 }
                 let made = lets.len().to_u32()
                 cleanups.push(match kind { blood.DeferKind.Always => blood.SigCleanup.Always { made, call: call_val }, blood.DeferKind.OnFail => blood.SigCleanup.OnFail { made, call: call_val } })
             }
         }
     }
-    if cleanup_failed { fail blood.check.sig_gap(blood.Construct.LayerStep) }
+    if cleanup_failed { fail sig_gap(.LayerStep) }
     let state: Vec<blood.SigStateField> = []
     for p in 0..base {
         if !param_moved[p] {
@@ -545,6 +636,200 @@ pub fn layer_expr_local_use(d: blood.Def, root: std.meta.Expr, flagged: Vec<bool
     }
     Option.None
 }
+
+/// Result of checking one layer step call argument's convention and slot-move eligibility.
+@derive(Copy)
+priv enum StepArg {
+    Slot { index: u32 }
+    Value
+    MovedViewParam { idx: u64 }
+    Disallowed
+}
+
+priv fn sn_classify_arg(
+    d: blood.Def,
+    arg: std.meta.CallArg,
+    sig_params: Vec<blood.SigParam>,
+    made: u64,
+    mode: StepCallMode,
+) -> StepArg {
+    if !(arg.convention is .Read | .Move) { return .Disallowed }
+    let base = sig_params.len()
+    let .Some(index) = sn_slot_ref(d, arg.value, base + made) else { return .Value }
+    if arg.convention is .Move {
+        let idx = index.to_u64()
+        if idx < base {
+            return match sig_params[idx].binder {
+                .Move => .Slot { index }
+                .View => .MovedViewParam { idx }
+                .Mut => .Disallowed
+            }
+        }
+        if !(mode is .SignCleanup) { return .Disallowed }
+    }
+    .Slot { index }
+}
+
+/// Whether any argument in `args[from..]` uses an unsupported convention (`mut`) or moves a slot
+/// that this layer step may not take.
+priv fn sn_has_disallowed_arg(
+    d: blood.Def,
+    args: Vec<std.meta.CallArg>,
+    from: u64,
+    sig_params: Vec<blood.SigParam>,
+    made: u64,
+    mode: StepCallMode,
+) -> bool {
+    for i in from..args.len() {
+        if sn_classify_arg(d, args[i], sig_params, made, mode) is .Disallowed | .MovedViewParam { .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// Unwrap stacked `Propagate` and `Move` wrappers with a cycle-safe bound.
+priv fn sn_unwrap_arg(d: blood.Def, e: std.meta.Expr) -> std.meta.Expr {
+    let cur = e
+    let steps = 0
+    let limit = d.exprs.len()
+    while steps < limit && cur.id < limit {
+        match d.exprs[cur.id] {
+            .Propagate { value } | .Move { value } => { cur = value; steps += 1 }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn sn_try_def_path(d: blood.Def, deps: blood.Sigs, target: std.meta.Def) -> Option<blood.SlotPath> {
+    try { .Some(sig_type_path(d, deps, target)?) } catch { blood.Unsupported { .. } => .None }
+}
+
+/// Whether `member` is a declared variant of the enum at `path` (or requires an unread row, pushed
+/// onto `wants` so the caller defers classification instead of emitting a stale hint).
+priv fn sn_is_variant_at(
+    deps: blood.Sigs,
+    path: blood.SlotPath,
+    member: str,
+    mut wants: Vec<blood.SlotPath>,
+) -> bool {
+    let wm = wants.len()
+    sv_enum_variant(deps, path, member, mut wants) is .Some(_) || wants.len() > wm
+}
+
+/// Slot path of a parameter type's nominal head (unwrapping `view`/`mut`), if it names one.
+priv fn sn_param_named_slot(sig_types: blood.Types, ty: blood.TyId) -> Option<blood.SlotPath> {
+    let cur = ty
+    let steps = 0
+    let limit = sig_types.nodes.len()
+    while steps < limit && blood.Ordinal.index(cur) < limit {
+        match sig_types.nodes[blood.Ordinal.index(cur)] {
+            .View { elem } | .Mut { elem } => { cur = elem; steps += 1 }
+            .Named { slot, .. } => return .Some(slot.clone())
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Whether elaboration recorded a settled call (`.Some(true)`) or variant constructor
+/// (`.Some(false)`) patch for a leading-dot expression `expr`.
+priv fn sn_patched_dot_is_call(patches: Vec<SealPatch>, expr: u32) -> Option<bool> {
+    for p in patches {
+        match p {
+            .DotCall { expr: id, .. } if id == expr => return .Some(true)
+            .DotVariant { expr: id, .. } if id == expr => return .Some(false)
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// Whether `inner` (already unwrapped from `Propagate`/`Move`) is a call rather than a resolved
+/// enum variant constructor, propagating any multi-hop unread rows into `wants`.
+priv fn sn_is_call_arg(
+    d: blood.Def,
+    deps: blood.Sigs,
+    open: OpenSet,
+    patches: Vec<SealPatch>,
+    inner: std.meta.Expr,
+    outer_path: blood.SlotPath,
+    outer_types: blood.Types,
+    param_ty: blood.TyId,
+    mut wants: Vec<blood.SlotPath>,
+) -> bool {
+    if inner.id >= d.exprs.len() { return false }
+    match d.exprs[inner.id] {
+        .Call { callee, has_member, member, .. } => {
+            if has_member {
+                if member.len() == 0 { return true }
+                if !sv_is_open_ref(d, callee) {
+                    let .Some(path) = sn_try_def_path(d, deps, callee) else { return false }
+                    return path.slots.len() == 0 || !sn_is_variant_at(deps, path, member, mut wants)
+                }
+                if sn_patched_dot_is_call(patches, inner.id.to_u32()) is .Some(is_call) {
+                    return is_call
+                }
+                let .Some(slot) = sn_param_named_slot(outer_types, param_ty) else { return false }
+                return !sn_is_variant_at(deps, sig_prefix_path(outer_path, slot), member, mut wants)
+            }
+            if sv_is_open_ref(d, callee)
+                && dot_owner_call_ref(d.exprs[inner.id], d.exprs) is .Some(target)
+            {
+                let .Some(path) = sn_try_def_path(d, deps, target) else { return false }
+                if path.slots.len() == 0 { return true }
+                if open_dot(open, inner.id.to_u32()) is .Some(dot_member) {
+                    return !sn_is_variant_at(deps, path, dot_member, mut wants)
+                }
+                let .Some(row) = sv_row(deps, path, mut wants) else { return false }
+                let recv = deps.sig_view(row.to_u64())
+                return !(recv.node is .Enum { .. })
+            }
+            true
+        }
+        .CallClosure { .. } => true
+        _ => false
+    }
+}
+
+/// `Construct.LayerStep` gap at `at` for a `let` step whose signature recorded `init: .None`
+/// (used only inside `blood.check`). Shares `sn_step_call` in `.Diagnose` mode with borrowed
+/// `sig_params`, `open`, and `patches` and a single empty scratch set (no `own.types`/`sig_params`
+/// clones, move tracking, or persistent `SigValue` writes), needed only because
+/// `SigStateField.init` carries no refusal bit across `k2-cache`.
+pub fn layer_step_gap(
+    d: blood.Def,
+    deps: blood.Sigs,
+    open: OpenSet,
+    patches: Vec<SealPatch>,
+    own: blood.Sig,
+    e: std.meta.Expr,
+    made: u64,
+    at: blood.Site,
+) -> blood.Unsupported {
+    let rule: u32 = match own.node {
+        .Layer { params: sig_params, .. } => {
+            let moved: Vec<bool> = []
+            let types = blood.Types { nodes: [] }
+            let ix = type_interner_new()
+            let values: Vec<blood.SigValue> = []
+            let wants: Vec<blood.SlotPath> = []
+            let out = try {
+                sn_step_call(
+                    d, deps, open, patches, e, sig_params, made, .Diagnose,
+                    mut moved, mut types, mut ix, mut values, mut wants,
+                )?
+            } catch {
+                blood.Rejected { .. } | blood.Unsupported { .. } => .Other
+            }
+            if out is .NestedCall && wants.len() == 0 { blood.LAYER_STEP_NESTED_CALL } else { 0 }
+        }
+        _ => 0
+    }
+    blood.Unsupported { feature: .Construct { what: .LayerStep }, site: at, rule }
+}
+
 priv fn sn_op_inline_entry(d: blood.Def, ops: Vec<blood.DefOp>, found: Option<u64>, base: u64) -> blood.SigOpInline fails { blood.Rejected } {
     match found {
         Option.Some(k) => blood.SigOpInline {

@@ -1,0 +1,463 @@
+/// Greatest common divisor for `std.bigint.BigInt` directly over base-2^64 limbs.
+///
+/// Uses Stein's binary GCD in registers up to 128 bits, and an in-place 63-bit single-register
+/// Lehmer 2x2 cofactor matrix GCD above 128 bits (stack `[u64; 65]` buffers up to 4,096 bits,
+/// `Vec<u64>` scratch above 4,096 bits) with in-place Knuth D Euclidean fallback via
+/// [[div_rem_norm]] on large quotients.
+namespace std.bigint
+
+/// Maximum operand limb count served from fixed stack buffers (64 limbs = 4,096 bits).
+priv const GCD_STACK_LIMBS: u64 = 64
+
+/// Stein's binary GCD for `u64`, allocation-free.
+@inline @overflow(wrap)
+priv fn gcd_u64(a0: u64, b0: u64) -> u64 {
+    if a0 == 0 { return b0 }
+    if b0 == 0 { return a0 }
+    let shift = (a0 | b0).trailing_zeros()
+    let a = a0 >> a0.trailing_zeros()
+    let b = b0
+    while true {
+        b = b >> b.trailing_zeros()
+        if a > b {
+            let tmp = a
+            a = b
+            b = tmp
+        }
+        b = b - a
+        if b == 0 { break }
+    }
+    a << shift
+}
+
+@inline @overflow(wrap)
+priv fn wide_trailing_zeros(x: std.u64.Wide) -> u64 {
+    if x.lo != 0 { x.lo.trailing_zeros() } else { 64 + x.hi.trailing_zeros() }
+}
+
+@inline @overflow(wrap)
+priv fn wide_shr(x: std.u64.Wide, s: u64) -> std.u64.Wide {
+    if s == 0 { return x }
+    if s < 64 {
+        std.u64.Wide { hi: x.hi >> s, lo: (x.lo >> s) | (x.hi << (64 - s)) }
+    } else {
+        std.u64.Wide { hi: 0, lo: x.hi >> (s - 64) }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn wide_shl(x: std.u64.Wide, s: u64) -> std.u64.Wide {
+    if s == 0 { return x }
+    if s < 64 {
+        std.u64.Wide { hi: (x.hi << s) | (x.lo >> (64 - s)), lo: x.lo << s }
+    } else {
+        std.u64.Wide { hi: x.lo << (s - 64), lo: 0 }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn wide_sub(a: std.u64.Wide, b: std.u64.Wide) -> std.u64.Wide {
+    let (lo, bw) = std.u64.borrowing_sub(a.lo, b.lo, false)
+    let (hi, _bw1) = std.u64.borrowing_sub(a.hi, b.hi, bw)
+    std.u64.Wide { hi, lo }
+}
+
+/// Stein's binary GCD for unsigned 128-bit values kept in registers.
+@overflow(wrap)
+priv fn gcd_wide(a0: std.u64.Wide, b0: std.u64.Wide) -> std.u64.Wide {
+    if (a0.hi | a0.lo) == 0 { return b0 }
+    if (b0.hi | b0.lo) == 0 { return a0 }
+    let shift = wide_trailing_zeros(std.u64.Wide { hi: a0.hi | b0.hi, lo: a0.lo | b0.lo })
+    let a = wide_shr(a0, wide_trailing_zeros(a0))
+    let b = b0
+    while true {
+        b = wide_shr(b, wide_trailing_zeros(b))
+        if a.hi == 0 && b.hi == 0 {
+            return wide_shl(std.u64.Wide { hi: 0, lo: gcd_u64(a.lo, b.lo) }, shift)
+        }
+        if a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo) {
+            let tmp = a
+            a = b
+            b = tmp
+        }
+        b = wide_sub(b, a)
+        if (b.hi | b.lo) == 0 { break }
+    }
+    wide_shl(a, shift)
+}
+
+@inline
+priv fn wide_to_bigint(w: std.u64.Wide) -> BigInt {
+    if w.hi == 0 { return BigInt.from_u64(w.lo) }
+    BigInt { neg: false, limbs: [w.lo, w.hi] }
+}
+
+@inline
+priv fn gcd_limbs_u64(limbs: [u64], d: u64) -> u64 requires d > 0 {
+    if d == 1 { return 1 }
+    gcd_u64(d, bigint_rem_u64(limbs, d))
+}
+
+priv fn limbs_to_bigint(a: [u64], n: u64) -> BigInt requires n <= a.len() {
+    let len = trim_len(a, 0, n)
+    if len == 0 { return BigInt.zero() }
+    if len == 1 { return BigInt.from_u64(a[0]) }
+    if len == 2 { return BigInt { neg: false, limbs: [a[0], a[1]] } }
+    make_bigint(.Pos, std.slice.to_vec(a[0..len]))
+}
+
+/// Extracts `floor(a[0..an] / 2^shift)` as a 63-bit `u64` in registers.
+@inline @overflow(wrap)
+priv fn limbs_top_63(a: [u64], an: u64, shift: u64) -> u64 requires an <= a.len() {
+    let w = shift >> 6
+    let r = shift & 63
+    let lo = if w < an { a[w] } else { 0 }
+    if r == 0 { return lo }
+    let hi = if w + 1 < an { a[w + 1] } else { 0 }
+    (lo >> r) | (hi << (64 - r))
+}
+
+/// Single-pass fused `out = ka * a[0..an] - kb * b[0..bn]` with `ka, kb < 2^63` and `ka*a >= kb*b`.
+@overflow(wrap)
+priv fn limbs_sub_linear(
+    a: [u64],
+    an: u64,
+    ka: u64,
+    b: [u64],
+    bn: u64,
+    kb: u64,
+    mut out: [u64],
+) -> u64
+    requires an <= a.len() && bn <= b.len() && an < out.len() && bn < out.len()
+{
+    let n = if an > bn { an } else { bn }
+    let min_n = if an < bn { an } else { bn }
+    assert an <= a.len() && bn <= b.len() && n < out.len()
+    let ca: u64 = 0
+    let cb: u64 = 0
+    let bw = false
+    let i: u64 = 0
+    while i < min_n {
+        let pa = std.u64.mul_wide(a[i], ka)
+        let (p_lo, pc) = std.u64.carrying_add(pa.lo, ca, false)
+        ca = pa.hi + (if pc { 1 } else { 0 })
+        let pb = std.u64.mul_wide(b[i], kb)
+        let (n_lo, nc) = std.u64.carrying_add(pb.lo, cb, false)
+        cb = pb.hi + (if nc { 1 } else { 0 })
+        let (d0, bw0) = std.u64.borrowing_sub(p_lo, n_lo, bw)
+        out[i] = d0
+        bw = bw0
+        i += 1
+    }
+    while i < an {
+        let pa = std.u64.mul_wide(a[i], ka)
+        let (p_lo, pc) = std.u64.carrying_add(pa.lo, ca, false)
+        ca = pa.hi + (if pc { 1 } else { 0 })
+        let n_lo = cb
+        cb = 0
+        let (d0, bw0) = std.u64.borrowing_sub(p_lo, n_lo, bw)
+        out[i] = d0
+        bw = bw0
+        i += 1
+    }
+    while i < bn {
+        let p_lo = ca
+        ca = 0
+        let pb = std.u64.mul_wide(b[i], kb)
+        let (n_lo, nc) = std.u64.carrying_add(pb.lo, cb, false)
+        cb = pb.hi + (if nc { 1 } else { 0 })
+        let (d0, bw0) = std.u64.borrowing_sub(p_lo, n_lo, bw)
+        out[i] = d0
+        bw = bw0
+        i += 1
+    }
+    let top = ca - cb - (if bw { 1 } else { 0 })
+    if top != 0 {
+        out[n] = top
+        return n + 1
+    }
+    trim_len(out, 0, n)
+}
+
+/// Computes `u[0..un] %= v[0..vn]` in place (`vn >= 2`, `u.len() > un`), returning trimmed length.
+/// Reuses [[div_rem_norm]] and [[shl_into]] with `vtmp` as scratch so zero heap allocations occur.
+@overflow(wrap)
+priv fn limbs_rem_inplace(
+    mut u: [u64],
+    un: u64,
+    v: [u64],
+    vn: u64,
+    mut vtmp: [u64],
+) -> u64
+    requires vn >= 2 && un < u.len() && vn <= v.len() && vn <= vtmp.len()
+{
+    if limbs_cmp(u[0..un], v[0..vn]) is .Less { return un }
+    let empty_q: [u64; 1] = [0]
+    let sh = v[vn - 1].leading_zeros()
+    if sh == 0 {
+        u[un] = 0
+        div_rem_norm(mut u[0..un + 1], v[0..vn], mut empty_q[0..0], false)
+        return trim_len(u, 0, vn)
+    }
+    assert un < u.len() && vn <= u.len()
+    let rsh = 64 - sh
+    let carry: u64 = 0
+    let i: u64 = 0
+    while i < un {
+        let lv = u[i]
+        u[i] = (lv << sh) | carry
+        carry = lv >> rsh
+        i += 1
+    }
+    u[un] = carry
+    let _top = shl_into(mut vtmp[0..vn], v[0..vn], sh)
+    div_rem_norm(mut u[0..un + 1], vtmp[0..vn], mut empty_q[0..0], false)
+    i = 0
+    while i + 1 < vn {
+        u[i] = (u[i] >> sh) | (u[i + 1] << rsh)
+        i += 1
+    }
+    u[vn - 1] = u[vn - 1] >> sh
+    trim_len(u, 0, vn)
+}
+
+/// Verified single-register Lehmer quotient, or `0` when the top-word interval can no longer pin
+/// the exact quotient. Fast-paths `q == 1` and `q == 2` without integer division.
+@inline(always) @overflow(wrap)
+priv fn lehmer_quotient(
+    u: u64,
+    v: u64,
+    sub_u: u64,
+    add_u: u64,
+    add_v: u64,
+    sub_v: u64,
+) -> u64 {
+    if v <= sub_v || u < sub_u { return 0 }
+    let n_lo = u - sub_u
+    let d_hi = v + add_v
+    if n_lo < d_hi { return 0 }
+    let n_hi = u + add_u
+    let d_lo = v - sub_v
+    let r1 = n_lo - d_hi
+    if r1 < d_hi {
+        return if n_hi - d_lo >= d_lo { 0 } else { 1 }
+    }
+    let r2 = r1 - d_hi
+    if r2 < d_hi {
+        return if n_hi - d_lo - d_lo >= d_lo { 0 } else { 2 }
+    }
+    let q_lo = n_lo / d_hi
+    let q_hi = n_hi / d_lo
+    if q_lo != q_hi { 0 } else { q_lo }
+}
+
+/// Outcome of one statically-disjoint GCD step on active `(x, y)` and scratch `(tx, ty)`.
+@derive(Copy)
+priv enum GcdStep {
+    DoneWide(std.u64.Wide),
+    EuclidSwapped { new_xn: u64, new_yn: u64 },
+    LehmerFlipped { new_xn: u64, new_yn: u64 },
+}
+
+/// Which of the four ping-pong scratch buffers holds the final GCD.
+@derive(Copy)
+priv enum GcdSlot { B0, B1, B2, B3 }
+
+/// One step of in-place 63-bit single-register Lehmer GCD on four disjoint buffers `(x, y, tx, ty)`.
+@overflow(wrap)
+priv fn limbs_gcd_step(
+    mut x: [u64],
+    xn: u64,
+    y: [u64],
+    yn: u64,
+    mut tx: [u64],
+    mut ty: [u64],
+) -> GcdStep
+    requires yn >= 1 && xn >= yn && xn < x.len() && yn <= y.len() && xn < tx.len() && xn < ty.len()
+{
+    if xn <= 1 {
+        return .DoneWide(std.u64.Wide { hi: 0, lo: gcd_u64(x[0], y[0]) })
+    }
+    if yn == 1 {
+        return .DoneWide(std.u64.Wide { hi: 0, lo: gcd_limbs_u64(x[0..xn], y[0]) })
+    }
+    if xn <= 2 {
+        let ax = std.u64.Wide { hi: x[1], lo: x[0] }
+        let ay = std.u64.Wide { hi: y[1], lo: y[0] }
+        return .DoneWide(gcd_wide(ax, ay))
+    }
+    let xb = limbs_bit_len(x[0..xn])
+    let yb = limbs_bit_len(y[0..yn])
+    let do_euclid = xb - yb >= 31
+    let u00: u64 = 1
+    let u01: u64 = 0
+    let u10: u64 = 0
+    let u11: u64 = 1
+    let even = true
+    if !do_euclid {
+        let shift = xb - 63
+        let u = limbs_top_63(x, xn, shift)
+        let v = limbs_top_63(y, yn, shift)
+        while true {
+            // Even step: x' = u00*x - u01*y, y' = u11*y - u10*x.
+            let q = lehmer_quotient(u, v, u01, u00, u11, u10)
+            if q == 0 { break }
+            let nv0 = if q == 1 { u - v } else { u - q * v }
+            u = v
+            v = nv0
+            let nu10 = u00 + q * u10
+            let nu11 = u01 + q * u11
+            u00 = u10
+            u01 = u11
+            u10 = nu10
+            u11 = nu11
+            even = false
+
+            // Odd step: x' = u01*y - u00*x, y' = u10*x - u11*y.
+            let q2 = lehmer_quotient(u, v, u00, u01, u10, u11)
+            if q2 == 0 { break }
+            let nv1 = if q2 == 1 { u - v } else { u - q2 * v }
+            u = v
+            v = nv1
+            let nu10_2 = u00 + q2 * u10
+            let nu11_2 = u01 + q2 * u11
+            u00 = u10
+            u01 = u11
+            u10 = nu10_2
+            u11 = nu11_2
+            even = true
+        }
+        if u01 == 0 { do_euclid = true }
+    }
+    if do_euclid {
+        let rn = limbs_rem_inplace(mut x, xn, y, yn, mut tx)
+        return .EuclidSwapped { new_xn: yn, new_yn: rn }
+    }
+    let nxn = if even {
+        limbs_sub_linear(x, xn, u00, y, yn, u01, mut tx)
+    } else {
+        limbs_sub_linear(y, yn, u01, x, xn, u00, mut tx)
+    }
+    let nyn = if even {
+        limbs_sub_linear(y, yn, u11, x, xn, u10, mut ty)
+    } else {
+        limbs_sub_linear(x, xn, u10, y, yn, u11, mut ty)
+    }
+    .LehmerFlipped { new_xn: nxn, new_yn: nyn }
+}
+
+/// Runs 63-bit single-register Lehmer GCD in place over two disjoint pairs `(b0, b1)` and
+/// `(b2, b3)` (each len >= `max(n0, n1) + 1`, with inputs in `b0[0..n0]` and `b1[0..n1]`).
+@overflow(wrap)
+priv fn limbs_gcd_driver(
+    mut b0: [u64],
+    n0: u64,
+    mut b1: [u64],
+    n1: u64,
+    mut b2: [u64],
+    mut b3: [u64],
+) -> (GcdSlot, u64) {
+    let use_b23 = false
+    let swap_xy = limbs_cmp(b0[0..n0], b1[0..n1]) is .Less
+    let xn = if swap_xy { n1 } else { n0 }
+    let yn = if swap_xy { n0 } else { n1 }
+    while yn > 0 {
+        let step = if !use_b23 {
+            if !swap_xy {
+                limbs_gcd_step(mut b0, xn, b1, yn, mut b2, mut b3)
+            } else {
+                limbs_gcd_step(mut b1, xn, b0, yn, mut b2, mut b3)
+            }
+        } else if !swap_xy {
+            limbs_gcd_step(mut b2, xn, b3, yn, mut b0, mut b1)
+        } else {
+            limbs_gcd_step(mut b3, xn, b2, yn, mut b0, mut b1)
+        }
+        match step {
+            .DoneWide(g) => {
+                b0[0] = g.lo
+                if g.hi != 0 {
+                    b0[1] = g.hi
+                    return (.B0, 2)
+                }
+                return (.B0, if g.lo == 0 { 0 } else { 1 })
+            },
+            .EuclidSwapped { new_xn, new_yn } => {
+                swap_xy = !swap_xy
+                xn = new_xn
+                yn = new_yn
+            },
+            .LehmerFlipped { new_xn, new_yn } => {
+                use_b23 = !use_b23
+                swap_xy = false
+                xn = new_xn
+                yn = new_yn
+            },
+        }
+    }
+    let slot: GcdSlot = if !use_b23 {
+        if !swap_xy { .B0 } else { .B1 }
+    } else if !swap_xy {
+        .B2
+    } else {
+        .B3
+    }
+    (slot, xn)
+}
+
+/// Greatest common divisor of `|a|` and `|b|`, always non-negative.
+/// `gcd(0, 0)` is `0`, and `gcd(a, 0) == gcd(0, a) == |a|`.
+pub fn BigInt.gcd(a: BigInt, b: BigInt) -> BigInt {
+    let an = a.limbs.len()
+    let bn = b.limbs.len()
+    if an == 0 { return b.abs() }
+    if bn == 0 { return a.abs() }
+    if an == 1 && bn == 1 {
+        return BigInt.from_u64(gcd_u64(a.limbs[0], b.limbs[0]))
+    }
+    if bn == 1 {
+        return BigInt.from_u64(gcd_limbs_u64(a.limbs.view_of(), b.limbs[0]))
+    }
+    if an == 1 {
+        return BigInt.from_u64(gcd_limbs_u64(b.limbs.view_of(), a.limbs[0]))
+    }
+    if an == 2 && bn == 2 {
+        let aw = std.u64.Wide { hi: a.limbs[1], lo: a.limbs[0] }
+        let bw = std.u64.Wide { hi: b.limbs[1], lo: b.limbs[0] }
+        return wide_to_bigint(gcd_wide(aw, bw))
+    }
+    let max_n = if an > bn { an } else { bn }
+    if max_n <= GCD_STACK_LIMBS {
+        let b0: [u64; 65] = [0; 65]
+        let b1: [u64; 65] = [0; 65]
+        let b2: [u64; 65] = [0; 65]
+        let b3: [u64; 65] = [0; 65]
+        let _ = std.slice.copy_from(mut b0, a.limbs.view_of())
+        let _ = std.slice.copy_from(mut b1, b.limbs.view_of())
+        let (slot, res_len) = limbs_gcd_driver(mut b0, an, mut b1, bn, mut b2, mut b3)
+        return match slot {
+            .B0 => limbs_to_bigint(b0, res_len),
+            .B1 => limbs_to_bigint(b1, res_len),
+            .B2 => limbs_to_bigint(b2, res_len),
+            .B3 => limbs_to_bigint(b3, res_len),
+        }
+    }
+    let cap = max_n + 1
+    let v0 = Vec.filled<u64>(cap, 0)
+    let v1 = Vec.filled<u64>(cap, 0)
+    let v2 = Vec.filled<u64>(cap, 0)
+    let v3 = Vec.filled<u64>(cap, 0)
+    let s0 = v0.view_of_mut()
+    let s1 = v1.view_of_mut()
+    let s2 = v2.view_of_mut()
+    let s3 = v3.view_of_mut()
+    let _ = std.slice.copy_from(mut s0, a.limbs.view_of())
+    let _ = std.slice.copy_from(mut s1, b.limbs.view_of())
+    let (slot, res_len) = limbs_gcd_driver(mut s0, an, mut s1, bn, mut s2, mut s3)
+    match slot {
+        .B0 => limbs_to_bigint(s0, res_len),
+        .B1 => limbs_to_bigint(s1, res_len),
+        .B2 => limbs_to_bigint(s2, res_len),
+        .B3 => limbs_to_bigint(s3, res_len),
+    }
+}

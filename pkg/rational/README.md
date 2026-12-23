@@ -17,11 +17,10 @@ and arbitrary-precision `std.bigint.BigInt` spill. `caps: []`, zero dependencies
   `borrowing_sub`) and Stein's binary GCD before spilling to `std.bigint.BigInt`.
 - **Canonical demotion:** whenever an arbitrary-precision `Big` operation reduces to a fraction
   fitting in `(i64, u64)`, it demotes back to `Small`, keeping `Eq`, `Ord`, and `Hash` canonical.
-- **Multi-limb GCD:** `BigInt` reduction uses register `gcd_u64` (`<= 64` bits), register
-  `gcd_u128` (`<= 128` bits), and an in-place mutable 63-bit Lehmer 2×2 cofactor matrix GCD
-  over stack `[u64; 65]` buffers (`> 128` bits, zero loop allocations up to 4,096 bits, `Vec<u64>`
-  fallback above 4,096 bits) with in-place Knuth D Euclidean fallback on large quotients, plus
-  Knuth's two-GCD formula for addition/subtraction and cross-cancellation for multiplication/division.
+- **Multi-limb GCD:** `BigInt` reduction delegates to `std.bigint.BigInt.gcd` (register binary
+  GCD up to 128 bits and in-place 63-bit Lehmer 2x2 cofactor GCD above 128 bits directly over
+  `BigInt`'s `u64` limbs with Knuth D Euclidean fallback), plus Knuth's two-GCD formula for
+  addition/subtraction and cross-cancellation for multiplication/division.
 
 ## API Summary
 
@@ -67,7 +66,5 @@ let (f, exact) = sum.to_f64_exact() // exact == false
   are not parsed (unlike Go `(*big.Rat).SetString`).
 - `pow` fails `std.Overflow` when the exact numerator or denominator would exceed
   `std.bigint.MAX_LIMBS` (`8_388_608` limbs).
-- Because `std.bigint.BigInt` keeps its limb storage private, multi-limb (`> 128`-bit) GCD
-  unpacks operands once via SWAR hex decoding into mutable stack/scratch `[u64]` buffers and
-  repacks results `> 128` bits back via hex; operations outside GCD (`BigInt.mul`, `div`, `add`)
-  still allocate fresh `BigInt` buffers per call.
+- `BigInt` operations outside GCD (`BigInt.mul`, `div`, `add`) still allocate fresh `BigInt`
+  buffers per call.

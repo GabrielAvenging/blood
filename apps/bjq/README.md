@@ -91,6 +91,10 @@ effort.
 - `bjq` flushes earlier results before reporting a runtime error. If a pipe
   combines stdout and stderr, this can produce a different order from a
   block-buffered jq. Use `jq --unbuffered` for the same ordering.
+- Destructuring patterns inside `path(...)` bind variables without adding keys to
+  the tracked path, matching upstream `jqlang/jq#3602` (which fixes `jqlang/jq#3128`;
+  in jq 1.8.2, destructuring inside `path(...)` rejects non-`null` inputs with
+  `Invalid path expression`).
 - Version, help, build information and some diagnostics identify `bjq`. Diagnostic
   wording can differ from the installed jq build.
 

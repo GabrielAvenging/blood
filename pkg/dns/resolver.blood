@@ -1,0 +1,656 @@
+/// Sans-I/O DNS response validation, socket-address parsing, UDP/TCP transports and a caching
+/// failover resolver. Live sockets are non-blocking and bounded by monotonic nanosecond deadlines.
+namespace dns;
+
+priv const DNS_PORT: u16 = 53
+priv const DNS_UDP_PAYLOAD: u16 = 1232
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// Failures reported by response validation, transports and high-level resolution.
+@derive(Eq, Show)
+pub enum ResolveError {
+    InvalidResponse { error: Error }
+    QuestionMismatch
+    ServFail
+    NXDomain
+    NoData
+    ResponseCode { code: u16 }
+    Timeout
+    Transport { error: std.sys.IoError }
+    Random { code: i32 }
+    NoNameservers
+}
+
+/// One in-flight question and its absolute monotonic deadline.
+pub struct QueryState {
+    pub id: u16
+    pub name: str
+    pub qtype: RecordType
+    pub qclass: RecordClass = RecordClass.IN
+    pub deadline_ns: u64
+    pub over_tcp: bool = false
+}
+
+/// The sans-I/O verdict for one received datagram or TCP DNS payload.
+pub enum QueryEvent {
+    /// The packet does not belong to this query and must not complete it.
+    Ignore
+    /// A matching UDP response advertised truncation; retry the identical question over TCP.
+    RetryTcp
+    Complete { message: Message }
+    Failed { error: ResolveError }
+    TimedOut
+}
+
+pub fn QueryState.new(id: u16, name: str, qtype: RecordType, deadline_ns: u64) -> QueryState {
+    QueryState { id, name: name.clone(), qtype, deadline_ns }
+}
+
+pub fn QueryState.use_tcp(mut state: QueryState) {
+    state.over_tcp = true
+}
+
+pub fn QueryState.check_deadline(state: QueryState, now: u64) -> QueryEvent {
+    if now >= state.deadline_ns { .TimedOut } else { .Ignore }
+}
+
+priv fn question_name_eq(a: str, b: str) -> bool {
+    let a_bare: view str = if a.len() > 1 && a.byte(a.len() - 1) == '.' { a[..a.len() - 1] } else { a[..] }
+    let b_bare: view str = if b.len() > 1 && b.byte(b.len() - 1) == '.' { b[..b.len() - 1] } else { b[..] }
+    std.text.eq_ignore_ascii_case(a_bare, b_bare)
+}
+
+/// Validates ID, QR, opcode, the complete question and the current deadline before accepting a
+/// response. ID/QR mismatches are ignored for off-path attack resistance. UDP TC=1 requests TCP
+/// before body parsing, so even an otherwise unparsable truncated reply triggers fallback.
+pub fn QueryState.receive(state: QueryState, wire: [u8], now: u64) -> QueryEvent {
+    if now >= state.deadline_ns { return .TimedOut }
+    if wire.len() < 4 { return .Ignore }
+    if std.bytes.load_u16_be(wire, 0) != state.id || (wire[2] & 0x80u8) == 0 { return .Ignore }
+    if !state.over_tcp && (wire[2] & 0x02u8) != 0 { return .RetryTcp }
+    let message: Message = try {
+        decode_message(wire)?
+    } catch {
+        error => return .Failed { error: ResolveError.InvalidResponse { error } },
+    }
+    if message.header.opcode != .Query || message.questions.len() != 1 {
+        return .Failed { error: ResolveError.InvalidResponse { error: Error.InvalidHeader } }
+    }
+    let question: Question = message.questions[0]
+    if question.qtype != state.qtype || question.qclass != state.qclass
+        || !question_name_eq(question.name, state.name)
+    {
+        return .Failed { error: ResolveError.QuestionMismatch }
+    }
+    .Complete { message }
+}
+
+/// Parses a nameserver or socket literal without doing DNS. Bare IPv4/IPv6 gets `default_port`;
+/// IPv4 with a port uses `1.2.3.4:5353`, while IPv6 with a port must use `[::1]:5353`.
+pub fn parse_socket_addr(text: str, default_port: u16) -> Option<std.sys.SocketAddr> {
+    let trimmed: view str = text.trim_view()
+    if trimmed.len() == 0 { return .None }
+    if trimmed.byte(0) == '[' {
+        let close: u64 = std.bytes.find_byte(trimmed, 0, trimmed.len(), ']')
+        if close == trimmed.len() { return .None }
+        if close + 1 == trimmed.len() {
+            return try {
+                .Some(std.sys.SocketAddr.parse_ip(trimmed[1..close], default_port)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+        }
+        return try {
+            .Some(std.sys.SocketAddr.parse(trimmed)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    }
+    let colon: u64 = std.bytes.find_byte(trimmed, 0, trimmed.len(), ':')
+    if colon == trimmed.len() || std.bytes.find_byte(trimmed, colon + 1, trimmed.len(), ':') != trimmed.len() {
+        return try {
+            .Some(std.sys.SocketAddr.parse_ip(trimmed, default_port)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    }
+    try {
+        .Some(std.sys.SocketAddr.parse(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn io_failure(error: std.sys.IoError) -> ResolveError {
+    if error.kind is .TimedOut {
+        .Timeout
+    } else {
+        .Transport { error: error.clone() }
+    }
+}
+
+priv fn random_failure(error: std.os.Errno) -> ResolveError {
+    let std.os.Errno { code } = error
+    .Random { code }
+}
+
+priv fn retryable_io(error: std.sys.IoError) -> bool {
+    if error.kind is .WouldBlock || error.is_interrupted() { return true }
+    error.kind is .Other { code } && code == std.os.EAGAIN
+}
+
+/// Raw DNS transports used by [[Resolver]]. `deadline_ns` is on `std.sys.Clock.now`'s scale.
+/// UDP returns one DNS datagram; TCP returns one payload without its two-byte frame prefix.
+pub shareable service DnsTransport default DnsTransport.Live {
+    fn udp(server: std.sys.SocketAddr, query: [u8], deadline_ns: u64) -> Vec<u8> fails { ResolveError }
+    fn tcp(server: std.sys.SocketAddr, query: [u8], deadline_ns: u64) -> Vec<u8> fails { ResolveError }
+}
+
+priv fn live_wait(
+    fd: std.os.Fd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { ResolveError } {
+    try { std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, interest)? } catch {
+        error => return fail io_failure(error),
+    }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns { fail .Timeout }
+    let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(deadline_ns - now))? } catch {
+        error => return fail io_failure(error),
+    }
+}
+
+priv fn live_send_all(
+    fd: std.os.Fd,
+    bytes: [u8],
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ResolveError } {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.send_from(fd, tx, sent)?)
+        } catch {
+            error => if retryable_io(error) { .None } else { return fail io_failure(error) },
+        }
+        if step is .Some(n) {
+            if n == 0 { return fail io_failure(std.sys.io(std.sys.IoKind.BrokenPipe, "DNS socket made no progress")) }
+            sent += n
+            continue
+        }
+        live_wait(fd, mut poll, mut events, std.sys.Interest.of(.Writable), deadline_ns)?
+    }
+}
+
+priv fn live_udp(
+    server: std.sys.SocketAddr,
+    query: [u8],
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ResolveError } {
+    let question: Message = try { decode_message(query)? } catch {
+        error => return fail ResolveError.InvalidResponse { error },
+    }
+    if question.questions.len() != 1 { return fail ResolveError.InvalidResponse { error: Error.InvalidHeader } }
+    let state: QueryState = QueryState {
+        id: question.header.id,
+        name: question.questions[0].name.clone(),
+        qtype: question.questions[0].qtype,
+        qclass: question.questions[0].qclass,
+        deadline_ns,
+    }
+    let fd: std.os.Fd = try { std.sys.dial_udp(server)? } catch { error => return fail io_failure(error) }
+    defer std.sys.Net.close_quiet(move fd)
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { error => return fail io_failure(error) }
+    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch { error => return fail io_failure(error) }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        error => return fail io_failure(error),
+    }
+    live_send_all(fd, query, mut poll, mut Vec.new<std.sys.PollEvent>(), deadline_ns)?
+    let events: Vec<std.sys.PollEvent> = []
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_535)
+    loop {
+        if std.sys.Clock.now() >= deadline_ns { fail .Timeout }
+        rx.clear()
+        let received: bool = try {
+            let _ = std.sys.Net.recv_from(fd, mut rx, 65_535)?
+            true
+        } catch {
+            error => if retryable_io(error) { false } else { return fail io_failure(error) },
+        }
+        if received {
+            match QueryState.receive(state, rx.view_of(), std.sys.Clock.now()) {
+                .Ignore => (),
+                .RetryTcp => return std.bytes.Bytes.into_vec(move rx),
+                .Complete { .. } => return std.bytes.Bytes.into_vec(move rx),
+                .Failed { error } => return fail error,
+                .TimedOut => return fail ResolveError.Timeout,
+            }
+        } else {
+            live_wait(fd, mut poll, mut events, std.sys.Interest.of(.Readable), deadline_ns)?
+        }
+    }
+}
+
+priv fn live_tcp_connect(
+    server: std.sys.SocketAddr,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> (std.os.Fd, bool) from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ResolveError } {
+    let started: std.os.TcpConnectStart = try { std.sys.Net.connect_start(server)? } catch {
+        error => return fail io_failure(error),
+    }
+    let (fd, pending): (std.os.Fd, bool) = match move started {
+        .Connected { fd } => (move fd, false),
+        .InProgress { fd } => (move fd, true),
+    }
+    if pending {
+        try {
+            std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        } catch {
+            error => {
+                std.sys.Net.close_quiet(move fd)
+                return fail io_failure(error)
+            },
+        }
+        try { live_wait(fd, mut poll, mut events, std.sys.Interest.of(.Writable), deadline_ns)? } catch {
+            error => {
+                std.sys.Net.close_quiet(move fd)
+                return fail error
+            },
+        }
+        try { std.sys.Net.connect_finish(fd)? } catch {
+            error => {
+                std.sys.Net.close_quiet(move fd)
+                return fail io_failure(error)
+            },
+        }
+    }
+    (move fd, pending)
+}
+
+priv fn live_read_exact(
+    fd: std.os.Fd,
+    target: u64,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ResolveError } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target)
+    while rx.len() < target {
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut rx, target - rx.len())?)
+        } catch {
+            error => if retryable_io(error) { .None } else { return fail io_failure(error) },
+        }
+        if step is .Some(n) {
+            if n == 0 { return fail ResolveError.InvalidResponse { error: Error.Truncated } }
+            continue
+        }
+        live_wait(fd, mut poll, mut events, std.sys.Interest.of(.Readable), deadline_ns)?
+    }
+    std.bytes.Bytes.into_vec(move rx)
+}
+
+priv fn live_tcp(
+    server: std.sys.SocketAddr,
+    query: [u8],
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ResolveError } {
+    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch { error => return fail io_failure(error) }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let events: Vec<std.sys.PollEvent> = []
+    let (fd, registered): (std.os.Fd, bool) = live_tcp_connect(server, mut poll, mut events, deadline_ns)?
+    defer std.sys.Net.close_quiet(move fd)
+    if !registered {
+        try {
+            std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        } catch {
+            error => return fail io_failure(error),
+        }
+    }
+    let frame: Vec<u8> = try { encode_tcp_frame(query)? } catch {
+        error => return fail ResolveError.InvalidResponse { error },
+    }
+    live_send_all(fd, frame.view_of(), mut poll, mut events, deadline_ns)?
+    let prefix: Vec<u8> = live_read_exact(fd, 2, mut poll, mut events, deadline_ns)?
+    let len: u64 = std.bytes.load_u16_be(prefix.view_of(), 0).to_u64()
+    live_read_exact(fd, len, mut poll, mut events, deadline_ns)?
+}
+
+/// Non-blocking host UDP and TCP transport. TC fallback itself is orchestrated by [[Resolver]].
+pub layer DnsTransport.Live: DnsTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn udp(server: std.sys.SocketAddr, query: [u8], deadline_ns: u64) -> Vec<u8> fails { ResolveError } {
+        live_udp(server, query, deadline_ns)?
+    }
+    fn tcp(server: std.sys.SocketAddr, query: [u8], deadline_ns: u64) -> Vec<u8> fails { ResolveError } {
+        live_tcp(server, query, deadline_ns)?
+    }
+}
+
+priv struct MemoryExchange {
+    priv server: std.sys.SocketAddr
+    priv tcp: bool
+    priv outcome: Result<Vec<u8>, ResolveError>
+}
+
+/// Control surface for scripted [[DnsTransport.Memory]] replies and failures.
+pub shareable service DnsTransportControl {
+    fn push_udp(server: std.sys.SocketAddr, response: Vec<u8>)
+    fn push_tcp(server: std.sys.SocketAddr, response: Vec<u8>)
+    fn fail_udp(server: std.sys.SocketAddr, error: ResolveError)
+    fn fail_tcp(server: std.sys.SocketAddr, error: ResolveError)
+    fn udp_count() -> u64
+    fn tcp_count() -> u64
+    fn clear()
+}
+
+priv struct MemoryTransportState {
+    priv exchanges: Vec<MemoryExchange>
+    priv udp_calls: u64 = 0
+    priv tcp_calls: u64 = 0
+}
+
+priv fn memory_call(
+    store: std.sync.Shared<std.sync.Mutex<MemoryTransportState>>,
+    server: std.sys.SocketAddr,
+    tcp: bool,
+) -> Vec<u8> fails { ResolveError } {
+    let outcome: Option<Result<Vec<u8>, ResolveError>> = .None
+    std.sync.Shared.with_mutex<MemoryTransportState, ()>(store, |mut state: MemoryTransportState| {
+        if tcp { state.tcp_calls += 1 } else { state.udp_calls += 1 }
+        for i in 0u64..state.exchanges.len() {
+            if state.exchanges[i].server == server && state.exchanges[i].tcp == tcp {
+                let removed: MemoryExchange = state.exchanges.remove(i) ?? state.exchanges[i].clone()
+                outcome = .Some(move removed.outcome)
+                break
+            }
+        }
+    })
+    let .Some(result) = move outcome else { fail ResolveError.Timeout }
+    match move result {
+        .Ok(response) => move response,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn memory_state_push(
+    store: std.sync.Shared<std.sync.Mutex<MemoryTransportState>>,
+    server: std.sys.SocketAddr,
+    tcp: bool,
+    outcome: Result<Vec<u8>, ResolveError>,
+) {
+    std.sync.Shared.with_mutex<MemoryTransportState, ()>(store, |mut state: MemoryTransportState| {
+        state.exchanges.push(MemoryExchange { server, tcp, outcome: outcome.clone() })
+    })
+}
+
+priv fn memory_state_count(store: std.sync.Shared<std.sync.Mutex<MemoryTransportState>>, tcp: bool) -> u64 {
+    std.sync.Shared.with_mutex<MemoryTransportState, u64>(store, |mut state: MemoryTransportState| -> u64 {
+        if tcp { state.tcp_calls } else { state.udp_calls }
+    })
+}
+
+/// Fresh scripted transport per `provide` scope. Replies are matched by server and protocol and
+/// consumed FIFO; an unscripted call fails `Timeout`, which also permits failover tests.
+pub layer DnsTransport.Memory: DnsTransport, DnsTransportControl {
+    let store: std.sync.Shared<std.sync.Mutex<MemoryTransportState>> =
+        std.sync.Shared.new_mutex<MemoryTransportState>(MemoryTransportState { exchanges: [] })
+
+    fn udp(server: std.sys.SocketAddr, query: [u8], deadline_ns: u64) -> Vec<u8> fails { ResolveError } {
+        let _ = query
+        let _ = deadline_ns
+        memory_call(store, server, false)?
+    }
+    fn tcp(server: std.sys.SocketAddr, query: [u8], deadline_ns: u64) -> Vec<u8> fails { ResolveError } {
+        let _ = query
+        let _ = deadline_ns
+        memory_call(store, server, true)?
+    }
+    fn push_udp(server: std.sys.SocketAddr, response: Vec<u8>) {
+        memory_state_push(store, server, false, .Ok(response.clone()))
+    }
+    fn push_tcp(server: std.sys.SocketAddr, response: Vec<u8>) {
+        memory_state_push(store, server, true, .Ok(response.clone()))
+    }
+    fn fail_udp(server: std.sys.SocketAddr, error: ResolveError) {
+        memory_state_push(store, server, false, .Err(error.clone()))
+    }
+    fn fail_tcp(server: std.sys.SocketAddr, error: ResolveError) {
+        memory_state_push(store, server, true, .Err(error.clone()))
+    }
+    fn udp_count() -> u64 { memory_state_count(store, false) }
+    fn tcp_count() -> u64 { memory_state_count(store, true) }
+    fn clear() {
+        std.sync.Shared.with_mutex<MemoryTransportState, ()>(store, |mut state: MemoryTransportState| {
+            state.exchanges.clear()
+            state.udp_calls = 0
+            state.tcp_calls = 0
+        })
+    }
+}
+
+/// A resolver configuration and its private positive/negative response cache.
+pub struct Resolver {
+    priv config: ResolvConf
+    priv cache: DnsCache
+}
+
+/// Builds a resolver with the default 1024-entry, one-hour-maximum secure cache.
+pub fn Resolver.new(config: ResolvConf) -> Resolver needs { std.sys.Random } fails { std.sys.IoError } {
+    Resolver { config: config.clone(), cache: DnsCache.new(DEFAULT_CACHE_ENTRIES, DEFAULT_CACHE_MAX_TTL)? }
+}
+
+/// Builds a resolver with caller-selected cache bounds or a deterministic cache key.
+pub fn Resolver.with_cache(config: ResolvConf, cache: DnsCache) -> Resolver {
+    Resolver { config: config.clone(), cache: cache.clone() }
+}
+
+pub fn Resolver.config(resolver: Resolver) -> ResolvConf { resolver.config.clone() }
+
+/// Loads and parses a resolv.conf path, then creates a default resolver.
+pub fn Resolver.from_resolv_conf_path(path: str) -> Resolver
+    needs { std.sys.Fs, std.sys.Random } fails { ResolveError }
+{
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path } => return fail io_failure(std.sys.IoError { kind, path }),
+        std.Malformed { .. } => return fail ResolveError.InvalidResponse { error: Error.InvalidHeader },
+    }
+    let created: Result<Resolver, std.sys.IoError> = try Resolver.new(parse_resolv_conf(text))
+    match move created {
+        .Ok(resolver) => move resolver,
+        .Err(error) => fail io_failure(error),
+    }
+}
+
+/// Loads `/etc/resolv.conf` and creates a default resolver.
+pub fn Resolver.from_system_resolv_conf() -> Resolver
+    needs { std.sys.Fs, std.sys.Random } fails { ResolveError }
+{
+    Resolver.from_resolv_conf_path("/etc/resolv.conf")?
+}
+
+priv fn response_has_type(message: Message, qtype: RecordType) -> bool {
+    for rr in message.answers { if rr.record_type == qtype { return true } }
+    false
+}
+
+priv fn filter_response_answers(move message: Message, qname: str, qtype: RecordType, qclass: RecordClass) -> Message {
+    let owners: Vec<str> = answer_owners_for(message.answers, qname, qclass)
+    let answers: Vec<ResourceRecord> = []
+    for rr in message.answers {
+        if rr.record_type != qtype && rr.record_type != .CNAME { continue }
+        let matches: bool = if rr.record_type == .CNAME {
+            answer_record_matches(owners, qclass, rr)
+        } else {
+            answer_data_record_matches(owners, qclass, rr)
+        }
+        if matches {
+            answers.push(rr.clone())
+        }
+    }
+    message.answers = move answers
+    move message
+}
+
+priv fn response_result(move message: Message, qname: str, qtype: RecordType, qclass: RecordClass) -> Message fails { ResolveError } {
+    match message.header.rcode {
+        .NoError => {
+            message = filter_response_answers(move message, qname, qtype, qclass)
+            if !response_has_type(message, qtype) { fail .NoData }
+            move message
+        },
+        .ServFail => fail .ServFail,
+        .NXDomain => fail .NXDomain,
+        other => fail .ResponseCode { code: other.code() },
+    }
+}
+
+priv fn query_id() -> u16 needs { std.sys.Random } fails { ResolveError } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(2)? } catch { error => return fail random_failure(error) }
+    if bytes.len() != 2 { return fail ResolveError.Random { code: std.os.EIO } }
+    std.bytes.load_u16_be(bytes.view_of(), 0)
+}
+
+priv fn query_seed() -> u64 needs { std.sys.Random } fails { ResolveError } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(8)? } catch { error => return fail random_failure(error) }
+    if bytes.len() != 8 { return fail ResolveError.Random { code: std.os.EIO } }
+    std.bytes.load_u64_le(bytes.view_of(), 0)
+}
+
+priv fn query_deadline(config: ResolvConf) -> u64 needs { std.sys.Clock } {
+    let timeout_ns: u64 = config.timeout_ms.checked_mul(NS_PER_MS) ?? std.u64.MAX
+    std.sys.Clock.now().saturating_add(timeout_ns)
+}
+
+priv fn cache_and_finish(mut resolver: Resolver, name: str, qtype: RecordType, move message: Message, now: u64) -> Message fails { ResolveError } {
+    if message.header.rcode == .NoError {
+        message = filter_response_answers(move message, name, qtype, RecordClass.IN)
+    }
+    if message.header.rcode == .NoError || message.header.rcode == .NXDomain {
+        resolver.cache.put(name, qtype, message, now / 1_000_000_000)
+    }
+    response_result(move message, name, qtype, RecordClass.IN)?
+}
+
+priv fn resolve_direct(
+    mut resolver: Resolver,
+    name: str,
+    qtype: RecordType,
+) -> Message needs { DnsTransport, std.sys.Clock, std.sys.Random } fails { ResolveError } {
+    let now_seconds: u64 = std.sys.Clock.now() / 1_000_000_000
+    if resolver.cache.get(name, qtype, now_seconds) is .Some(message) {
+        return response_result(move message, name, qtype, RecordClass.IN)?
+    }
+    if resolver.config.nameservers.len() == 0 { fail .NoNameservers }
+    let attempts: u64 = if resolver.config.attempts == 0 { 1 } else { resolver.config.attempts }
+    let total: u64 = attempts * resolver.config.nameservers.len()
+    let last_error: ResolveError = ResolveError.Timeout
+    for attempt in 0u64..total {
+        let id: u16 = query_id()?
+        let server_index: u64 = if resolver.config.rotate {
+            id.to_u64() % resolver.config.nameservers.len()
+        } else {
+            attempt % resolver.config.nameservers.len()
+        }
+        let server: std.sys.SocketAddr = resolver.config.nameservers[server_index]
+        let query: Vec<u8> = try { encode_query_edns(id, name, qtype, true, DNS_UDP_PAYLOAD)? } catch {
+            error => return fail ResolveError.InvalidResponse { error },
+        }
+        let deadline_ns: u64 = query_deadline(resolver.config)
+        let state: QueryState = QueryState.new(id, name, qtype, deadline_ns)
+        if resolver.config.use_tcp { state.use_tcp() }
+        let response: Vec<u8> = try {
+            if state.over_tcp {
+                DnsTransport.tcp(server, query.view_of(), deadline_ns)?
+            } else {
+                DnsTransport.udp(server, query.view_of(), deadline_ns)?
+            }
+        } catch {
+            error => {
+                last_error = error
+                continue
+            },
+        }
+        match QueryState.receive(state, response.view_of(), std.sys.Clock.now()) {
+            .RetryTcp => {
+                state.use_tcp()
+                let tcp_response: Vec<u8> = try { DnsTransport.tcp(server, query.view_of(), deadline_ns)? } catch {
+                    error => {
+                        last_error = error
+                        continue
+                    },
+                }
+                match QueryState.receive(state, tcp_response.view_of(), std.sys.Clock.now()) {
+                    .Complete { message } => return cache_and_finish(mut resolver, name, qtype, message, std.sys.Clock.now())?,
+                    .Failed { error } => last_error = error,
+                    .TimedOut => last_error = .Timeout,
+                    .Ignore => last_error = .Timeout,
+                    .RetryTcp => (),
+                }
+            },
+            .Complete { message } => return cache_and_finish(mut resolver, name, qtype, message, std.sys.Clock.now())?,
+            .Failed { error } => last_error = error,
+            .TimedOut | .Ignore => last_error = .Timeout,
+        }
+    }
+    fail last_error
+}
+
+/// Resolves through the ndots/search list, server attempts, cache and UDP-to-TC fallback.
+pub fn Resolver.resolve(mut resolver: Resolver, name: str, qtype: RecordType) -> Message
+    needs { DnsTransport, std.sys.Clock, std.sys.Random } fails { ResolveError }
+{
+    let candidates: Vec<str> = expand_search_names(name, resolver.config)
+    let last_error: ResolveError = ResolveError.NoData
+    for candidate in candidates {
+        let result: Result<Message, ResolveError> = try resolve_direct(mut resolver, candidate, qtype)
+        match move result {
+            .Ok(message) => return move message,
+            .Err(error) => last_error = error,
+        }
+    }
+    fail last_error
+}
+
+pub fn Resolver.resolve_a(mut resolver: Resolver, name: str) -> Vec<std.sys.Ipv4Addr>
+    needs { DnsTransport, std.sys.Clock, std.sys.Random } fails { ResolveError }
+{
+    let message: Message = resolver.resolve(name, .A)?
+    let out: Vec<std.sys.Ipv4Addr> = []
+    for address in message.a_records() { out.push(std.sys.Ipv4Addr.from_octets(address)) }
+    out
+}
+
+pub fn Resolver.resolve_aaaa(mut resolver: Resolver, name: str) -> Vec<std.sys.Ipv6Addr>
+    needs { DnsTransport, std.sys.Clock, std.sys.Random } fails { ResolveError }
+{
+    let message: Message = resolver.resolve(name, .AAAA)?
+    let out: Vec<std.sys.Ipv6Addr> = []
+    for address in message.aaaa_records() { out.push(std.sys.Ipv6Addr.from_octets(address)) }
+    out
+}
+
+pub fn Resolver.resolve_srv(mut resolver: Resolver, name: str) -> Vec<SrvRecord>
+    needs { DnsTransport, std.sys.Clock, std.sys.Random } fails { ResolveError }
+{
+    let message: Message = resolver.resolve(name, .SRV)?
+    sort_srv_records(message.srv_records().view_of(), query_seed()?)
+}
+
+pub fn Resolver.resolve_txt(mut resolver: Resolver, name: str) -> Vec<Vec<Vec<u8>>>
+    needs { DnsTransport, std.sys.Clock, std.sys.Random } fails { ResolveError }
+{
+    resolver.resolve(name, .TXT)?.txt_records()
+}

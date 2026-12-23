@@ -7,6 +7,7 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 ## Data formats
 
 - `arrow` (early): Apache Arrow arrays, record batches, compute kernels and IPC files
+- `capnp` (early): Cap'n Proto wire codec, packed framing and RPC
 - `cbor` (early): CBOR encoding and decoding
 - `config`: settings merged from `.env` and TOML, with secrets kept out of errors
 - `csv`: CSV and TSV reading and writing

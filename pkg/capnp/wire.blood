@@ -1,0 +1,684 @@
+/// Bounded Cap'n Proto message framing, pointer readers and multi-segment builders.
+namespace capnp;
+
+@derive(Copy)
+pub struct ReadLimiter {
+    priv remaining_words: u64
+}
+
+@inline(always)
+pub fn ReadLimiter.new(traversal_limit_words: u64) -> ReadLimiter {
+    ReadLimiter { remaining_words: traversal_limit_words }
+}
+
+@inline(always)
+pub fn ReadLimiter.remaining_words(limiter: ReadLimiter) -> u64 {
+    limiter.remaining_words
+}
+
+@derive(Copy)
+priv struct Segment {
+    start: u64
+    words: u64
+}
+
+@derive(Copy)
+priv struct ReaderState {
+    src: [u8]
+    segments: [Segment]
+}
+
+priv fn ReaderState.share(state: ReaderState) -> ReaderState from { state } {
+    ReaderState {
+        src: state.src,
+        segments: state.segments,
+    }
+}
+
+pub struct MessageReader {
+    priv bytes: std.bytes.Bytes
+    priv segments: Vec<Segment>
+    priv traversal_limit_words: u64
+    priv nesting_limit: u64
+}
+
+pub struct StructReader {
+    priv state: ReaderState
+    priv segment_id: u32
+    priv data_bit_start: u64
+    priv data_bits: u64
+    priv pointer_word: u64
+    priv pointer_count: u64
+    priv nesting: u64
+}
+
+pub struct ListReader {
+    priv state: ReaderState
+    priv segment_id: u32
+    priv body_bit_start: u64
+    priv step_bits: u64
+    priv count: u64
+    priv size: ElementSize
+    priv data_bits: u64
+    priv data_words: u64
+    priv pointer_count: u64
+    priv nesting: u64
+}
+
+@derive(Copy)
+priv struct StructLayout {
+    segment_id: u32
+    data_bit_start: u64
+    data_bits: u64
+    pointer_word: u64
+    pointer_count: u64
+    nesting: u64
+}
+
+@derive(Copy)
+priv struct ListLayout {
+    segment_id: u32
+    body_bit_start: u64
+    step_bits: u64
+    count: u64
+    size: ElementSize
+    data_bits: u64
+    data_words: u64
+    pointer_count: u64
+    nesting: u64
+}
+
+@derive(Copy)
+priv struct ResolvedPointer {
+    is_null: bool
+    tag: PointerTag
+    segment_id: u32
+    target_word: u64
+    upper: u32
+}
+
+@inline(always)
+priv fn null_resolved() -> ResolvedPointer {
+    ResolvedPointer { is_null: true, tag: .Struct, segment_id: 0, target_word: 0, upper: 0 }
+}
+
+@cold
+priv fn fail_segment() -> Error { .SegmentOutOfBounds }
+@cold
+priv fn fail_pointer() -> Error { .InvalidPointer }
+@cold
+priv fn fail_bounds() -> Error { .PointerOutOfBounds }
+@cold
+priv fn fail_type() -> Error { .TypeMismatch }
+@cold
+priv fn fail_nesting() -> Error { .NestingLimitExceeded }
+@cold
+priv fn fail_traversal() -> Error { .TraversalLimitExceeded }
+
+priv fn ReadLimiter.charge(mut limiter: ReadLimiter, words: u64) fails { Error } {
+    if words > limiter.remaining_words { fail fail_traversal() };
+    limiter.remaining_words -= words
+}
+
+priv fn segment_of(segments: [Segment], id: u32) -> Segment fails { Error } {
+    let index: u64 = id.to_u64();
+    if index >= segments.len() { fail fail_segment() };
+    segments[index]
+}
+
+priv fn pointer_parts(src: [u8], segments: [Segment], segment_id: u32, word: u64) -> (u32, u32) fails { Error } {
+    let segment: Segment = segment_of(segments, segment_id)?;
+    if word >= segment.words { fail fail_bounds() };
+    let at: u64 = segment.start + word * 8u64;
+    (std.bytes.load_u32_le(src, at), std.bytes.load_u32_le(src, at + 4u64))
+}
+
+priv fn check_bounds(segment: Segment, target: u64, words: u64) fails { Error } {
+    if target > segment.words || words > segment.words - target {
+        fail fail_bounds()
+    }
+}
+
+priv fn check_interval(mut limiter: ReadLimiter, segment: Segment, target: u64, words: u64) fails { Error } {
+    check_bounds(segment, target, words)?;
+    limiter.charge(words)?
+}
+
+priv fn resolve_positional(src: [u8], segments: [Segment], segment_id: u32, pointer_word: u64, lower: u32, upper: u32) -> ResolvedPointer fails { Error } {
+    let segment: Segment = segment_of(segments, segment_id)?;
+    if pointer_word >= segment.words { fail fail_bounds() };
+    let offset: i64 = (lower.to_i32() >> 2).to_i64();
+    let target_signed: i64 = pointer_word.to_i64() + 1i64 + offset;
+    if target_signed < 0 { fail fail_bounds() };
+    let target: u64 = target_signed.to_u64();
+    if target > segment.words { fail fail_bounds() };
+    ResolvedPointer {
+        is_null: false,
+        tag: PointerTag.from_code(lower & 3u32),
+        segment_id,
+        target_word: target,
+        upper,
+    }
+}
+
+priv fn resolve_pointer(src: [u8], segments: [Segment], segment_id: u32, pointer_word: u64) -> ResolvedPointer fails { Error } {
+    let (lower, upper) = pointer_parts(src, segments, segment_id, pointer_word)?;
+    if lower == 0 && upper == 0 { return null_resolved() };
+    let tag: PointerTag = PointerTag.from_code(lower & 3u32);
+    if !(tag is .Far) {
+        return resolve_positional(src, segments, segment_id, pointer_word, lower, upper)?
+    };
+    let landing_id: u32 = upper;
+    let landing_word: u64 = (lower >> 3).to_u64();
+    let landing: Segment = segment_of(segments, landing_id)?;
+    let double_far: bool = (lower & 4u32) != 0;
+    let needed: u64 = if double_far { 2 } else { 1 };
+    if landing_word >= landing.words || needed > landing.words - landing_word {
+        fail fail_bounds()
+    };
+    if !double_far {
+        let (pad_lower, pad_upper) = pointer_parts(src, segments, landing_id, landing_word)?;
+        let pad_tag: PointerTag = PointerTag.from_code(pad_lower & 3u32);
+        if !(pad_tag is .Struct) && !(pad_tag is .List) { fail fail_pointer() };
+        if pad_lower == 0 && pad_upper == 0 { fail fail_pointer() };
+        return resolve_positional(src, segments, landing_id, landing_word, pad_lower, pad_upper)?
+    };
+    let (far_lower, final_id) = pointer_parts(src, segments, landing_id, landing_word)?;
+    let (tag_lower, tag_upper) = pointer_parts(src, segments, landing_id, landing_word + 1u64)?;
+    if (far_lower & 7u32) != 2u32 { fail fail_pointer() };
+    let final_segment: Segment = segment_of(segments, final_id)?;
+    let final_word: u64 = (far_lower >> 3).to_u64();
+    if final_word > final_segment.words { fail fail_bounds() };
+    let final_tag: PointerTag = PointerTag.from_code(tag_lower & 3u32);
+    if (!(final_tag is .Struct) && !(final_tag is .List)) || (tag_lower & 0xffff_fffcu32) != 0 {
+        fail fail_pointer()
+    };
+    ResolvedPointer { is_null: false, tag: final_tag, segment_id: final_id, target_word: final_word, upper: tag_upper }
+}
+
+priv fn default_struct(state: ReaderState, nesting: u64) -> StructReader from { state } {
+    StructReader {
+        state,
+        segment_id: 0,
+        data_bit_start: 0,
+        data_bits: 0,
+        pointer_word: 0,
+        pointer_count: 0,
+        nesting,
+    }
+}
+
+priv fn default_list(state: ReaderState, nesting: u64) -> ListReader from { state } {
+    ListReader {
+        state,
+        segment_id: 0,
+        body_bit_start: 0,
+        step_bits: 0,
+        count: 0,
+        size: .Void,
+        data_bits: 0,
+        data_words: 0,
+        pointer_count: 0,
+        nesting,
+    }
+}
+
+priv fn default_struct_layout(nesting: u64) -> StructLayout {
+    StructLayout {
+        segment_id: 0,
+        data_bit_start: 0,
+        data_bits: 0,
+        pointer_word: 0,
+        pointer_count: 0,
+        nesting,
+    }
+}
+
+priv fn default_list_layout(nesting: u64) -> ListLayout {
+    ListLayout {
+        segment_id: 0,
+        body_bit_start: 0,
+        step_bits: 0,
+        count: 0,
+        size: .Void,
+        data_bits: 0,
+        data_words: 0,
+        pointer_count: 0,
+        nesting,
+    }
+}
+
+priv fn struct_from_resolved(state: ReaderState, mut limiter: ReadLimiter, resolved: ResolvedPointer, nesting: u64) -> StructLayout fails { Error } {
+    if !(resolved.tag is .Struct) { fail fail_type() };
+    let segment: Segment = segment_of(state.segments, resolved.segment_id)?;
+    let data_words: u64 = (resolved.upper & 0xffffu32).to_u64();
+    let pointers: u64 = (resolved.upper >> 16).to_u64();
+    check_bounds(segment, resolved.target_word, data_words + pointers)?;
+    // Every alias is a fresh traversal. Charge the complete struct, with Cap'n Proto's
+    // one-word minimum for zero-sized objects so pointer-only DAGs cannot bypass the limit.
+    let charge_words: u64 = if data_words + pointers == 0 { 1 } else { data_words + pointers };
+    limiter.charge(charge_words)?;
+    let object_byte: u64 = segment.start + resolved.target_word * 8u64;
+    StructLayout {
+        segment_id: resolved.segment_id,
+        data_bit_start: object_byte * 8u64,
+        data_bits: data_words * 64u64,
+        pointer_word: resolved.target_word + data_words,
+        pointer_count: pointers,
+        nesting,
+    }
+}
+
+priv fn list_from_resolved(state: ReaderState, mut limiter: ReadLimiter, resolved: ResolvedPointer, nesting: u64) -> ListLayout fails { Error } {
+    if !(resolved.tag is .List) { fail fail_type() };
+    let segment: Segment = segment_of(state.segments, resolved.segment_id)?;
+    let size: ElementSize = ElementSize.from_code(resolved.upper & 7u32) ?? .Void;
+    let count_or_words: u64 = (resolved.upper >> 3).to_u64();
+    if size is .InlineComposite {
+        check_interval(mut limiter, segment, resolved.target_word, count_or_words + 1u64)?;
+        let (tag_lower, tag_upper) = pointer_parts(state.src, state.segments, resolved.segment_id, resolved.target_word)?;
+        if (tag_lower & 3u32) != 0 { fail fail_pointer() };
+        let count: u64 = (tag_lower >> 2).to_u64();
+        let data_words: u64 = (tag_upper & 0xffffu32).to_u64();
+        let pointer_count: u64 = (tag_upper >> 16).to_u64();
+        let stride: u64 = data_words + pointer_count;
+        let actual_words: u64 = count * stride;
+        if actual_words > count_or_words { fail fail_bounds() };
+        if stride == 0 { limiter.charge(count)? };
+        let body_byte: u64 = segment.start + (resolved.target_word + 1u64) * 8u64;
+        return ListLayout {
+            segment_id: resolved.segment_id,
+            body_bit_start: body_byte * 8u64,
+            step_bits: stride * 64u64,
+            count,
+            size,
+            data_bits: data_words * 64u64,
+            data_words,
+            pointer_count,
+            nesting,
+        }
+    };
+    let data_bits: u64 = size.data_bits();
+    let pointer_count: u64 = size.pointer_count();
+    let step_bits: u64 = data_bits + pointer_count * 64u64;
+    let total_bits: u64 = count_or_words * step_bits;
+    let words: u64 = (total_bits + 63u64) / 64u64;
+    check_interval(mut limiter, segment, resolved.target_word, words)?;
+    if size is .Void { limiter.charge(count_or_words)? };
+    let body_byte: u64 = segment.start + resolved.target_word * 8u64;
+    ListLayout {
+        segment_id: resolved.segment_id,
+        body_bit_start: body_byte * 8u64,
+        step_bits,
+        count: count_or_words,
+        size,
+        data_bits,
+        data_words: 0,
+        pointer_count,
+        nesting,
+    }
+}
+
+priv fn read_struct_at(state: ReaderState, mut limiter: ReadLimiter, segment_id: u32, pointer_word: u64, nesting: u64) -> StructLayout fails { Error } {
+    let resolved: ResolvedPointer = resolve_pointer(state.src, state.segments, segment_id, pointer_word)?;
+    if resolved.is_null { return default_struct_layout(nesting) };
+    if nesting == 0 { fail fail_nesting() };
+    struct_from_resolved(state, mut limiter, resolved, nesting - 1u64)?
+}
+
+priv fn read_list_at(state: ReaderState, mut limiter: ReadLimiter, segment_id: u32, pointer_word: u64, nesting: u64) -> ListLayout fails { Error } {
+    let resolved: ResolvedPointer = resolve_pointer(state.src, state.segments, segment_id, pointer_word)?;
+    if resolved.is_null { return default_list_layout(nesting) };
+    if nesting == 0 { fail fail_nesting() };
+    list_from_resolved(state, mut limiter, resolved, nesting - 1u64)?
+}
+
+/// Parses the segment table and copies the framed stream into stable owned storage. Trailing bytes
+/// after the declared segments are ignored, matching Cap'n Proto's flat-slice reader.
+pub fn MessageReader.from_bytes(buf: [u8], opts: ReaderOptions) -> MessageReader fails { Error } {
+    if buf.len() < 8u64 { fail .Truncated };
+    let raw_count: u32 = std.bytes.load_u32_le(buf, 0);
+    if raw_count == 0xffff_ffffu32 || raw_count >= MAX_SEGMENTS.to_u32() {
+        fail .TooManySegments
+    };
+    let count: u64 = raw_count.to_u64() + 1u64;
+    let header_bytes: u64 = (count / 2u64 + 1u64) * 8u64;
+    if header_bytes > buf.len() { fail .Truncated };
+    let segments: Vec<Segment> = Vec.with_capacity<Segment>(count);
+    let total_words: u64 = 0;
+    for i in 0..count {
+        let words: u64 = std.bytes.load_u32_le(buf, 4u64 + i * 4u64).to_u64();
+        if words > opts.traversal_limit_words || total_words > opts.traversal_limit_words - words {
+            fail .TraversalLimitExceeded
+        };
+        total_words += words;
+        segments.push(Segment { start: 0, words })
+    };
+    if segments[0].words == 0 { fail .Truncated };
+    if total_words > (buf.len() - header_bytes) / 8u64 { fail .Truncated };
+    let body_at: u64 = header_bytes;
+    for i in 0..count {
+        let byte_len: u64 = segments[i].words * 8u64;
+        if body_at > buf.len() || byte_len > buf.len() - body_at { fail .Truncated };
+        segments[i].start = body_at;
+        body_at += byte_len
+    };
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(buf.len());
+    bytes.push_bytes(buf);
+    MessageReader {
+        bytes,
+        segments,
+        traversal_limit_words: opts.traversal_limit_words,
+        nesting_limit: opts.nesting_limit,
+    }
+}
+
+/// Unpacks and parses one message. The output cap includes the largest legal segment table.
+pub fn MessageReader.from_packed(buf: [u8], opts: ReaderOptions) -> MessageReader fails { Error } {
+    let table_cap: u64 = (MAX_SEGMENTS / 2u64 + 1u64) * 8u64;
+    let body_cap: u64 = if opts.traversal_limit_words > (std.u64.MAX - table_cap) / 8u64 {
+        std.u64.MAX - table_cap
+    } else {
+        opts.traversal_limit_words * 8u64
+    };
+    let unpacked: Vec<u8> = unpack(buf, body_cap + table_cap)?;
+    MessageReader.from_bytes(unpacked.view_of(), opts)?
+}
+
+@inline(always)
+pub fn MessageReader.segment_count(reader: MessageReader) -> u64 { reader.segments.len() }
+
+/// Returns a fresh traversal budget for pointer reads from this message.
+@inline(always)
+pub fn MessageReader.read_limiter(reader: MessageReader) -> ReadLimiter {
+    ReadLimiter.new(reader.traversal_limit_words)
+}
+
+pub fn MessageReader.root_struct(reader: MessageReader, mut limiter: ReadLimiter) -> StructReader from { reader } fails { Error } {
+    if reader.segments.len() == 0 || reader.segments[0].words == 0 { fail .Truncated };
+    let state: ReaderState = ReaderState {
+        src: reader.bytes.view_of(),
+        segments: reader.segments.view_of(),
+    };
+    let layout: StructLayout = read_struct_at(state, mut limiter, 0, 0, reader.nesting_limit)?;
+    StructReader {
+        state,
+        segment_id: layout.segment_id,
+        data_bit_start: layout.data_bit_start,
+        data_bits: layout.data_bits,
+        pointer_word: layout.pointer_word,
+        pointer_count: layout.pointer_count,
+        nesting: layout.nesting,
+    }
+}
+
+@inline(always)
+priv fn scalar_bits(reader: StructReader, elem_idx: u64, width: u64) -> u64 {
+    if elem_idx >= reader.data_bits / width { return 0 };
+    let bit_at: u64 = reader.data_bit_start + elem_idx * width;
+    if width == 1 {
+        let byte: u8 = reader.state.src[bit_at / 8u64];
+        return ((byte >> (bit_at % 8u64).to_u8()) & 1u8).to_u64()
+    };
+    let at: u64 = bit_at / 8u64;
+    match width {
+        8 => reader.state.src[at].to_u64(),
+        16 => std.bytes.load_u16_le(reader.state.src, at).to_u64(),
+        32 => std.bytes.load_u32_le(reader.state.src, at).to_u64(),
+        64 => std.bytes.load_u64_le(reader.state.src, at),
+        _ => 0,
+    }
+}
+
+@inline(always) pub fn StructReader.get_bool(reader: StructReader, bit_idx: u64) -> bool { scalar_bits(reader, bit_idx, 1) != 0 }
+@inline(always) pub fn StructReader.get_u8(reader: StructReader, elem_idx: u64) -> u8 { scalar_bits(reader, elem_idx, 8).to_u8() }
+@inline(always) pub fn StructReader.get_i8(reader: StructReader, elem_idx: u64) -> i8 { reader.get_u8(elem_idx).to_i8() }
+@inline(always) pub fn StructReader.get_u16(reader: StructReader, elem_idx: u64) -> u16 { scalar_bits(reader, elem_idx, 16).to_u16() }
+@inline(always) pub fn StructReader.get_i16(reader: StructReader, elem_idx: u64) -> i16 { reader.get_u16(elem_idx).to_i16() }
+@inline(always) pub fn StructReader.get_u32(reader: StructReader, elem_idx: u64) -> u32 { scalar_bits(reader, elem_idx, 32).to_u32() }
+@inline(always) pub fn StructReader.get_i32(reader: StructReader, elem_idx: u64) -> i32 { reader.get_u32(elem_idx).to_i32() }
+@inline(always) pub fn StructReader.get_u64(reader: StructReader, elem_idx: u64) -> u64 { scalar_bits(reader, elem_idx, 64) }
+@inline(always) pub fn StructReader.get_i64(reader: StructReader, elem_idx: u64) -> i64 { reader.get_u64(elem_idx).to_i64() }
+@inline(always) pub fn StructReader.get_f32(reader: StructReader, elem_idx: u64) -> f32 { std.f32.from_bits(reader.get_u32(elem_idx)) }
+@inline(always) pub fn StructReader.get_f64(reader: StructReader, elem_idx: u64) -> f64 { std.f64.from_bits(reader.get_u64(elem_idx)) }
+
+@inline(always) pub fn StructReader.get_bool_or(reader: StructReader, idx: u64, default: bool) -> bool { reader.get_bool(idx) != default }
+@inline(always) pub fn StructReader.get_u8_or(reader: StructReader, idx: u64, default: u8) -> u8 { reader.get_u8(idx) ^ default }
+@inline(always) pub fn StructReader.get_i8_or(reader: StructReader, idx: u64, default: i8) -> i8 { reader.get_i8(idx) ^ default }
+@inline(always) pub fn StructReader.get_u16_or(reader: StructReader, idx: u64, default: u16) -> u16 { reader.get_u16(idx) ^ default }
+@inline(always) pub fn StructReader.get_i16_or(reader: StructReader, idx: u64, default: i16) -> i16 { reader.get_i16(idx) ^ default }
+@inline(always) pub fn StructReader.get_u32_or(reader: StructReader, idx: u64, default: u32) -> u32 { reader.get_u32(idx) ^ default }
+@inline(always) pub fn StructReader.get_i32_or(reader: StructReader, idx: u64, default: i32) -> i32 { reader.get_i32(idx) ^ default }
+@inline(always) pub fn StructReader.get_u64_or(reader: StructReader, idx: u64, default: u64) -> u64 { reader.get_u64(idx) ^ default }
+@inline(always) pub fn StructReader.get_i64_or(reader: StructReader, idx: u64, default: i64) -> i64 { reader.get_i64(idx) ^ default }
+@inline(always) pub fn StructReader.get_f32_or(reader: StructReader, idx: u64, default: f32) -> f32 { std.f32.from_bits(reader.get_u32(idx) ^ std.f32.to_bits(default)) }
+@inline(always) pub fn StructReader.get_f64_or(reader: StructReader, idx: u64, default: f64) -> f64 { std.f64.from_bits(reader.get_u64(idx) ^ std.f64.to_bits(default)) }
+
+@inline(always)
+priv fn struct_pointer_location(reader: StructReader, ptr_idx: u64) -> Option<u64> {
+    if ptr_idx >= reader.pointer_count { return .None };
+    .Some(reader.pointer_word + ptr_idx)
+}
+
+pub fn StructReader.has_pointer(reader: StructReader, ptr_idx: u64) -> bool {
+    if struct_pointer_location(reader, ptr_idx) is .None { return false };
+    let word: u64 = reader.pointer_word + ptr_idx;
+    let segment: Segment = segment_of(reader.state.segments, reader.segment_id) ?? Segment { start: 0, words: 0 };
+    if word >= segment.words { return false };
+    let at: u64 = segment.start + word * 8u64;
+    std.bytes.load_u64_le(reader.state.src, at) != 0
+}
+
+pub fn StructReader.get_struct(reader: StructReader, mut limiter: ReadLimiter, ptr_idx: u64) -> StructReader from { reader } fails { Error } {
+    let layout: StructLayout = if struct_pointer_location(reader, ptr_idx) is .None {
+        default_struct_layout(reader.nesting)
+    } else {
+        read_struct_at(reader.state.share(), mut limiter, reader.segment_id, reader.pointer_word + ptr_idx, reader.nesting)?
+    };
+    StructReader {
+        state: reader.state.share(),
+        segment_id: layout.segment_id,
+        data_bit_start: layout.data_bit_start,
+        data_bits: layout.data_bits,
+        pointer_word: layout.pointer_word,
+        pointer_count: layout.pointer_count,
+        nesting: layout.nesting,
+    }
+}
+
+pub fn StructReader.get_list(reader: StructReader, mut limiter: ReadLimiter, ptr_idx: u64) -> ListReader from { reader } fails { Error } {
+    let layout: ListLayout = if struct_pointer_location(reader, ptr_idx) is .None {
+        default_list_layout(reader.nesting)
+    } else {
+        read_list_at(reader.state.share(), mut limiter, reader.segment_id, reader.pointer_word + ptr_idx, reader.nesting)?
+    };
+    ListReader {
+        state: reader.state.share(),
+        segment_id: layout.segment_id,
+        body_bit_start: layout.body_bit_start,
+        step_bits: layout.step_bits,
+        count: layout.count,
+        size: layout.size,
+        data_bits: layout.data_bits,
+        data_words: layout.data_words,
+        pointer_count: layout.pointer_count,
+        nesting: layout.nesting,
+    }
+}
+
+pub fn StructReader.get_capability(reader: StructReader, ptr_idx: u64) -> u32 fails { Error } {
+    if struct_pointer_location(reader, ptr_idx) is .None { fail .UnsupportedCapability };
+    let (lower, upper) = pointer_parts(reader.state.src, reader.state.segments, reader.segment_id, reader.pointer_word + ptr_idx)?;
+    if lower == 0 && upper == 0 { fail .UnsupportedCapability };
+    if lower != 3u32 { fail fail_type() };
+    upper
+}
+
+priv fn text_from_layout(src: [u8], move list: ListLayout) -> str from { src } fails { Error } {
+    if !(list.size is .Byte) { fail fail_type() };
+    if list.count == 0 { fail .MissingNullTerminator };
+    let last_bit: u64 = list.body_bit_start + (list.count - 1u64) * 8u64;
+    if src[last_bit / 8u64] != 0 { fail .MissingNullTerminator };
+    let start: u64 = list.body_bit_start / 8u64;
+    try {
+        std.bytes.to_str(src[start..start + list.count - 1u64])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+}
+
+priv fn data_from_layout(src: [u8], move list: ListLayout) -> [u8] from { src } fails { Error } {
+    if !(list.size is .Byte) { fail fail_type() };
+    let start: u64 = list.body_bit_start / 8u64;
+    src[start..start + list.count]
+}
+
+pub fn StructReader.get_text(reader: StructReader, mut limiter: ReadLimiter, ptr_idx: u64) -> str from { reader } fails { Error } {
+    if struct_pointer_location(reader, ptr_idx) is .None { return "" };
+    if !reader.has_pointer(ptr_idx) { return "" };
+    let layout: ListLayout = read_list_at(reader.state.share(), mut limiter, reader.segment_id, reader.pointer_word + ptr_idx, reader.nesting)?;
+    text_from_layout(reader.state.src, move layout)?
+}
+
+pub fn StructReader.get_data(reader: StructReader, mut limiter: ReadLimiter, ptr_idx: u64) -> [u8] from { reader } fails { Error } {
+    if struct_pointer_location(reader, ptr_idx) is .None { return reader.state.src[0..0] };
+    if !reader.has_pointer(ptr_idx) { return reader.state.src[0..0] };
+    let layout: ListLayout = read_list_at(reader.state.share(), mut limiter, reader.segment_id, reader.pointer_word + ptr_idx, reader.nesting)?;
+    data_from_layout(reader.state.src, move layout)?
+}
+
+@inline(always) pub fn ListReader.len(list: ListReader) -> u64 { list.count }
+@inline(always) pub fn ListReader.element_size(list: ListReader) -> ElementSize { list.size }
+
+priv fn list_scalar_bits(list: ListReader, idx: u64, width: u64) -> u64 fails { Error } {
+    if idx >= list.count { fail fail_bounds() };
+    if list.size is .Pointer || list.size is .Void { fail .InvalidElementSize };
+    if !(list.size is .InlineComposite) && list.data_bits < width { fail .InvalidElementSize };
+    if list.size is .InlineComposite && list.data_bits == 0 { fail .InvalidElementSize };
+    if width == 1 && !(list.size is .Bit) && !(list.size is .InlineComposite) { fail .InvalidElementSize };
+    if width != 1 && list.size is .Bit { fail .InvalidElementSize };
+    let bit_at: u64 = list.body_bit_start + idx * list.step_bits;
+    if width == 1 {
+        return ((list.state.src[bit_at / 8u64] >> (bit_at % 8u64).to_u8()) & 1u8).to_u64()
+    };
+    let at: u64 = bit_at / 8u64;
+    match width {
+        8 => list.state.src[at].to_u64(),
+        16 => std.bytes.load_u16_le(list.state.src, at).to_u64(),
+        32 => std.bytes.load_u32_le(list.state.src, at).to_u64(),
+        64 => std.bytes.load_u64_le(list.state.src, at),
+        _ => 0,
+    }
+}
+
+@inline(always) pub fn ListReader.get_bool(list: ListReader, idx: u64) -> bool fails { Error } { list_scalar_bits(list, idx, 1)? != 0 }
+@inline(always) pub fn ListReader.get_u8(list: ListReader, idx: u64) -> u8 fails { Error } { list_scalar_bits(list, idx, 8)?.to_u8() }
+@inline(always) pub fn ListReader.get_i8(list: ListReader, idx: u64) -> i8 fails { Error } { list.get_u8(idx)?.to_i8() }
+@inline(always) pub fn ListReader.get_u16(list: ListReader, idx: u64) -> u16 fails { Error } { list_scalar_bits(list, idx, 16)?.to_u16() }
+@inline(always) pub fn ListReader.get_i16(list: ListReader, idx: u64) -> i16 fails { Error } { list.get_u16(idx)?.to_i16() }
+@inline(always) pub fn ListReader.get_u32(list: ListReader, idx: u64) -> u32 fails { Error } { list_scalar_bits(list, idx, 32)?.to_u32() }
+@inline(always) pub fn ListReader.get_i32(list: ListReader, idx: u64) -> i32 fails { Error } { list.get_u32(idx)?.to_i32() }
+@inline(always) pub fn ListReader.get_u64(list: ListReader, idx: u64) -> u64 fails { Error } { list_scalar_bits(list, idx, 64)? }
+@inline(always) pub fn ListReader.get_i64(list: ListReader, idx: u64) -> i64 fails { Error } { list.get_u64(idx)?.to_i64() }
+@inline(always) pub fn ListReader.get_f32(list: ListReader, idx: u64) -> f32 fails { Error } { std.f32.from_bits(list.get_u32(idx)?) }
+@inline(always) pub fn ListReader.get_f64(list: ListReader, idx: u64) -> f64 fails { Error } { std.f64.from_bits(list.get_u64(idx)?) }
+
+pub fn ListReader.get_struct(list: ListReader, idx: u64) -> StructReader from { list } fails { Error } {
+    if idx >= list.count { fail fail_bounds() };
+    let bit_at: u64 = list.body_bit_start + idx * list.step_bits;
+    if list.size is .InlineComposite {
+        let byte_at: u64 = bit_at / 8u64;
+        let segment: Segment = segment_of(list.state.segments, list.segment_id)?;
+        let pointer_word: u64 = (byte_at - segment.start) / 8u64 + list.data_words;
+        return StructReader {
+            state: list.state.share(),
+            segment_id: list.segment_id,
+            data_bit_start: bit_at,
+            data_bits: list.data_bits,
+            pointer_word,
+            pointer_count: list.pointer_count,
+            nesting: list.nesting,
+        }
+    };
+    let segment: Segment = segment_of(list.state.segments, list.segment_id)?;
+    let byte_at: u64 = bit_at / 8u64;
+    let pointer_word: u64 = if byte_at >= segment.start { (byte_at - segment.start) / 8u64 } else { 0u64 };
+    StructReader {
+        state: list.state.share(),
+        segment_id: list.segment_id,
+        data_bit_start: bit_at,
+        data_bits: list.data_bits,
+        pointer_word,
+        pointer_count: list.pointer_count,
+        nesting: list.nesting,
+    }
+}
+
+priv fn list_pointer_location(list: ListReader, idx: u64) -> u64 fails { Error } {
+    if idx >= list.count { fail fail_bounds() };
+    if list.size is .InlineComposite {
+        if list.pointer_count == 0 { fail .InvalidElementSize };
+        let bit_at: u64 = list.body_bit_start + idx * list.step_bits + list.data_bits;
+        let segment: Segment = segment_of(list.state.segments, list.segment_id)?;
+        return (bit_at / 8u64 - segment.start) / 8u64
+    };
+    if !(list.size is .Pointer) { fail .InvalidElementSize };
+    let bit_at: u64 = list.body_bit_start + idx * 64u64;
+    let segment: Segment = segment_of(list.state.segments, list.segment_id)?;
+    (bit_at / 8u64 - segment.start) / 8u64
+}
+
+pub fn ListReader.get_list(list: ListReader, mut limiter: ReadLimiter, idx: u64) -> ListReader from { list } fails { Error } {
+    let word: u64 = list_pointer_location(list, idx)?;
+    let layout: ListLayout = read_list_at(list.state.share(), mut limiter, list.segment_id, word, list.nesting)?;
+    ListReader {
+        state: list.state.share(),
+        segment_id: layout.segment_id,
+        body_bit_start: layout.body_bit_start,
+        step_bits: layout.step_bits,
+        count: layout.count,
+        size: layout.size,
+        data_bits: layout.data_bits,
+        data_words: layout.data_words,
+        pointer_count: layout.pointer_count,
+        nesting: layout.nesting,
+    }
+}
+
+pub fn ListReader.get_struct_pointer(list: ListReader, mut limiter: ReadLimiter, idx: u64) -> StructReader from { list } fails { Error } {
+    let word: u64 = list_pointer_location(list, idx)?;
+    let layout: StructLayout = read_struct_at(list.state.share(), mut limiter, list.segment_id, word, list.nesting)?;
+    StructReader {
+        state: list.state.share(),
+        segment_id: layout.segment_id,
+        data_bit_start: layout.data_bit_start,
+        data_bits: layout.data_bits,
+        pointer_word: layout.pointer_word,
+        pointer_count: layout.pointer_count,
+        nesting: layout.nesting,
+    }
+}
+
+pub fn ListReader.get_text(list: ListReader, mut limiter: ReadLimiter, idx: u64) -> str from { list } fails { Error } {
+    let word: u64 = list_pointer_location(list, idx)?;
+    let segment: Segment = segment_of(list.state.segments, list.segment_id)?;
+    if std.bytes.load_u64_le(list.state.src, segment.start + word * 8u64) == 0 { return "" };
+    let layout: ListLayout = read_list_at(list.state.share(), mut limiter, list.segment_id, word, list.nesting)?;
+    text_from_layout(list.state.src, move layout)?
+}
+
+pub fn ListReader.get_data(list: ListReader, mut limiter: ReadLimiter, idx: u64) -> [u8] from { list } fails { Error } {
+    let word: u64 = list_pointer_location(list, idx)?;
+    let segment: Segment = segment_of(list.state.segments, list.segment_id)?;
+    if std.bytes.load_u64_le(list.state.src, segment.start + word * 8u64) == 0 { return list.state.src[0..0] };
+    let layout: ListLayout = read_list_at(list.state.share(), mut limiter, list.segment_id, word, list.nesting)?;
+    data_from_layout(list.state.src, move layout)?
+}
+
+pub fn ListReader.get_capability(list: ListReader, idx: u64) -> u32 fails { Error } {
+    let word: u64 = list_pointer_location(list, idx)?;
+    let (lower, upper) = pointer_parts(list.state.src, list.state.segments, list.segment_id, word)?;
+    if lower == 0 && upper == 0 { fail .UnsupportedCapability };
+    if lower != 3u32 { fail fail_type() };
+    upper
+}

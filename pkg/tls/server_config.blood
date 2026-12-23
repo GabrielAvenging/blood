@@ -130,7 +130,7 @@ priv fn cfg_pkcs8_attrs(r: DerReader, der: [u8], item: DerItem) fails { BadDer }
 }
 
 /// Parses an RFC 8017 §A.1.1 RSAPublicKey carried inside a PKCS#8 v2 `[1] publicKey` BIT STRING.
-priv fn cfg_pkcs8_rsa_pub(r: DerReader, der: [u8], body: std.bytes.Span) -> PublicKey fails { BadDer } {
+priv fn cfg_pkcs8_rsa_pub(r: DerReader, der: [u8], body: std.bytes.Span, form: RsaForm) -> PublicKey fails { BadDer } {
     let outer: DerReader = r.over(body)?
     let seq: DerItem = outer.expect(der, DER_SEQUENCE)?
     outer.finish()?
@@ -138,7 +138,7 @@ priv fn cfg_pkcs8_rsa_pub(r: DerReader, der: [u8], body: std.bytes.Span) -> Publ
     let n: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
     let e: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
     fields.finish()?
-    PublicKey.Rsa { n, e, form: RsaForm.Rsae }
+    PublicKey.Rsa { n, e, form }
 }
 
 @derive(Copy)
@@ -179,7 +179,16 @@ priv fn cfg_pkcs8_parse(der: [u8]) -> CfgPkcs8 fails { ServerConfigError } {
                 let params: DerItem = alg.next(der)?
                 if params.tag != DER_NULL || params.body.len != 0 { fail cfg_bad_pem() }
             }
-            ServerKeyKind.Rsa
+            ServerKeyKind.Rsa { form: RsaForm.Rsae }
+        } else if algorithm.eq([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]) {
+            let params: Option<DerItem> = x509_read_params(mut alg, der)?
+            match params {
+                .None => ServerKeyKind.Rsa { form: RsaForm.Pss }
+                .Some(_) => match x509_read_pss(fields, der, params)? {
+                    .Some(SigAlg.RsaPss { hash }) => ServerKeyKind.Rsa { form: RsaForm.PssFixed { hash } }
+                    _ => fail ServerConfigError.UnsupportedKey
+                }
+            }
         } else {
             fail ServerConfigError.UnsupportedKey
         }
@@ -220,7 +229,7 @@ priv fn cfg_pkcs8_parse(der: [u8]) -> CfgPkcs8 fails { ServerConfigError } {
                 ServerKeyKind.Ed25519 => PublicKey.Ed25519 { key: pub_span }
                 ServerKeyKind.P256 => PublicKey.P256 { point: pub_span }
                 ServerKeyKind.P384 => PublicKey.P384 { point: pub_span }
-                ServerKeyKind.Rsa => cfg_pkcs8_rsa_pub(fields, der, pub_span)?
+                ServerKeyKind.Rsa { form } => cfg_pkcs8_rsa_pub(fields, der, pub_span, form)?
             }
             Option.Some(parsed_pub)
         } else {
@@ -247,7 +256,11 @@ priv fn cfg_pkcs8(der: [u8]) -> ServerKey fails { ServerConfigError } {
             defer std.mem.volatile_zero(mut scalar)
             ServerKey.ed25519(scalar)
         }
-        ServerKeyKind.Rsa => cfg_rsa_private(span_bytes(der, parsed.private))?
+        ServerKeyKind.Rsa { form } => {
+            let rsa: ServerKey = cfg_rsa_private(span_bytes(der, parsed.private))?
+            rsa.kind = ServerKeyKind.Rsa { form }
+            rsa
+        }
         ServerKeyKind.P256 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P256))?
         ServerKeyKind.P384 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P384))?
     }
@@ -402,6 +415,10 @@ priv fn cfg_cert(der: [u8], depth: u8) -> Cert fails { ServerConfigError } {
 /// Validate a leaf-first flight and keep the public key for the identity check. Static server
 /// configuration has no clock or trust store. A peer still checks time, trust and names.
 priv fn cfg_chain_key(chain: Vec<Vec<u8>>) -> PublicKey fails { ServerConfigError } {
+    cfg_chain_key_for(chain, false)?
+}
+
+priv fn cfg_chain_key_for(chain: Vec<Vec<u8>>, client_auth: bool) -> PublicKey fails { ServerConfigError } {
     if chain.len() == 0 { fail ServerConfigError.EmptyChain }
     cfg_depth(chain.len())?
     let total: u64 = 8 // handshake header, empty certificate_request_context and list header
@@ -413,7 +430,8 @@ priv fn cfg_chain_key(chain: Vec<Vec<u8>>) -> PublicKey fails { ServerConfigErro
     }
 
     let child = cfg_cert(chain[0].view_of(), 0)?
-    if x509_leaf_policy(child) is .Some(fault) { fail ServerConfigError.BadChain { fault, depth: 0 } }
+    let leaf_fault = if client_auth { x509_client_leaf_policy(child) } else { x509_leaf_policy(child) }
+    if leaf_fault is .Some(fault) { fail ServerConfigError.BadChain { fault, depth: 0 } }
     let key = child.key
     let counted: u8 = 0
     for i in 1..chain.len() {
@@ -447,9 +465,40 @@ pub fn ServerIdentity.from_pem(chain_pem: [u8], key_pem: [u8], move names: Vec<s
     let chain: Vec<Vec<u8>> = cfg_chain_pem(chain_pem)?
     let public = cfg_chain_key(chain)?
     let key = ServerKey.from_pem(key_pem)?
+    cfg_bind_rsa_form(mut key, public)
     if !key.matches(public, chain[0].view_of()) {
         key.wipe()
         fail ServerConfigError.KeyMismatch
     }
     ServerIdentity { chain, key, names }
+}
+
+/// Parses a leaf-first certificate chain and unencrypted private key for client authentication.
+/// Binds an unrestricted RSA private key to the leaf certificate's RSA form (PKCS#1 CRT bytes
+/// are shared across RSAE and PSS). A key already carrying `id-RSASSA-PSS` in PKCS#8 stays
+/// restricted to PSS (and any fixed PSS hash) so a mismatched certificate fails `KeyMismatch`.
+priv fn cfg_bind_rsa_form(mut key: ServerKey, public: PublicKey) {
+    if public is PublicKey.Rsa { form: cert_form, .. } && key.kind is ServerKeyKind.Rsa { form: key_form } {
+        let compatible: bool = match (key_form, cert_form) {
+            (RsaForm.Rsae, _) => true
+            (RsaForm.Pss, RsaForm.Pss) | (RsaForm.Pss, RsaForm.PssFixed { .. }) => true
+            (RsaForm.PssFixed { hash: kh }, RsaForm.PssFixed { hash: ch }) => kh == ch
+            _ => false
+        }
+        if compatible { key.kind = ServerKeyKind.Rsa { form: cert_form } }
+    }
+}
+
+pub fn ClientIdentity.from_pem(chain_pem: [u8], key_pem: [u8]) -> ClientIdentity fails { ServerConfigError } {
+    let chain: Vec<Vec<u8>> = cfg_chain_pem(chain_pem)?
+    let public = cfg_chain_key_for(chain, true)?
+    let key = ServerKey.from_pem(key_pem)?
+    cfg_bind_rsa_form(mut key, public)
+    if !key.matches(public, chain[0].view_of()) {
+        key.wipe()
+        fail ServerConfigError.KeyMismatch
+    }
+    let client_key = ClientKey.from_server_key(key)
+    key.wipe()
+    ClientIdentity { chain, key: client_key }
 }

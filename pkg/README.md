@@ -50,7 +50,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
-- `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets
+- `tls`, `tls.io`: TLS 1.3, AEAD TLS 1.2, mTLS and certificate checks; only `tls.io` uses sockets
 
 ## Text and search
 

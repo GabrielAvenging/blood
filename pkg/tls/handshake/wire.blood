@@ -89,18 +89,24 @@ priv enum HsRead {
     Stop { error: Error }
 }
 
-/// Writes the first ClientHello, with a share for `GROUPS[0]`, as one record. Refuses an invalid
-/// `ServerName.Dns` or `alpn` list before writing anything to `tx`, wiping `plan`'s seed.
+/// The group of the initial key share: the client's first configured group, or the wire default.
+priv fn hs_initial_group(cfg: ClientHandshakeConfig) -> Group {
+    if cfg.groups.is_empty() { DEFAULT_CLIENT_GROUPS[0] } else { cfg.groups[0] }
+}
+
+/// Writes the first ClientHello, with a share for the first offered group, as one record. Refuses
+/// an invalid `ServerName.Dns` or `alpn` list before writing anything to `tx`, wiping `plan`'s seed.
 priv fn hs_start(move plan: HelloPlan, mut tx: std.bytes.Bytes) -> HelloSent fails { Error } {
-    if !hs_cfg_valid(plan.cfg, GROUPS[0]) {
+    let group = hs_initial_group(plan.cfg)
+    if !hs_cfg_valid(plan.cfg, group) {
         hs_wipe_plan(mut plan)
         hs_end_plan(move plan)
         fail Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ClientHello }
     }
     let transcript = std.bytes.Bytes.with_capacity(384)
-    client_hello(plan, GROUPS[0], "", mut transcript)
+    client_hello(plan, group, "", mut transcript)
     push_plain_record(RecordKind.Handshake, HS_FIRST_RECORD_VERSION, transcript.view_of(), mut tx)
-    HelloSent { plan, group: GROUPS[0], transcript, retry: Option.None, inbox: std.bytes.Bytes.new(), ccs_sent: false, idle: 0 }
+    HelloSent { plan, group, transcript, retry: Option.None, inbox: std.bytes.Bytes.new(), ccs_sent: false, idle: 0 }
 }
 
 /// A ServerHello or HelloRetryRequest that parsed and passed the checks the two share (§4.1.3).
@@ -207,7 +213,14 @@ priv fn hs_retry(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRead
             // KeyShareHelloRetryRequest: the selected group and nothing else (§4.2.8).
             if hs_left(body) != 2 { fail RuleBroken { rule: Rule.Decode } }
             let asked: Group = Group.from_code(be16(msg, body.at)) ?? fail RuleBroken { rule: Rule.IllegalParameter }
-            if asked == st.group { fail RuleBroken { rule: Rule.IllegalParameter } }
+            let offered = if st.plan.cfg.groups.is_empty() {
+                asked == DEFAULT_CLIENT_GROUPS[0] || asked == DEFAULT_CLIENT_GROUPS[1]
+            } else {
+                let found = false
+                for candidate in st.plan.cfg.groups { if candidate == asked { found = true } }
+                found
+            }
+            if !offered || asked == st.group { fail RuleBroken { rule: Rule.IllegalParameter } }
             asked
         }
         .None => st.group
@@ -257,14 +270,14 @@ priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRea
     if st.retry is .Some(chosen) && chosen != suite { fail RuleBroken { rule: Rule.IllegalParameter } }
     // The keys change after ServerHello, so nothing may follow it in its record (§5.1).
     if trailing { fail RuleBroken { rule: Rule.KeyBoundary } }
-    let scalar: [u8; 32] = [0; 32]
+    let scalar: [u8; 48] = [0; 48]
     hs_private_into(st.plan.seed, st.group, .Client, mut scalar)
-    let shared = Secret32.from_array([0u8; 32])
+    let shared = HsSecret { bytes: [0; 48], len: 0 }
     try {
         hs_shared_into(mut scalar, st.group, msg[share.at..share.end], mut shared)?
     } catch {
         err => {
-            shared.wipe()
+            hs_secret_wipe(move shared)
             fail err
         }
     }
@@ -272,8 +285,8 @@ priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRea
     zeroize_bytes(mut st.plan.seed)
     st.transcript.push_bytes(msg)
     let schedule = KeySchedule.early(suite.hash())
-    hs_enter_handshake(mut schedule, mut shared)
-    shared.wipe()
+    hs_enter_handshake_bytes(mut schedule, shared.bytes[0..shared.len])
+    hs_secret_wipe(move shared)
     HsKeyed { suite, schedule }
 }
 
@@ -396,7 +409,7 @@ priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
     let write = HalfConn.from_secret(suite, client_secret[0..hash.len()])
     let fl = Flight {
         cfg, now, suite, group, transcript, schedule, client_secret, server_secret, read, write,
-        inbox: std.bytes.Bytes.new(), alpn: .None, cert_request: false, ccs_sent, idle: 0,
+        inbox: std.bytes.Bytes.new(), alpn: .None, cert_request: .None, ccs_sent, idle: 0,
     }
     zeroize_bytes(mut client_secret)
     zeroize_bytes(mut server_secret)
@@ -425,13 +438,14 @@ priv fn hs_read_alpn(cfg: ClientHandshakeConfig, src: [u8], body: HsReader) -> u
 }
 
 /// EncryptedExtensions (§4.3.1): each extension answers one the ClientHello carried.
-priv fn hs_on_encrypted_extensions(mut fl: Flight, msg: [u8]) fails { RuleBroken } {
+priv fn hs_on_encrypted_extensions_inner(mut fl: Flight, msg: [u8], transport_required: bool) -> Option<Vec<u8>> fails { RuleBroken } {
     let r: HsReader = hs_body(msg)
     let exts: HsReader = hs_vec(mut r, msg, 2)?
     hs_done(r)?
     let named: bool = false
     let grouped: bool = false
     let chose: bool = false
+    let transport: Option<Vec<u8>> = .None
     while exts.at < exts.end {
         let ty: u16 = hs_u16(mut exts, msg)?
         let body: HsReader = hs_vec(mut exts, msg, 2)?
@@ -451,24 +465,37 @@ priv fn hs_on_encrypted_extensions(mut fl: Flight, msg: [u8]) fails { RuleBroken
                 fl.alpn = Option.Some { value: hs_read_alpn(fl.cfg, msg, body)? }
             }
             .Some(HsExt.EarlyData) => fail RuleBroken { rule: Rule.UnsupportedPsk }
+            .Some(HsExt.TransportParameters) => {
+                if !transport_required || transport is .Some(_) { fail RuleBroken { rule: Rule.UnsupportedExtension } }
+                transport = .Some(std.slice.to_vec(msg[body.at..body.end]))
+            }
             .Some(_) => fail RuleBroken { rule: Rule.UnsupportedExtension }
             .None => fail RuleBroken { rule: Rule.UnsupportedExtension }
         }
     }
+    if transport_required && transport is .None { fail RuleBroken { rule: Rule.MissingExtension } }
+    if transport_required { fl.peer_transport_params = transport.clone() }
     fl.transcript.update(msg)
+    transport
+}
+
+priv fn hs_on_encrypted_extensions(mut fl: Flight, msg: [u8]) fails { RuleBroken } {
+    let _ = hs_on_encrypted_extensions_inner(mut fl, msg, false)?
 }
 
 /// CertificateRequest (§4.3.2). Inside the handshake its context is empty, since only
 /// post-handshake authentication names one; it must say which signatures it takes; and an
 /// extension this client knows from another message may not be here, while one it does not
 /// know is skipped (§4.2).
-priv fn hs_on_certificate_request(mut fl: Flight, msg: [u8]) fails { RuleBroken } {
+/// Parses a complete CertificateRequest without changing a transcript.
+pub fn CertificateRequest.parse(msg: [u8]) -> CertificateRequest fails { RuleBroken } {
+    if msg.len < 4 || msg[0] != HS_CERTIFICATE_REQUEST { fail RuleBroken { rule: .UnexpectedMessage } }
     let r: HsReader = hs_body(msg)
     let context: HsReader = hs_vec(mut r, msg, 1)?
-    if hs_left(context) != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
     let exts: HsReader = hs_vec(mut r, msg, 2)?
     hs_done(r)?
     let signed: bool = false
+    let schemes: Vec<SigScheme> = []
     let seen_small: [u16; 32] = [0u16; 32]; let seen_count: u64 = 0; let seen_big: Vec<u8> = Vec.new<u8>()
     while exts.at < exts.end {
         let ty: u16 = hs_u16(mut exts, msg)?
@@ -477,14 +504,24 @@ priv fn hs_on_certificate_request(mut fl: Flight, msg: [u8]) fails { RuleBroken 
         match hs_ext(ty) {
             .Some(HsExt.SignatureAlgorithms) => {
                 signed = true
-                let _ = hs_read_codes(msg, body, 2)?
+                let list = hs_read_codes(msg, body, 2)?
+                while list.at < list.end {
+                    let code = hs_u16(mut list, msg)?
+                    if SigScheme.from_code(code) is .Some(scheme) { schemes.push(scheme) }
+                }
             }
             .Some(_) => fail RuleBroken { rule: Rule.UnsupportedExtension }
             .None => { () }
         }
     }
     if !signed { fail RuleBroken { rule: Rule.MissingExtension } }
-    fl.cert_request = true
+    CertificateRequest { context: std.slice.to_vec(msg[context.at..context.end]), signature_algorithms: schemes }
+}
+
+priv fn hs_on_certificate_request(mut fl: Flight, msg: [u8]) fails { RuleBroken } {
+    let request = CertificateRequest.parse(msg)?
+    if !request.context.is_empty() { fail RuleBroken { rule: Rule.IllegalParameter } }
+    fl.cert_request = .Some(request)
     fl.transcript.update(msg)
 }
 
@@ -531,15 +568,20 @@ priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, Pub
     }
     if certs.len() == 0 { fail RuleBroken { rule: Rule.Decode } }
     let leaf_span: std.bytes.Span = certs[0]
-    let verified_res: Result<Verified, CertRejected> = std.sync.Shared.with<TrustStore, Result<Verified, CertRejected>>(fl.cfg.roots, |roots: TrustStore| -> Result<Verified, CertRejected> {
-        try { Result<Verified, CertRejected>.Ok { value: verify_server_chain(roots, msg, certs, fl.cfg.server_name, fl.now)? } }
-        catch { err => Result<Verified, CertRejected>.Err { error: err } }
-    })
+    let verified_res: Result<Verified, CertRejected> = if fl.skip_verify {
+        try { .Ok(Verified { leaf: Cert.parse(span_bytes(msg, leaf_span))?, chain_len: certs.len().to_u8() }) } catch { err => .Err(err) }
+    } else {
+        std.sync.Shared.with<TrustStore, Result<Verified, CertRejected>>(fl.cfg.roots, |roots: TrustStore| -> Result<Verified, CertRejected> {
+            try { Result<Verified, CertRejected>.Ok { value: verify_server_chain(roots, msg, certs, fl.cfg.server_name, fl.now)? } }
+            catch { err => Result<Verified, CertRejected>.Err { error: err } }
+        })
+    }
     let verified: Verified = match verified_res {
         .Ok(value) => value
         .Err(error) => fail error
     }
     if !x509_key_in_bounds(verified.leaf.key, leaf_span.len.to_u64()) { fail RuleBroken { rule: Rule.InternalError } }
+    fl.peer_cert = .Some(std.slice.to_vec(span_bytes(msg, leaf_span)))
     fl.transcript.update(msg)
     (leaf_span, verified.leaf.key, verified.leaf.not_after, verified.chain_len)
 }
@@ -610,10 +652,10 @@ priv fn hs_on_finished_inner(mut fl: Flight, leaf: Leaf, msg: [u8], trailing: bo
 /// Takes one whole message of the server's flight and moves `wait` on: the one place the
 /// protected handshake changes state. Answers what was proved once the server's Finished
 /// verified.
-priv fn hs_flight_message(mut fl: Flight, mut wait: HsWait, msg: [u8], trailing: bool) -> Option<PeerInfo> fails { RuleBroken, CertRejected } {
+priv fn hs_flight_message(mut fl: Flight, mut wait: HsWait, msg: [u8], trailing: bool, transport_required: bool = false) -> Option<PeerInfo> fails { RuleBroken, CertRejected } {
     match wait {
         HsWait.EncryptedExtensions => {
-            hs_on_encrypted_extensions(mut fl, msg)?
+            let _ = hs_on_encrypted_extensions_inner(mut fl, msg, transport_required)?
             wait = HsWait.Certificate
             Option<PeerInfo>.None
         }
@@ -641,7 +683,7 @@ priv fn hs_flight_message(mut fl: Flight, mut wait: HsWait, msg: [u8], trailing:
 /// against the borrowed leaf DER without copying the key (falling back to `hs_copy_leaf_key` on
 /// partial/unframed `CertificateVerify` or error). A message's type is judged from its first byte
 /// before its length, and `inbox` is zeroized when drained or on any failure.
-priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> Option<PeerInfo> fails { RuleBroken, CertRejected } {
+priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait, transport_required: bool = false) -> Option<PeerInfo> fails { RuleBroken, CertRejected } {
     let inbox: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut fl.inbox, std.bytes.Bytes.new())
     let at: u64 = 0
     let res: Option<PeerInfo> = try {
@@ -649,7 +691,7 @@ priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> Option<PeerInfo>
             let n: u64 = inbox.len()
             if at == n { break Option<PeerInfo>.None }
             let rem: [u8] = inbox.view_of()[at..n]
-            if !hs_takes(wait, fl.cert_request, rem[0]) { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+            if !hs_takes(wait, fl.cert_request is .Some(_), rem[0]) { fail RuleBroken { rule: Rule.UnexpectedMessage } }
             let ready = if wait is .Finished {
                 hs_finished_size(rem, fl.suite.hash())?
             } else {
@@ -689,7 +731,7 @@ priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> Option<PeerInfo>
                 at = end
                 continue
             }
-            let proved: Option<PeerInfo> = hs_flight_message(mut fl, mut wait, inbox.view_of()[at..end], end < n)?
+            let proved: Option<PeerInfo> = hs_flight_message(mut fl, mut wait, inbox.view_of()[at..end], end < n, transport_required)?
             at = end
             if proved is Option.Some { break proved }
         }

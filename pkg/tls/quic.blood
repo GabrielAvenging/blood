@@ -1,0 +1,900 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Sans-I/O TLS 1.3 for QUIC (RFC 9001 §4). CRYPTO carries raw handshake messages, never TLS
+/// records or compatibility change_cipher_spec messages. The caller owns packet protection,
+/// stream reassembly, retransmission and connection-close alerts.
+namespace tls
+
+@derive(Eq, Copy, Show)
+pub enum QuicLevel { Initial, EarlyData, Handshake, Application }
+
+@derive(Copy, Eq)
+pub struct QuicSecret {
+    pub level: QuicLevel
+    pub suite: CipherSuite
+    pub secret: [u8; 48]
+    pub len: u8
+}
+
+pub struct QuicCryptoChunk { pub level: QuicLevel, pub data: Vec<u8> }
+
+pub struct QuicTlsOutput {
+    pub chunks: Vec<QuicCryptoChunk> = []
+    pub read_secrets: Vec<QuicSecret> = []
+    pub write_secrets: Vec<QuicSecret> = []
+    pub peer_transport_params: Option<Vec<u8>> = .None
+    pub alpn: Option<str> = .None
+    pub handshake_complete: bool = false
+}
+
+/// NewSessionTicket as defined by RFC 8446 §4.6.1. `extensions` is the complete extension
+/// vector's contents (each extension still has its type and uint16 length).
+pub struct SessionTicket {
+    pub lifetime: u32
+    pub age_add: u32
+    pub nonce: Vec<u8>
+    pub ticket: Vec<u8>
+    pub extensions: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv enum QuicRole { Client, Server }
+
+priv enum QuicClientState {
+    Start { plan: HelloPlan }
+    WaitServerHello { sent: HelloSent }
+    WaitFlight { flight: Flight, wait: HsWait }
+}
+
+priv enum QuicServerState {
+    WaitClientHello { hello: ServerHello }
+    WaitClientCertificate { flight: ServerFlight }
+    WaitClientCertificateVerify { flight: ServerFlight, leaf: Leaf }
+    WaitClientFinished { flight: ServerFlight }
+}
+
+priv enum QuicTlsState {
+    Client { state: QuicClientState }
+    Server { state: QuicServerState }
+    Complete
+    Failed
+}
+
+/// An embeddable QUIC TLS endpoint, structurally linear through its handshake states. Call
+/// `close` when retiring it; `wipe` only clears the endpoint in place.
+pub struct QuicTlsSession {
+    priv states: Vec<QuicTlsState>
+    priv role: QuicRole
+    priv transport_params: Vec<u8>
+    priv peer_transport_params: Option<Vec<u8>> = .None
+    priv alpn: Option<str> = .None
+    priv suite: Option<CipherSuite> = .None
+    priv peer_cert: Option<Vec<u8>> = .None
+    priv inbox: std.bytes.Bytes
+    priv read_level: QuicLevel = .Initial
+    priv phase: Phase = .ClientHello
+    priv skip_verify: bool = false
+    priv complete: bool = false
+    priv failed: bool = false
+}
+
+priv struct QuicTransition {
+    priv state: QuicTlsState
+    priv out: QuicTlsOutput
+    priv suite: Option<CipherSuite> = .None
+    priv alpn: Option<str> = .None
+    priv transport: Option<Vec<u8>> = .None
+    priv peer_cert: Option<Vec<u8>> = .None
+    priv next_read: Option<QuicLevel> = .None
+    priv complete: bool = false
+}
+
+priv struct QuicEstablished {
+    priv out: QuicTlsOutput
+    priv suite: CipherSuite
+    priv alpn: Option<str>
+    priv transport: Option<Vec<u8>>
+    priv peer_cert: Option<Vec<u8>>
+}
+
+priv struct QuicServerStart {
+    priv flight: ServerFlight
+    priv out: QuicTlsOutput
+    priv transport: Option<Vec<u8>>
+}
+
+priv fn quic_output() -> QuicTlsOutput { QuicTlsOutput {} }
+
+priv fn quic_states(move state: QuicTlsState) -> Vec<QuicTlsState> {
+    let states = Vec.new<QuicTlsState>()
+    states.push(state)
+    states
+}
+
+priv fn quic_transition(move state: QuicTlsState, move out: QuicTlsOutput) -> QuicTransition {
+    QuicTransition { state, out }
+}
+
+priv fn quic_error(rule: Rule, at: Phase) -> Error { Error.Protocol { rule, at } }
+
+priv fn quic_secret(level: QuicLevel, suite: CipherSuite, secret: [u8; 48]) -> QuicSecret {
+    QuicSecret { level, suite, secret, len: suite.hash().len().to_u8() }
+}
+
+priv fn quic_chunk(level: QuicLevel, bytes: [u8]) -> QuicCryptoChunk {
+    QuicCryptoChunk { level, data: std.slice.to_vec(bytes) }
+}
+
+/// Certificate verification policy for `QuicTlsSession.client`. Defaults to `VerifyPeer`;
+/// `InsecureSkipVerify` disables chain and hostname checks and is intended strictly for local tests.
+@derive(Copy, Eq, Show)
+pub enum QuicVerifyMode {
+    VerifyPeer,
+    InsecureSkipVerify,
+}
+
+pub fn QuicTlsSession.client(
+    move config: ClientConfig,
+    move transport_params: Vec<u8>,
+    now: std.time.Timestamp,
+    seed: [u8; 32],
+    verify: QuicVerifyMode = .VerifyPeer,
+) -> QuicTlsSession fails { Error } {
+    let skip_verify: bool = verify is .InsecureSkipVerify
+    if config.roots.len() == 0 && !skip_verify {
+        hs_release_config(hs_config(move config))
+        fail Error.Cert { fault: .UnknownIssuer, depth: 0 }
+    }
+    let plan = HelloPlan { cfg: hs_config(move config), seed, now }
+    QuicTlsSession {
+        states: quic_states(.Client { state: .Start { plan } }), role: .Client, transport_params,
+        inbox: std.bytes.Bytes.new(), skip_verify,
+    }
+}
+
+pub fn QuicTlsSession.server(
+    move config: ServerConfig,
+    move transport_params: Vec<u8>,
+    now: std.time.Timestamp,
+    seed: [u8; 32],
+) -> QuicTlsSession fails { ServerConfigError } {
+    let server = TlsServer.from_config(move config)?
+    let TlsServer { cfg: server_cfg } = server
+    let hello = ServerHello {
+        cfg: server_cfg, seed, now, inbox: std.bytes.Bytes.new(), retry: .None,
+        early_data: false, early_left: 0, idle: 0,
+    }
+    QuicTlsSession {
+        states: quic_states(.Server { state: .WaitClientHello { hello } }), role: .Server,
+        transport_params, inbox: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn quic_wipe_client(move state: QuicClientState) {
+    match move state {
+        .Start { plan } => {
+            hs_wipe_plan(mut plan)
+            hs_end_plan(move plan)
+        }
+        .WaitServerHello { sent } => {
+            hs_wipe_sent(mut sent)
+            let _ = hs_end_sent(move sent)
+        }
+        .WaitFlight { flight, wait } => {
+            hs_wipe_flight(mut flight)
+            hs_disarm_flight(move flight)
+            hs_end_wait(move wait)
+        }
+    }
+}
+
+priv fn quic_wipe_server(move state: QuicServerState) {
+    match move state {
+        .WaitClientHello { hello } => srv_end_hello(move hello),
+        .WaitClientCertificate { flight } => {
+            srv_wipe_flight(mut flight)
+            srv_disarm_flight(move flight)
+        }
+        .WaitClientCertificateVerify { flight, leaf } => {
+            srv_wipe_flight(mut flight)
+            srv_disarm_flight(move flight)
+            hs_end_leaf(move leaf)
+        }
+        .WaitClientFinished { flight } => {
+            srv_wipe_flight(mut flight)
+            srv_disarm_flight(move flight)
+        }
+    }
+}
+
+priv fn quic_wipe_state(move state: QuicTlsState) {
+    match move state {
+        .Client { state: client } => quic_wipe_client(move client),
+        .Server { state: server } => quic_wipe_server(move server),
+        .Complete | .Failed => (),
+    }
+}
+
+pub fn QuicTlsSession.wipe(mut s: QuicTlsSession) {
+    let state = s.states.pop() ?? .Failed
+    quic_wipe_state(move state)
+    zeroize_buffer(mut s.inbox)
+    std.crypto.Wipe.wipe_in_place(mut s.transport_params)
+    s.peer_transport_params = .None
+    s.peer_cert = .None
+    s.alpn = .None
+    s.suite = .None
+    s.complete = false
+    s.failed = true
+}
+
+/// Wipes and consumes this endpoint, including every linear handshake state it owns.
+pub fn QuicTlsSession.close(move s: QuicTlsSession) {
+    s.wipe()
+    let QuicTlsSession { states, .. } = s
+    for state in move states { quic_wipe_state(move state) }
+}
+
+priv fn quic_client_begin(move plan: HelloPlan, transport: [u8]) -> QuicTransition fails { Error } {
+    let group = hs_initial_group(plan.cfg)
+    if !hs_cfg_valid(plan.cfg, group, transport.len(), true) {
+        hs_wipe_plan(mut plan)
+        hs_end_plan(move plan)
+        fail quic_error(.IllegalParameter, .ClientHello)
+    }
+    let transcript = std.bytes.Bytes.with_capacity(384 + transport.len())
+    client_hello_with_transport(plan, group, "", transport, true, mut transcript)
+    let sent = HelloSent {
+        plan, group, transcript, retry: .None, inbox: std.bytes.Bytes.new(),
+        ccs_sent: true, idle: 0,
+    }
+    let out = quic_output()
+    out.chunks.push(quic_chunk(.Initial, sent.transcript.view_of()))
+    quic_transition(.Client { state: .WaitServerHello { sent } }, out)
+}
+
+priv fn quic_client_start_state(move state: QuicClientState, transport: [u8]) -> QuicTransition fails { Error } {
+    match move state {
+        .Start { plan } => quic_client_begin(move plan, transport)?,
+        other => {
+            quic_wipe_client(move other)
+            fail quic_error(.UnexpectedMessage, .ClientHello)
+        }
+    }
+}
+
+pub fn QuicTlsSession.start_client(mut s: QuicTlsSession) -> QuicTlsOutput fails { Error } {
+    if s.failed || s.role != .Client { fail quic_error(.UnexpectedMessage, s.phase) }
+    let state = s.states.pop() ?? .Failed
+    match move state {
+        .Client { state: client_state } => {
+            let made: Result<QuicTransition, Error> = try {
+                .Ok(quic_client_start_state(move client_state, s.transport_params.view_of())?)
+            } catch { err => .Err(err) }
+            match made {
+                .Ok(tr) => {
+                    let QuicTransition { state: new_state, out, .. } = tr
+                    s.states.push(new_state)
+                    s.phase = .ServerHello
+                    out
+                }
+                .Err(err) => {
+                    s.failed = true
+                    fail err
+                }
+            }
+        }
+        .Server { state } => {
+            quic_wipe_server(move state)
+            s.failed = true
+            fail quic_error(.UnexpectedMessage, s.phase)
+        }
+        .Complete | .Failed => {
+            s.failed = true
+            fail quic_error(.UnexpectedMessage, s.phase)
+        }
+    }
+}
+
+priv fn quic_client_hello_answer(
+    move sent: HelloSent,
+    msg: [u8],
+    trailing: bool,
+    skip_verify: bool,
+) -> QuicTransition fails { Error } {
+    let phase = Phase.ServerHello
+    let accepted: Result<HsKeyed, RuleBroken> = try {
+        match hs_read_hello(msg, hs_expected_session_id(sent))? {
+            .ServerHello { suite, key_share } => .Ok(hs_accept(mut sent, suite, key_share, msg, trailing)?),
+            .RetryRequest { .. } => fail RuleBroken { rule: .UnexpectedMessage },
+        }
+    } catch { err => .Err(err) }
+    match accepted {
+        .Err(broken) => {
+            hs_wipe_sent(mut sent)
+            let _ = hs_end_sent(move sent)
+            fail quic_error(broken.rule, phase)
+        }
+        .Ok(keyed) => {
+            let flight = hs_flight(move sent, move keyed)
+            flight.skip_verify = skip_verify
+            let suite = flight.suite
+            let out = quic_output()
+            out.read_secrets.push(quic_secret(.Handshake, flight.suite, flight.server_secret))
+            out.write_secrets.push(quic_secret(.Handshake, flight.suite, flight.client_secret))
+            let tr = quic_transition(.Client {
+                state: .WaitFlight { flight, wait: .EncryptedExtensions },
+            }, out)
+            tr.suite = .Some(suite)
+            tr.next_read = .Some(.Handshake)
+            tr
+        }
+    }
+}
+
+priv fn quic_client_establish(move flight: Flight, move peer: PeerInfo) -> QuicEstablished fails { Error } {
+    let suite = flight.suite
+    flight.schedule.enter_master()
+    let read_secret: [u8; 48] = [0; 48]
+    let write_secret: [u8; 48] = [0; 48]
+    hs_traffic(flight.schedule, flight.transcript, .Application, mut write_secret, mut read_secret)
+    let out = quic_output()
+    out.read_secrets.push(quic_secret(.Application, suite, read_secret))
+    out.write_secrets.push(quic_secret(.Application, suite, write_secret))
+    zeroize_bytes(mut read_secret)
+    zeroize_bytes(mut write_secret)
+
+    if flight.cert_request is .Some(request) {
+        let scheme: Option<SigScheme> = match flight.cfg.client_identity {
+            .Some(identity) => hs_client_scheme(request, identity),
+            .None => .None,
+        }
+        let certificate = std.bytes.Bytes.new()
+        if scheme is .Some(_) {
+            hs_client_certificate(request, flight.cfg.client_identity, mut certificate)
+        } else {
+            hs_client_certificate(request, .None, mut certificate)
+        }
+        out.chunks.push(quic_chunk(.Handshake, certificate.view_of()))
+        flight.transcript.update(certificate.view_of())
+        certificate.zeroize()
+        if scheme is .Some(chosen) {
+            let .Some(identity) = flight.cfg.client_identity else {
+                hs_wipe_flight(mut flight)
+                hs_disarm_flight(move flight)
+                fail quic_error(.InternalError, .CertificateVerify)
+            }
+            let verify = std.bytes.Bytes.new()
+            let signed: Result<(), BadSignature> = try {
+                hs_client_certificate_verify(mut flight, chosen, identity.key, mut verify)?
+                .Ok(())
+            } catch { err => .Err(err) }
+            if signed is .Err(_) {
+                verify.zeroize()
+                hs_wipe_flight(mut flight)
+                hs_disarm_flight(move flight)
+                fail quic_error(.InternalError, .CertificateVerify)
+            }
+            out.chunks.push(quic_chunk(.Handshake, verify.view_of()))
+            flight.transcript.update(verify.view_of())
+            verify.zeroize()
+        }
+    }
+    let finished: [u8; 52] = [0; 52]
+    let len = hs_finished(flight.transcript, flight.client_secret, mut finished)
+    out.chunks.push(quic_chunk(.Handshake, finished[0..len]))
+    zeroize_bytes(mut finished)
+
+    let PeerInfo { alpn, .. } = peer
+    let transport = std.mem.replace<Option<Vec<u8>>>(mut flight.peer_transport_params, .None)
+    let peer_cert = std.mem.replace<Option<Vec<u8>>>(mut flight.peer_cert, .None)
+    hs_wipe_flight(mut flight)
+    hs_disarm_flight(move flight)
+    QuicEstablished { out, suite, alpn, transport, peer_cert }
+}
+
+priv fn quic_client_flight_answer(
+    move flight: Flight,
+    move wait: HsWait,
+    msg: [u8],
+    trailing: bool,
+) -> QuicTransition fails { Error } {
+    let phase = hs_phase(wait)
+    let required_alpn = !flight.cfg.alpn.is_empty()
+    flight.inbox.push_bytes(msg)
+    let proved: Result<Option<PeerInfo>, Error> = try {
+        .Ok(hs_flight_messages(mut flight, mut wait, true)?)
+    } catch {
+        RuleBroken { rule } => .Err(quic_error(rule, phase)),
+        CertRejected { fault, depth } => .Err(Error.Cert { fault, depth }),
+    }
+    match proved {
+        .Err(err) => {
+            hs_wipe_flight(mut flight)
+            hs_disarm_flight(move flight)
+            hs_end_wait(move wait)
+            fail err
+        }
+        .Ok(.None) => quic_transition(.Client { state: .WaitFlight { flight, wait } }, quic_output()),
+        .Ok(.Some(peer)) => {
+            if trailing || (required_alpn && peer.alpn is .None) {
+                hs_wipe_flight(mut flight)
+                hs_disarm_flight(move flight)
+                hs_end_wait(move wait)
+                fail quic_error(if trailing { .KeyBoundary } else { .NoApplicationProtocol }, phase)
+            }
+            let made: Result<QuicEstablished, Error> = try {
+                .Ok(quic_client_establish(move flight, move peer)?)
+            } catch { err => .Err(err) }
+            match made {
+                .Err(err) => {
+                    hs_end_wait(move wait)
+                    fail err
+                }
+                .Ok(est) => {
+                    hs_end_wait(move wait)
+                    let tr = quic_transition(.Complete, est.out)
+                    tr.suite = .Some(est.suite)
+                    tr.alpn = est.alpn
+                    tr.transport = est.transport
+                    tr.peer_cert = est.peer_cert
+                    tr.next_read = .Some(.Application)
+                    tr.complete = true
+                    tr.out.alpn = tr.alpn.clone()
+                    tr.out.peer_transport_params = tr.transport.clone()
+                    tr
+                }
+            }
+        }
+    }
+}
+
+priv fn quic_server_flight(hello: ServerHello, client_msg: [u8], move ch: ServerClientHello, transport: [u8]) -> QuicServerStart fails { RuleBroken } {
+    let suite = ch.suite
+    let group = ch.group
+    let offered = ch.share ?? fail RuleBroken { rule: .UnexpectedMessage }
+    let share = client_msg[offered.at..offered.end]
+    let private: [u8; 48] = [0; 48]
+    hs_private_into(hello.seed, group, .Server, mut private)
+    let public_buf: [u8; 97] = [0; 97]
+    let public_len = hs_share_into(private, group, mut public_buf)
+    let shared = HsSecret { bytes: [0; 48], len: 0 }
+    try {
+        hs_shared_into(mut private, group, share, mut shared)?
+    } catch {
+        err => {
+            hs_secret_wipe(move shared)
+            fail err
+        }
+    }
+
+    let server_hello = std.bytes.Bytes.with_capacity(128 + group.share_len())
+    srv_push_server_hello(ch, client_msg[ch.session_id.at..ch.session_id.end], srv_random(hello.seed), public_buf[0..public_len], mut server_hello)
+    let transcript = Sha2.new(suite.hash())
+    if hello.retry is .Some(retry) { transcript.update(retry.prefix.view_of()) }
+    transcript.update(client_msg)
+    transcript.update(server_hello.view_of())
+    let schedule = KeySchedule.early(suite.hash())
+    hs_enter_handshake_bytes(mut schedule, shared.bytes[0..shared.len])
+    hs_secret_wipe(move shared)
+    let client_hs_secret: [u8; 48] = [0; 48]
+    let server_hs_secret: [u8; 48] = [0; 48]
+    hs_traffic(schedule, transcript, .Handshake, mut client_hs_secret, mut server_hs_secret)
+    let read = HalfConn.from_secret(suite, client_hs_secret[0..suite.hash().len()])
+
+    let protected = std.bytes.Bytes.new()
+    let client_auth: ClientAuth = std.sync.Shared.with<SharedServerConfig, ClientAuth>(hello.cfg, |cfg: SharedServerConfig| -> ClientAuth {
+        let cert_bytes: u64 = 0
+        for cert in cfg.identities[ch.identity].chain { cert_bytes += cert.len() }
+        let requested = !(cfg.client_auth is .None)
+        protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, ch.scheme, suite.hash().len(), cfg.identities[ch.identity].chain.len(), cert_bytes, requested) + 4 + transport.len())
+        srv_push_encrypted_extensions_quic(ch.sni_matched, ch.alpn, transport, mut protected)
+        if requested { srv_push_certificate_request(mut protected) }
+        srv_push_certificate(cfg, ch.identity, mut protected)
+        cfg.client_auth.clone()
+    })
+    transcript.update(protected.view_of())
+    let mark = protected.len()
+    let signed_buf: [u8; 162] = [0; 162]
+    defer zeroize_bytes(mut signed_buf)
+    let digest: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest)
+    let dlen = transcript.alg().len()
+    transcript.finish_into(mut digest[0..dlen])
+    let slen = certificate_verify_input_into(.Server, digest[0..dlen], mut signed_buf)
+    let sign_seed: [u8; 32] = hello.seed
+    let sign_ok: bool = std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool {
+        try {
+            srv_push_certificate_verify_signed(cfg, ch.identity, ch.scheme, signed_buf[0..slen], sign_seed, mut protected)?
+            true
+        } catch { BadSignature { .. } => false }
+    })
+    zeroize_bytes(mut sign_seed)
+    if !sign_ok {
+        server_hello.zeroize()
+        protected.zeroize()
+        zeroize_bytes(mut client_hs_secret)
+        zeroize_bytes(mut server_hs_secret)
+        transcript.zeroize()
+        tls.internal.disarm_sha2(move transcript)
+        read.retire()
+        tls.internal.disarm_half_conn(move read)
+        hs_wipe_schedule(mut schedule)
+        hs_disarm_schedule(move schedule)
+        fail RuleBroken { rule: .InternalError }
+    }
+    transcript.update(protected.view_of()[mark..protected.len()])
+    let finished: [u8; 52] = [0; 52]
+    let finished_len = hs_finished(transcript, server_hs_secret, mut finished)
+    protected.push_bytes(finished[0..finished_len])
+    transcript.update(finished[0..finished_len])
+    zeroize_bytes(mut finished)
+
+    schedule.enter_master()
+    let read_secret: [u8; 48] = [0; 48]
+    let write_secret: [u8; 48] = [0; 48]
+    hs_traffic(schedule, transcript, .Application, mut read_secret, mut write_secret)
+    hs_wipe_schedule(mut schedule)
+    hs_disarm_schedule(move schedule)
+    let flight = ServerFlight {
+        suite, group, transcript, read, client_hs_secret, read_secret, write_secret,
+        inbox: std.bytes.Bytes.new(), idle: 0, alpn: ch.alpn,
+        early_data: false, early_left: 0, now: hello.now, client_auth,
+    }
+    let out = quic_output()
+    out.chunks.push(quic_chunk(.Initial, server_hello.view_of()))
+    out.chunks.push(quic_chunk(.Handshake, protected.view_of()))
+    out.read_secrets.push(quic_secret(.Handshake, suite, client_hs_secret))
+    out.write_secrets.push(quic_secret(.Handshake, suite, server_hs_secret))
+    out.read_secrets.push(quic_secret(.Application, suite, read_secret))
+    out.write_secrets.push(quic_secret(.Application, suite, write_secret))
+    zeroize_bytes(mut server_hs_secret)
+    server_hello.zeroize()
+    protected.zeroize()
+    zeroize_bytes(mut read_secret)
+    zeroize_bytes(mut write_secret)
+    zeroize_bytes(mut client_hs_secret)
+    let peer_transport = std.mem.replace<Option<Vec<u8>>>(mut ch.transport_params, .None)
+    QuicServerStart { flight, out, transport: peer_transport }
+}
+
+priv fn quic_server_hello_answer(move hello: ServerHello, msg: [u8], trailing: bool, transport: [u8]) -> QuicTransition fails { Error } {
+    if trailing {
+        srv_end_hello(move hello)
+        fail quic_error(.KeyBoundary, .ClientHello)
+    }
+    let parsed: Result<ServerClientHello, RuleBroken> = std.sync.Shared.with<SharedServerConfig, Result<ServerClientHello, RuleBroken>>(hello.cfg, |cfg: SharedServerConfig| -> Result<ServerClientHello, RuleBroken> {
+        try { .Ok(srv_read_client_hello(cfg, msg, hello.retry)?) } catch { err => .Err(err) }
+    })
+    let ch = match parsed {
+        .Ok(value) => value,
+        .Err(broken) => {
+            srv_end_hello(move hello)
+            fail quic_error(broken.rule, .ClientHello)
+        }
+    }
+    if ch.transport_params is .None {
+        srv_end_hello(move hello)
+        fail quic_error(.MissingExtension, .ClientHello)
+    }
+    let alpn_missing = std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool {
+        !cfg.alpn.is_empty() && ch.alpn is .None
+    })
+    if alpn_missing {
+        srv_end_hello(move hello)
+        fail quic_error(.NoApplicationProtocol, .ClientHello)
+    }
+    let made: Result<QuicServerStart, RuleBroken> = try {
+        .Ok(quic_server_flight(hello, msg, move ch, transport)?)
+    } catch { err => .Err(err) }
+    match made {
+        .Err(broken) => {
+            srv_end_hello(move hello)
+            fail quic_error(broken.rule, .ClientHello)
+        }
+        .Ok(start) => {
+            srv_end_hello(move hello)
+            let QuicServerStart { flight, out, transport: peer_transport } = start
+            let suite = flight.suite
+            let next: QuicServerState = if flight.client_auth is .None {
+                .WaitClientFinished { flight }
+            } else {
+                .WaitClientCertificate { flight }
+            }
+            let tr = quic_transition(.Server { state: next }, move out)
+            tr.suite = .Some(suite)
+            tr.transport = peer_transport
+            tr.next_read = .Some(.Handshake)
+            tr.out.peer_transport_params = tr.transport.clone()
+            tr
+        }
+    }
+}
+
+priv fn quic_server_certificate_answer(move flight: ServerFlight, msg: [u8]) -> QuicTransition fails { Error } {
+    if msg[0] != HS_CERTIFICATE {
+        srv_wipe_flight(mut flight)
+        srv_disarm_flight(move flight)
+        fail quic_error(.UnexpectedMessage, .Certificate)
+    }
+    let parsed: Result<Option<Leaf>, Error> = try {
+        .Ok(srv_read_client_certificate(mut flight, msg)?)
+    } catch { err => .Err(err) }
+    match parsed {
+        .Err(err) => {
+            srv_wipe_flight(mut flight)
+            srv_disarm_flight(move flight)
+            fail err
+        }
+        .Ok(.Some(leaf)) => quic_transition(.Server {
+            state: .WaitClientCertificateVerify { flight, leaf },
+        }, quic_output()),
+        .Ok(.None) => quic_transition(.Server {
+            state: .WaitClientFinished { flight },
+        }, quic_output()),
+    }
+}
+
+priv fn quic_server_verify_answer(move flight: ServerFlight, move leaf: Leaf, msg: [u8]) -> QuicTransition fails { Error } {
+    if msg[0] != HS_CERTIFICATE_VERIFY {
+        srv_wipe_flight(mut flight)
+        srv_disarm_flight(move flight)
+        hs_end_leaf(move leaf)
+        fail quic_error(.UnexpectedMessage, .CertificateVerify)
+    }
+    let verified: Result<(), Error> = try {
+        srv_read_client_certificate_verify(mut flight, mut leaf, msg)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if verified is .Err(err) {
+        srv_wipe_flight(mut flight)
+        srv_disarm_flight(move flight)
+        hs_end_leaf(move leaf)
+        fail err
+    }
+    hs_end_leaf(move leaf)
+    quic_transition(.Server { state: .WaitClientFinished { flight } }, quic_output())
+}
+
+priv fn quic_server_finished_answer(move flight: ServerFlight, msg: [u8], trailing: bool) -> QuicTransition fails { Error } {
+    let checked: Result<(), RuleBroken> = try {
+        if msg[0] != HS_FINISHED { fail RuleBroken { rule: .UnexpectedMessage } }
+        hs_check_finished(flight.transcript, flight.client_hs_secret, msg)?
+        if trailing { fail RuleBroken { rule: .KeyBoundary } }
+        .Ok(())
+    } catch { err => .Err(err) }
+    if checked is .Err(broken) {
+        srv_wipe_flight(mut flight)
+        srv_disarm_flight(move flight)
+        fail quic_error(broken.rule, .Finished)
+    }
+    let tr = quic_transition(.Complete, quic_output())
+    tr.suite = .Some(flight.suite)
+    tr.alpn = std.mem.replace<Option<str>>(mut flight.alpn, .None)
+    tr.peer_cert = std.mem.replace<Option<Vec<u8>>>(mut flight.peer_cert, .None)
+    tr.next_read = .Some(.Application)
+    tr.complete = true
+    tr.out.alpn = tr.alpn.clone()
+    srv_wipe_flight(mut flight)
+    srv_disarm_flight(move flight)
+    tr
+}
+
+priv fn quic_client_message(move state: QuicClientState, msg: [u8], trailing: bool, skip_verify: bool) -> QuicTransition fails { Error } {
+    match move state {
+        .Start { plan } => {
+            hs_wipe_plan(mut plan)
+            hs_end_plan(move plan)
+            fail quic_error(.UnexpectedMessage, .ClientHello)
+        }
+        .WaitServerHello { sent } => quic_client_hello_answer(move sent, msg, trailing, skip_verify)?,
+        .WaitFlight { flight, wait } => quic_client_flight_answer(move flight, move wait, msg, trailing)?,
+    }
+}
+
+priv fn quic_server_message(move state: QuicServerState, msg: [u8], trailing: bool, transport: [u8]) -> QuicTransition fails { Error } {
+    match move state {
+        .WaitClientHello { hello } => quic_server_hello_answer(move hello, msg, trailing, transport)?,
+        .WaitClientCertificate { flight } => quic_server_certificate_answer(move flight, msg)?,
+        .WaitClientCertificateVerify { flight, leaf } => quic_server_verify_answer(move flight, move leaf, msg)?,
+        .WaitClientFinished { flight } => quic_server_finished_answer(move flight, msg, trailing)?,
+    }
+}
+
+priv fn quic_complete_message(role: QuicRole, msg: [u8]) fails { Error } {
+    if role != .Client || msg[0] != HS_NEW_SESSION_TICKET {
+        fail quic_error(.UnexpectedMessage, .Connected)
+    }
+    let _ = decode_new_session_ticket(msg)?
+}
+
+priv fn quic_apply(mut s: QuicTlsSession, msg: [u8], trailing: bool) -> QuicTlsOutput fails { Error } {
+    let state = s.states.pop() ?? .Failed
+    let advanced: Result<QuicTransition, Error> = try {
+        match move state {
+            .Client { state } => .Ok(quic_client_message(state, msg, trailing, s.skip_verify)?),
+            .Server { state } => .Ok(quic_server_message(state, msg, trailing, s.transport_params.view_of())?),
+            .Complete => {
+                quic_complete_message(s.role, msg)?
+                .Ok(quic_transition(.Complete, quic_output()))
+            }
+            .Failed => fail quic_error(.UnexpectedMessage, s.phase),
+        }
+    } catch { err => .Err(err) }
+    match advanced {
+        .Err(err) => {
+            s.failed = true
+            fail err
+        }
+        .Ok(tr) => {
+            s.states.push(tr.state)
+            if tr.suite is .Some(value) { s.suite = .Some(value) }
+            if tr.alpn is .Some(value) { s.alpn = .Some(value.clone()) }
+            if tr.transport is .Some(value) {
+                s.peer_transport_params = .Some(value.clone())
+                tr.out.peer_transport_params = .Some(value)
+            }
+            if tr.peer_cert is .Some(value) { s.peer_cert = .Some(value) }
+            if tr.next_read is .Some(level) { s.read_level = level }
+            if tr.complete {
+                s.complete = true
+                s.phase = .Connected
+            } else if s.states[0] is .Client { state: .WaitFlight { wait, .. } } {
+                s.phase = hs_phase(wait)
+            } else if s.states[0] is .Server { state: .WaitClientCertificate { .. } } {
+                s.phase = .Certificate
+            } else if s.states[0] is .Server { state: .WaitClientCertificateVerify { .. } } {
+                s.phase = .CertificateVerify
+            } else if s.states[0] is .Server { state: .WaitClientFinished { .. } } {
+                s.phase = .Finished
+            }
+            tr.out.handshake_complete = s.complete
+            tr.out
+        }
+    }
+}
+
+pub fn QuicTlsSession.step(mut s: QuicTlsSession, read_level: QuicLevel, crypto_in: [u8]) -> QuicTlsOutput fails { Error } {
+    if s.failed { fail quic_error(.UnexpectedMessage, s.phase) }
+    if read_level != s.read_level && !s.inbox.is_empty() {
+        s.wipe()
+        fail quic_error(.KeyBoundary, .Connected)
+    }
+    if read_level != s.read_level {
+        if s.complete || read_level == .EarlyData {
+            s.wipe()
+            fail quic_error(.UnexpectedMessage, s.phase)
+        }
+        s.read_level = read_level
+    }
+    if crypto_in.len() > HANDSHAKE_MAX_LEN + 4 || s.inbox.len() > HANDSHAKE_MAX_LEN + 4 - crypto_in.len() {
+        s.wipe()
+        fail quic_error(.Decode, s.phase)
+    }
+    s.inbox.push_bytes(crypto_in)
+    let combined = quic_output()
+    loop {
+        if s.inbox.is_empty() { break combined }
+        if s.inbox.byte(0) == HS_KEY_UPDATE {
+            s.wipe()
+            fail quic_error(.UnexpectedMessage, .Connected)
+        }
+        let ready: Result<Option<u64>, RuleBroken> = try {
+            .Ok(handshake_ready(s.inbox.view_of())?)
+        } catch { err => .Err(err) }
+        let total: Option<u64> = match ready {
+            .Ok(value) => value,
+            .Err(broken) => {
+                s.wipe()
+                fail quic_error(broken.rule, s.phase)
+            }
+        }
+        let .Some(size) = total else { break combined }
+        let msg = std.slice.to_vec(s.inbox.view_of()[0..size])
+        let trailing = size < s.inbox.len()
+        s.inbox.consume(size)
+        let out = quic_apply(mut s, msg.view_of(), trailing)?
+        for chunk in move out.chunks { combined.chunks.push(chunk) }
+        for secret in out.read_secrets { combined.read_secrets.push(secret) }
+        for secret in out.write_secrets { combined.write_secrets.push(secret) }
+        if out.peer_transport_params is .Some(value) { combined.peer_transport_params = .Some(value) }
+        if out.alpn is .Some(value) { combined.alpn = .Some(value) }
+        combined.handshake_complete = out.handshake_complete
+    }
+}
+
+pub fn QuicTlsSession.is_complete(s: QuicTlsSession) -> bool { s.complete }
+
+pub fn QuicTlsSession.verification_skipped(s: QuicTlsSession) -> bool { s.skip_verify }
+
+pub fn QuicTlsSession.alpn(s: QuicTlsSession) -> Option<str> { s.alpn.clone() }
+
+pub fn QuicTlsSession.suite(s: QuicTlsSession) -> Option<CipherSuite> { s.suite }
+
+pub fn QuicTlsSession.peer_transport_params(s: QuicTlsSession) -> Option<Vec<u8>> {
+    s.peer_transport_params.clone()
+}
+
+pub fn QuicTlsSession.peer_cert_uri_sans(s: QuicTlsSession) -> Vec<str> {
+    let .Some(der) = s.peer_cert else { return [] }
+    let parsed: Result<Cert, CertRejected> = try { .Ok(Cert.parse(der.view_of())?) } catch { err => .Err(err) }
+    match parsed {
+        .Ok(cert) => extract_cert_uri_sans(cert, der.view_of()) ?? [],
+        .Err(_) => [],
+    }
+}
+
+pub fn encode_new_session_ticket(ticket: SessionTicket) -> Vec<u8> fails { Error } {
+    if ticket.lifetime > 604800 || ticket.nonce.len() > 0xff || ticket.ticket.is_empty()
+        || ticket.ticket.len() > 0xffff || ticket.extensions.len() > 0xffff {
+        fail quic_error(.IllegalParameter, .Connected)
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + ticket.nonce.len() + ticket.ticket.len() + ticket.extensions.len())
+    out.push_byte(HS_NEW_SESSION_TICKET)
+    let body = hs_open_len(mut out, 3)
+    out.push_u32_be(ticket.lifetime)
+    out.push_u32_be(ticket.age_add)
+    let nonce = hs_open_len(mut out, 1)
+    out.push_bytes(ticket.nonce.view_of())
+    hs_close_len(mut out, nonce, 1)
+    let opaque = hs_open_len(mut out, 2)
+    out.push_bytes(ticket.ticket.view_of())
+    hs_close_len(mut out, opaque, 2)
+    let exts = hs_open_len(mut out, 2)
+    out.push_bytes(ticket.extensions.view_of())
+    hs_close_len(mut out, exts, 2)
+    if out.len() - body > 0xffffff {
+        fail quic_error(.IllegalParameter, .Connected)
+    }
+    hs_close_len(mut out, body, 3)
+    let check: Result<(), RuleBroken> = try {
+        let r = hs_body(out.view_of())
+        let _ = hs_take(mut r, 8)?
+        let _ = hs_vec(mut r, out.view_of(), 1)?
+        let _ = hs_vec(mut r, out.view_of(), 2)?
+        let list = hs_vec(mut r, out.view_of(), 2)?
+        hs_done(r)?
+        hs_check_ticket_extensions(out.view_of(), list)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if check is .Err(broken) { fail quic_error(broken.rule, .Connected) }
+    out.into_vec()
+}
+
+pub fn decode_new_session_ticket(msg: [u8]) -> SessionTicket fails { Error } {
+    if msg.len < 4 || msg[0] != HS_NEW_SESSION_TICKET {
+        fail quic_error(.UnexpectedMessage, .Connected)
+    }
+    let parsed: Result<SessionTicket, RuleBroken> = try {
+        let r = hs_body(msg)
+        let lifetime = be32(msg, hs_take(mut r, 4)?)
+        let age_add = be32(msg, hs_take(mut r, 4)?)
+        if lifetime > 604800 { fail RuleBroken { rule: .IllegalParameter } }
+        let nonce = hs_vec(mut r, msg, 1)?
+        let ticket = hs_vec(mut r, msg, 2)?
+        if hs_left(ticket) == 0 { fail RuleBroken { rule: .Decode } }
+        let exts = hs_vec(mut r, msg, 2)?
+        hs_done(r)?
+        hs_check_ticket_extensions(msg, exts)?
+        .Ok(SessionTicket {
+            lifetime, age_add,
+            nonce: std.slice.to_vec(msg[nonce.at..nonce.end]),
+            ticket: std.slice.to_vec(msg[ticket.at..ticket.end]),
+            extensions: std.slice.to_vec(msg[exts.at..exts.end]),
+        })
+    } catch { err => .Err(err) }
+    match parsed {
+        .Ok(ticket) => ticket,
+        .Err(broken) => fail quic_error(broken.rule, .Connected),
+    }
+}
+
+/// RFC 9001 §6: application_traffic_secret_N+1 uses the QUIC label, never TLS KeyUpdate.
+pub fn derive_quic_next_secret(suite: CipherSuite, secret: [u8]) -> [u8; 48]
+    requires secret.len == suite.hash().len() {
+    let out: [u8; 48] = [0; 48]
+    let n = suite.hash().len()
+    hkdf_expand_label(suite.hash(), secret, "quic ku", "", mut out[0..n])
+    out
+}

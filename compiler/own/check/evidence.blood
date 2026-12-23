@@ -246,30 +246,109 @@ priv fn check_element_origin(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable,
     }
     if seen { Option.Some(param.to_u32()) } else { Option.None }
 }
-/// The take of `path` before `at` (the nearest earlier one, else any other), for a
-/// use-after-move's "moved here": the op that took it and the place it took. A take whose leaves
-/// are all back at `cur` (refilled since) is not why the use finds `path` moved, so a take still
-/// out wins over it.
+/// The nearest overlapping take of `path` that can reach `at` in the CFG without passing through a
+/// whole-local refill or rebind of `path`'s root, for a use-after-move's "moved here": the op that
+/// took it and the place it took. Takes in mutually exclusive or unreachable branches, and copies
+/// sharing `at`'s own source expression (such as duplicated `errdefer`/`defer` unwind edges), are
+/// skipped. A take whose leaves are still out at `cur` wins over one whose leaves are all back
+/// (refilled since).
 priv fn check_move_of(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, cur: StateCursor, path: OwnPathId, at: blood.cfg.OpId) -> Option<(blood.cfg.OpId, blood.cfg.PlaceId)> {
-    let best: Option<(blood.cfg.OpId, blood.cfg.PlaceId)> = Option.None
-    let best_out: Option<(blood.cfg.OpId, blood.cfg.PlaceId)> = Option.None
+    let nops = g.ops.rows.len()
+    let nblocks = g.blocks.rows.len()
+    let at_oi = blood.Ordinal.index(at)
+    if at_oi >= nops || at_oi >= mode.rpo.op_block.len() { return Option.None }
+    let home = blood.Ordinal.index(mode.rpo.op_block[at_oi])
+    if home >= nblocks || home >= mode.rpo.preds.len() { return Option.None }
+    let at_span = g.op_span(at)
+    let cand_out: Vec<Option<blood.cfg.PlaceId>> = []
+    let cand_any: Vec<Option<blood.cfg.PlaceId>> = []
+    let has_out = false
+    let has_any = false
     for ui in 0..g.uses.rows.len() {
         if mode.releases[ui] != blood.Release.Take { continue }
         let op = mode.rpo.use_consumer[ui]
+        if op == at { continue }
+        if at_span is Option.Some(a) && g.op_span(op) is Option.Some(b) && a == b { continue }
         let place = g.uses.rows[ui].place
         let taken = flow_path(g, d, place)
-        if op == at || !own_path_overlaps(d.tree, taken, path) { continue }
-        best = check_nearer_take(best, op, place, at)
-        if check_leaf_out(g, d, cur, taken) { best_out = check_nearer_take(best_out, op, place, at) }
+        if !own_path_overlaps(d.tree, taken, path) { continue }
+        let oi = blood.Ordinal.index(op)
+        if oi >= nops { continue }
+        if check_leaf_out(g, d, cur, taken) {
+            if !has_out { cand_out = Vec.filled(nops, Option<blood.cfg.PlaceId>.None); has_out = true }
+            if cand_out[oi] is Option.None { cand_out[oi] = Option.Some(place) }
+        } else {
+            if !has_any { cand_any = Vec.filled(nops, Option<blood.cfg.PlaceId>.None); has_any = true }
+            if cand_any[oi] is Option.None { cand_any[oi] = Option.Some(place) }
+        }
     }
-    if best_out is Option.Some { best_out } else { best }
+    if !has_out && !has_any { return Option.None }
+    let at_pos = for i in 0..g.blocks.rows[home].ops.len() {
+        if g.blocks.rows[home].ops[i] == at { break i }
+    } else { return Option.None }
+    let root_local = match d.tree.paths[blood.Ordinal.index(path)].root {
+        blood.cfg.Root.Local { local } => Option.Some(local)
+        _ => Option<blood.LocalId>.None
+    }
+    let fallback: Option<(blood.cfg.OpId, blood.cfg.PlaceId)> = Option.None
+    let (hit0, killed0) = check_scan_move_block(g, home, at_pos, cand_out, cand_any, root_local, mut fallback)
+    if hit0 is Option.Some { return hit0 }
+    if !has_out && fallback is Option.Some { return fallback }
+    if killed0 { return fallback }
+    // Leave `home` unmarked initially so a loop back-edge can revisit its tail (`pos > at_pos`).
+    let seen = Vec.filled(nblocks, false)
+    let queue: Vec<u64> = []
+    check_push_move_preds(nblocks, mode.rpo, home, mut seen, mut queue)
+    let head: u64 = 0
+    while head < queue.len() {
+        let bi = queue[head]
+        head += 1
+        let (hit, killed) = check_scan_move_block(g, bi, g.blocks.rows[bi].ops.len(), cand_out, cand_any, root_local, mut fallback)
+        if hit is Option.Some { return hit }
+        if !has_out && fallback is Option.Some { return fallback }
+        if !killed && bi < mode.rpo.preds.len() {
+            check_push_move_preds(nblocks, mode.rpo, bi, mut seen, mut queue)
+        }
+    }
+    fallback
 }
-/// `best` or the take `(op, place)`, whichever is the nearest earlier take before `at`.
-priv fn check_nearer_take(best: Option<(blood.cfg.OpId, blood.cfg.PlaceId)>, op: blood.cfg.OpId, place: blood.cfg.PlaceId, at: blood.cfg.OpId) -> Option<(blood.cfg.OpId, blood.cfg.PlaceId)> {
-    let earlier = blood.Ordinal.index(op) < blood.Ordinal.index(at)
-    match best {
-        Option.None => Option.Some((op, place))
-        Option.Some((b, bp)) => if earlier && (blood.Ordinal.index(b) > blood.Ordinal.index(at) || blood.Ordinal.index(op) > blood.Ordinal.index(b)) { Option.Some((op, place)) } else { Option.Some((b, bp)) }
+/// Whether `id` unconditionally overwrites or rebinds all of `root`, matching
+/// `flow_step_standing_op` (clearing both the root local's state and every leaf under it).
+priv fn check_move_refills(g: blood.cfg.Cfg, id: blood.cfg.OpId, root: blood.LocalId) -> bool {
+    match g.ops.rows[blood.Ordinal.index(id)] {
+        blood.cfg.Op.Bind { local, .. } => local == root
+        blood.cfg.Op.Fill { dst, .. } => {
+            let p = g.place_view(dst)
+            p.steps.len() == 0 && p.root is blood.cfg.Root.Local { local } && local == root
+        }
+        _ => false
+    }
+}
+/// Scan `g.blocks.rows[bi].ops[0..end]` backward for the nearest candidate take, stopping at a
+/// whole-local refill of `root_local`. Returns `(Some(take), false)` on the first take still out
+/// at `cur`, records the nearest refilled candidate in `fallback`, and sets the flag when a refill
+/// cuts off `bi`'s predecessors.
+priv fn check_scan_move_block(g: blood.cfg.Cfg, bi: u64, end: u64, cand_out: Vec<Option<blood.cfg.PlaceId>>, cand_any: Vec<Option<blood.cfg.PlaceId>>, root_local: Option<blood.LocalId>, mut fallback: Option<(blood.cfg.OpId, blood.cfg.PlaceId)>) -> (Option<(blood.cfg.OpId, blood.cfg.PlaceId)>, bool) {
+    let i = end
+    while i > 0 {
+        i -= 1
+        let id = g.blocks.rows[bi].ops[i]
+        // `flow_step_standing_op` applies takes before fills/binds, so a backward walk sees a refill first.
+        if root_local is Option.Some(root) && check_move_refills(g, id, root) { return (Option.None, true) }
+        let oi = blood.Ordinal.index(id)
+        if oi < cand_out.len() && cand_out[oi] is Option.Some(place) { return (Option.Some((id, place)), false) }
+        if fallback is Option.None && oi < cand_any.len() && cand_any[oi] is Option.Some(place) { fallback = Option.Some((id, place)) }
+    }
+    (Option.None, false)
+}
+/// Enqueue every reached, unvisited predecessor block of `bi` for the backward move search.
+priv fn check_push_move_preds(nblocks: u64, rpo: RpoCfg, bi: u64, mut seen: Vec<bool>, mut queue: Vec<u64>) {
+    for pred in rpo.preds[bi] {
+        let pi = blood.Ordinal.index(pred)
+        if pi < nblocks && pi < rpo.reached.len() && rpo.reached[pi] && !seen[pi] {
+            seen[pi] = true
+            queue.push(pi)
+        }
     }
 }
 /// Whether a tracked linear leaf covered by `raw` (after `flow_union_fill_whole`) is still full

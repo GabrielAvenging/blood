@@ -48,6 +48,9 @@ extern "C" {
 #define BLOOD_ANDROID_REQ_HANDLED        8u
 // Active View.on_drag gesture on the surface (matching ui.ios.REQ_DRAGGING).
 #define BLOOD_ANDROID_REQ_DRAGGING       16u
+// BloodView: background behind both system bars. Neither bit leaves the window unchanged.
+#define BLOOD_ANDROID_REQ_LIGHT_BACKGROUND 32u
+#define BLOOD_ANDROID_REQ_DARK_BACKGROUND  64u
 #define BLOOD_ANDROID_EDITOR_BYTES_SHIFT 8u
 #define BLOOD_ANDROID_MAX_EDITOR_BYTES   0x00FFFFFFu
 

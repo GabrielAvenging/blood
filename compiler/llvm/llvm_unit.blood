@@ -186,8 +186,30 @@ priv fn emit_unit_on_target(move input: UnitInput, target: LlvmTarget, metadata_
         if cc.with_capacity_empty { callee_with_cap.push(cc.def) }
         if input.optimized && cc.switch_arm_inline && !cc.cold && !fn_sym_is_crypto_or_tls(unit_sym_text(cc.syms.fn_sym)) { callee_switch_inline.push(cc.def) }
     }
+    let callee_builtin_suspend: Vec<u32> = []
+    if input.cont_split is .On { .. } {
+        for cc in input.callees {
+            if unit_name_is_builtin_suspend(cc.syms.unit_name) { callee_builtin_suspend.push(cc.def) }
+        }
+    }
     let e = Emit { memo, md: module_metadata_at(metadata_base + COLD_PROF_MD_COUNT), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
-    emit_unit_body_in(input, move f, m, mut e, target, metadata_base, callee_clean, move callee_with_cap, move callee_switch_inline, native_checks, mut shard_glue)?
+    emit_unit_body_in(input, move f, mut m, mut e, target, metadata_base, callee_clean, move callee_with_cap, move callee_switch_inline, callee_builtin_suspend, native_checks, mut shard_glue)?
+}
+
+priv fn cont_fn_may_need_analysis(f: BirFunction, def_may: Set<u32>, sync_set: Set<SuspendCallSite>) -> bool {
+    if f.wired.len() > 0 && def_may.len() > 0 { return true }
+    for blk in f.blocks {
+        for ii in 0..blk.insts.len() {
+            match blk.insts[ii].op {
+                .Call { callee, .. } => if def_may.contains(callee) { return true }
+                .Park { op: .Wait, .. } => return true
+                .CallFn { .. } => if !sync_set.contains(SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: ii.to_u32() }) { return true }
+                .CCall { sig, .. } => if sig.callbacks.len() > 0 { return true }
+                _ => ()
+            }
+        }
+    }
+    false
 }
 
 /// One unit's body, export wrapper, leaves, glue and records, written on the `e.memo` its caller
@@ -197,42 +219,86 @@ priv fn emit_unit_on_target(move input: UnitInput, target: LlvmTarget, metadata_
 /// `callee_clean` each callee's `clean_buf_params` by def, `callee_with_cap` each callee proved
 /// `with_capacity_empty` by def, and `native_checks` whether the uncut body runs a native test
 /// check (`has_native_checks`).
-priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, mut e: Emit, target: LlvmTarget, metadata_base: u64, callee_clean: Map<u32, u64>, move callee_with_cap: Vec<u32>, move callee_switch_inline: Vec<u32>, native_checks: bool, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
+priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, mut m: BirModule, mut e: Emit, target: LlvmTarget, metadata_base: u64, callee_clean: Map<u32, u64>, move callee_with_cap: Vec<u32>, move callee_switch_inline: Vec<u32>, callee_builtin_suspend: Vec<u32>, native_checks: bool, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
     reset_type_tracking(mut e.memo, TypeTracking.On)
     defer { reset_type_tracking(mut e.memo, TypeTracking.Off) }
-    if f.counted is Option.None { fail Malformed { at: 4 } }
-    let eff_steps0 = effective_unit_steps(input.self_sym.unit_name, input.steps)
-    let cont_req_opt: Option<ContSplitRequest> = Option.None
-    if input.cont_split && (target_ptr_width(target) is PtrWidth.B64) && (eff_steps0 is StepCount.Off)
-        && !(input.rt_mode is RtMode.Library) && (classify_std_box_primitive_in_module(m, f) is Option.None)
-        && !f.signal_safe && (f.export_name is Option.None) && (f.budget is Option.None)
-        && !unit_name_is_step_uncounted(input.self_sym.unit_name)
-    {
-        if fn_row(e.memo.abi.functions, f.def) is Option.Some(self_idx) && self_idx < m.functions.len() {
-            let sm = m.clone()
-            sm.functions[self_idx] = BirFunctionEntry { def: f.def, function: f.clone() }
-            let def_may = Set.with_capacity<u32>(input.cont_suspend_defs.len())
-            for sd in input.cont_suspend_defs { let _ = def_may.insert(sd) }
-            for cc in input.callees { if unit_name_is_builtin_suspend(cc.syms.unit_name) { let _ = def_may.insert(cc.def) } }
-            let sa = suspend_analysis_run(sm, SuspendConfig { def_may_suspend: def_may, unknown_extern_suspends: false })
-            if sa.violations.len() == 0u64 && self_idx < sa.may_suspend.len() && sa.may_suspend[self_idx] {
-                let raw_sites: Vec<SuspendCallSite> = []
-                for si in sa.site_start[self_idx]..sa.site_start[self_idx + 1u64] {
-                    let ss = sa.suspend_sites[si]
-                    if ss.site.fn_def == f.def { raw_sites.push(ss.site) }
+    if f.counted is .None { fail Malformed { at: 4 } }
+    let eff_steps_opt: Option<StepCount> = .None
+    let cont_req_opt: Option<ContSplitRequest> = .None
+    let skip_susp_leaves = false
+    let clear_susp_decl_attrs = false
+    let saved_susp_effects: Vec<(u32, FnEffect)> = []
+    defer {
+        for i in 0..saved_susp_effects.len() {
+            let (k, eff) = saved_susp_effects[i]
+            m.callee_effects.insert(k, eff)
+        }
+    }
+    if input.cont_split is .On { suspend_defs, sync_call_sites } && cont_target_supported(target) && !(input.rt_mode is .Library) {
+        let def_may = Set.with_capacity<u32>(suspend_defs.len() + callee_builtin_suspend.len())
+        for sd in suspend_defs {
+            if def_may.insert(sd) {
+                if m.callee_effects.remove(sd) is .Some(eff) { saved_susp_effects.push((sd, eff)) }
+            }
+        }
+        for bd in callee_builtin_suspend {
+            if def_may.insert(bd) {
+                if m.callee_effects.remove(bd) is .Some(eff) { saved_susp_effects.push((bd, eff)) }
+            }
+        }
+        if def_may.len() > 0 {
+            for lf in input.leaves {
+                if def_may.contains(lf.function.def) { skip_susp_leaves = true; break }
+            }
+            for blk in f.blocks {
+                if clear_susp_decl_attrs { break }
+                for inst in blk.insts {
+                    if inst.op is .Call { callee, .. } && def_may.contains(callee) {
+                        clear_susp_decl_attrs = true
+                        break
+                    }
                 }
-                if raw_sites.len() > 0u64 {
-                    if cont_prepare_split(sm, mut e.memo.abi, f.clone(), raw_sites.view_of(), FrameLayoutConfig {}) is Option.Some((dem_f, creq)) {
+            }
+        }
+        let es = effective_unit_steps(input.self_sym.unit_name, input.steps)
+        eff_steps_opt = .Some(es)
+        if cont_fn_head_eligible(target, f) && (es is .Off)
+            && (classify_std_box_primitive_in_module(m, f) is .None)
+            && !unit_name_is_step_uncounted(input.self_sym.unit_name)
+        {
+            let sync_set = Set.with_capacity<SuspendCallSite>(sync_call_sites.len())
+            for sc in sync_call_sites {
+                let _ = sync_set.insert(SuspendCallSite { fn_def: f.def, block_id: sc.block_id, inst_idx: sc.inst_idx })
+            }
+            if cont_fn_may_need_analysis(f, def_may, sync_set) {
+                let self_idx = fn_row(e.memo.abi.functions, f.def) ?? fail BodyGap { reason: "missing self function row for continuation split" }
+                if self_idx >= m.functions.len() { fail BodyGap { reason: "self function row out of range for continuation split" } }
+                let sm = m.clone()
+                sm.functions[self_idx] = BirFunctionEntry { def: f.def, function: f.clone() }
+                let sa = suspend_analysis_run(sm, SuspendConfig { def_may_suspend: def_may, sync_call_sites: sync_set, unknown_extern_suspends: false })
+                if sa.violations.len() > 0 {
+                    fail BodyGap { reason: "continuation split rejected: suspend barrier violation in ${input.self_sym.unit_name}" }
+                }
+                if self_idx < sa.may_suspend.len() && sa.may_suspend[self_idx] {
+                    let raw_sites: Vec<SuspendCallSite> = []
+                    for si in sa.site_start[self_idx]..sa.site_start[self_idx + 1] {
+                        let ss = sa.suspend_sites[si]
+                        if ss.site.fn_def == f.def { raw_sites.push(ss.site) }
+                    }
+                    if raw_sites.len() > 0 {
+                        let .Some((dem_f, creq)) = cont_prepare_split(sm, mut e.memo.abi, f.clone(), raw_sites.view_of(), FrameLayoutConfig {}) else {
+                            fail BodyGap { reason: "continuation split unsupported for suspending function ${input.self_sym.unit_name}" }
+                        }
                         f = move dem_f
-                        cont_req_opt = Option.Some(move creq)
+                        cont_req_opt = .Some(move creq)
                     }
                 }
             }
         }
     }
-    let has_cont_req = cont_req_opt is Option.Some
+    let has_cont_req = cont_req_opt is .Some(_)
     let ops = body_ops(f)
-    let n_leaves = if has_cont_req { 0u64 } else { input.leaves.len() }
+    let n_leaves = if has_cont_req || skip_susp_leaves { 0 } else { input.leaves.len() }
     let has_leaves = n_leaves > 0
     defer { e.memo.heap_clean = Vec.new() }
     let need_heap_clean: bool = (f.budget is Option.Some) && !input.elide_heap_deadline
@@ -302,8 +368,8 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     let ownership = match move f.counted { Option.Some(value) => value, Option.None => fail Malformed { at: 4 } }
     f.counted = Option<FnOwnership>.None
     let run_linkage: IrLinkage = if input.internal_call_sites > 0u64 { IrLinkage.Internal } else { IrLinkage.Hidden }
-    let eff_steps = effective_unit_steps(input.self_sym.unit_name, input.steps)
-    let run_decl_attrs = if input.steps is StepCount.Off { input.decl_attrs.clone() } else { "" }
+    let eff_steps = eff_steps_opt ?? effective_unit_steps(input.self_sym.unit_name, input.steps)
+    let run_decl_attrs = if input.steps is .Off && !has_cont_req && !clear_susp_decl_attrs { input.decl_attrs.clone() } else { "" }
     let eff_mask: u16 = if input.monotonic_contracts { 0u16 } else { x86_target_feature_effective(target, input.target_attrs, input.simd_isa, f.target_features) }
     let run = FnEmit { ctx: FnCtx { f: move f, target, abi, ownership: move ownership, strings: move strings, recoverable_handles: input.recoverable_handles, never_static: ns_roots, simd_isa: input.simd_isa, simd_dotprod: target_has_dotprod(target, input.target_attrs), rt_mode: input.rt_mode, target_attrs: input.target_attrs.clone(), monotonic_contracts: input.monotonic_contracts, with_cap_defs: move with_cap_defs, switch_inline_defs: move switch_inline_defs, simd_features: eff_mask, spin_loop_hint: unit_name_is_spin_loop_hint(input.self_sym.unit_name) }, key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: eff_steps, ops, scan, loop_hint: LoopHint.Normal, linkage: run_linkage, call_sites: input.internal_call_sites, source: input.source.clone(), decl_attrs: run_decl_attrs, cont_req: move cont_req_opt }
     let body_def = match classify_std_box_primitive_in_module(m, run.ctx.f) {
@@ -342,7 +408,7 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     // `emit_function` only reads its strings: the table `scan_unit_ops` interned comes back whole.
     strings = move run.ctx.strings
     let own_ops_len = all_ops.len()
-    let leaf_defs: Vec<u32> = if has_cont_req { [] } else { emit_unit_leaves(input, m, target, mut strings, clean, no_buf.view_of(), run.ctx.with_cap_defs, move leaf_ops, mut all_ops, mut e, mut bodies)? }
+    let leaf_defs: Vec<u32> = if has_cont_req || skip_susp_leaves { [] } else { emit_unit_leaves(input, m, target, mut strings, clean, no_buf.view_of(), run.ctx.with_cap_defs, move leaf_ops, mut all_ops, mut e, mut bodies)? }
     collect_unit_glue_types(m, mut e.memo.abi, mut e.glue, mut refs, seen)
     let tags = unit_glue_tags_in(m, e.memo, e.glue)?
     let helpers: Vec<EmitRow> = Vec.new()
@@ -753,16 +819,29 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
             }
         }
     }
+    let decl_end = rows.len()
     if native_checks { push_check_globals(mut rows) }
     push_string_globals(mut rows, parts.strings)
     push_objc_globals(mut rows, target, parts.refs.objc_sels, parts.refs.objc_classes)
     if e.traps.sites.len() > 0 {
-        let decl_end = rows.len()
         for s in sorted_defs(e.traps.sites) {
-            let dup = s.kind is .Declare && (for ri in 0u64..decl_end {
-                if rows[ri].kind is .Declare && rows[ri].key == s.key { break true }
-            } else { false })
-            if !dup { rows.push(s.clone()) }
+            let matched = false
+            if s.kind is .Declare { kind: sk } {
+                for ri in 0..decl_end {
+                    if rows[ri].kind is .Declare { kind: hk } && rows[ri].key == s.key {
+                        if decl_row_conflict(sk, s.text, hk, rows[ri].text) {
+                            fail BodyGap { reason: "conflicting unit IR record: ${s.key}" }
+                        }
+                        if !matched {
+                            if !(s.text == rows[ri].text && sk == hk) && decl_row_beats(sk, s.text, hk, rows[ri].text) {
+                                rows[ri] = s.clone()
+                            }
+                            matched = true
+                        }
+                    }
+                }
+            }
+            if !matched { rows.push(s.clone()) }
         }
     }
     if e.traps.allocs.len() > 0 { move_rows_into(mut rows, sorted_defs(e.traps.allocs)) }

@@ -1,0 +1,384 @@
+/// Offline unit, HTTP stub, retry, redaction, and deterministic seeded parser tests.
+namespace gcp;
+
+priv layer GcpTestClock(unix_s: i64): std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: unix_s * 1_000_000_000i64 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn test_token(secret: str) -> AccessToken {
+    AccessToken {
+        token: std.Redacted.new<str>(secret.clone()),
+        token_type: "Bearer",
+        expires_at_unix_s: 4_000_000_000i64,
+    }
+}
+
+priv fn uri_parse_fails(uri: str) -> bool {
+    try {
+        let _ = parse_gs_uri(uri)?
+        false
+    } catch {
+        UriError.InvalidScheme | UriError.MissingObject | UriError.EmptyBucket | UriError.EmptyObject
+            | UriError.ParentTraversal | UriError.ControlByte { .. } => true,
+    }
+}
+
+priv fn metadata_parse_fails(body: [u8]) -> bool {
+    try {
+        let _ = parse_metadata_token_json(body, 1000i64)?
+        false
+    } catch {
+        AuthError.InvalidTokenJson { .. } | AuthError.EmptyToken | AuthError.InvalidExpiry
+            | AuthError.InvalidRequest | AuthError.Transport | AuthError.HttpStatus { .. }
+            | AuthError.BadMetadataFlavor => true,
+    }
+}
+
+priv fn object_parse_fails(body: [u8]) -> bool {
+    try {
+        let _ = parse_object_meta_json(body)?
+        false
+    } catch {
+        StorageError.InvalidObjectJson { .. } | StorageError.InvalidNumber { .. }
+            | StorageError.InvalidRequest | StorageError.Transport | StorageError.HttpStatus { .. }
+            | StorageError.ObjectTooLarge { .. } | StorageError.InvalidGeneration
+            | StorageError.InvalidGenerationHeader | StorageError.GenerationMismatch { .. } => true,
+    }
+}
+
+priv fn metadata_route(move headers: http.ClientHeaders, body: str) -> http.StubRoute {
+    http.StubRoute.ok(
+        .Get,
+        .Target { target: "/computeMetadata/v1/instance/service-accounts/default/token" },
+        200u16,
+        move headers,
+        std.bytes.of_str(body),
+    )
+}
+
+test "gs URI parser accepts nested objects and rejects malformed references" {
+    // Reference GCS JSON object metadata payload.
+    let parsed: GcsUri = parse_gs_uri("gs://bucket/path/to/cells.json")?
+    assert parsed.bucket == "bucket"
+    assert parsed.object == "path/to/cells.json"
+    assert uri_parse_fails("gs://")
+    assert uri_parse_fails("gs://b")
+    assert uri_parse_fails("gs://b/")
+    assert uri_parse_fails("s3://b/o")
+    assert uri_parse_fails("/path")
+    assert uri_parse_fails("gs://b/../secret")
+    assert uri_parse_fails("gs://b../object")
+    assert uri_parse_fails("gs://b/a\nb")
+    assert uri_parse_fails("gs://b/a\u{007f}b")
+}
+
+test "object percent encoding follows RFC 3986 path segment rules" {
+    assert percent_encode_object("cells.json") == "cells.json"
+    assert percent_encode_object("AZaz09-._~") == "AZaz09-._~"
+    assert percent_encode_object("dir/a b?#/%") == "dir%2Fa%20b%3F%23%2F%25"
+    assert percent_encode_object("caf\u{00e9}") == "caf%C3%A9"
+    assert percent_encode_object("a+b,c") == "a%2Bb%2Cc"
+}
+
+test "metadata token JSON parses expiry and redacts Show and errors" {
+    let secret: str = "super-secret-access-token"
+    let body: str = "{\"access_token\":\"$secret\",\"expires_in\":3600,\"token_type\":\"Bearer\",\"ignored\":true}"
+    let parsed: AccessToken = parse_metadata_token_json(body, 1_000i64)?
+    assert std.Redacted.eq_str(parsed.token, secret)
+    assert parsed.token_type == "Bearer"
+    assert parsed.expires_at_unix_s == 4_600i64
+    let rendered: str = std.text.show(parsed)
+    assert !rendered.contains(secret)
+    assert rendered.contains("<REDACTED>")
+
+    let defaulted: AccessToken = parse_metadata_token_json(b"{\"access_token\":\"tok\",\"expires_in\":120}", 10i64)?
+    assert defaulted.token_type == "Bearer"
+    assert defaulted.expires_at_unix_s == 130i64
+    assert metadata_parse_fails(b"{\"access_token\":\"\",\"expires_in\":10}")
+    assert metadata_parse_fails(b"{\"access_token\":\"tok\",\"expires_in\":0}")
+    assert metadata_parse_fails(b"{\"access_token\":\"tok\",\"expires_in\":10} {}")
+    assert metadata_parse_fails(b"{\"access_token\":false,\"expires_in\":10}")
+}
+
+test "object metadata JSON accepts GCS decimal strings and defaults absent optional fields" {
+    let body: [u8] = b"{\"bucket\":\"bkt\",\"name\":\"cells.json\",\"generation\":\"42\",\"metageneration\":\"3\",\"size\":\"128\",\"contentType\":\"application/json\",\"md5Hash\":\"abcd\",\"etag\":\"etag-1\",\"updated\":\"2026-01-02T03:04:05Z\"}"
+    let meta: ObjectMeta = parse_object_meta_json(body)?
+    assert meta.bucket == "bkt"
+    assert meta.name == "cells.json"
+    assert meta.generation == 42i64
+    assert meta.metageneration == 3i64
+    assert meta.size == 128u64
+    assert meta.content_type == "application/json"
+    assert meta.md5_hash == "abcd"
+    assert meta.etag == "etag-1"
+    assert meta.updated == "2026-01-02T03:04:05Z"
+
+    let numeric: ObjectMeta = parse_object_meta_json(b"{\"generation\":7}")?
+    assert numeric.generation == 7i64
+    assert numeric.bucket.len() == 0u64
+    assert object_parse_fails(b"{}")
+    assert object_parse_fails(b"{\"generation\":-1}")
+    assert object_parse_fails(b"{\"generation\":\"not-a-number\"}")
+    assert object_parse_fails(b"{\"generation\":1} null")
+}
+
+test "metadata stub fetch sends flavor and scopes and validates response flavor" {
+    let response_headers: http.ClientHeaders = http.ClientHeaders.new()
+    response_headers.set("Metadata-Flavor", "Google")?
+    let route: http.StubRoute = http.StubRoute.ok(
+        .Get,
+        .Target { target: "/computeMetadata/v1/instance/service-accounts/default/token?scopes=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdevstorage.read_only%2Chttps%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform" },
+        200u16,
+        response_headers,
+        std.bytes.of_str("{\"access_token\":\"tok-metadata\",\"expires_in\":3600}"),
+    )
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move route)
+    provide { GcpTestClock(1000i64), http.Client.Stub(move config) } {
+        let cache: TokenCache = TokenCache.new()
+        let scopes: [str; 2] = [
+            "https://www.googleapis.com/auth/devstorage.read_only",
+            "https://www.googleapis.com/auth/cloud-platform",
+        ]
+        let token: AccessToken = cache.get_token(scopes)?
+        assert std.Redacted.eq_str(token.token, "tok-metadata")
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0].headers.get("Metadata-Flavor") == .Some("Google")
+        assert requests[0].headers.get("Authorization") is .None
+        assert requests[0].timeout.total_ms == 5000u64
+    }
+
+    let bad_route: http.StubRoute = metadata_route(http.ClientHeaders.new(), "{\"access_token\":\"tok\",\"expires_in\":10}")
+    let bad_config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move bad_route)
+    provide { GcpTestClock(1000i64), http.Client.Stub(move bad_config) } {
+        let cache: TokenCache = TokenCache.new()
+        let outcome: Result<AccessToken, AuthError> = try cache.get_token([])
+        assert outcome is .Err(AuthError.BadMetadataFlavor)
+    }
+}
+
+test "token cache reuses tokens and refreshes inside the expiry skew" {
+    let response_headers: http.ClientHeaders = http.ClientHeaders.new()
+    response_headers.set("Metadata-Flavor", "Google")?
+    let route: http.StubRoute = metadata_route(response_headers, "{\"access_token\":\"cached-secret\",\"expires_in\":120}")
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move route)
+    let cache: TokenCache = TokenCache.new()
+    provide { GcpTestClock(1000i64), http.Client.Stub(move config) } {
+        let first: AccessToken = cache.get_token([])?
+        assert std.Redacted.eq_str(first.token, "cached-secret")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        provide { GcpTestClock(1050i64) } {
+            let second: AccessToken = cache.get_token([])?
+            assert std.Redacted.eq_str(second.token, "cached-secret")
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+        provide { GcpTestClock(1061i64) } {
+            let third: AccessToken = cache.get_token([])?
+            assert std.Redacted.eq_str(third.token, "cached-secret")
+            assert http.ClientStubCtrl.request_count() == 2u64
+        }
+    }
+}
+
+test "storage get metadata and generation pinned download use bearer authorization" {
+    // Reference GCS generation-pinned read and precondition behavior.
+    let download_headers: http.ClientHeaders = http.ClientHeaders.new()
+    download_headers.set("x-goog-generation", "42")?
+    let metadata_route: http.StubRoute = http.StubRoute.text(
+        .Get,
+        .Target { target: "/storage/v1/b/bkt/o/dir%2Fcells.json" },
+        200u16,
+        "{\"bucket\":\"bkt\",\"name\":\"dir/cells.json\",\"generation\":\"42\",\"metageneration\":\"2\",\"size\":\"11\"}",
+    )
+    let download_route: http.StubRoute = http.StubRoute.ok(
+        .Get,
+        .Target { target: "/storage/v1/b/bkt/o/dir%2Fcells.json?alt=media&generation=42" },
+        200u16,
+        download_headers,
+        std.bytes.of_str("cell-bytes"),
+    )
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(move metadata_route)
+        .with_route(move download_route)
+    provide { GcpTestClock(1000i64), http.Client.Stub(move config) } {
+        let client: StorageClient = StorageClient.new()
+        let uri: GcsUri = parse_gs_uri("gs://bkt/dir/cells.json")?
+        let token: AccessToken = test_token("storage-secret")
+        let meta: ObjectMeta = client.get_metadata(uri, token)?
+        assert meta.generation == 42i64
+        let body: Vec<u8> = client.download_generation(uri, 42i64, token)?
+        assert body.eq(b"cell-bytes")
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 2u64
+        for request in requests {
+            assert request.headers.get("Authorization") == .Some("Bearer storage-secret")
+        }
+        assert requests[1].max_response_bytes == DEFAULT_MAX_OBJECT_BYTES
+    }
+}
+
+test "generation header mismatch is refused" {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("x-goog-generation", "43")?
+    let route: http.StubRoute = http.StubRoute.ok(
+        .Get,
+        .Target { target: "/storage/v1/b/bkt/o/cells.json?alt=media&generation=42" },
+        200u16,
+        headers,
+        std.bytes.of_str("wrong"),
+    )
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move route)
+    provide { GcpTestClock(1000i64), http.Client.Stub(move config) } {
+        let client: StorageClient = StorageClient.new()
+        let uri: GcsUri = parse_gs_uri("gs://bkt/cells.json")?
+        let outcome: Result<Vec<u8>, StorageError> = try client.download_generation(uri, 42i64, test_token("tok"))
+        assert outcome is .Err(StorageError.GenerationMismatch { expected: 42i64, actual: 43i64 })
+    }
+}
+
+test "poll if changed downloads once for a new generation and skips an unchanged one" {
+    // Metadata generation pins the subsequent media download.
+    let metadata_route: http.StubRoute = http.StubRoute.text(
+        .Get,
+        .Target { target: "/storage/v1/b/bkt/o/cells.json" },
+        200u16,
+        "{\"generation\":\"2\"}",
+    )
+    let download_route: http.StubRoute = http.StubRoute.text(
+        .Get,
+        .Target { target: "/storage/v1/b/bkt/o/cells.json?alt=media&generation=2" },
+        200u16,
+        "generation-two",
+    )
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(move metadata_route)
+        .with_route(move download_route)
+    provide { GcpTestClock(1000i64), http.Client.Stub(move config) } {
+        let client: StorageClient = StorageClient.new()
+        let uri: GcsUri = parse_gs_uri("gs://bkt/cells.json")?
+        let changed: Option<Vec<u8>> = client.poll_if_changed(uri, 1i64, test_token("tok"))?
+        assert changed is .Some(_)
+        assert (changed ?? []).eq(b"generation-two")
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+
+    let unchanged_route: http.StubRoute = http.StubRoute.text(
+        .Get,
+        .Target { target: "/storage/v1/b/bkt/o/cells.json" },
+        200u16,
+        "{\"generation\":\"2\"}",
+    )
+    let unchanged_config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move unchanged_route)
+    provide { GcpTestClock(1000i64), http.Client.Stub(move unchanged_config) } {
+        let client: StorageClient = StorageClient.new()
+        let uri: GcsUri = parse_gs_uri("gs://bkt/cells.json")?
+        let unchanged: Option<Vec<u8>> = client.poll_if_changed(uri, 2i64, test_token("tok"))?
+        assert unchanged is .None
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "storage retries 429 and 503 up to the configured bound" {
+    for status in [429u16, 503u16] {
+        let route: http.StubRoute = http.StubRoute.text(
+            .Get,
+            .Target { target: "/storage/v1/b/bkt/o/cells.json?alt=media" },
+            status,
+            "transient",
+        )
+        let config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move route)
+        provide { GcpTestClock(1000i64), http.Client.Stub(move config) } {
+            let client: StorageClient = StorageClient.new()
+            let uri: GcsUri = parse_gs_uri("gs://bkt/cells.json")?
+            let outcome: Result<Vec<u8>, StorageError> = try client.download(uri, test_token("tok"))
+            assert outcome is .Err(StorageError.HttpStatus { .. })
+            assert http.ClientStubCtrl.request_count() == 4u64
+        }
+    }
+}
+
+test "metadata retries transient statuses up to the configured bound" {
+    let response_headers: http.ClientHeaders = http.ClientHeaders.new()
+    response_headers.set("Metadata-Flavor", "Google")?
+    let route: http.StubRoute = http.StubRoute.ok(
+        .Get,
+        .Target { target: "/computeMetadata/v1/instance/service-accounts/default/token" },
+        503u16,
+        response_headers,
+        std.bytes.of_str("transient"),
+    )
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move route)
+    provide { GcpTestClock(1000i64), http.Client.Stub(move config) } {
+        let cache: TokenCache = TokenCache.new()
+        let outcome: Result<AccessToken, AuthError> = try cache.get_token([])
+        assert outcome is .Err(AuthError.HttpStatus { status: 503u16 })
+        assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}
+
+test "metadata fetch config is explicit and scoped" {
+    let config: http.ClientFetchConfig = metadata_fetch_config()
+    assert config.allow_http
+    assert config.allow_private_ips
+    assert DEFAULT_METADATA_HOST == "169.254.169.254"
+    assert GCE_METADATA_HOST_ENV == "GCE_METADATA_HOST"
+    assert DEFAULT_SERVICE_ACCOUNT == "default"
+}
+
+@overflow(wrap)
+priv fn gcp_test_random(mut state: u64) -> u64 {
+    state += 0x9e3779b97f4a7c15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+test "seeded URI parser fuzz never traps on ASCII and control inputs" (seed: u64) {
+    let state: u64 = seed ^ 0x47535552495f4655u64
+    for _ in 0u64..96u64 {
+        let len: u64 = gcp_test_random(mut state) % 96u64
+        let bytes: Vec<u8> = Vec.with_capacity_u8(len)
+        for _ in 0u64..len {
+            bytes.push((gcp_test_random(mut state) % 128u64).to_u8())
+        }
+        let text: str = std.text.from_utf8_slice(bytes.view_of())?
+        let outcome: Result<GcsUri, UriError> = try parse_gs_uri(text)
+        if outcome is .Ok(parsed) {
+            assert parsed.bucket.len() > 0u64
+            assert parsed.object.len() > 0u64
+        }
+    }
+}
+
+test "seeded JSON parser fuzz handles arbitrary truncation and bit flips" (seed: u64) {
+    let state: u64 = seed ^ 0x4a534f4e5f46555au64
+    let valid_token: Vec<u8> = std.bytes.of_str("{\"access_token\":\"secret-fuzz-token\",\"expires_in\":120}")
+    let valid_object: Vec<u8> = std.bytes.of_str("{\"bucket\":\"b\",\"name\":\"o\",\"generation\":\"42\"}")
+    for i in 0u64..96u64 {
+        let len: u64 = gcp_test_random(mut state) % 96u64
+        let bytes: Vec<u8> = Vec.with_capacity_u8(len)
+        for _ in 0u64..len {
+            bytes.push(gcp_test_random(mut state).to_u8())
+        }
+        assert metadata_parse_fails(bytes.view_of()) == metadata_parse_fails(bytes.view_of())
+        assert object_parse_fails(bytes.view_of()) == object_parse_fails(bytes.view_of())
+
+        let token_mut: Vec<u8> = valid_token.clone()
+        let object_mut: Vec<u8> = valid_object.clone()
+        if i % 3u64 == 0u64 {
+            token_mut.truncate(gcp_test_random(mut state) % (token_mut.len() + 1u64))
+            object_mut.truncate(gcp_test_random(mut state) % (object_mut.len() + 1u64))
+        } else {
+            let token_at: u64 = gcp_test_random(mut state) % token_mut.len()
+            let object_at: u64 = gcp_test_random(mut state) % object_mut.len()
+            token_mut[token_at] = token_mut[token_at] ^ (1u8 << (i % 8u64).to_u8())
+            object_mut[object_at] = object_mut[object_at] ^ (1u8 << (i % 8u64).to_u8())
+        }
+        assert metadata_parse_fails(token_mut.view_of()) == metadata_parse_fails(token_mut.view_of())
+        assert object_parse_fails(object_mut.view_of()) == object_parse_fails(object_mut.view_of())
+    }
+}

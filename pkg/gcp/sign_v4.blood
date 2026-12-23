@@ -1,0 +1,281 @@
+/// Google Cloud Storage V4 signed URLs (`GOOG4-RSA-SHA256`) with pluggable RSA signing.
+/// No private-key implementation is linked into `gcp`: provide `V4Signer` with IAM signBlob or
+/// a pure-Blood RSASSA-PKCS1-v1_5/SHA-256 implementation.
+namespace gcp;
+
+pub const DEFAULT_GCS_SIGNING_HOST: str = "storage.googleapis.com";
+pub const DEFAULT_IAM_CREDENTIALS_BASE_URL: str = "https://iamcredentials.googleapis.com";
+pub const V4_SIGNING_ALGORITHM: str = "GOOG4-RSA-SHA256";
+pub const V4_UNSIGNED_PAYLOAD: str = "UNSIGNED-PAYLOAD";
+pub const V4_MAX_EXPIRES_SECONDS: u64 = 604800u64;
+priv const IAM_SIGN_BLOB_MAX_RESPONSE_BYTES: u64 = 1048576u64;
+
+/// Inputs for a path-style Cloud Storage V4 signed URL. Header names are case-insensitive and
+/// query parameters are sorted after percent-encoding. `timestamp_unix_s` is UTC Unix time.
+@derive(std.Eq, std.Show)
+pub struct SignedUrlOptions {
+    pub method: str = "GET",
+    pub bucket: str,
+    pub object: str = "",
+    pub host: str = DEFAULT_GCS_SIGNING_HOST,
+    pub scheme: str = "https",
+    pub service_account_email: str,
+    pub timestamp_unix_s: i64,
+    pub expires_seconds: u64 = 3600u64,
+    pub headers: Vec<(str, str)> = [],
+    pub query_params: Vec<(str, str)> = [],
+    pub content_sha256: str = V4_UNSIGNED_PAYLOAD,
+}
+
+/// RSA-SHA256 signing seam. Implementations must use RSASSA-PKCS1-v1_5, not RSA-PSS.
+pub service V4Signer {
+    fn sign_rsa_sha256(msg: [u8]) -> Vec<u8> fails { StorageError };
+}
+
+/// Parsed service-account key document. Derived `Show` redacts `private_key_pem`.
+@derive(std.Show)
+pub struct ServiceAccountKey {
+    pub client_email: str,
+    pub private_key_id: str,
+    pub token_uri: str,
+    pub project_id: str,
+    pub private_key_pem: std.Redacted<str>,
+}
+
+priv fn v4_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn v4_validate(options: SignedUrlOptions) fails { StorageError } {
+    if options.expires_seconds == 0u64 || options.expires_seconds > V4_MAX_EXPIRES_SECONDS { fail StorageError.InvalidRequest }
+    if options.timestamp_unix_s < 0i64 || options.timestamp_unix_s > 9_223_372_036i64 { fail StorageError.InvalidRequest }
+    if options.bucket.len() == 0u64 || options.host.len() == 0u64 || options.service_account_email.len() == 0u64 { fail StorageError.InvalidRequest }
+    if options.scheme != "https" && options.scheme != "http" { fail StorageError.InvalidRequest }
+    if options.method != "GET" && options.method != "HEAD" && options.method != "PUT" && options.method != "POST" && options.method != "DELETE" {
+        fail StorageError.InvalidRequest
+    }
+    if options.bucket.contains("/") || options.bucket.contains("?") || options.bucket.contains("#") { fail StorageError.InvalidRequest }
+    if options.content_sha256 != V4_UNSIGNED_PAYLOAD {
+        if options.content_sha256.len() != 64u64 { fail StorageError.InvalidRequest }
+        let bytes: [u8] = options.content_sha256
+        for b in bytes { if !v4_is_hex(b) { fail StorageError.InvalidRequest } }
+    }
+    let bucket: [u8] = options.bucket
+    let object: [u8] = options.object
+    let host: [u8] = options.host
+    let email: [u8] = options.service_account_email
+    for b in bucket { if b < 32u8 || b == 127u8 { fail StorageError.InvalidRequest } }
+    for b in object { if b < 32u8 || b == 127u8 { fail StorageError.InvalidRequest } }
+    for b in host { if b <= 32u8 || b >= 127u8 { fail StorageError.InvalidRequest } }
+    for b in email { if b < 32u8 || b == 127u8 { fail StorageError.InvalidRequest } }
+}
+
+/// Strict RFC 3986 encoding; object paths preserve `/` while query components do not.
+pub fn v4_percent_encode(text: str, preserve_slash: bool) -> str {
+    gcp_percent_encode(text, preserve_slash)
+}
+
+priv fn v4_times(options: SignedUrlOptions) -> (str, str) fails { StorageError } {
+    v4_validate(options)?
+    let stamp: std.time.Timestamp = std.time.Timestamp { ns: options.timestamp_unix_s * 1_000_000_000i64 }
+    let utc: std.time.DateTime = std.time.utc(stamp)
+    let active: str = std.time.format_civil(utc, "%Y%m%dT%H%M%SZ")
+    let date: str = std.time.format_civil(utc, "%Y%m%d")
+    (active, "$date/auto/storage/goog4_request")
+}
+
+priv fn v4_header_name(name: str) -> str fails { StorageError } {
+    if name.len() == 0u64 { fail StorageError.InvalidRequest }
+    let bytes: [u8] = name
+    for b in bytes {
+        let alnum: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        let punctuation: bool = b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
+            || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+        if !alnum && !punctuation { fail StorageError.InvalidRequest }
+    }
+    std.text.ascii_lower_str(name)
+}
+
+/// Trims and folds HTTP whitespace to one ASCII space, rejecting other controls and non-ASCII.
+priv fn v4_header_value(value: str) -> str fails { StorageError } {
+    let bytes: [u8] = value
+    let out: str = std.text.with_capacity(bytes.len())
+    let started: bool = false
+    let pending_space: bool = false
+    for b in bytes {
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if started { pending_space = true }
+        } else {
+            if b < 32u8 || b >= 127u8 { fail StorageError.InvalidRequest }
+            if pending_space { out.push(" ") }
+            out.push_scalar(b.to_u32())
+            pending_space = false
+            started = true
+        }
+    }
+    out
+}
+
+priv fn v4_canonical_headers(options: SignedUrlOptions) -> (str, str) fails { StorageError } {
+    let entries: Vec<(str, str)> = []
+    entries.push(("host", v4_header_value(options.host)?))
+    for entry in options.headers {
+        let name: str = v4_header_name(entry.0)?
+        if name == "host" { fail StorageError.InvalidRequest }
+        entries.push((name, v4_header_value(entry.1)?))
+    }
+    entries.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
+    let canonical: str = std.text.with_capacity(64u64)
+    let signed: str = ""
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].0.clone()
+        if i > 0u64 { signed.push(";") }
+        signed.push(name)
+        canonical.push(name)
+        canonical.push(":")
+        canonical.push(entries[i].1)
+        i += 1u64
+        while i < entries.len() && entries[i].0 == name {
+            canonical.push(",")
+            canonical.push(entries[i].1)
+            i += 1u64
+        }
+        canonical.push("\n")
+    }
+    (canonical, signed)
+}
+
+priv fn v4_reserved_query(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name)
+    lower == "x-goog-algorithm" || lower == "x-goog-credential" || lower == "x-goog-date"
+        || lower == "x-goog-expires" || lower == "x-goog-signedheaders" || lower == "x-goog-signature"
+}
+
+priv fn v4_canonical_query(options: SignedUrlOptions, active: str, scope: str, signed_headers: str) -> str fails { StorageError } {
+    let entries: Vec<(str, str)> = []
+    for param in options.query_params {
+        if param.0.len() == 0u64 || v4_reserved_query(param.0) { fail StorageError.InvalidRequest }
+        entries.push((v4_percent_encode(param.0, false), v4_percent_encode(param.1, false)))
+    }
+    entries.push(("X-Goog-Algorithm", V4_SIGNING_ALGORITHM))
+    entries.push(("X-Goog-Credential", v4_percent_encode("${options.service_account_email}/$scope", false)))
+    entries.push(("X-Goog-Date", active.clone()))
+    entries.push(("X-Goog-Expires", "${options.expires_seconds}"))
+    entries.push(("X-Goog-SignedHeaders", v4_percent_encode(signed_headers, false)))
+    entries.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
+        let by_name: std.Ordering = a.0.cmp(b.0)
+        if by_name is .Equal { a.1.cmp(b.1) } else { by_name }
+    })
+    let out: str = std.text.with_capacity(256u64)
+    for i in 0u64..entries.len() {
+        if i > 0u64 { out.push("&") }
+        out.push(entries[i].0)
+        out.push("=")
+        out.push(entries[i].1)
+    }
+    out
+}
+
+/// Builds `(canonical_request, signed_headers, credential_scope, canonical_query)`.
+pub fn canonical_request(options: SignedUrlOptions) -> (str, str, str, str) fails { StorageError } {
+    let (active, scope): (str, str) = v4_times(options)?
+    let (headers, signed): (str, str) = v4_canonical_headers(options)?
+    let query: str = v4_canonical_query(options, active, scope, signed)?
+    let bucket: str = v4_percent_encode(options.bucket, false)
+    let object: str = v4_percent_encode(options.object, true)
+    let request: str = "${options.method}\n/$bucket/$object\n$query\n$headers\n$signed\n${options.content_sha256}"
+    (request, signed, scope, query)
+}
+
+/// Hashes a canonical request with SHA-256 and constructs the RSA string-to-sign.
+pub fn string_to_sign(options: SignedUrlOptions, canonical_req_str: str) -> str fails { StorageError } {
+    let (active, scope): (str, str) = v4_times(options)?
+    let digest: [u8; 32] = std.crypto.sha256(canonical_req_str)
+    let hashed: str = std.enc.hex_str(digest)
+    "$V4_SIGNING_ALGORITHM\n$active\n$scope\n$hashed"
+}
+
+/// Appends a hex RSA signature to the exact canonical query used by `canonical_request`.
+pub fn finalize_signed_url(options: SignedUrlOptions, signature_hex: str) -> str fails { StorageError } {
+    if signature_hex.len() == 0u64 || signature_hex.len() % 2u64 != 0u64 { fail StorageError.InvalidRequest }
+    let signature: [u8] = signature_hex
+    for b in signature { if !v4_is_hex(b) { fail StorageError.InvalidRequest } }
+    let (_request, _signed, _scope, query): (str, str, str, str) = canonical_request(options)?
+    let bucket: str = v4_percent_encode(options.bucket, false)
+    let object: str = v4_percent_encode(options.object, true)
+    let lower_signature: str = std.text.ascii_lower_str(signature_hex)
+    "${options.scheme}://${options.host}/$bucket/$object?$query&X-Goog-Signature=$lower_signature"
+}
+
+/// Canonicalizes, signs through `V4Signer`, hex-encodes, and finalizes a V4 URL.
+pub fn sign_url(options: SignedUrlOptions) -> str needs { V4Signer } fails { StorageError } {
+    let (request, _signed, _scope, _query): (str, str, str, str) = canonical_request(options)?
+    let to_sign: str = string_to_sign(options, request)?
+    let signature: Vec<u8> = V4Signer.sign_rsa_sha256(to_sign)?
+    finalize_signed_url(options, std.enc.hex_str(signature.view_of()))?
+}
+
+/// Builds an IAM Credentials `signBlob` request for the same string-to-sign. The service account
+/// email is path-segment encoded and the payload is standard padded base64 in JSON.
+pub fn sign_blob_request(
+    service_account_email: str,
+    payload: [u8],
+    token: AccessToken,
+    base_url: str = DEFAULT_IAM_CREDENTIALS_BASE_URL,
+) -> http.ClientRequest fails { StorageError } {
+    if service_account_email.len() == 0u64 { fail StorageError.InvalidRequest }
+    let base: str = write_base_url(base_url)
+    if base.len() == 0u64 { fail StorageError.InvalidRequest }
+    let email: str = gcp_percent_encode(service_account_email)
+    let url: str = "$base/v1/projects/-/serviceAccounts/$email:signBlob"
+    let encoded: str = std.enc.base64_str(payload, .Standard)
+    let body: str = "{\"payload\":${std.json.encode<str>(encoded)}}"
+    try {
+        let raw_token: view str = std.Redacted.expose<str>(token.token)
+        http.ClientRequest.post(url)
+            .with_bearer(raw_token)?
+            .with_json_body(body)
+            .with_timeout(gcp_timeout(5000u64))
+            .with_max_response_bytes(IAM_SIGN_BLOB_MAX_RESPONSE_BYTES)
+    } catch {
+        _ => fail StorageError.InvalidRequest,
+    }
+}
+
+/// Decodes IAM's `signedBlob` response into raw RSA signature bytes.
+pub fn parse_sign_blob_response(body: [u8]) -> Vec<u8> fails { StorageError } {
+    try {
+        storage_validate_json(body)?
+        let root: std.json.Cursor = std.json.Cursor.new(body)
+        let encoded: str = root.field("signedBlob")?.as_str()?
+        std.enc.base64_decode_vec(encoded, .Standard)?
+    } catch {
+        std.json.Bad { at, .. } => fail StorageError.InvalidObjectJson { at },
+        _ => fail StorageError.InvalidRequest,
+    }
+}
+
+/// Parses and validates one service-account JSON document, retaining its PEM only as redacted text.
+pub fn parse_service_account_json(body: [u8]) -> ServiceAccountKey fails { StorageError } {
+    try {
+        storage_validate_json(body)?
+        let root: std.json.Cursor = std.json.Cursor.new(body)
+        let client_email: str = root.field("client_email")?.as_str()?
+        let private_key_id: str = root.field("private_key_id")?.as_str()?
+        let token_uri: str = root.field("token_uri")?.as_str()?
+        let project_id: str = root.field("project_id")?.as_str()?
+        let private_key: str = root.field("private_key")?.as_str()?
+        if client_email.len() == 0u64 || token_uri.len() == 0u64 || private_key.len() == 0u64 { fail StorageError.InvalidRequest }
+        ServiceAccountKey {
+            client_email,
+            private_key_id,
+            token_uri,
+            project_id,
+            private_key_pem: std.Redacted.new<str>(move private_key),
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail StorageError.InvalidObjectJson { at },
+        _ => ?,
+    }
+}

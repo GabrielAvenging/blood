@@ -1,0 +1,492 @@
+/// Offline HTTP-stub, V4 golden-vector, redaction, and deterministic fuzz tests for GCS writes.
+namespace gcp;
+
+priv fn writes_test_token(secret: str) -> AccessToken {
+    AccessToken {
+        token: std.Redacted.new<str>(secret.clone()),
+        token_type: "Bearer",
+        expires_at_unix_s: 4_000_000_000i64,
+    }
+}
+
+priv fn writes_meta_json(bucket: str, name: str, generation: str, size: u64) -> str {
+    "{\"bucket\":${std.json.encode<str>(bucket)},\"name\":${std.json.encode<str>(name)},\"generation\":\"$generation\",\"metageneration\":\"1\",\"size\":\"$size\",\"contentType\":\"application/octet-stream\"}"
+}
+
+priv fn writes_chunk(size: u64, byte: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(size)
+    for _ in 0u64..size { out.push(byte) }
+    out
+}
+
+priv layer WritesTestSigner: V4Signer {
+    fn sign_rsa_sha256(msg: [u8]) -> Vec<u8> fails { StorageError } {
+        assert msg.len() > 0u64
+        [0xabu8, 0xcdu8]
+    }
+}
+
+test "simple upload sends media bytes and parses object metadata" {
+    let route: http.StubRoute = http.StubRoute.text(
+        .Post,
+        .Target { target: "/upload/storage/v1/b/bkt/o?uploadType=media&name=dir%2Fblob.bin" },
+        200u16,
+        writes_meta_json("bkt", "dir/blob.bin", "42", 4u64),
+    )
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move route)
+    provide { http.Client.Stub(move config) } {
+        let client: StorageClient = StorageClient.new()
+        let uri: GcsUri = parse_gs_uri("gs://bkt/dir/blob.bin")?
+        let meta: ObjectMeta = upload_simple(
+            client,
+            DEFAULT_UPLOAD_BASE_URL,
+            uri,
+            "application/octet-stream",
+            b"data",
+            WritePreconditions {},
+            writes_test_token("simple-secret"),
+        )?
+        assert meta.generation == 42i64
+        assert meta.size == 4u64
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0].headers.get("Authorization") == .Some("Bearer simple-secret")
+        assert requests[0].headers.get("Content-Type") == .Some("application/octet-stream")
+        assert requests[0].body is http.ClientBody.Bytes { data } && data.eq(b"data")
+    }
+}
+
+test "simple upload ifGenerationMatch zero maps 412 to PreconditionFailed" {
+    let route: http.StubRoute = http.StubRoute.text(
+        .Post,
+        .Target { target: "/upload/storage/v1/b/bkt/o?uploadType=media&name=blob&ifGenerationMatch=0&ifMetagenerationMatch=2" },
+        412u16,
+        "condition failed",
+    )
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move route)
+    provide { http.Client.Stub(move config) } {
+        let client: StorageClient = StorageClient.new()
+        let uri: GcsUri = parse_gs_uri("gs://bkt/blob")?
+        let preconds: WritePreconditions = WritePreconditions {
+            if_generation_match: .Some(0i64),
+            if_metageneration_match: .Some(2i64),
+        }
+        let outcome: Result<ObjectMeta, WriteError> = try upload_simple(
+            client,
+            DEFAULT_UPLOAD_BASE_URL,
+            uri,
+            "text/plain",
+            b"x",
+            preconds,
+            writes_test_token("tok"),
+        )
+        assert outcome is .Err(WriteError.PreconditionFailed)
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "resumable upload handles three chunks 308 ranges query resume and final metadata" {
+    let total: u64 = 2u64 * RESUMABLE_CHUNK_ALIGNMENT + 3u64
+    let session: str = "https://storage.googleapis.com/upload/session/offline-123"
+    let start_headers: http.ClientHeaders = http.ClientHeaders.new()
+    start_headers.set("Location", session)?
+    let start_route: http.StubRoute = http.StubRoute.ok(
+        .Post,
+        .Target { target: "/upload/storage/v1/b/bkt/o?uploadType=resumable&name=big.bin" },
+        200u16,
+        start_headers,
+        [],
+    )
+    let start_config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move start_route)
+    let client: StorageClient = StorageClient.new()
+    let uri: GcsUri = parse_gs_uri("gs://bkt/big.bin")?
+    let upload: ResumableUpload = provide { http.Client.Stub(move start_config) } {
+        let created: ResumableUpload = start_resumable_upload(
+            client,
+            DEFAULT_UPLOAD_BASE_URL,
+            uri,
+            "application/octet-stream",
+            .Some(total),
+            WritePreconditions {},
+            writes_test_token("tok"),
+        )?
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests[0].headers.get("X-Upload-Content-Type") == .Some("application/octet-stream")
+        assert requests[0].headers.get("X-Upload-Content-Length") == .Some("${total}")
+        created
+    }
+    assert std.Redacted.eq_str(upload.session_uri, session)
+    assert upload.offset == 0u64
+
+    let first: Vec<u8> = writes_chunk(RESUMABLE_CHUNK_ALIGNMENT, 'a')
+    let first_headers: http.ClientHeaders = http.ClientHeaders.new()
+    first_headers.set("Range", "bytes=0-262143")?
+    let first_route: http.StubRoute = http.StubRoute.ok(.Put, .Url { url: session.clone() }, 308u16, first_headers, [])
+    let first_config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move first_route)
+    provide { http.Client.Stub(move first_config) } {
+        let result: ResumableUploadResult = upload_chunk(client, mut upload, first.view_of(), false, writes_test_token("tok"))?
+        assert result is .Incomplete { offset: RESUMABLE_CHUNK_ALIGNMENT }
+        assert upload.offset == RESUMABLE_CHUNK_ALIGNMENT
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests[0].headers.get("Content-Range") == .Some("bytes 0-262143/524291")
+    }
+
+    let query_headers: http.ClientHeaders = http.ClientHeaders.new()
+    query_headers.set("Range", "bytes=0-262143")?
+    let query_route: http.StubRoute = http.StubRoute.ok(.Put, .Url { url: session.clone() }, 308u16, query_headers, [])
+    let query_config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move query_route)
+    provide { http.Client.Stub(move query_config) } {
+        let resumed: ResumableUploadResult = query_resumable_offset(client, mut upload, writes_test_token("tok"))?
+        assert resumed is .Incomplete { offset: RESUMABLE_CHUNK_ALIGNMENT }
+        assert upload.offset == RESUMABLE_CHUNK_ALIGNMENT
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests[0].headers.get("Content-Range") == .Some("bytes */524291")
+    }
+
+    let second: Vec<u8> = writes_chunk(RESUMABLE_CHUNK_ALIGNMENT, 'b')
+    let second_headers: http.ClientHeaders = http.ClientHeaders.new()
+    second_headers.set("Range", "bytes=0-524287")?
+    let second_route: http.StubRoute = http.StubRoute.ok(.Put, .Url { url: session.clone() }, 308u16, second_headers, [])
+    let second_config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move second_route)
+    provide { http.Client.Stub(move second_config) } {
+        let result: ResumableUploadResult = upload_chunk(client, mut upload, second.view_of(), false, writes_test_token("tok"))?
+        assert result is .Incomplete { offset: 524288u64 }
+        assert upload.offset == 2u64 * RESUMABLE_CHUNK_ALIGNMENT
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests[0].headers.get("Content-Range") == .Some("bytes 262144-524287/524291")
+    }
+
+    let final_route: http.StubRoute = http.StubRoute.text(
+        .Put,
+        .Url { url: session.clone() },
+        200u16,
+        writes_meta_json("bkt", "big.bin", "99", total),
+    )
+    let final_config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move final_route)
+    provide { http.Client.Stub(move final_config) } {
+        let result: ResumableUploadResult = upload_chunk(client, mut upload, b"end", true, writes_test_token("tok"))?
+        assert result is .Complete { meta } && meta.generation == 99i64 && meta.size == total
+        assert upload.offset == total
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests[0].headers.get("Content-Range") == .Some("bytes 524288-524290/524291")
+    }
+
+    let bad: ResumableUpload = ResumableUpload {
+        session_uri: std.Redacted.new<str>(session.clone()),
+        total_size: .None,
+        offset: 0u64,
+        content_type: "application/octet-stream",
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let outcome: Result<ResumableUploadResult, WriteError> = try upload_chunk(client, mut bad, b"tiny", false, writes_test_token("tok"))
+        assert outcome is .Err(WriteError.InvalidChunkAlignment)
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "unknown-length final chunk supplies total and cancel deletes the session" {
+    let client: StorageClient = StorageClient.new()
+    let session: str = "https://storage.googleapis.com/upload/session/unknown"
+    let upload: ResumableUpload = ResumableUpload {
+        session_uri: std.Redacted.new<str>(session.clone()),
+        total_size: .None,
+        offset: 0u64,
+        content_type: "application/octet-stream",
+    }
+    let final_route: http.StubRoute = http.StubRoute.text(
+        .Put,
+        .Url { url: session.clone() },
+        200u16,
+        writes_meta_json("bkt", "unknown", "11", 4u64),
+    )
+    let final_config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move final_route)
+    provide { http.Client.Stub(move final_config) } {
+        let result: ResumableUploadResult = upload_chunk(client, mut upload, b"done", true, writes_test_token("tok"))?
+        assert result is .Complete { meta } && meta.generation == 11i64
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests[0].headers.get("Content-Range") == .Some("bytes 0-3/4")
+    }
+    let cancel_route: http.StubRoute = http.StubRoute.text(.Delete, .Url { url: session.clone() }, 204u16, "")
+    let cancel_config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move cancel_route)
+    provide { http.Client.Stub(move cancel_config) } {
+        cancel_resumable_upload(client, upload, writes_test_token("tok"))?
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "resumable upload Show redacts the authenticated session URI" {
+    let upload: ResumableUpload = ResumableUpload {
+        session_uri: std.Redacted.new<str>("https://storage.googleapis.com/upload/session?upload_id=secret-upload-token"),
+        total_size: .Some(42u64),
+        offset: 7u64,
+        content_type: "application/octet-stream",
+    }
+    let rendered: str = std.text.show(upload)
+    assert !rendered.contains("upload_id")
+    assert !rendered.contains("secret-upload-token")
+    assert !rendered.contains("https://storage.googleapis.com/upload/session")
+    assert rendered.contains("<REDACTED>")
+}
+
+test "delete head exists and head metadata use management endpoints" {
+    let delete_route: http.StubRoute = http.StubRoute.text(
+        .Delete,
+        .Target { target: "/storage/v1/b/bkt/o/gone?ifGenerationMatch=4" },
+        204u16,
+        "",
+    )
+    let head_route: http.StubRoute = http.StubRoute.text(.Head, .Target { target: "/storage/v1/b/bkt/o/gone" }, 200u16, "")
+    let metadata_route: http.StubRoute = http.StubRoute.text(
+        .Get,
+        .Target { target: "/storage/v1/b/bkt/o/gone?alt=json" },
+        200u16,
+        writes_meta_json("bkt", "gone", "4", 0u64),
+    )
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(move delete_route)
+        .with_route(move head_route)
+        .with_route(move metadata_route)
+    provide { http.Client.Stub(move config) } {
+        let client: StorageClient = StorageClient.new()
+        let uri: GcsUri = parse_gs_uri("gs://bkt/gone")?
+        let token: AccessToken = writes_test_token("tok")
+        delete_object(client, uri, WritePreconditions { if_generation_match: .Some(4i64) }, token)?
+        assert head_object_exists(client, uri, token)?
+        let meta: ObjectMeta = head_metadata(client, uri, token)?
+        assert meta.generation == 4i64
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "copy and two-step rewrite preserve paths tokens and rewritten counts" {
+    let copy_route: http.StubRoute = http.StubRoute.text(
+        .Post,
+        .Target { target: "/storage/v1/b/src/o/a%2Fone/copyTo/b/dst/o/b%2Ftwo?ifGenerationMatch=7" },
+        200u16,
+        writes_meta_json("dst", "b/two", "8", 20u64),
+    )
+    let rewrite_first: http.StubRoute = http.StubRoute.text(
+        .Post,
+        .Target { target: "/storage/v1/b/src/o/a%2Fone/rewriteTo/b/dst/o/b%2Ftwo" },
+        200u16,
+        "{\"done\":false,\"rewriteToken\":\"next/token\",\"totalBytesRewritten\":\"10\",\"objectSize\":\"20\"}",
+    )
+    let rewrite_second: http.StubRoute = http.StubRoute.text(
+        .Post,
+        .Target { target: "/storage/v1/b/src/o/a%2Fone/rewriteTo/b/dst/o/b%2Ftwo?rewriteToken=next%2Ftoken" },
+        200u16,
+        "{\"done\":true,\"totalBytesRewritten\":\"20\",\"objectSize\":\"20\",\"resource\":${writes_meta_json("dst", "b/two", "9", 20u64)}}",
+    )
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(move copy_route)
+        .with_route(move rewrite_first)
+        .with_route(move rewrite_second)
+    provide { http.Client.Stub(move config) } {
+        let client: StorageClient = StorageClient.new()
+        let src: GcsUri = parse_gs_uri("gs://src/a/one")?
+        let dst: GcsUri = parse_gs_uri("gs://dst/b/two")?
+        let token: AccessToken = writes_test_token("tok")
+        let copied: ObjectMeta = copy_object(client, src, dst, WritePreconditions { if_generation_match: .Some(7i64) }, token)?
+        assert copied.generation == 8i64
+        let first: RewriteResult = rewrite_object_step(client, src, dst, .None, WritePreconditions {}, token)?
+        assert !first.done
+        assert first.rewrite_token == .Some("next/token")
+        assert first.total_bytes_rewritten == 10u64
+        assert first.object_size == 20u64
+        let second: RewriteResult = rewrite_object_step(client, src, dst, first.rewrite_token, WritePreconditions {}, token)?
+        assert second.done
+        assert second.total_bytes_rewritten == 20u64
+        assert second.resource is .Some(meta) && meta.generation == 9i64
+    }
+}
+
+test "compose validates body and rejects zero and thirty-three sources" {
+    let route: http.StubRoute = http.StubRoute.text(
+        .Post,
+        .Target { target: "/storage/v1/b/dst/o/joined/compose" },
+        200u16,
+        writes_meta_json("dst", "joined", "10", 6u64),
+    )
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move route)
+    provide { http.Client.Stub(move config) } {
+        let client: StorageClient = StorageClient.new()
+        let dst: GcsUri = parse_gs_uri("gs://dst/joined")?
+        let token: AccessToken = writes_test_token("tok")
+        let sources: [ComposeSource; 2] = [
+            ComposeSource { name: "a", generation: .Some(3i64) },
+            ComposeSource { name: "b/quoted\"name", if_generation_match: .Some(4i64) },
+        ]
+        let composed: ObjectMeta = compose_objects(client, sources, dst, "text/plain", WritePreconditions {}, token)?
+        assert composed.generation == 10i64
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests[0].body is http.ClientBody.Json { data }
+            && data.contains("\"generation\":\"3\"")
+            && data.contains("\"ifGenerationMatch\":\"4\"")
+            && data.contains("b/quoted\\\"name")
+
+        let empty: Vec<ComposeSource> = []
+        let zero: Result<ObjectMeta, WriteError> = try compose_objects(client, empty.view_of(), dst, "text/plain", WritePreconditions {}, token)
+        assert zero is .Err(WriteError.InvalidComposeSourceCount)
+        let too_many: Vec<ComposeSource> = []
+        for _ in 0u64..33u64 { too_many.push(ComposeSource { name: "x" }) }
+        let over: Result<ObjectMeta, WriteError> = try compose_objects(client, too_many.view_of(), dst, "text/plain", WritePreconditions {}, token)
+        assert over is .Err(WriteError.InvalidComposeSourceCount)
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+priv fn writes_golden_options() -> SignedUrlOptions {
+    SignedUrlOptions {
+        method: "GET",
+        bucket: "example-bucket",
+        object: "cat.jpeg",
+        service_account_email: "example@example-project.iam.gserviceaccount.com",
+        timestamp_unix_s: 1_575_227_339i64,
+        expires_seconds: 3600u64,
+    }
+}
+
+test "Google Cloud V4 canonical request and string-to-sign golden vector" {
+    let opts: SignedUrlOptions = writes_golden_options()
+    let (request, signed, scope, query): (str, str, str, str) = canonical_request(opts)?
+    let expected_query: str = "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=example%40example-project.iam.gserviceaccount.com%2F20191201%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20191201T190859Z&X-Goog-Expires=3600&X-Goog-SignedHeaders=host"
+    let expected_request: str = "GET\n/example-bucket/cat.jpeg\n$expected_query\nhost:storage.googleapis.com\n\nhost\nUNSIGNED-PAYLOAD"
+    assert request == expected_request
+    assert signed == "host"
+    assert scope == "20191201/auto/storage/goog4_request"
+    assert query == expected_query
+    let to_sign: str = string_to_sign(opts, request)?
+    assert to_sign == "GOOG4-RSA-SHA256\n20191201T190859Z\n20191201/auto/storage/goog4_request\n0b0e04a937175beb4d4fcc6cc585509cfd18bcb1bc4dc4370afa1844d3023354"
+    let url: str = finalize_signed_url(opts, "AABB00")?
+    assert url == "https://storage.googleapis.com/example-bucket/cat.jpeg?$expected_query&X-Goog-Signature=aabb00"
+}
+
+test "V4 canonicalization folds headers sorts query and bounds expiry" {
+    let opts: SignedUrlOptions = SignedUrlOptions {
+        method: "PUT",
+        bucket: "bucket",
+        object: "dir/a b?#%",
+        service_account_email: "signer@example.com",
+        timestamp_unix_s: 1_575_227_339i64,
+        expires_seconds: V4_MAX_EXPIRES_SECONDS,
+        headers: [("X-Goog-Meta-Test", "  first \t value\r\nsecond  "), ("Content-Type", "text/plain")],
+        query_params: [("z", "last"), ("a", "x y"), ("a", "x&y")],
+    }
+    let (request, signed, _scope, _query): (str, str, str, str) = canonical_request(opts)?
+    assert signed == "content-type;host;x-goog-meta-test"
+    assert request.contains("/bucket/dir/a%20b%3F%23%25\n")
+    assert request.contains("content-type:text/plain\nhost:storage.googleapis.com\nx-goog-meta-test:first value second\n")
+    assert request.contains("a=x%20y&a=x%26y&z=last")
+    assert request.contains("X-Goog-Expires=604800")
+
+    let too_long: SignedUrlOptions = SignedUrlOptions {
+        bucket: "bucket",
+        service_account_email: "signer@example.com",
+        timestamp_unix_s: 1_575_227_339i64,
+        expires_seconds: V4_MAX_EXPIRES_SECONDS + 1u64,
+    }
+    let outcome: Result<(str, str, str, str), StorageError> = try canonical_request(too_long)
+    assert outcome is .Err(StorageError.InvalidRequest)
+    let zero: SignedUrlOptions = SignedUrlOptions {
+        bucket: "bucket",
+        service_account_email: "signer@example.com",
+        timestamp_unix_s: 1_575_227_339i64,
+        expires_seconds: 0u64,
+    }
+    assert (try canonical_request(zero)) is .Err(StorageError.InvalidRequest)
+}
+
+test "V4Signer hook finalizes signature and signBlob helpers round-trip payload" {
+    let opts: SignedUrlOptions = writes_golden_options()
+    provide { WritesTestSigner } {
+        let url: str = sign_url(opts)?
+        assert url.ends_with("&X-Goog-Signature=abcd")
+    }
+    let request: http.ClientRequest = sign_blob_request(
+        "signer@example.com",
+        b"sign me",
+        writes_test_token("iam-secret"),
+        "https://iam.test/",
+    )?
+    assert request.method == .Post
+    assert request.url == "https://iam.test/v1/projects/-/serviceAccounts/signer%40example.com:signBlob"
+    assert request.headers.get("Authorization") == .Some("Bearer iam-secret")
+    assert request.body is http.ClientBody.Json { data } && data == "{\"payload\":\"c2lnbiBtZQ==\"}"
+    let signature: Vec<u8> = parse_sign_blob_response(b"{\"keyId\":\"key-1\",\"signedBlob\":\"q80=\"}")?
+    assert signature.eq(b"\xab\xcd")
+}
+
+test "service-account JSON extracts fields and redacts private key" {
+    let body: [u8] = b"{\"type\":\"service_account\",\"project_id\":\"project-1\",\"private_key_id\":\"key-1\",\"private_key\":\"-----BEGIN PRIVATE KEY-----\\nsecret-key-material\\n-----END PRIVATE KEY-----\\n\",\"client_email\":\"signer@example.com\",\"token_uri\":\"https://oauth2.googleapis.com/token\"}"
+    let account: ServiceAccountKey = parse_service_account_json(body)?
+    assert account.client_email == "signer@example.com"
+    assert account.private_key_id == "key-1"
+    assert account.token_uri == "https://oauth2.googleapis.com/token"
+    assert account.project_id == "project-1"
+    assert std.Redacted.eq_str(account.private_key_pem, "-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n")
+    let rendered: str = std.text.show(account)
+    assert !rendered.contains("secret-key-material")
+    assert rendered.contains("<REDACTED>")
+    assert (try parse_service_account_json(b"{} trailing")) is .Err(StorageError.InvalidObjectJson { .. })
+}
+
+@overflow(wrap)
+priv fn writes_test_random(mut state: u64) -> u64 {
+    state += 0x9e3779b97f4a7c15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+priv fn writes_range_fails(value: str) -> bool {
+    (try parse_resumable_range(value)) is .Err(_)
+}
+
+priv fn writes_account_fails(body: [u8]) -> bool {
+    (try parse_service_account_json(body)) is .Err(_)
+}
+
+test "seeded resumable range and service-account parser fuzz never traps" (seed: u64) {
+    let state: u64 = seed ^ 0x4743505f57524954u64
+    for _ in 0u64..96u64 {
+        let len: u64 = writes_test_random(mut state) % 128u64
+        let bytes: Vec<u8> = Vec.with_capacity_u8(len)
+        for _ in 0u64..len { bytes.push(writes_test_random(mut state).to_u8()) }
+        let ascii: Vec<u8> = Vec.with_capacity_u8(len)
+        for b in bytes { ascii.push(b % 128u8) }
+        let text: str = std.text.from_utf8_slice(ascii.view_of())?
+        assert writes_range_fails(text) == writes_range_fails(text)
+        assert writes_account_fails(bytes.view_of()) == writes_account_fails(bytes.view_of())
+    }
+}
+
+test "seeded V4 options fuzz is deterministic and never traps" (seed: u64) {
+    let state: u64 = seed ^ 0x4743505f56345f55u64
+    for i in 0u64..64u64 {
+        let bucket_len: u64 = writes_test_random(mut state) % 24u64
+        let object_len: u64 = writes_test_random(mut state) % 48u64
+        let bucket_bytes: Vec<u8> = Vec.with_capacity_u8(bucket_len)
+        let object_bytes: Vec<u8> = Vec.with_capacity_u8(object_len)
+        for _ in 0u64..bucket_len { bucket_bytes.push((writes_test_random(mut state) % 128u64).to_u8()) }
+        for _ in 0u64..object_len { object_bytes.push((writes_test_random(mut state) % 128u64).to_u8()) }
+        let bucket: str = std.text.from_utf8_slice(bucket_bytes.view_of())?
+        let object: str = std.text.from_utf8_slice(object_bytes.view_of())?
+        let opts: SignedUrlOptions = SignedUrlOptions {
+            method: if i % 2u64 == 0u64 { "GET" } else { "PUT" },
+            bucket,
+            object,
+            service_account_email: "signer@example.com",
+            timestamp_unix_s: 1_575_227_339i64,
+            expires_seconds: writes_test_random(mut state) % (V4_MAX_EXPIRES_SECONDS + 2u64),
+        }
+        let first: Result<(str, str, str, str), StorageError> = try canonical_request(opts)
+        let second: Result<(str, str, str, str), StorageError> = try canonical_request(opts)
+        assert first == second
+        if first is .Ok((request, _signed, _scope, query)) {
+            assert string_to_sign(opts, request)?.starts_with(V4_SIGNING_ALGORITHM)
+            let url: str = finalize_signed_url(opts, "aa")?
+            assert url.contains("?$query&X-Goog-Signature=aa")
+        }
+    }
+}

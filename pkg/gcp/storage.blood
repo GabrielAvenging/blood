@@ -1,0 +1,233 @@
+/// Google Cloud Storage JSON API reads with strict `gs://` parsing, response-size limits,
+/// generation pinning, and change-only polling for control-plane configuration objects.
+namespace gcp;
+
+pub const DEFAULT_STORAGE_BASE_URL: str = "https://storage.googleapis.com";
+pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 67108864u64;
+pub const DEFAULT_STORAGE_MAX_RETRIES: u64 = 3u64;
+priv const STORAGE_METADATA_MAX_BYTES: u64 = 1048576u64;
+priv const DEFAULT_STORAGE_TIMEOUT_MS: u64 = 5000u64;
+
+/// A parsed Cloud Storage object URI.
+@derive(std.Eq, std.Show)
+pub struct GcsUri {
+    pub bucket: str,
+    pub object: str,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum UriError {
+    InvalidScheme,
+    MissingObject,
+    EmptyBucket,
+    EmptyObject,
+    ParentTraversal,
+    ControlByte { at: u64 },
+}
+
+priv fn validate_uri_component(text: str, empty_error: UriError) fails { UriError } {
+    if text.len() == 0u64 { fail empty_error }
+    let bytes: [u8] = text
+    for i in 0u64..bytes.len() {
+        if bytes[i] < 32u8 || bytes[i] == 127u8 { fail UriError.ControlByte { at: i } }
+        if bytes[i] == '.' && i + 1u64 < bytes.len() && bytes[i + 1u64] == '.' {
+            fail UriError.ParentTraversal
+        }
+    }
+}
+
+/// Strictly parses `gs://bucket/object`, requiring both components and refusing `..` and controls.
+pub fn parse_gs_uri(uri: str) -> GcsUri fails { UriError } {
+    if !uri.starts_with("gs://") { fail UriError.InvalidScheme }
+    let rest: str = uri[5u64..]
+    let at: u64 = rest.find("/") ?? fail UriError.MissingObject
+    let bucket: str = rest[0u64..at]
+    let object: str = rest[at + 1u64..]
+    validate_uri_component(bucket, UriError.EmptyBucket)?
+    validate_uri_component(object, UriError.EmptyObject)?
+    GcsUri { bucket: bucket.clone(), object: object.clone() }
+}
+
+/// Percent-encodes every byte except RFC 3986 unreserved characters; `/` becomes `%2F`.
+pub fn percent_encode_object(object: str) -> str {
+    gcp_percent_encode(object)
+}
+
+/// Object resource metadata. GCS encodes integer fields as decimal strings; numeric JSON is accepted too.
+@derive(std.Eq, std.Show)
+pub struct ObjectMeta {
+    pub bucket: str,
+    pub name: str,
+    pub generation: i64,
+    pub metageneration: i64,
+    pub size: u64,
+    pub content_type: str,
+    pub md5_hash: str,
+    pub etag: str,
+    pub updated: str,
+}
+
+/// Storage failures never include authorization headers, tokens, or response bodies.
+@derive(std.Eq, std.Show)
+pub enum StorageError {
+    InvalidObjectJson { at: u64 },
+    InvalidNumber { field: str },
+    InvalidRequest,
+    Transport,
+    HttpStatus { status: u16 },
+    ObjectTooLarge { max: u64 },
+    InvalidGeneration,
+    InvalidGenerationHeader,
+    GenerationMismatch { expected: i64, actual: i64 },
+}
+
+/// Validates a complete JSON value before extracting fields, rejecting concatenated documents.
+priv fn storage_validate_json(body: [u8]) fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    root.skip_value()?
+    if !root.at_end() {
+        fail std.json.Bad { at: root.offset(), expected: "end of JSON document", found: .Other }
+    }
+}
+
+priv fn storage_i64_field(root: std.json.Cursor, key: str, fallback: i64) -> i64 fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let .Some(value) = root.opt_field(key)? else { return fallback }
+    match value.kind()? {
+        .Str => std.num.parse_i64(value.as_str()?)?,
+        _ => value.as_i64()?,
+    }
+}
+
+priv fn storage_u64_field(root: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let .Some(value) = root.opt_field(key)? else { return fallback }
+    match value.kind()? {
+        .Str => std.num.parse_u64(value.as_str()?)?,
+        _ => value.as_u64()?,
+    }
+}
+
+/// Parses a GCS object resource. `generation` is required; absent optional metadata uses zero values.
+pub fn parse_object_meta_json(body: [u8]) -> ObjectMeta fails { StorageError } {
+    try {
+        storage_validate_json(body)?
+        let root: std.json.Cursor = std.json.Cursor.new(body)
+        let generation: i64 = storage_i64_field(root, "generation", std.i64.MIN)?
+        if generation == std.i64.MIN || generation < 0i64 { fail StorageError.InvalidGeneration }
+        ObjectMeta {
+            bucket: root.str_or("bucket", "")?,
+            name: root.str_or("name", "")?,
+            generation,
+            metageneration: storage_i64_field(root, "metageneration", 0i64)?,
+            size: storage_u64_field(root, "size", 0u64)?,
+            content_type: root.str_or("contentType", "")?,
+            md5_hash: root.str_or("md5Hash", "")?,
+            etag: root.str_or("etag", "")?,
+            updated: root.str_or("updated", "")?,
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail StorageError.InvalidObjectJson { at },
+        std.Malformed { .. } | std.Overflow {} => fail StorageError.InvalidNumber { field: "integer metadata" },
+        _ => ?,
+    }
+}
+
+/// Cloud Storage request limits and endpoint configuration.
+@derive(std.Eq, std.Show)
+pub struct StorageConfig {
+    pub base_url: str = DEFAULT_STORAGE_BASE_URL,
+    pub max_object_bytes: u64 = DEFAULT_MAX_OBJECT_BYTES,
+    pub max_retries: u64 = DEFAULT_STORAGE_MAX_RETRIES,
+    pub timeout_ms: u64 = DEFAULT_STORAGE_TIMEOUT_MS,
+}
+
+pub fn StorageConfig.default() -> StorageConfig {
+    StorageConfig {}
+}
+
+/// Stateless GCS client. Change-only polling returns the newly pinned body, or `None` if unchanged.
+pub struct StorageClient {
+    pub config: StorageConfig = StorageConfig.default(),
+}
+
+pub fn StorageClient.new(move config: StorageConfig = StorageConfig.default()) -> StorageClient {
+    StorageClient { config }
+}
+
+priv fn storage_object_url(config: StorageConfig, uri: GcsUri) -> str {
+    let base: str = write_base_url(config.base_url)
+    "${base}/storage/v1/b/${gcp_percent_encode(uri.bucket)}/o/${percent_encode_object(uri.object)}"
+}
+
+priv fn storage_request(url: str, token: AccessToken, timeout_ms: u64, max_bytes: u64) -> http.ClientRequest fails { StorageError } {
+    try {
+        let raw_token: view str = std.Redacted.expose<str>(token.token)
+        http.ClientRequest.get(url)
+            .with_bearer(raw_token)?
+            .with_timeout(gcp_timeout(timeout_ms))
+            .with_max_response_bytes(max_bytes)
+    } catch {
+        _ => fail StorageError.InvalidRequest,
+    }
+}
+
+priv fn storage_execute(config: StorageConfig, url: str, token: AccessToken, max_bytes: u64) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { StorageError } {
+    let attempt: u64 = 0u64
+    loop {
+        let req: http.ClientRequest = storage_request(url, token, config.timeout_ms, max_bytes)?
+        let outcome: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+        match move outcome {
+            .Err(err) => {
+                if err is http.ClientError.Response { kind: http.ResponseError.BodyTooLarge { .. }, .. } {
+                    fail StorageError.ObjectTooLarge { max: max_bytes }
+                }
+                if !err.is_retryable() || attempt >= config.max_retries { fail StorageError.Transport }
+            },
+            .Ok(resp) => {
+                if resp.status == 200u16 { return resp }
+                if !gcp_retryable_status(resp.status) || attempt >= config.max_retries {
+                    fail StorageError.HttpStatus { status: resp.status }
+                }
+            },
+        }
+        gcp_retry_sleep(attempt)
+        attempt += 1u64
+    }
+}
+
+/// Fetches the complete object resource metadata document.
+pub fn StorageClient.get_metadata(client: StorageClient, uri: GcsUri, token: AccessToken) -> ObjectMeta needs { http.Client, std.sys.Clock } fails { StorageError } {
+    let resp: http.ClientResponse = storage_execute(client.config, storage_object_url(client.config, uri), token, STORAGE_METADATA_MAX_BYTES)?
+    parse_object_meta_json(resp.body.view_of())?
+}
+
+/// Downloads the object's current bytes without pinning a generation.
+pub fn StorageClient.download(client: StorageClient, uri: GcsUri, token: AccessToken) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { StorageError } {
+    let url: str = "${storage_object_url(client.config, uri)}?alt=media"
+    let resp: http.ClientResponse = storage_execute(client.config, url, token, client.config.max_object_bytes)?
+    resp.body
+}
+
+/// Downloads exactly `generation` and validates `x-goog-generation` when the server returns it.
+pub fn StorageClient.download_generation(client: StorageClient, uri: GcsUri, generation: i64, token: AccessToken) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { StorageError } {
+    if generation < 0i64 { fail StorageError.InvalidGeneration }
+    let url: str = "${storage_object_url(client.config, uri)}?alt=media&generation=$generation"
+    let resp: http.ClientResponse = storage_execute(client.config, url, token, client.config.max_object_bytes)?
+    if resp.header("x-goog-generation") is .Some(raw) {
+        let actual: i64 = try {
+            std.num.parse_i64(raw)?
+        } catch {
+            std.Malformed { .. } | std.Overflow {} => fail StorageError.InvalidGenerationHeader,
+        }
+        if actual != generation {
+            fail StorageError.GenerationMismatch { expected: generation, actual }
+        }
+    }
+    resp.body
+}
+
+/// Reads metadata first and downloads only when its generation differs from `last_generation`.
+pub fn StorageClient.poll_if_changed(client: StorageClient, uri: GcsUri, last_generation: i64, token: AccessToken) -> Option<Vec<u8>> needs { http.Client, std.sys.Clock } fails { StorageError } {
+    let meta: ObjectMeta = client.get_metadata(uri, token)?
+    if meta.generation == last_generation { return .None }
+    .Some(client.download_generation(uri, meta.generation, token)?)
+}

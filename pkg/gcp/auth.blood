@@ -1,0 +1,192 @@
+/// Google Compute Engine metadata-server access tokens with redacted storage, refresh skew,
+/// bounded request deadlines, and deterministic bounded retries.
+namespace gcp;
+
+pub const DEFAULT_METADATA_HOST: str = "169.254.169.254";
+pub const GCE_METADATA_HOST_ENV: str = "GCE_METADATA_HOST";
+pub const DEFAULT_SERVICE_ACCOUNT: str = "default";
+
+priv const METADATA_TOKEN_PATH: str = "/computeMetadata/v1/instance/service-accounts";
+priv const METADATA_MAX_RESPONSE_BYTES: u64 = 65536u64;
+priv const DEFAULT_TOKEN_TIMEOUT_MS: u64 = 5000u64;
+priv const DEFAULT_TOKEN_MAX_RETRIES: u64 = 3u64;
+
+/// A metadata-server access token. Derived `Show` prints `token` as `<REDACTED>`.
+@derive(std.Show)
+pub struct AccessToken {
+    pub token: std.Redacted<str>,
+    pub token_type: str,
+    pub expires_at_unix_s: i64,
+}
+
+/// Authentication failures never contain the token or the response body.
+@derive(std.Eq, std.Show, Copy)
+pub enum AuthError {
+    InvalidTokenJson { at: u64 },
+    EmptyToken,
+    InvalidExpiry,
+    InvalidRequest,
+    Transport,
+    HttpStatus { status: u16 },
+    BadMetadataFlavor,
+}
+
+/// Parses `{access_token, expires_in, token_type}` from one metadata response document.
+/// `token_type` defaults to `Bearer`; expiry addition saturates instead of overflowing.
+pub fn parse_metadata_token_json(body: [u8], now_unix_s: i64) -> AccessToken fails { AuthError } {
+    try {
+        storage_validate_json(body)?
+        let root: std.json.Cursor = std.json.Cursor.new(body)
+        let token: str = root.field("access_token")?.as_str()?
+        if token.len() == 0u64 { fail AuthError.EmptyToken }
+        let expires_in: i64 = root.field("expires_in")?.as_i64()?
+        if expires_in <= 0i64 { fail AuthError.InvalidExpiry }
+        let token_type: str = root.str_or("token_type", "Bearer")?
+        AccessToken {
+            token: std.Redacted.new<str>(move token),
+            token_type,
+            expires_at_unix_s: std.i64.saturating_add(now_unix_s, expires_in),
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail AuthError.InvalidTokenJson { at },
+        _ => ?,
+    }
+}
+
+/// RFC 3986 component encoding, optionally preserving `/` for object paths.
+priv fn gcp_percent_encode(text: str, preserve_slash: bool = false) -> str {
+    let bytes: [u8] = text
+    let out: str = std.text.with_capacity(bytes.len())
+    let hex: str = "0123456789ABCDEF"
+    for b in bytes {
+        let unreserved: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if unreserved || (preserve_slash && b == '/') {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("%")
+            out.push_scalar(hex.byte((b >> 4u8).to_u64()).to_u32())
+            out.push_scalar(hex.byte((b & 15u8).to_u64()).to_u32())
+        }
+    }
+    out
+}
+
+priv fn gcp_retryable_status(status: u16) -> bool {
+    status == 408u16 || status == 425u16 || status == 429u16 || status == 500u16
+        || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn gcp_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+}
+
+priv fn gcp_retry_sleep(attempt: u64) needs { std.sys.Clock } {
+    let shift: u64 = if attempt > 3u64 { 3u64 } else { attempt }
+    let delay_ms: u64 = 100u64 * (1u64 << shift)
+    std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+}
+
+/// Token cache and metadata request settings. `refresh_skew_s` defaults to 60 seconds.
+pub struct TokenCache {
+    pub metadata_host: str = DEFAULT_METADATA_HOST,
+    pub service_account: str = DEFAULT_SERVICE_ACCOUNT,
+    pub refresh_skew_s: i64 = 60i64,
+    pub timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
+    pub max_retries: u64 = DEFAULT_TOKEN_MAX_RETRIES,
+    priv cached: Option<AccessToken> = .None,
+}
+
+pub fn TokenCache.new() -> TokenCache {
+    TokenCache {}
+}
+
+/// Loads a cache with `GCE_METADATA_HOST` overriding the default link-local host when non-empty.
+pub fn TokenCache.from_env() -> TokenCache needs { std.sys.Env } {
+    let cache: TokenCache = TokenCache.new()
+    if std.sys.Env.var(GCE_METADATA_HOST_ENV) is .Some(host) {
+        if host.trim().len() > 0u64 { cache.metadata_host = host.trim() }
+    }
+    cache
+}
+
+/// Returns a cached token only while more than `refresh_skew_s` remains before expiry.
+pub fn TokenCache.cached_token(cache: TokenCache, now_unix_s: i64) -> Option<AccessToken> {
+    match cache.cached {
+        .None => .None,
+        .Some(token) => {
+            let skew: i64 = if cache.refresh_skew_s < 0i64 { 0i64 } else { cache.refresh_skew_s }
+            if std.i64.saturating_add(now_unix_s, skew) < token.expires_at_unix_s {
+                .Some(token.clone())
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn metadata_token_url(cache: TokenCache, scopes: [str]) -> str {
+    let base: str = cache.metadata_host.trim()
+    let host: str = if base.ends_with("/") { base[0u64..base.len() - 1u64].clone() } else { base.clone() }
+    let url: str = "http://${host}${METADATA_TOKEN_PATH}/${cache.service_account}/token"
+    if scopes.len() == 0u64 { return url }
+    url.push("?scopes=")
+    for i in 0u64..scopes.len() {
+        if i > 0u64 { url.push("%2C") }
+        url.push(gcp_percent_encode(scopes[i]))
+    }
+    url
+}
+
+priv fn fetch_metadata_token(cache: TokenCache, scopes: [str], now_unix_s: i64) -> AccessToken needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let url: str = metadata_token_url(cache, scopes)
+    let attempt: u64 = 0u64
+    loop {
+        let req: http.ClientRequest = try {
+            http.ClientRequest.get(url)
+                .with_header("Metadata-Flavor", "Google")?
+                .with_timeout(gcp_timeout(cache.timeout_ms))
+                .with_max_response_bytes(METADATA_MAX_RESPONSE_BYTES)
+        } catch {
+            _ => fail AuthError.InvalidRequest,
+        }
+        let outcome: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+        match move outcome {
+            .Err(err) => {
+                if !err.is_retryable() || attempt >= cache.max_retries { fail AuthError.Transport }
+            },
+            .Ok(resp) => {
+                if resp.status == 200u16 {
+                    let flavor: Option<str> = resp.header("Metadata-Flavor")
+                    if flavor is .None || (flavor ?? "") != "Google" { fail AuthError.BadMetadataFlavor }
+                    return parse_metadata_token_json(resp.body.view_of(), now_unix_s)?
+                }
+                if !gcp_retryable_status(resp.status) || attempt >= cache.max_retries {
+                    fail AuthError.HttpStatus { status: resp.status }
+                }
+            },
+        }
+        gcp_retry_sleep(attempt)
+        attempt += 1u64
+    }
+}
+
+/// Gets a non-expiring token from cache or fetches and caches one from the metadata server.
+pub fn TokenCache.get_token(mut cache: TokenCache, scopes: [str] = []) -> AccessToken needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let now_unix_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    if cache.cached_token(now_unix_s) is .Some(token) { return token }
+    let token: AccessToken = fetch_metadata_token(cache, scopes, now_unix_s)?
+    cache.cached = .Some(token.clone())
+    token
+}
+
+/// Transport policy solely for a dedicated metadata-server `http.ClientFetch` scope.
+/// Both switches apply scope-wide, not per host: do not reuse that scope for application calls.
+pub fn metadata_fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}

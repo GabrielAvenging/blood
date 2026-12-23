@@ -1,0 +1,310 @@
+/// Google Cloud Storage simple and resumable uploads. Non-idempotent requests are not retried
+/// automatically; callers resume interrupted sessions from the server-confirmed byte offset.
+namespace gcp;
+
+pub const DEFAULT_UPLOAD_BASE_URL: str = "https://storage.googleapis.com";
+pub const RESUMABLE_CHUNK_ALIGNMENT: u64 = 262144u64;
+priv const UPLOAD_METADATA_MAX_BYTES: u64 = 1048576u64;
+
+/// Preconditions shared by object writes. Generation zero means put-if-absent.
+@derive(std.Eq, std.Show, Copy)
+pub struct WritePreconditions {
+    pub if_generation_match: Option<i64> = .None,
+    pub if_metageneration_match: Option<i64> = .None,
+    pub if_generation_not_match: Option<i64> = .None,
+}
+
+/// Failures introduced by write, resumable-upload, and management operations.
+/// `Storage` preserves failures produced by the existing read/metadata implementation.
+@derive(std.Eq, std.Show)
+pub enum WriteError {
+    Storage { error: StorageError },
+    PreconditionFailed,
+    NotFound,
+    InvalidRequest,
+    Transport,
+    HttpStatus { status: u16 },
+    MissingUploadSession,
+    InvalidResumeOffset,
+    InvalidChunkAlignment,
+    InvalidChunkOffset,
+    InvalidChunkSize,
+    UnexpectedUploadStatus { status: u16 },
+    InvalidComposeSourceCount,
+    InvalidRewriteResponse,
+}
+
+/// Mutable state for one resumable upload session. `total_size: None` selects unknown-length
+/// Content-Range requests; `offset` is always the next byte the server expects. The session URI
+/// is an authentication capability and is always redacted from `Show` output.
+@derive(std.Show)
+pub struct ResumableUpload {
+    pub session_uri: std.Redacted<str>,
+    pub total_size: Option<u64>,
+    pub offset: u64,
+    pub content_type: str,
+}
+
+/// A resumable request either needs more bytes at `offset` or has completed with object metadata.
+@derive(std.Eq, std.Show)
+pub enum ResumableUploadResult {
+    Incomplete { offset: u64 },
+    Complete { meta: ObjectMeta },
+}
+
+priv fn write_base_url(base_url: str) -> str {
+    let base: str = base_url.trim()
+    if base.len() == 0u64 { return "" }
+    if base.ends_with("/") { base[0u64..base.len() - 1u64].clone() } else { base.clone() }
+}
+
+priv fn write_object_path(uri: GcsUri) -> str {
+    "/storage/v1/b/${gcp_percent_encode(uri.bucket)}/o/${percent_encode_object(uri.object)}"
+}
+
+priv fn write_upload_path(uri: GcsUri, upload_type: str) -> str {
+    "/upload/storage/v1/b/${gcp_percent_encode(uri.bucket)}/o?uploadType=$upload_type&name=${percent_encode_object(uri.object)}"
+}
+
+priv fn write_validate_precondition(value: i64) fails { WriteError } {
+    if value < 0i64 { fail WriteError.InvalidRequest }
+}
+
+/// Appends preconditions in stable API order.
+priv fn write_append_preconditions(url: str, preconds: WritePreconditions) -> str fails { WriteError } {
+    let out: str = url.clone()
+    let has_query: bool = out.contains("?")
+    if preconds.if_generation_match is .Some(value) {
+        write_validate_precondition(value)?
+        out.push(if has_query { "&" } else { "?" })
+        has_query = true
+        out.push("ifGenerationMatch=$value")
+    }
+    if preconds.if_metageneration_match is .Some(value) {
+        write_validate_precondition(value)?
+        out.push(if has_query { "&" } else { "?" })
+        has_query = true
+        out.push("ifMetagenerationMatch=$value")
+    }
+    if preconds.if_generation_not_match is .Some(value) {
+        write_validate_precondition(value)?
+        out.push(if has_query { "&" } else { "?" })
+        out.push("ifGenerationNotMatch=$value")
+    }
+    out
+}
+
+priv fn write_request(client: StorageClient, method: http.Method, url: str, token: AccessToken) -> http.ClientRequest fails { WriteError } {
+    try {
+        let raw_token: view str = std.Redacted.expose<str>(token.token)
+        http.ClientRequest.new(method, url)
+            .with_bearer(raw_token)?
+            .with_timeout(gcp_timeout(client.config.timeout_ms))
+            .with_max_response_bytes(UPLOAD_METADATA_MAX_BYTES)
+    } catch {
+        _ => fail WriteError.InvalidRequest,
+    }
+}
+
+priv fn write_execute(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { WriteError } {
+    let max_bytes: u64 = req.max_response_bytes
+    let outcome: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+    match move outcome {
+        .Ok(resp) => resp,
+        .Err(err) => {
+            if err is http.ClientError.Response { kind: http.ResponseError.BodyTooLarge { .. }, .. } {
+                fail WriteError.Storage { error: StorageError.ObjectTooLarge { max: max_bytes } }
+            }
+            fail WriteError.Transport
+        },
+    }
+}
+
+priv fn write_status_error(status: u16) -> WriteError {
+    if status == 412u16 { WriteError.PreconditionFailed }
+    else if status == 404u16 { WriteError.NotFound }
+    else { WriteError.HttpStatus { status } }
+}
+
+priv fn write_parse_meta(body: [u8]) -> ObjectMeta fails { WriteError } {
+    try {
+        parse_object_meta_json(body)?
+    } catch {
+        err => fail WriteError.Storage { error: err },
+    }
+}
+
+/// Uploads one complete object with `uploadType=media`.
+pub fn upload_simple(
+    client: StorageClient,
+    upload_base_url: str,
+    uri: GcsUri,
+    content_type: str,
+    data: [u8],
+    preconds: WritePreconditions,
+    token: AccessToken,
+) -> ObjectMeta needs { http.Client } fails { WriteError } {
+    let base: str = write_base_url(upload_base_url)
+    if base.len() == 0u64 { fail WriteError.InvalidRequest }
+    let path: str = write_upload_path(uri, "media")
+    let url: str = write_append_preconditions("$base$path", preconds)?
+    let req: http.ClientRequest = try {
+        write_request(client, .Post, url, token)?
+            .with_header("Content-Type", content_type)?
+            .with_bytes_body(std.slice.to_vec(data))
+    } catch {
+        _ => fail WriteError.InvalidRequest,
+    }
+    let resp: http.ClientResponse = write_execute(req)?
+    if resp.status != 200u16 && resp.status != 201u16 { fail write_status_error(resp.status) }
+    write_parse_meta(resp.body.view_of())?
+}
+
+/// Starts a resumable upload and captures the opaque session URI from `Location`.
+pub fn start_resumable_upload(
+    client: StorageClient,
+    upload_base_url: str,
+    uri: GcsUri,
+    content_type: str,
+    total_size: Option<u64>,
+    preconds: WritePreconditions,
+    token: AccessToken,
+) -> ResumableUpload needs { http.Client } fails { WriteError } {
+    let base: str = write_base_url(upload_base_url)
+    if base.len() == 0u64 { fail WriteError.InvalidRequest }
+    let path: str = write_upload_path(uri, "resumable")
+    let url: str = write_append_preconditions("$base$path", preconds)?
+    let req: http.ClientRequest = try {
+        let built: http.ClientRequest = write_request(client, .Post, url, token)?
+            .with_header("X-Upload-Content-Type", content_type)?
+        if total_size is .Some(size) {
+            built.with_header("X-Upload-Content-Length", "$size")?
+        } else {
+            built
+        }
+    } catch {
+        _ => fail WriteError.InvalidRequest,
+    }
+    let resp: http.ClientResponse = write_execute(req)?
+    if resp.status != 200u16 && resp.status != 201u16 { fail write_status_error(resp.status) }
+    let .Some(session_uri) = resp.header("Location") else { fail WriteError.MissingUploadSession }
+    if session_uri.trim().len() == 0u64 { fail WriteError.MissingUploadSession }
+    ResumableUpload {
+        session_uri: std.Redacted.new<str>(session_uri.clone()),
+        total_size,
+        offset: 0u64,
+        content_type: content_type.clone(),
+    }
+}
+
+/// Parses a resumable `Range: bytes=0-end` response into the next expected offset.
+pub fn parse_resumable_range(value: str) -> u64 fails { WriteError } {
+    let trimmed: str = value.trim()
+    if !trimmed.starts_with("bytes=0-") || trimmed.len() <= 8u64 { fail WriteError.InvalidResumeOffset }
+    let end: u64 = try {
+        std.num.parse_u64(trimmed[8u64..])?
+    } catch {
+        _ => fail WriteError.InvalidResumeOffset,
+    }
+    if end == std.u64.MAX { fail WriteError.InvalidResumeOffset }
+    end + 1u64
+}
+
+priv fn resumable_offset(resp: http.ClientResponse) -> u64 fails { WriteError } {
+    match resp.header("Range") {
+        .None => 0u64,
+        .Some(range) => parse_resumable_range(range)?,
+    }
+}
+
+priv fn upload_range(upload: ResumableUpload, end: u64, final_chunk: bool) -> str {
+    let total: str = if upload.total_size is .Some(size) {
+        "$size"
+    } else if final_chunk {
+        "${end + 1u64}"
+    } else {
+        "*"
+    }
+    "bytes ${upload.offset}-$end/$total"
+}
+
+/// Uploads the next chunk. Every non-final chunk must be a positive multiple of 256 KiB.
+pub fn upload_chunk(
+    client: StorageClient,
+    mut upload: ResumableUpload,
+    data: [u8],
+    final_chunk: bool,
+    token: AccessToken,
+) -> ResumableUploadResult needs { http.Client } fails { WriteError } {
+    if data.len() == 0u64 { fail WriteError.InvalidChunkSize }
+    if !final_chunk && data.len() % RESUMABLE_CHUNK_ALIGNMENT != 0u64 { fail WriteError.InvalidChunkAlignment }
+    if upload.total_size is .Some(total) {
+        if upload.offset > total || data.len() > total - upload.offset { fail WriteError.InvalidChunkSize }
+        if final_chunk != (upload.offset + data.len() == total) { fail WriteError.InvalidChunkSize }
+    }
+    let end: u64 = upload.offset + data.len() - 1u64
+    let sent_start: u64 = upload.offset
+    let sent_next: u64 = end + 1u64
+    let range: str = upload_range(upload, end, final_chunk)
+    let req: http.ClientRequest = try {
+        write_request(client, .Put, std.Redacted.expose<str>(upload.session_uri), token)?
+            .with_header("Content-Type", upload.content_type)?
+            .with_header("Content-Range", range)?
+            .with_bytes_body(std.slice.to_vec(data))
+    } catch {
+        _ => fail WriteError.InvalidRequest,
+    }
+    let resp: http.ClientResponse = write_execute(req)?
+    if resp.status == 308u16 {
+        let next: u64 = resumable_offset(resp)?
+        if next < sent_start || next > sent_next || next % RESUMABLE_CHUNK_ALIGNMENT != 0u64 {
+            fail WriteError.InvalidChunkOffset
+        }
+        upload.offset = next
+        return ResumableUploadResult.Incomplete { offset: next }
+    }
+    if resp.status != 200u16 && resp.status != 201u16 { fail write_status_error(resp.status) }
+    let meta: ObjectMeta = write_parse_meta(resp.body.view_of())?
+    upload.offset += data.len()
+    ResumableUploadResult.Complete { meta }
+}
+
+/// Queries a session with `Content-Range: bytes */total` (or `bytes */*` when unknown).
+pub fn query_resumable_offset(
+    client: StorageClient,
+    mut upload: ResumableUpload,
+    token: AccessToken,
+) -> ResumableUploadResult needs { http.Client } fails { WriteError } {
+    let total: str = if upload.total_size is .Some(size) { "$size" } else { "*" }
+    let range: str = "bytes */$total"
+    let req: http.ClientRequest = try {
+        write_request(client, .Put, std.Redacted.expose<str>(upload.session_uri), token)?
+            .with_header("Content-Range", range)?
+    } catch {
+        _ => fail WriteError.InvalidRequest,
+    }
+    let resp: http.ClientResponse = write_execute(req)?
+    if resp.status == 308u16 {
+        let next: u64 = resumable_offset(resp)?
+        if upload.total_size is .Some(total_size) {
+            if next > total_size { fail WriteError.InvalidChunkOffset }
+        }
+        upload.offset = next
+        return ResumableUploadResult.Incomplete { offset: next }
+    }
+    if resp.status != 200u16 && resp.status != 201u16 { fail write_status_error(resp.status) }
+    let meta: ObjectMeta = write_parse_meta(resp.body.view_of())?
+    upload.offset = meta.size
+    ResumableUploadResult.Complete { meta }
+}
+
+/// Cancels a resumable session. Cloud Storage normally answers `204 No Content`.
+pub fn cancel_resumable_upload(
+    client: StorageClient,
+    upload: ResumableUpload,
+    token: AccessToken,
+) needs { http.Client } fails { WriteError } {
+    let req: http.ClientRequest = write_request(client, .Delete, std.Redacted.expose<str>(upload.session_uri), token)?
+    let resp: http.ClientResponse = write_execute(req)?
+    if resp.status != 200u16 && resp.status != 204u16 { fail write_status_error(resp.status) }
+}

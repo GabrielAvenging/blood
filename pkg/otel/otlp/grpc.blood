@@ -1,0 +1,266 @@
+/// OTLP/gRPC v1 exporter over a caller-owned `grpc.Channel`.
+/// The channel owns connection/TLS policy; this exporter owns only signal paths, call metadata,
+/// timeout/compression options, protobuf serialization, and collector response decoding.
+namespace otel;
+
+/// Exact OTLP trace unary service method from `collector/trace/v1/trace_service.proto`.
+pub const OTLP_TRACE_GRPC_PATH: str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+
+/// Exact OTLP metrics unary service method from `collector/metrics/v1/metrics_service.proto`.
+pub const OTLP_METRICS_GRPC_PATH: str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
+
+/// Exact OTLP logs unary service method from `collector/logs/v1/logs_service.proto`.
+pub const OTLP_LOGS_GRPC_PATH: str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+
+/// Default OTLP/gRPC collector endpoint.
+pub const DEFAULT_OTLP_GRPC_ENDPOINT: str = "http://localhost:4317";
+
+/// OTLP/gRPC configuration or transport failure.
+@derive(std.Eq, std.Show)
+pub enum OtlpError {
+    InvalidConfig { detail: str },
+    Proto { err: proto.Error },
+    Grpc { status: grpc.Status },
+    Export { detail: str },
+}
+
+/// Configuration shared by trace, metrics, and logs calls on one exporter.
+/// `std.Show` redacts `headers` values as `<REDACTED>`.
+@derive(std.Eq)
+pub struct OtlpGrpcConfig {
+    pub endpoint: str = DEFAULT_OTLP_GRPC_ENDPOINT,
+    pub compression: Compression = .None,
+    pub headers: Vec<(str, str)> = [],
+    pub timeout_ms: u64 = 10_000u64,
+}
+
+impl std.Show for OtlpGrpcConfig {
+    fn show(c: Self, mut s: str) {
+        s.push("OtlpGrpcConfig { endpoint: ")
+        std.Show.show(c.endpoint, mut s)
+        s.push(", compression: ")
+        std.Show.show(c.compression, mut s)
+        s.push(", headers: [")
+        for i in 0..c.headers.len() {
+            if i > 0u64 { s.push(", ") }
+            let (hk, _): (str, str) = c.headers[i]
+            s.push("(")
+            std.Show.show(hk, mut s)
+            s.push(", <REDACTED>)")
+        }
+        s.push("], timeout_ms: ")
+        s.push_u64(c.timeout_ms)
+        s.push(" }")
+    }
+}
+
+/// Default uncompressed OTLP/gRPC configuration with a ten-second per-call timeout.
+pub fn OtlpGrpcConfig.default() -> OtlpGrpcConfig {
+    OtlpGrpcConfig {}
+}
+
+priv fn grpc_env_trimmed(raw: str) -> Option<str> {
+    let bytes: [u8] = raw
+    let start: u64 = 0u64
+    let end: u64 = bytes.len()
+    while start < end && (bytes[start] == 32u8 || bytes[start] == 9u8) {
+        start += 1u64
+    }
+    while end > start && (bytes[end - 1u64] == 32u8 || bytes[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    if start == end {
+        return .None
+    }
+    try {
+        .Some(std.text.from_utf8_slice(bytes[start..end])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn grpc_read_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => grpc_env_trimmed(raw),
+        .None => .None,
+    }
+}
+
+/// Loads standard generic `OTEL_EXPORTER_OTLP_{ENDPOINT,PROTOCOL,COMPRESSION,HEADERS,TIMEOUT}`
+/// variables. A configured protocol other than `grpc` is rejected rather than silently ignored.
+pub fn OtlpGrpcConfig.from_env() -> OtlpGrpcConfig needs { std.sys.Env } fails { OtlpError } {
+    let config: OtlpGrpcConfig = OtlpGrpcConfig.default()
+    if grpc_read_env("OTEL_EXPORTER_OTLP_ENDPOINT") is .Some(endpoint) {
+        config.endpoint = endpoint
+    }
+    if grpc_read_env("OTEL_EXPORTER_OTLP_PROTOCOL") is .Some(protocol) {
+        if !protocol.eq_ignore_ascii_case("grpc") {
+            fail OtlpError.InvalidConfig { detail: "unsupported OTLP/gRPC protocol: $protocol" }
+        }
+    }
+    if grpc_read_env("OTEL_EXPORTER_OTLP_COMPRESSION") is .Some(compression) {
+        if compression.eq_ignore_ascii_case("gzip") {
+            config.compression = .Gzip
+        } else if compression.eq_ignore_ascii_case("none") {
+            config.compression = .None
+        } else {
+            fail OtlpError.InvalidConfig { detail: "unsupported OTLP/gRPC compression: $compression" }
+        }
+    }
+    if grpc_read_env("OTEL_EXPORTER_OTLP_HEADERS") is .Some(headers) {
+        config.headers = parse_otlp_headers_env(headers)
+    }
+    if grpc_read_env("OTEL_EXPORTER_OTLP_TIMEOUT") is .Some(timeout) {
+        let bytes: [u8] = timeout
+        let at: u64 = 0u64
+        let parsed: u64 = try {
+            std.bytes.parse_u64(bytes, 10u8, mut at)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail OtlpError.InvalidConfig {
+                detail: "invalid OTLP/gRPC timeout: $timeout",
+            },
+        }
+        if at != bytes.len() {
+            fail OtlpError.InvalidConfig { detail: "invalid OTLP/gRPC timeout: $timeout" }
+        }
+        config.timeout_ms = parsed
+    }
+    config
+}
+
+/// Builds per-call gRPC options, validating and copying configured application metadata.
+pub fn OtlpGrpcConfig.call_options(config: OtlpGrpcConfig) -> grpc.CallOptions fails { OtlpError } {
+    let metadata: grpc.Metadata = grpc.Metadata.new()
+    for (key, value) in config.headers {
+        try {
+            metadata.append(key, value)?
+        } catch {
+            status => fail OtlpError.InvalidConfig {
+                detail: "invalid OTLP/gRPC metadata: ${std.text.show(status)}",
+            },
+        }
+    }
+    let compression: grpc.Compression = match config.compression {
+        .None => .Identity,
+        .Gzip => .Gzip,
+    }
+    grpc.CallOptions.default()
+        .with_timeout_ms(config.timeout_ms)
+        .with_compression(compression)
+        .with_metadata(move metadata)
+}
+
+/// Stateless OTLP/gRPC exporter. Reuse the caller-owned channel for sequential or multiplexed calls.
+@derive(std.Eq, std.Show)
+pub struct OtlpGrpcExporter {
+    pub config: OtlpGrpcConfig = OtlpGrpcConfig.default(),
+}
+
+/// Creates an OTLP/gRPC exporter from `config`.
+pub fn OtlpGrpcExporter.new(move config: OtlpGrpcConfig = OtlpGrpcConfig.default()) -> OtlpGrpcExporter {
+    OtlpGrpcExporter { config: move config }
+}
+
+priv fn otlp_grpc_decode_error(error: Error) -> OtlpError {
+    match error {
+        .Proto { err } => .Proto { err },
+        _ => .Export { detail: "invalid OTLP collector response: ${std.text.show(error)}" },
+    }
+}
+
+/// Serializes and exports one trace request as the exact OTLP `TraceService/Export` unary RPC.
+pub fn OtlpGrpcExporter.export_trace(
+    exporter: OtlpGrpcExporter,
+    mut channel: grpc.Channel,
+    request: ExportTraceRequest,
+) -> Option<PartialSuccess> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OtlpError } {
+    if request.resource_spans.len() == 0u64 {
+        return .None
+    }
+    let wire: Vec<u8> = encode_export_trace_request(request)
+    let options: grpc.CallOptions = exporter.config.call_options()?
+    let reply: grpc.UnaryReply = try {
+        channel.unary(OTLP_TRACE_GRPC_PATH, wire.view_of(), move options)?
+    } catch {
+        status => fail OtlpError.Grpc { status },
+    }
+    let response: ExportResponse = try {
+        decode_export_trace_response(reply.payload.view_of())?
+    } catch {
+        error => fail otlp_grpc_decode_error(error),
+    }
+    response.partial_success
+}
+
+/// Serializes and exports spans as the exact OTLP `TraceService/Export` unary RPC.
+pub fn OtlpGrpcExporter.export_spans(
+    exporter: OtlpGrpcExporter,
+    mut channel: grpc.Channel,
+    resource: Resource,
+    spans: [SpanData],
+) -> Option<PartialSuccess> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OtlpError } {
+    if spans.len() == 0u64 {
+        return .None
+    }
+    let wire: Vec<u8> = encode_spans_proto(resource, spans)
+    let options: grpc.CallOptions = exporter.config.call_options()?
+    let reply: grpc.UnaryReply = try {
+        channel.unary(OTLP_TRACE_GRPC_PATH, wire.view_of(), move options)?
+    } catch {
+        status => fail OtlpError.Grpc { status },
+    }
+    let response: ExportResponse = try {
+        decode_export_trace_response(reply.payload.view_of())?
+    } catch {
+        error => fail otlp_grpc_decode_error(error),
+    }
+    response.partial_success
+}
+
+/// Serializes and exports one metrics request as the exact OTLP `MetricsService/Export` unary RPC.
+pub fn OtlpGrpcExporter.export_metrics(
+    exporter: OtlpGrpcExporter,
+    mut channel: grpc.Channel,
+    request: ExportMetricsRequest,
+) -> Option<MetricsPartialSuccess> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OtlpError } {
+    if request.resource_metrics.len() == 0u64 {
+        return .None
+    }
+    let wire: Vec<u8> = encode_export_metrics_request(request)
+    let options: grpc.CallOptions = exporter.config.call_options()?
+    let reply: grpc.UnaryReply = try {
+        channel.unary(OTLP_METRICS_GRPC_PATH, wire.view_of(), move options)?
+    } catch {
+        status => fail OtlpError.Grpc { status },
+    }
+    let response: ExportMetricsResponse = try {
+        decode_export_metrics_response(reply.payload.view_of())?
+    } catch {
+        error => fail otlp_grpc_decode_error(error),
+    }
+    response.partial_success
+}
+
+/// Serializes and exports one logs request as the exact OTLP `LogsService/Export` unary RPC.
+pub fn OtlpGrpcExporter.export_logs(
+    exporter: OtlpGrpcExporter,
+    mut channel: grpc.Channel,
+    request: ExportLogsRequest,
+) -> Option<LogsPartialSuccess> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OtlpError } {
+    if request.resource_logs.len() == 0u64 {
+        return .None
+    }
+    let wire: Vec<u8> = encode_export_logs_request(request)
+    let options: grpc.CallOptions = exporter.config.call_options()?
+    let reply: grpc.UnaryReply = try {
+        channel.unary(OTLP_LOGS_GRPC_PATH, wire.view_of(), move options)?
+    } catch {
+        status => fail OtlpError.Grpc { status },
+    }
+    let response: ExportLogsResponse = try {
+        decode_export_logs_response(reply.payload.view_of())?
+    } catch {
+        error => fail otlp_grpc_decode_error(error),
+    }
+    response.partial_success
+}

@@ -232,9 +232,10 @@ pub const std.os.MSG_NOSIGNAL: i32 = if std.os.linux() { 16384 } else { 0 };
 pub const std.os.MSG_MORE: i32 = if std.os.linux() { 32768 } else { 0 };
 /// Per-call non-blocking flag (`MSG_DONTWAIT`): `0x40` on Linux, `0x80` on Darwin, `0` elsewhere.
 priv const std.NET_MSG_DONTWAIT: i32 = match std.os.target() { .Linux => 64i32, .MacOs => 128i32, .Windows | .Wasm => 0i32 };
-/// [[std.NET_MSG_DONTWAIT]] for a send. Darwin's `send` waits for room although that flag is set and heeds
-/// only `MSG_NBIO` (`0x20000`), which its headers keep to the kernel.
-priv const std.NET_SEND_DONTWAIT: i32 = if std.os.target() is .MacOs { std.NET_MSG_DONTWAIT | 0x20000 } else { std.NET_MSG_DONTWAIT }
+/// Darwin's `KERNEL_PRIVATE` `MSG_NBIO` bit; its `send` ignores `MSG_DONTWAIT` and heeds only this flag.
+priv const std.NET_DARWIN_MSG_NBIO: i32 = 0x20000
+/// [[std.NET_MSG_DONTWAIT]] for a send (adds [[std.NET_DARWIN_MSG_NBIO]] on Darwin).
+priv const std.NET_SEND_DONTWAIT: i32 = if std.os.target() is .MacOs { std.NET_MSG_DONTWAIT | std.NET_DARWIN_MSG_NBIO } else { std.NET_MSG_DONTWAIT }
 /// `SO_RCVTIMEO` (`20` Linux, `0x1006` Darwin/Windows, `0` WASM).
 priv const std.NET_SO_RCVTIMEO: i32 = match std.os.target() { .Linux => 20i32, .MacOs | .Windows => 4102i32, .Wasm => 0i32 };
 /// `SO_SNDTIMEO` (`21` Linux, `0x1005` Darwin/Windows, `0` WASM).
@@ -248,9 +249,10 @@ priv const std.NET_SO_TYPE: i32 = match std.os.target() { .Linux => 3i32, .MacOs
 
 /// Reads the socket's `SO_SNDTIMEO` (`is_send`) or `SO_RCVTIMEO` timeout through `getsockopt` and
 /// answers the monotonic instant it expires at, or `Option.None` on Windows or WASM, a negative
-/// descriptor, a `getsockopt` error (`ENOTSOCK`, `EINVAL`), a negative timeout value, or an unset
-/// (`0.0`) timeout.
-priv fn std.net_sock_timeout_end_ns(raw: i32, is_send: bool) -> Option<u64> needs { std.os.Libc } {
+/// descriptor, `ENOTSOCK` / `ENOPROTOOPT` / `EINVAL`, a negative timeout value, or an unset
+/// (`0.0`) timeout. Unexpected `getsockopt` errors (such as `EPERM` or `EBADF`) fail so an unreadable
+/// timeout never silently turns into an unlimited wait.
+priv fn std.net_sock_timeout_end_ns(raw: i32, is_send: bool) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
     if raw < 0i32 || std.os.target() is .Windows | .Wasm {
         return Option.None
     }
@@ -273,7 +275,7 @@ priv fn std.net_sock_timeout_end_ns(raw: i32, is_send: bool) -> Option<u64> need
         match got {
             .Done { value: pair } => break pair,
             .Again => continue,
-            .Err { .. } => return Option.None,
+            .Err { code } => if code == std.os.ENOTSOCK || code == std.os.ENOPROTOOPT || code == std.os.EINVAL { return .None } else { fail std.os.Errno { code } },
         }
     }
     if len.len < 16u32 {
@@ -424,7 +426,7 @@ priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: Option<u64>, beg
 
 /// Whether POSIX socket `raw` listens, so its next `accept` can be waited for: `SO_ACCEPTCONN` on Linux,
 /// the state in `TCP_CONNECTION_INFO` on macOS. On any other socket `accept` fails at once. macOS cannot
-/// tell for a local (Unix) socket (`EOPNOTSUPP`), so there one without a peer counts as listening, and it
+/// tell for a local (Unix) stream socket (`EOPNOTSUPP`), so there one without a peer counts as listening, and it
 /// answers `EINVAL` for one that is not TCP. Any other failure is the caller's: a listener that cannot be
 /// told from the rest must not wait where no cancel reaches it.
 priv fn std.net_posix_is_listening(raw: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
@@ -432,20 +434,26 @@ priv fn std.net_posix_is_listening(raw: i32) -> bool needs { std.os.Libc } fails
         .Linux => get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_ACCEPTCONN)? != 0,
         .MacOs => match (try get_option_raw(raw, std.os.IPPROTO_TCP, std.os.TCP_CONNECTION_INFO)) {
             .Ok(info) => (info & 0xff) == NET_DARWIN_TCPS_LISTEN,
-            .Err(e) => if e.code == std.rt.TH_EOPNOTSUPP { get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_TYPE)? == std.os.SOCK_STREAM && net_has_no_peer(raw) } else if e.code == std.os.EINVAL { false } else { fail e },
+            .Err(e) => if e.code == std.rt.TH_EOPNOTSUPP { get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_TYPE)? == std.os.SOCK_STREAM && net_has_no_peer(raw)? } else if e.code == std.os.EINVAL { false } else { fail e },
         },
         .Windows | .Wasm => false,
     }
 }
 
-/// Whether `getpeername` finds macOS socket `raw` unconnected.
-priv fn net_has_no_peer(raw: i32) -> bool needs { std.os.Libc } {
+/// Whether `getpeername` finds macOS socket `raw` unconnected, retrying `EINTR` and propagating
+/// unexpected failures.
+priv fn net_has_no_peer(raw: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     if !(std.os.target() is .MacOs) { return false }
-    let addr = std.os.sockaddr_in(0, 0)
-    let len = std.os.SockLen { len: SOCKADDR_STORAGE_LEN }
-    match (try std.os.Libc.getpeername(raw, mut addr, mut len)) {
-        .Ok(_) => false,
-        .Err(e) => e.code == std.os.ENOTCONN,
+    loop {
+        let addr = std.os.sockaddr_in(0, 0)
+        let len = std.os.SockLen { len: SOCKADDR_STORAGE_LEN }
+        let got: std.os.Attempt<bool> = try {
+            let _ = std.os.Libc.getpeername(raw, mut addr, mut len)?
+            .Done(false)
+        } catch {
+            std.os.Errno { code } => if code == std.os.ENOTCONN { .Done(true) } else { std.os.interrupted(code) },
+        }
+        if std.os.settle(got)? is .Some(unconnected) { return unconnected }
     }
 }
 
@@ -1858,7 +1866,7 @@ priv fn std.connect_fd_at(fd: std.os.Fd, addr: std.sys.SocketAddr, sliced: bool)
             }
             if std.os.target() is .Linux | .MacOs {
                 if net_posix_is_confirmed_blocking(raw) {
-                    let snd_end: Option<u64> = if std.os.target() is .Linux { std.net_sock_timeout_end_ns(raw, true) } else { Option.None }
+                    let snd_end: Option<u64> = if std.os.target() is .Linux { std.net_sock_timeout_end_ns(raw, true)? } else { .None }
                     std.os.fcntl_nonblocking(raw, true)?
                     let restored: bool = false
                     defer { if !restored { let _ = try std.os.fcntl_nonblocking(raw, false) } }

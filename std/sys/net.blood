@@ -465,48 +465,35 @@ priv fn net_token_or_none(opt: Option<std.rt.BlockToken>) -> std.rt.BlockToken {
     }
 }
 
-/// One turn at a listener that several tasks accept from, held from the wait through the `accept` after
-/// it. `poll` wakes every task that waits for a connection, and one that finds it taken would sit in the
-/// kernel's `accept`, where no cancel reaches it.
-@derive(Copy)
-priv struct NetTurn {
-    /// The descriptor's word in the table at [[std.rt.ROOT_NET_TURNS]], in the states of a
-    /// [[std.rt.mutex_lock_raw]] word, or `0` for a call that takes no turn.
-    pub word: u64,
-}
-
-/// How many descriptor numbers have a turn (Linux's default `fs.nr_open`). Calls on higher ones take
-/// none. The table is mapped on first use, and only the pages of descriptors in use take memory.
+/// How many descriptor numbers have a turn for `accept` (Linux's default `fs.nr_open`): one word each in the
+/// table at [[std.rt.ROOT_NET_TURNS]], in the states of [[std.rt.mutex_lock_raw]]. The table is mapped on
+/// first use, and only the pages of descriptors in use take memory.
 priv const NET_TURNS: u64 = 1_048_576
 
-/// Takes the turn at `raw` for a call that began to wait at `began_ns`, first standing in line for it.
-/// That ends like the wait at the socket would: `EAGAIN` once `end_ns` has passed, and `ECANCELED` when
-/// the scope is cancelled. A task tries for the turn each time it wakes, before it gives up, so it never
-/// keeps a wake meant for the next one. Outside a scope a plain `accept` takes no turn. Pair with
-/// [[net_turn_pass]].
-priv fn net_turn_take(raw: i32, end_ns: Option<u64>, began_ns: u64) -> NetTurn fails { std.os.Errno } {
-    let table: u64 = if raw < 0 || raw.to_u64() >= NET_TURNS { 0 } else { std.rt.map_table_once(std.rt.root_at(std.rt.ROOT_NET_TURNS), NET_TURNS * 4) }
-    if table == 0 { return NetTurn { word: 0 } }
-    let turn: NetTurn = NetTurn { word: table + raw.to_u64() * 4 }
-    let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(turn.word, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
-    if won { return turn }
-    while std.rt.atomic_swap_at<u32>(turn.word, std.sync.MUTEX_LOCKED_CONTENDED, std.sync.Ordering.Acquire) != std.sync.MUTEX_UNLOCKED {
-        let pool_ns: u64 = std.rt.pool_host_wait_slice_ns()
-        let step: u64 = match net_wait_slice_ns(began_ns, pool_ns)? { 0 => NET_WAIT_SLICE_MAX_NS, ns => ns }
+/// Takes the turn whose word is at `word` for an `accept` that began to wait at `began_ns`. Tasks that
+/// accept from one listener take turns, each from its wait through its `accept`: `poll` wakes every task
+/// that waits for a connection, and one that finds it taken would sit in the kernel's `accept`, where no
+/// cancel reaches it. Standing in line ends as the wait at the socket would: `ECANCELED` when the scope is
+/// cancelled, `EAGAIN` once `end_ns` has passed. A task tries for the turn each time it wakes, before it
+/// gives up, so it never keeps a wake meant for the next one. The turn of a task that crashed is free.
+/// Callers hold an active `std.rt.enter_blocking` bracket, and pass the turn on with
+/// [[std.rt.mutex_unlock_raw]].
+priv fn net_turn_take(word: u64, end_ns: Option<u64>, began_ns: u64) fails { std.os.Errno } {
+    let (_, won) = std.rt.atomic_cas_at<u32>(word, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
+    if won { return }
+    loop {
+        let was = std.rt.atomic_swap_at<u32>(word, std.sync.MUTEX_LOCKED_CONTENDED, std.sync.Ordering.Acquire)
+        if was == std.sync.MUTEX_UNLOCKED || was == std.sync.MUTEX_POISONED { break }
+        let pool_ns = std.rt.pool_host_wait_slice_ns()
+        let step = match net_wait_slice_ns(began_ns, pool_ns)? { 0 => NET_WAIT_SLICE_MAX_NS, ns => ns }
         if end_ns is .Some(end) {
-            let now: u64 = std.rt.monotonic_ns()
+            let now = std.rt.monotonic_ns()
             if now >= end { fail std.os.Errno { code: std.os.EAGAIN } }
             step = std.num.min<u64>(step, end - now)
         }
-        std.rt.park_u32_timeout_raw(turn.word, std.sync.MUTEX_LOCKED_CONTENDED, step)
+        std.rt.park_u32_timeout_raw(word, std.sync.MUTEX_LOCKED_CONTENDED, step)
         if pool_ns != 0 { std.rt.pool_block_hint() }
     }
-    turn
-}
-
-/// Gives `turn` up and wakes the next task in line.
-priv fn net_turn_pass(turn: NetTurn) {
-    if turn.word != 0 { std.rt.mutex_unlock_raw(turn.word) }
 }
 
 /// When the receive timeout of listener `raw` ends an `accept` that begins to wait now. The `accept` of
@@ -516,24 +503,29 @@ priv fn net_accept_end_ns(raw: i32, os: std.os.Os) -> Option<u64> needs { std.os
 }
 
 /// Runs `take`, which accepts a connection from `listener`, for a call that may have to wait for one.
-/// If the wait [[std.net_wait_is_sliced]], it happens in `poll` on the caller's turn, so nobody takes the
-/// connection before `take` does. Otherwise, or on a socket that does not listen, `take` goes straight
-/// to the kernel.
-priv fn net_wait_then_accept(listener: std.os.Fd, take: || -> Result<std.os.Fd, std.os.Errno>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+/// If the wait [[std.net_wait_is_sliced]], it happens in `poll` on the caller's turn ([[net_turn_take]]), so
+/// no other sliced `accept` gets the connection before `take` does. Otherwise, on a socket that does not
+/// listen, or on a descriptor without a turn, `take` goes straight to the kernel.
+priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<std.os.Fd, std.os.Errno>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     let raw = listener.borrow().raw_fd()
     let (blk, bstate, _) = net_enter_blocking_fd_state(raw)
     let tok = net_token_or_none(blk)
     defer std.rt.exit_blocking(tok)
-    let turn: NetTurn = NetTurn { word: 0 }
-    defer net_turn_pass(turn)
-    if blk is .Some && bstate is .Blocking && net_wait_is_sliced() {
-        let began_ns: u64 = std.rt.monotonic_ns()
+    if blk is .Some(_) && bstate is .Blocking && net_wait_is_sliced() {
+        let began_ns = std.rt.monotonic_ns()
         if std.os.target() is .Windows {
-            win_net_wait_ready_sliced(raw, 0u8, false, began_ns)?
-        } else if net_posix_is_listening(raw) {
-            let end_ns: Option<u64> = net_accept_end_ns(raw, std.os.target())
-            turn = net_turn_take(raw, end_ns, began_ns)?
-            if !net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, .Some(began_ns))? { fail std.os.Errno { code: std.os.EAGAIN } }
+            win_net_wait_ready_sliced(raw, 0, false, began_ns)?
+        } else if raw.to_u64() < NET_TURNS && net_posix_is_listening(raw)? {
+            let end_ns = net_accept_end_ns(raw, std.os.target())
+            let turns = std.rt.map_table_once(std.rt.root_at(std.rt.ROOT_NET_TURNS), NET_TURNS * 4)
+            if turns == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+            let word = turns + raw.to_u64() * 4
+            return std.rt.mutex_unwind_raw(word) {
+                net_turn_take(word, end_ns, began_ns)?
+                defer std.rt.mutex_unlock_raw(word)
+                if !net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, .Some(began_ns))? { fail std.os.Errno { code: std.os.EAGAIN } }
+                take()?
+            }
         }
     }
     take()?
@@ -565,19 +557,23 @@ priv fn win_send_sliced_once(raw: i32, data: [u8], began_ns: u64) -> u64 fails {
 priv fn net_posix_is_eagain(code: i32) -> bool { code == std.os.EAGAIN }
 
 /// Runs `attempt` on POSIX socket `fd` for a call that may have to wait for `events`. The first try passes
-/// `NET_MSG_DONTWAIT`, so a call that finds the socket ready costs nothing extra. One that finds a
+/// the flags of a call that does not wait, so one that finds the socket ready costs nothing extra. One that finds a
 /// blocking socket not ready gives its pool slot to another task. If the wait [[std.net_wait_is_sliced]],
-/// it happens in `poll` and keeps to the socket's own timeout (`EAGAIN`), with another such try after
-/// each slice, since a call can be content with less than `poll` waits for (`SO_RCVLOWAT`). Otherwise, or
-/// when the blocking mode is unknown, `attempt(0)` waits in the kernel. A non-blocking socket fails
+/// it happens in `poll` and keeps to the socket's own timeout (`EAGAIN`). Another such try follows each
+/// slice, the last one too, as the kernel looks once more when its timeout has run out. These tries take
+/// whatever is there, also less than the low-water mark (`SO_RCVLOWAT`) that `poll` waits for. Otherwise,
+/// or when the blocking mode is unknown, `attempt(0)` waits in the kernel. A non-blocking socket fails
 /// `EAGAIN`.
 ///
 /// `began_ns` is when an earlier part of the same call began to wait, or `0`: a cancel then ends a
 /// `send` although its peer keeps reading, which lets each single wait end in time.
-priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64, attempt: |i32| -> Result<T, std.os.Errno>) -> T needs { std.os.Libc } fails { std.os.Errno } {
-    match attempt(NET_MSG_DONTWAIT) {
+priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64, attempt: i32 -> Result<T, std.os.Errno>) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    let now = if events == std.os.POLLOUT { NET_SEND_DONTWAIT } else { NET_MSG_DONTWAIT }
+    match attempt(now) {
         .Ok(done) => return done,
         .Err(e) if net_posix_is_eagain(e.code) => (),
+        // A later macOS may refuse the flag it keeps to itself. A plain call then waits, or fails as it should.
+        .Err(e) if now != NET_MSG_DONTWAIT && (e.code == std.os.EPERM || e.code == std.os.EINVAL) => return attempt(0)?,
         .Err(e) => fail e,
     }
     let raw = fd.borrow().raw_fd()
@@ -586,11 +582,11 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
     let tok = std.rt.enter_blocking(.Syscall)
     defer std.rt.exit_blocking(tok)
     if !(bstate is .Blocking) || !net_wait_is_sliced() { return attempt(0)? }
-    let since_ns: u64 = if began_ns == 0 { std.rt.monotonic_ns() } else { began_ns }
-    let end_ns: Option<u64> = net_sock_timeout_end_ns(raw, events == std.os.POLLOUT)
+    let since_ns = if began_ns == 0 { std.rt.monotonic_ns() } else { began_ns }
+    let end_ns = net_sock_timeout_end_ns(raw, events == std.os.POLLOUT)
     loop {
         if net_poll_slice(raw, events, end_ns, .Some(since_ns))? is .Some(false) { fail std.os.Errno { code: std.os.EAGAIN } }
-        match attempt(NET_MSG_DONTWAIT) {
+        match attempt(now) {
             .Ok(done) => break done,
             .Err(e) if net_posix_is_eagain(e.code) => (),
             .Err(e) => fail e,
@@ -604,14 +600,16 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
 /// retries `EINTR`.
 ///
 /// A call that waits for its peer stops when its task's scope is cancelled, and fails
-/// `Other { code: std.os.ECANCELED }`. What is ready is still delivered: a cancelled task can take a
-/// waiting message and fill free buffer space, so a `send` may have written part of its bytes. In a
-/// scope that is already cancelled a call still waits up to 20 ms before it fails. The descriptor stays
-/// open and blocking, and a `connect_fd` leaves its handshake under way.
+/// `Other { code: std.os.ECANCELED }`; in a `defer` it waits as long as it takes. What is ready is still
+/// delivered: a cancelled task can take a waiting message and fill free buffer space, so a `send` may have
+/// written part of its bytes. In a scope that is already cancelled a call still waits up to 20 ms before it
+/// fails. The descriptor stays open and blocking, and a `connect_fd` leaves its handshake under way.
 ///
-/// A cancel does not end an `accept` whose connection another process or a task outside any scope took
-/// first. On Windows it ends no call that lost its connection or data to any other task, and no `send`
-/// of up to 64 KiB that has already begun.
+/// A cancel does not end an `accept` whose connection went to another process, to a task outside any
+/// scope, or to one that uses another descriptor of the same listener; an `accept` on a descriptor above
+/// 1,048,575; a `recv` from a pipe whose data another reader took; or a call on a socket whose blocking
+/// mode the host refuses to tell. On Windows it ends no call that lost its connection or data to any other
+/// task, and no `send` of up to 64 KiB that has already begun.
 pub layer std.sys.Net.Live: std.sys.Net {
     fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
         let ty: i32 = std.sys.sock_type(kind);
@@ -744,7 +742,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
             try {
-                if blk is .Some && (bstate is .Blocking) && std.os.target() is .Windows && net_wait_is_sliced() {
+                if blk is .Some(_) && (bstate is .Blocking) && std.os.target() is .Windows && net_wait_is_sliced() {
                     let began_ns: u64 = std.rt.monotonic_ns()
                     let total = bytes.len;
                     let at: u64 = 0u64;
@@ -786,7 +784,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
             try {
-                if blk is .Some && (bstate is .Blocking) && std.os.target() is .Windows && net_wait_is_sliced() {
+                if blk is .Some(_) && (bstate is .Blocking) && std.os.target() is .Windows && net_wait_is_sliced() {
                     win_send_sliced_once(raw, tx.view_of()[from..end], std.rt.monotonic_ns())?
                 } else {
                     if std.os.target() is .Windows {
@@ -824,7 +822,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
             try {
-                if blk is .Some && (bstate is .Blocking) && std.os.target() is .Windows && net_wait_is_sliced() {
+                if blk is .Some(_) && (bstate is .Blocking) && std.os.target() is .Windows && net_wait_is_sliced() {
                     win_send_sliced_once(raw, if a.len > 0u64 { a } else { b }, std.rt.monotonic_ns())?
                 } else {
                     provide { std.os.Libc } { std.os.send_vectored2(fd.borrow(), a, b)? }
@@ -866,7 +864,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                             let (blk, bstate, fl): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
                             let tok = net_token_or_none(blk);
                             defer std.rt.exit_blocking(tok)
-                            if blk is .Some && (bstate is .Blocking) && (fl & 3i32) != std.os.O_WRONLY && net_wait_is_sliced() {
+                            if blk is .Some(_) && (bstate is .Blocking) && (fl & 3i32) != std.os.O_WRONLY && net_wait_is_sliced() {
                                 let _ = net_poll_wait_sliced(raw, std.os.POLLIN, .None, .Some(std.rt.monotonic_ns()))?
                             };
                             into.read_from_fd_upto(fd, max_bytes)?
@@ -884,7 +882,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             defer std.rt.exit_blocking(tok)
             try {
                 if std.os.target() is .Windows {
-                    if blk is .Some {
+                    if blk is .Some(_) {
                         net_win_wait_slice_if_needed(raw, bstate, 4u8, false)?
                     };
                     std.rt.win_net_recv_into(fd, mut into, max_bytes)?
@@ -932,7 +930,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
             try {
-                if blk is .Some && (std.os.target() is .Windows) {
+                if blk is .Some(_) && (std.os.target() is .Windows) {
                     net_win_wait_slice_if_needed(raw, bstate, 2u8, true)?
                 };
                 provide { std.os.Libc } { std.os.send_to(fd, addr, bytes)? }
@@ -956,7 +954,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
             try {
-                if blk is .Some && (std.os.target() is .Windows) {
+                if blk is .Some(_) && (std.os.target() is .Windows) {
                     net_win_wait_slice_if_needed(raw, bstate, 1u8, false)?
                 };
                 provide { std.os.Libc } { std.os.recv_from_into(fd, mut into, max)? }
@@ -1025,7 +1023,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         let tok = net_token_or_none(blk);
         defer std.rt.exit_blocking(tok)
         try {
-            provide { std.os.Libc } { connect_fd_at(fd, addr, blk is .Some && (bstate is .Blocking))? }
+            provide { std.os.Libc } { connect_fd_at(fd, addr, blk is .Some(_) && (bstate is .Blocking))? }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
         }

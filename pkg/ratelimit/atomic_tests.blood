@@ -306,3 +306,205 @@ test "AtomicLimiter.available_tokens respects burst-tick clamp and u64 horizon" 
     assert scaled.available_tokens(origin + half) == 0
     assert scaled.available_tokens(origin + (half - 2)) == 3
 }
+
+priv fn atomic_must_reserved(dec: ReserveDecision) -> Reservation {
+    match dec {
+        .Reserved(r) => r,
+        _ => {
+            assert false
+            Reservation {
+                issued_at_ns: 0,
+                wait_ns: 0,
+                ready_at_ns: 0,
+                weight: 0,
+                cost_hi: 0,
+                cost_lo: 0,
+                cost_rem: 0,
+                rate_num: 1,
+                rate_den: 1,
+                zero_rate: false,
+            }
+        },
+    }
+}
+
+priv fn atomic_must_per_period(tokens: u64, period_ns: u64) -> Rate {
+    match (try Rate.per_period(tokens, period_ns)) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; Rate.zero() },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_atomic_cancel_zero_alloc(lim: AtomicLimiter) -> bool {
+    let ok = true
+    for i in 0..128 {
+        let t = i * 10
+        match lim.reserve(t, 100) {
+            .Reserved(r) => lim.cancel(t, r),
+            _ => { ok = false },
+        }
+    }
+    ok && lim.available_tokens(1280) == 2
+}
+
+priv fn atomic_cancel_worker(lim: std.sync.Shared<AtomicLimiter>, iters: u64) -> u64 {
+    let cancelled = 0
+    for _ in 0..iters {
+        let did: bool = std.sync.Shared.with<AtomicLimiter, bool>(lim) { l =>
+            match l.reserve(1000, 0) {
+                .Reserved(r) => {
+                    l.cancel(1000, r)
+                    true
+                },
+                _ => false,
+            }
+        }
+        if did { cancelled += 1 }
+    }
+    cancelled
+}
+
+test "AtomicLimiter.cancel refunds latest and LIFO reservations while protecting later slots" {
+    let lim = AtomicLimiter.with_origin(Config { rate: atomic_must_every(10), burst: 1 }, 0)
+    let r_a = atomic_must_reserved(lim.reserve(0, 100))
+    let r_b = atomic_must_reserved(lim.reserve(0, 100))
+    let r_c = atomic_must_reserved(lim.reserve(0, 100))
+    assert r_a.wait_ns == 0 && r_b.wait_ns == 10 && r_c.wait_ns == 20
+
+    // Non-latest cancel while r_c is queued behind r_b is a conservative no-op.
+    lim.cancel(0, r_b.clone())
+    assert lim.reserve(0, 25) == .Denied { retry_after_ns: 30 }
+
+    // LIFO cancel refunds r_c, then r_b, then r_a back to full burst.
+    lim.cancel(0, r_c)
+    assert lim.reserve(0, 19) == .Denied { retry_after_ns: 20 }
+    lim.cancel(0, r_b)
+    assert lim.reserve(0, 9) == .Denied { retry_after_ns: 10 }
+    lim.cancel(0, r_a)
+    assert lim.available_tokens(0) == 1
+
+    // Exact ready_at_ns is eligible; past ready_at_ns is a no-op.
+    assert lim.allow(0)
+    let r_edge = atomic_must_reserved(lim.reserve(0, 100))
+    assert r_edge.ready_at_ns == 10
+    lim.cancel(10, r_edge)
+    assert lim.available_tokens(10) == 1
+    assert lim.allow(10)
+    let r_late = atomic_must_reserved(lim.reserve(10, 100))
+    assert r_late.ready_at_ns == 20
+    lim.cancel(21, r_late)
+    assert lim.check(21) == .Denied { retry_after_ns: 9 }
+
+    // Mid-queue cancel behind a smaller trailing reservation never drops below the tail's slot.
+    let wide = AtomicLimiter.with_origin(Config { rate: atomic_must_every(10), burst: 10 }, 0)
+    let wa = atomic_must_reserved(wide.reserve_n(0, 10, 1000))
+    let wb = atomic_must_reserved(wide.reserve_n(0, 10, 1000))
+    let _wc = atomic_must_reserved(wide.reserve_n(0, 1, 1000))
+    wide.cancel(0, wb)
+    wide.cancel(0, wa)
+    assert wide.reserve(0, 119) == .Denied { retry_after_ns: 120 }
+}
+
+test "AtomicLimiter.cancel handles modes, guards, backwards clocks, and zero-alloc" {
+    // Zero-rate restores up to burst and clamps against overflow.
+    let z = AtomicLimiter.new(Config { rate: Rate.zero(), burst: 2 })
+    let zr = atomic_must_reserved(z.reserve_n(0, 2, 0))
+    assert z.available_tokens(0) == 0
+    z.cancel(0, zr.clone())
+    assert z.available_tokens(0) == 2
+    z.cancel(0, zr.clone())
+    assert z.available_tokens(0) == 2
+
+    // Unlimited and zero-weight are no-ops.
+    let u = AtomicLimiter.new(Config.unlimited())
+    let ur = atomic_must_reserved(u.reserve_n(0, 5, 0))
+    u.cancel(0, ur.clone())
+    assert u.available_tokens(0) == std.u64.MAX
+
+    // Cross-mode, mismatched-rate, and unlatched-origin reservations are ignored.
+    let f10 = AtomicLimiter.with_origin(Config { rate: atomic_must_every(10), burst: 2 }, 0)
+    let fr = atomic_must_reserved(f10.reserve(0, 0))
+    assert f10.available_tokens(0) == 1
+    f10.cancel(0, zr)
+    f10.cancel(0, ur)
+    assert f10.available_tokens(0) == 1
+    let f20 = AtomicLimiter.with_origin(Config { rate: atomic_must_every(20), burst: 2 }, 0)
+    assert f20.allow(0)
+    f20.cancel(0, fr.clone())
+    assert f20.available_tokens(0) == 1
+    let unlatched = AtomicLimiter.new(Config { rate: atomic_must_every(10), burst: 2 })
+    unlatched.cancel(0, fr.clone())
+    assert unlatched.available_tokens(std.u64.MAX) == 2
+
+    // Reservations with non-zero Limiter rate_gen are ignored.
+    let mut_lim = Limiter.new(Config { rate: atomic_must_every(20), burst: 2 })
+    assert mut_lim.allow(0)
+    mut_lim.set_rate(0, atomic_must_every(10))
+    let gen_r = atomic_must_reserved(mut_lim.reserve(0, 100))
+    f10.cancel(0, gen_r)
+    assert f10.available_tokens(0) == 1
+
+    // Zero-rate limiter ignores finite-rate reservation.
+    assert z.allow_n(0, 2)
+    z.cancel(0, fr)
+    assert z.available_tokens(0) == 0
+
+    // Scaled exact rate (3 tokens / 10 ns) and conservative CEIL_NS rate (999_983 / s).
+    let sc = AtomicLimiter.with_origin(
+        Config { rate: atomic_must_per_period(3, 10), burst: 1 },
+        0,
+    )
+    let _sa = atomic_must_reserved(sc.reserve(0, 100))
+    let sb = atomic_must_reserved(sc.reserve(1, 100))
+    assert sb.wait_ns == 3 && sb.ready_at_ns == 4
+    sc.cancel(1, sb)
+    assert sc.check(4) == .Allowed
+
+    let prime = AtomicLimiter.with_origin(Config.per_second(999_983, 2), 0)
+    let pr = atomic_must_reserved(prime.reserve(0, 0))
+    assert prime.available_tokens(0) == 1
+    prime.cancel(0, pr)
+    assert prime.available_tokens(0) == 2
+
+    // Backwards-clock cancel after a later admission does not refund or over-admit.
+    let bw = AtomicLimiter.with_origin(Config { rate: atomic_must_every(10), burst: 2 }, 0)
+    let bw_r = atomic_must_reserved(bw.reserve(0, 0))
+    assert bw.allow(10)
+    bw.cancel(0, bw_r)
+    assert bw.available_tokens(10) == 1
+
+    // Lazy origin near u64.MAX with saturating ready_at_ns.
+    let hi = AtomicLimiter.new(Config { rate: atomic_must_every(100), burst: 1 })
+    assert hi.allow(std.u64.MAX)
+    let hi_r = atomic_must_reserved(hi.reserve(std.u64.MAX, 100))
+    assert hi_r.wait_ns == 100 && hi_r.ready_at_ns == std.u64.MAX
+    hi.cancel(std.u64.MAX, hi_r)
+    assert hi.check(std.u64.MAX) == .Denied { retry_after_ns: 100 }
+
+    // Zero heap allocations on reserve + cancel.
+    let za = AtomicLimiter.with_origin(Config { rate: atomic_must_every(10), burst: 2 }, 0)
+    assert run_atomic_cancel_zero_alloc(za)
+
+    // 4-thread concurrent reserve + cancel restores exact burst with no underflow or loss.
+    let sh = std.sync.Shared.new<AtomicLimiter>(
+        AtomicLimiter.with_origin(Config { rate: atomic_must_every(1_000_000), burst: 4 }, 0),
+    )
+    let total = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { atomic_cancel_worker(sh, 100) }
+            let f2 = fork { atomic_cancel_worker(sh, 100) }
+            let f3 = fork { atomic_cancel_worker(sh, 100) }
+            let f4 = fork { atomic_cancel_worker(sh, 100) }
+            let r1 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0
+            let r2 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0
+            let r3 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0
+            let r4 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0
+            r1 + r2 + r3 + r4
+        }
+    }
+    assert total == 400
+    let rem = std.sync.Shared.with<AtomicLimiter, u64>(sh) { l => l.available_tokens(1000) }
+    assert rem == 4
+    std.sync.Shared.release<AtomicLimiter>(move sh)
+}

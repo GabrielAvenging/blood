@@ -16,8 +16,8 @@ priv const ATOMIC_MAX_EXACT_SCALE: u64 = 1024
 ///
 /// Uses a cache-line-padded `Atomic<u64>` GCRA theoretical arrival time (TAT) relative to an
 /// immutable origin timestamp so multiple threads can call `allow`, `allow_n`, `check`, `check_n`,
-/// `reserve`, and `reserve_n` concurrently via shared borrow (`&` / `Shared<AtomicLimiter>`) with
-/// zero mutex contention.
+/// `reserve`, `reserve_n`, and `cancel` concurrently via shared borrow (`&` /
+/// `Shared<AtomicLimiter>`) with zero mutex contention.
 ///
 /// Precision and horizon:
 /// - Exact for [[Rate.unlimited]], [[Rate.zero]], every `1 / tau_ns` rate (including `Rate.every`
@@ -40,6 +40,7 @@ pub struct AtomicLimiter {
     priv fixed_origin_ns: u64,
     priv origin_state: std.sync.Atomic<u32>,
     priv origin_ns: std.sync.Atomic<u64>,
+    priv last_admitted_ns: std.sync.Atomic<u64>,
     priv tat: std.sync.CachePadded<std.sync.Atomic<u64>>,
 }
 
@@ -98,6 +99,7 @@ pub fn AtomicLimiter.new(config: Config) -> AtomicLimiter {
         fixed_origin_ns: 0,
         origin_state: std.sync.Atomic.new<u32>(0u32),
         origin_ns: std.sync.Atomic.new<u64>(0u64),
+        last_admitted_ns: std.sync.Atomic.new<u64>(0),
         tat: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(init_tat)),
     }
 }
@@ -122,6 +124,7 @@ pub fn AtomicLimiter.with_origin(config: Config, origin_ns: u64) -> AtomicLimite
         fixed_origin_ns: origin_ns,
         origin_state: std.sync.Atomic.new<u32>(2u32),
         origin_ns: std.sync.Atomic.new<u64>(origin_ns),
+        last_admitted_ns: std.sync.Atomic.new<u64>(0),
         tat: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(init_tat)),
     }
 }
@@ -174,6 +177,24 @@ priv fn atomic_origin(lim: AtomicLimiter, now_ns: u64) -> u64 {
     atomic_origin_init_slow(lim, now_ns)
 }
 
+/// Monotonically raises `lim.last_admitted_ns` to at least `rel_ns` before committing a `tat` CAS
+/// so a concurrent backwards-clock `cancel` observing the updated `tat` sees the newer timestamp.
+@inline
+priv fn atomic_note_admitted_ns(lim: AtomicLimiter, rel_ns: u64) {
+    let cur: u64 = std.sync.Atomic.load<u64>(lim.last_admitted_ns, std.sync.Ordering.Acquire)
+    while rel_ns > cur {
+        let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+            lim.last_admitted_ns,
+            cur,
+            rel_ns,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if won { return }
+        cur = prev
+    }
+}
+
 /// Lock-free single-token check (`weight == 1`, `max_wait == 0`), returning `true` if admitted.
 @inline
 pub fn AtomicLimiter.allow(lim: AtomicLimiter, now_ns: u64) -> bool {
@@ -195,6 +216,7 @@ pub fn AtomicLimiter.allow(lim: AtomicLimiter, now_ns: u64) -> bool {
             if step > std.u64.MAX - base {
                 return false
             }
+            atomic_note_admitted_ns(lim, rel_now)
             let next_tat: u64 = base + step
             let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
                 lim.tat.value,
@@ -237,6 +259,7 @@ pub fn AtomicLimiter.allow_n(lim: AtomicLimiter, now_ns: u64, weight: u64) -> bo
             if cost > std.u64.MAX - base {
                 return false
             }
+            atomic_note_admitted_ns(lim, rel_now)
             let next_tat: u64 = base + cost
             let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
                 lim.tat.value,
@@ -284,6 +307,7 @@ pub fn AtomicLimiter.check_n(lim: AtomicLimiter, now_ns: u64, weight: u64) -> De
             if cost > std.u64.MAX - base {
                 return .ExceedsBurst
             }
+            atomic_note_admitted_ns(lim, rel_now)
             let next_tat: u64 = base + cost
             let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
                 lim.tat.value,
@@ -365,6 +389,7 @@ priv fn atomic_check_n_slow(lim: AtomicLimiter, now_ns: u64, weight: u64) -> Dec
         if cost_ticks > std.u64.MAX - base {
             return .ExceedsBurst
         }
+        atomic_note_admitted_ns(lim, rel_ns)
         let next_tat: u64 = base + cost_ticks
         let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
             lim.tat.value,
@@ -413,6 +438,7 @@ pub fn AtomicLimiter.reserve_n(
             if wait_ns > max_wait_ns {
                 return .Denied { retry_after_ns: wait_ns }
             }
+            atomic_note_admitted_ns(lim, rel_now)
             let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
                 lim.tat.value,
                 cur,
@@ -533,6 +559,7 @@ priv fn atomic_reserve_n_slow(
         if wait_ns > max_wait_ns {
             return .Denied { retry_after_ns: wait_ns }
         }
+        atomic_note_admitted_ns(lim, rel_ns)
         let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
             lim.tat.value,
             cur,
@@ -555,6 +582,123 @@ priv fn atomic_reserve_n_slow(
                 zero_rate: false,
             })
         }
+        cur = prev
+    }
+}
+
+/// Cancels a previously granted [[Reservation]] at `now_ns`, restoring its reserved capacity in a
+/// lock-free CAS loop.
+///
+/// Cancellation after `ready_at_ns`, zero-weight or unlimited-rate reservations, mismatched rates
+/// or non-zero `Limiter` rate generations, reservations exceeding `burst`, and calls before the
+/// lazy origin has latched are no-ops. For [[Rate.zero]], restores up to `weight` burst tokens
+/// clamped at `burst`.
+///
+/// For finite-positive rates, restores `weight`'s tick cost (floored at `max(now_ns, last
+/// admitted timestamp)`) only when no later event has been scheduled or admitted after
+/// `reservation`'s event timestamp. Unlike [[Limiter.cancel]], mid-queue partial refunds behind a
+/// still-pending later reservation are skipped conservatively so `AtomicLimiter` stays lock-free
+/// on a single `Atomic<u64>` TAT without eroding the later reservation's paced slot.
+///
+/// [[AtomicLimiter.reset]] ends the lifetime of previously issued reservations; callers must
+/// discard pre-reset reservations rather than passing them back to `cancel`.
+pub fn AtomicLimiter.cancel(lim: AtomicLimiter, now_ns: u64, reservation: Reservation) {
+    if reservation.weight == 0
+        || lim.mode == ATOMIC_MODE_UNLIMITED
+        || now_ns > reservation.ready_at_ns
+    {
+        return
+    }
+    if reservation.zero_rate {
+        if lim.mode == ATOMIC_MODE_ZERO {
+            let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Acquire)
+            loop {
+                if cur >= lim.burst { return }
+                let room: u64 = lim.burst - cur
+                let next: u64 =
+                    if reservation.weight >= room { lim.burst } else { cur + reservation.weight }
+                let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+                    lim.tat.value,
+                    cur,
+                    next,
+                    std.sync.Ordering.AcqRel,
+                    std.sync.Ordering.Acquire,
+                )
+                if won { return }
+                cur = prev
+            }
+        }
+        return
+    }
+    if lim.mode == ATOMIC_MODE_ZERO
+        || reservation.rate_num != lim.config.rate.num
+        || reservation.rate_den != lim.config.rate.den
+        || reservation.rate_gen != 0
+        || reservation.weight > lim.burst
+    {
+        return
+    }
+    let cost_w: std.u64.Wide = reservation.weight.mul_wide(lim.step_ticks)
+    if cost_w.hi > 0 || cost_w.lo > lim.burst_ticks {
+        return
+    }
+    let cost_ticks: u64 = cost_w.lo
+    let origin: u64 = if lim.origin_fixed {
+        lim.fixed_origin_ns
+    } else if std.sync.Atomic.load<u32>(lim.origin_state, std.sync.Ordering.Acquire) == 2 {
+        std.sync.Atomic.load<u64>(lim.origin_ns, std.sync.Ordering.Relaxed)
+    } else {
+        return
+    }
+    let scale: u64 = lim.scale
+    let rel_now_ns: u64 = std.u64.saturating_sub(now_ns, origin)
+    let rel_now_ticks: u64 = if scale == 1 {
+        rel_now_ns
+    } else {
+        let rw: std.u64.Wide = rel_now_ns.mul_wide(scale)
+        if rw.hi > 0 { return }
+        rw.lo
+    }
+    let rel_issued_ns: u64 = std.u64.saturating_sub(reservation.issued_at_ns, origin)
+    let (ev_hi, ev_lo): (u64, u64) = reservation_event_128(rel_issued_ns, reservation.wait_ns)
+    let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Acquire)
+    loop {
+        let seen_now: u64 =
+            std.sync.Atomic.load<u64>(lim.last_admitted_ns, std.sync.Ordering.Acquire)
+        if ev_hi == 0 && seen_now > ev_lo {
+            return
+        }
+        let cur_wait_ticks: u64 = std.u64.saturating_sub(cur, lim.burst_ticks)
+        let cur_event_ns: u64 = if cur_wait_ticks == 0 {
+            0
+        } else if scale == 1 {
+            cur_wait_ticks
+        } else {
+            (cur_wait_ticks - 1) / scale + 1
+        }
+        if ev_hi == 0 && cur_event_ns > ev_lo {
+            return
+        }
+        let floor_ticks: u64 = if scale == 1 {
+            if seen_now > rel_now_ticks { seen_now } else { rel_now_ticks }
+        } else {
+            let sw: std.u64.Wide = seen_now.mul_wide(scale)
+            if sw.hi > 0 { return }
+            if sw.lo > rel_now_ticks { sw.lo } else { rel_now_ticks }
+        }
+        if cur <= floor_ticks {
+            return
+        }
+        let debt: u64 = cur - floor_ticks
+        let next_tat: u64 = if debt <= cost_ticks { floor_ticks } else { cur - cost_ticks }
+        let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+            lim.tat.value,
+            cur,
+            next_tat,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if won { return }
         cur = prev
     }
 }
@@ -600,7 +744,10 @@ pub fn AtomicLimiter.available_tokens(lim: AtomicLimiter, now_ns: u64) -> u64 {
 }
 
 /// Resets `lim`'s token state to full (retaining its configuration and origin timestamp).
+///
+/// Ends the lifetime of previously issued reservations; callers must discard pre-reset values.
 pub fn AtomicLimiter.reset(lim: AtomicLimiter) {
     let init_tat: u64 = if lim.mode == ATOMIC_MODE_ZERO { lim.burst } else { 0 }
     std.sync.Atomic.store<u64>(lim.tat.value, init_tat, std.sync.Ordering.Release)
+    std.sync.Atomic.store<u64>(lim.last_admitted_ns, 0, std.sync.Ordering.Release)
 }

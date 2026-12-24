@@ -1,6 +1,6 @@
 # Blood for Neovim
 
-Filetype detection (`.blood` -> `blood`) and setup instructions for Tree-sitter highlighting in Neovim (0.10+).
+Filetype detection (`.blood` -> `blood`) for Neovim 0.10+, and setup instructions for Tree-sitter highlighting, which needs Neovim 0.11+.
 
 Language server configuration (`blood lsp`) is planned for a follow-up release; this directory provides filetype detection and syntax setup only.
 
@@ -47,6 +47,8 @@ vim.api.nvim_create_autocmd("FileType", {
 
 ## 2. Tree-sitter parser and queries
 
+Neovim 0.10 can't load this parser: it uses Tree-sitter ABI 15, and 0.10 reads only 13 and 14.
+
 Register `https://github.com/anomalyco/tree-sitter-blood` with `nvim-treesitter` — that mirror repository holds the pre-generated `src/parser.c` alongside `src/scanner.c` and `queries/`. (If you point at a local `editors/tree-sitter/` checkout instead, `src/parser.c` is gitignored and can be regenerated locally with `npx tree-sitter generate`.)
 
 Install the queries from `editors/tree-sitter/queries/` (or `queries/` in `tree-sitter-blood`):
@@ -57,7 +59,7 @@ cp editors/tree-sitter/queries/highlights.scm ~/.config/nvim/queries/blood/
 cp editors/tree-sitter/queries/indents.scm ~/.config/nvim/queries/blood/
 ```
 
-### `nvim-treesitter` (`main` branch / Neovim 0.11+)
+### `nvim-treesitter` (`main` branch, Neovim 0.12+)
 
 ```lua
 vim.api.nvim_create_autocmd("User", {
@@ -73,7 +75,7 @@ vim.api.nvim_create_autocmd("User", {
 })
 ```
 
-### `nvim-treesitter` (`master` branch / legacy)
+### `nvim-treesitter` (`master` branch, Neovim 0.11)
 
 ```lua
 local parser_config = require("nvim-treesitter.parsers").get_parser_configs()

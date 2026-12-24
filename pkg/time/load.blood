@@ -70,14 +70,110 @@ pub fn is_valid_zone_name(name: str) -> bool {
     invalid_zone_name_offset(name) is .None
 }
 
+/// Joins a validated POSIX-style zone name onto `base` under `flavor`, joining each `/`-separated
+/// segment with `\` on Windows so verbatim roots resolve each component as a directory separator.
+priv fn join_zone_path(flavor: std.path.PathFlavor, base: str, name: str) -> str {
+    if !(flavor is .Windows) {
+        return std.path.join_in(flavor, base, name)
+    }
+    let out = base.clone()
+    let start: u64 = 0
+    for i in 0..=name.len() {
+        if i == name.len() || name.byte(i) == '/' {
+            let seg = name[start..i].clone()
+            out = std.path.join_in(flavor, out, seg)
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// Returns `true` when canonical path `resolved` lies strictly inside canonical directory `root`.
+/// On Windows, where [[std.path.is_under_in]] folds ASCII case, also verifies that the matched
+/// prefix matches `root` byte-for-byte (up to non-verbatim separators) or shares `root_st`'s file
+/// ID so per-directory case sensitivity cannot escape to a case-distinct sibling.
+priv fn is_strictly_under_root(
+    flavor: std.path.PathFlavor,
+    resolved: str,
+    root: str,
+    root_st: std.sys.Stat,
+) -> bool needs { std.sys.Fs } {
+    if !std.path.is_under_in(flavor, resolved, root) { return false }
+    if !(flavor is .Windows) { return true }
+    let rb: [u8] = root
+    let wp = std.path.parse_win_prefix(rb)
+    let verbatim = std.path.win_kind_seps_literal(wp.kind)
+    let rlen = std.path.win_trim_end(rb, wp)
+    let pb: [u8] = resolved
+    if pb.len() < rlen { return false }
+    let exact = for i in 0..rlen {
+        let a = if !verbatim && rb[i] == '/' { '\\' } else { rb[i] }
+        let b = if !verbatim && pb[i] == '/' { '\\' } else { pb[i] }
+        if a != b { break false }
+    } else {
+        true
+    }
+    if exact { return true }
+    let .Some(rid) = root_st.file_id() else { return false }
+    let pst = try {
+        std.sys.Fs.stat_os(std.path.OsPath.from_bytes(pb[0..rlen]))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    match pst.file_id() {
+        .Some(pid) => (pst.kind is .Dir) && pid == rid,
+        .None => false,
+    }
+}
+
+/// Resolves `name` under the canonicalized directory `dir`, refusing any final target that is not
+/// strictly inside the canonical `dir`, then reads it with
+/// [[std.sys.Fs.read_regular_bounded_nofollow]].
+priv fn read_zone_within_root(
+    flavor: std.path.PathFlavor,
+    dir: str,
+    name: str,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(dir)?
+    let root_st = std.sys.Fs.stat(root)?
+    if !(root_st.kind is .Dir) {
+        fail std.sys.io(.NotDir, "")
+    }
+    let candidate = join_zone_path(flavor, root, name)
+    let resolved = std.sys.Fs.resolve(candidate)?
+    if !is_strictly_under_root(flavor, resolved, root, root_st) {
+        fail std.sys.io(.Denied, "")
+    }
+    std.sys.Fs.read_regular_bounded_nofollow(resolved, MAX_TZIF_BYTES)?
+}
+
+/// Loads and parses `<dir>/<name>` while following symbolic links whose resolved target remains
+/// strictly inside the canonical `dir`.
+priv fn load_from_dir_confined(
+    dir: str,
+    name: str,
+) -> TimeZone needs { std.sys.Fs } fails { TzError, std.sys.IoError } {
+    if invalid_zone_name_offset(name) is .Some(offset) {
+        fail TzError { kind: .InvalidZoneName, offset }
+    }
+    let flavor = std.path.host_flavor()
+    let raw = try {
+        read_zone_within_root(flavor, dir, name)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, std.path.join(dir, name)),
+    }
+    TimeZone.parse(raw.view_of())?
+}
+
 /// Loads and parses `<dir>/<name>` using [[std.sys.Fs.read_regular_bounded_nofollow]], capped at
 /// [[MAX_TZIF_BYTES]].
 ///
 /// Fails with [[TzErrorKind.InvalidZoneName]] before touching the filesystem when `name` fails
 /// [[is_valid_zone_name]]. Because the final path component is opened without following symbolic
 /// links (`O_NOFOLLOW`), alias symlinks in a zoneinfo tree (such as `UTC -> Etc/UTC` on some Linux
-/// distributions) fail with [[std.sys.IoError]]; pass the canonical zone name or read the file with
-/// an explicit symlink policy and call [[TimeZone.parse]].
+/// distributions) fail with [[std.sys.IoError]]; call [[load_system]] for the system zoneinfo
+/// tree, pass the canonical zone name, or read the file with an explicit symlink policy and call
+/// [[TimeZone.parse]].
 pub fn load_from_dir(dir: str, name: str) -> TimeZone needs { std.sys.Fs } fails { TzError, std.sys.IoError } {
     if invalid_zone_name_offset(name) is .Some(offset) {
         fail TzError { kind: .InvalidZoneName, offset }
@@ -87,7 +183,31 @@ pub fn load_from_dir(dir: str, name: str) -> TimeZone needs { std.sys.Fs } fails
     TimeZone.parse(raw.view_of())?
 }
 
-/// Loads and parses a named time zone from [[DEFAULT_ZONEINFO_DIR]] (`"/usr/share/zoneinfo"`).
+/// Loads and parses a named time zone from [[DEFAULT_ZONEINFO_DIR]] (`"/usr/share/zoneinfo"`),
+/// capped at [[MAX_TZIF_BYTES]].
+///
+/// Fails with [[TzErrorKind.InvalidZoneName]] before touching the filesystem when `name` fails
+/// [[is_valid_zone_name]]. Unlike [[load_from_dir]], canonicalizes [[DEFAULT_ZONEINFO_DIR]] and
+/// the requested entry via [[std.sys.Fs.resolve]] so alias symlinks (such as `UTC -> Etc/UTC` or
+/// `Atlantic/Jan_Mayen -> ../Europe/Oslo`) and a symlinked zoneinfo root work.
+///
+/// Only the final resolved target is confined strictly inside the canonical root directory: an
+/// intermediate link that leaves and returns (such as `localtime -> /etc/localtime ->
+/// /usr/share/zoneinfo/Etc/UTC`) is accepted, and resolution errors encountered while walking
+/// (such as `ELOOP` past [[std.path.MAX_SYMLINKS]], or `NotDir`/`NotFound` on intermediate
+/// components) propagate directly before the containment check runs. Any final target outside the
+/// canonical root (or equal to the root itself) fails with [[std.sys.IoKind.Denied]]. The resolved
+/// file is then read through [[std.sys.Fs.read_regular_bounded_nofollow]], rejecting directories,
+/// non-regular files, files larger than [[MAX_TZIF_BYTES]], and a trailing symlink swapped in at
+/// the resolved leaf. Every [[std.sys.IoError]] is labeled with the requested path rather than the
+/// resolved target.
+///
+/// Assumes every directory traversed during resolution and the final open cannot be concurrently
+/// replaced by untrusted writers: [[DEFAULT_ZONEINFO_DIR]], its ancestors, its canonical root and
+/// ancestors (when it is a symlink), subdirectories inside the canonical root (such as `Etc/` in
+/// `Etc/UTC`), and any outside directories traversed by intermediate links. [[std.sys.Fs]] is
+/// path-based without handle-relative opens, so a directory swap between resolution and open
+/// cannot be prevented here.
 pub fn load_system(name: str) -> TimeZone needs { std.sys.Fs } fails { TzError, std.sys.IoError } {
-    load_from_dir(DEFAULT_ZONEINFO_DIR, name)?
+    load_from_dir_confined(DEFAULT_ZONEINFO_DIR, name)?
 }

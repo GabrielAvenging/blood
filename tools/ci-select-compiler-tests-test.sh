@@ -899,8 +899,8 @@ put_file r27 compiler/syntax/parse/token/kinds.blood 'pub enum Keyword {}'
 put_file r27 editors/README.md 'hi'
 put_file r27 editors/tree-sitter/grammar.js 'module.exports = {}'
 put_file r27 editors_other/note.txt 'nope'
-put_file r27 site/src/highlight.ts 'export const x = 1'
-put_file r27 site/src/other.ts 'export const y = 2'
+put_file r27 site/vendor/landing-base/src/highlight.ts 'export const x = 1'
+put_file r27 site/vendor/landing-base/src/other.ts 'export const y = 2'
 mkdir -p "$tmp/r27/tools"
 cp "$tmp/r27.edrow" "$tmp/r27/tools/ci-host-test-inputs.tsv"
 commit_all r27 base
@@ -914,9 +914,9 @@ commit_all r27 edit-editor-readme
 check_select r27 "host manifest: editors/README.md edit selects editor_drift_tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/syntax/editor_drift_tests.blood
 EOF
-put_file r27 site/src/highlight.ts 'export const x = 2'
+put_file r27 site/vendor/landing-base/src/highlight.ts 'export const x = 2'
 commit_all r27 edit-highlight
-check_select r27 "host manifest: site/src/highlight.ts edit selects editor_drift_tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r27 "host manifest: site/vendor/landing-base/src/highlight.ts edit selects editor_drift_tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/syntax/editor_drift_tests.blood
 EOF
 put_file r27 compiler/syntax/parse/token/kinds.blood 'pub enum Keyword { Fn }'
@@ -925,9 +925,9 @@ check_select r27 "host manifest: parse/token/kinds.blood edit selects editor_dri
 compiler/syntax/editor_drift_tests.blood
 EOF
 put_file r27 editors_other/note.txt 'nope2'
-put_file r27 site/src/other.ts 'export const y = 3'
+put_file r27 site/vendor/landing-base/src/other.ts 'export const y = 3'
 commit_all r27 edit-unrelated
-check_select r27 "host manifest: unrelated editors_other and site/src/other ignored" HEAD~1 HEAD 0 <<'EOF'
+check_select r27 "host manifest: unrelated editors_other and site/vendor/landing-base/src/other ignored" HEAD~1 HEAD 0 <<'EOF'
 EOF
 check_select_os r27 "host manifest: editor_drift_tests runs on --os linux" linux HEAD~5 HEAD~4 0 <<'EOF'
 compiler/syntax/editor_drift_tests.blood
@@ -963,10 +963,24 @@ put_file r28 pkg/ui/sub/inner/bar.blood 'fn bar() -> u32 { 1 }'
 put_file r28 pkg/ui/sub_bar_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/sub_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/bar_tests.blood 'test "t" {}'
-put_file r28 pkg/ui/ws/workspace.blood 'name "ws"'
+put_file r28 pkg/ui/ws/workspace.blood 'Workspace { members: [] }'
 put_file r28 pkg/ui/ws/item.blood 'fn item() -> u32 { 1 }'
 put_file r28 pkg/ui/ws/item_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/ws_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/modws/workspace.blood 'namespace ui.modws; fn ws() -> u32 { 1 }'
+put_file r28 pkg/ui/modws/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/modws/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/modws_tests.blood 'test "t" {}'
+mkdir -p "$tmp/r28/pkg/ui/wsdot"
+printf '\357\273\277#!/usr/bin/env blood\r// note\r\013\014. \013Workspace\014{ members: [] }\r' > "$tmp/r28/pkg/ui/wsdot/workspace.blood"
+put_file r28 pkg/ui/wsdot/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/wsdot/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/wsdot_tests.blood 'test "t" {}'
+mkdir -p "$tmp/r28/pkg/ui/symws"
+ln -s 'Workspace { members: [] }' "$tmp/r28/pkg/ui/symws/workspace.blood"
+put_file r28 pkg/ui/symws/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/symws/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/symws_tests.blood 'test "t" {}'
 commit_all r28 base
 put_file r28 compiler/emit/native/dev.blood 'fn dev() -> u32 { 2 }'
 commit_all r28 edit-emit-dev
@@ -1040,6 +1054,91 @@ commit_all r28 edit-pkg-ui-ws-item
 check_select r28 "folded source: workspace boundary stops ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
 pkg/ui/ws/item_tests.blood
 EOF
+put_file r28 pkg/ui/modws/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-modws-item
+check_select r28 "folded source: Blood source workspace.blood does not stop ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/modws/item_tests.blood
+pkg/ui/modws_tests.blood
+EOF
+put_file r28 pkg/ui/wsdot/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-wsdot-item
+check_select r28 "folded source: BOM + #! + VT/FF + .Workspace manifest stops ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/wsdot/item_tests.blood
+EOF
+put_file r28 pkg/ui/symws/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-symws-item
+check_select r28 "folded source: git symlink 120000 workspace.blood does not stop ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/symws/item_tests.blood
+pkg/ui/symws_tests.blood
+EOF
+
+# Direct unit checks for tools/workspace-manifest.sh: bounds (16 MiB exact accept vs +1 reject),
+# NUL bytes, strict RFC 3629 UTF-8 (including valid multibyte at EOF and invalid bytes after head),
+# streaming performance on 1 MiB single-line and 50k-line inputs, and has_symlink_parent_under.
+wm_rc=0
+(
+  . "$repo/tools/workspace-manifest.sh"
+  # 1. Exact 16_777_216 bytes accepted; 16_777_217 bytes rejected.
+  hdr='Workspace { members: [] }
+'
+  hdr_len=${#hdr}
+  exact_pad=$((16777216 - hdr_len))
+  if ! { printf '%s' "$hdr"; dd if=/dev/zero bs=65536 count=256 2>/dev/null | tr '\000' ' ' | head -c "$exact_pad"; } | is_workspace_manifest_stream; then
+    exit 10
+  fi
+  if { printf '%s' "$hdr"; dd if=/dev/zero bs=65536 count=257 2>/dev/null | tr '\000' ' ' | head -c "$((exact_pad + 1))"; } | is_workspace_manifest_stream; then
+    exit 11
+  fi
+  # 2. NUL bytes rejected (both mid-head and after head).
+  if printf 'Workspace\000junk\n{\n' | is_workspace_manifest_stream; then
+    exit 12
+  fi
+  if printf 'Workspace {\000' | is_workspace_manifest_stream; then
+    exit 13
+  fi
+  # 3. Valid multibyte UTF-8 at EOF accepted; invalid UTF-8 rejected.
+  if ! printf 'Workspace { members: [] }\n// \364\217\277\277\355\237\277' | is_workspace_manifest_stream; then
+    exit 14
+  fi
+  if printf '\377Workspace { members: [] }\n' | is_workspace_manifest_stream; then
+    exit 15
+  fi
+  if printf 'Workspace { members: [] }\n\364\220\200\200' | is_workspace_manifest_stream; then
+    exit 16
+  fi
+  if printf 'Workspace { members: [] }\n\370\210\200\200\200' | is_workspace_manifest_stream; then
+    exit 17
+  fi
+  if printf 'Workspace { members: [] }\n\355\240\200' | is_workspace_manifest_stream; then
+    exit 18
+  fi
+  # 4. Streaming linear-time checks: 1 MiB single line (Workspace & source) and 50k lines.
+  if ! { printf 'Workspace { members: ["'; dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\000' 'a'; printf '"] }\n'; } | is_workspace_manifest_stream; then
+    exit 19
+  fi
+  if { printf 'namespace repro; // '; dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\000' 'a'; printf '\n'; } | is_workspace_manifest_stream; then
+    exit 20
+  fi
+  if ! awk 'BEGIN { print "Workspace { members: ["; for (i = 0; i < 50000; i++) print "  \"pkg/m" i "\","; print "] }" }' | is_workspace_manifest_stream; then
+    exit 21
+  fi
+  # 5. has_symlink_parent_under fails closed on leading `/` and `..` segments as well as symlinks.
+  hsp_dir="$tmp/hsp_check"
+  mkdir -p "$hsp_dir/real/sub"
+  ln -s "$hsp_dir/real" "$hsp_dir/link"
+  if ! has_symlink_parent_under "$hsp_dir" "/abs/workspace.blood"; then exit 22; fi
+  if ! has_symlink_parent_under "$hsp_dir" "../outside/workspace.blood"; then exit 23; fi
+  if ! has_symlink_parent_under "$hsp_dir" "real/../outside/workspace.blood"; then exit 24; fi
+  if ! has_symlink_parent_under "$hsp_dir" "link/workspace.blood"; then exit 25; fi
+  if has_symlink_parent_under "$hsp_dir" "real/sub/workspace.blood"; then exit 26; fi
+) || wm_rc=$?
+if [ "$wm_rc" -eq 0 ]; then
+  pass=$((pass + 1))
+  printf 'ok   workspace-manifest.sh streaming bounds, NUL, strict UTF-8, and confinement guards\n'
+else
+  fail=$((fail + 1))
+  printf 'FAIL workspace-manifest.sh streaming/confinement guard (rc=%s)\n' "$wm_rc" >&2
+fi
 
 # 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.
 init_repo r29
@@ -1071,6 +1170,23 @@ compiler/drive/qv2/staged_tests.blood
 compiler/drive/run_tests.blood
 EOF
 
+# 30b. Prove entry authorization and query edits select the shared regression suite.
+init_repo r30b
+put_file r30b compiler/query/stage/entry_needs.blood 'fn entry() -> u32 { 1 }'
+put_file r30b compiler/drive/profile/query_prove.blood 'fn prove() -> u32 { 1 }'
+put_file r30b compiler/drive/session/prepare_readonly_tests.blood 'test "p" {}'
+commit_all r30b base
+put_file r30b compiler/query/stage/entry_needs.blood 'fn entry() -> u32 { 2 }'
+commit_all r30b edit-entry
+check_select r30b "entry_needs selects prepare_readonly_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/session/prepare_readonly_tests.blood
+EOF
+put_file r30b compiler/drive/profile/query_prove.blood 'fn prove() -> u32 { 2 }'
+commit_all r30b edit-prove
+check_select r30b "query_prove selects prepare_readonly_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/session/prepare_readonly_tests.blood
+EOF
+
 # 31. Editing only compiler/lint/rules/<rule>.blood still selects lint_tests.blood.
 init_repo r31
 put_file r31 compiler/lint/rules/arena_view.blood 'fn arena_view() -> u32 { 1 }'
@@ -1095,6 +1211,70 @@ put_file r32 compiler/drive/test_plan_k2.blood 'fn plan() -> u32 { 2 }'
 commit_all r32 edit
 check_select r32 "test_plan_k2.blood selects test_run/plan_tests.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/test_run/plan_tests.blood
+EOF
+
+# 32b. Editing only compiler/drive/test_run/exec/entry.blood selects concurrent_tests.blood and plan_tests.blood.
+init_repo r32b
+put_file r32b compiler/drive/test_run/exec/entry.blood 'fn entry() -> u32 { 1 }'
+put_file r32b compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32b compiler/drive/test_run/plan_tests.blood 'test "p" {}'
+commit_all r32b base
+put_file r32b compiler/drive/test_run/exec/entry.blood 'fn entry() -> u32 { 2 }'
+commit_all r32b edit
+check_select r32b "test_run/exec/entry.blood selects concurrent_tests.blood and plan_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+compiler/drive/test_run/plan_tests.blood
+EOF
+
+# 32c. Editing only compiler/drive/test_run/replay.blood selects qv2/staged_tests.blood and concurrent_tests.blood.
+init_repo r32c
+put_file r32c compiler/drive/test_run/replay.blood 'fn replay() -> u32 { 1 }'
+put_file r32c compiler/drive/qv2/staged_tests.blood 'test "s" {}'
+put_file r32c compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+commit_all r32c base
+put_file r32c compiler/drive/test_run/replay.blood 'fn replay() -> u32 { 2 }'
+commit_all r32c edit
+check_select r32c "test_run/replay.blood selects qv2/staged_tests.blood and concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/qv2/staged_tests.blood
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+
+# 32d. Editing only compiler/drive/test_run/exec/lock.blood selects concurrent_tests.blood and plan_tests.blood.
+init_repo r32d
+put_file r32d compiler/drive/test_run/exec/lock.blood 'fn lock() -> u32 { 1 }'
+put_file r32d compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32d compiler/drive/test_run/plan_tests.blood 'test "p" {}'
+commit_all r32d base
+put_file r32d compiler/drive/test_run/exec/lock.blood 'fn lock() -> u32 { 2 }'
+commit_all r32d edit
+check_select r32d "test_run/exec/lock.blood selects concurrent_tests.blood and plan_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+compiler/drive/test_run/plan_tests.blood
+EOF
+
+# 32e. Editing only compiler/drive/test_run/exec/{run,batch,core}.blood selects concurrent_tests.blood (and scalpel_tests.blood for core.blood).
+init_repo r32e
+put_file r32e compiler/drive/test_run/exec/run.blood 'fn run() -> u32 { 1 }'
+put_file r32e compiler/drive/test_run/exec/batch.blood 'fn batch() -> u32 { 1 }'
+put_file r32e compiler/drive/test_run/exec/core.blood 'fn core() -> u32 { 1 }'
+put_file r32e compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32e compiler/drive/scalpel_tests.blood 'test "s" {}'
+commit_all r32e base
+put_file r32e compiler/drive/test_run/exec/run.blood 'fn run() -> u32 { 2 }'
+commit_all r32e edit-run
+check_select r32e "test_run/exec/run.blood selects concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+put_file r32e compiler/drive/test_run/exec/batch.blood 'fn batch() -> u32 { 2 }'
+commit_all r32e edit-batch
+check_select r32e "test_run/exec/batch.blood selects concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+put_file r32e compiler/drive/test_run/exec/core.blood 'fn core() -> u32 { 2 }'
+commit_all r32e edit-core
+check_select r32e "test_run/exec/core.blood selects scalpel_tests.blood and concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/scalpel_tests.blood
+compiler/drive/test_run/concurrent_tests.blood
 EOF
 
 # 33. Editing only compiler/lint/rules/unused/needs.blood selects lint_tests.blood, rules_tests.blood and unused_needs_tests.blood.
@@ -1846,24 +2026,125 @@ EOF
   esac
 done
 
-# 42. pkg/verify/conc.blood selects conc_models_tests.blood and the package-root
-# verify_tests.blood; unrelated pkg/verify files do not select conc_models_tests.blood.
+# 42. Non-test .blood edits under pkg/verify/ expand to every pkg/verify/ test file
+# (test-only edits stay direct), and non-test .blood edits under std/sync/ also select
+# pkg/verify/sync_linear_tests.blood without suppressing sibling tests or expanding pkg/verify/.
+if git -C "$repo" ls-files --error-unmatch pkg/verify/sync_linear_tests.blood >/dev/null 2>&1; then
+  printf 'ok   live sync_linear_tests.blood target is tracked\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: live sync_linear_tests.blood target is missing from tracked files\n' >&2
+  fail=$((fail + 1))
+fi
 init_repo r42
 put_file r42 pkg/verify/conc_models_tests.blood 'test "cm" {}'
+put_file r42 pkg/verify/shrink_cursor_tests.blood 'test "sc" {}'
+put_file r42 pkg/verify/sweep_tests.blood 'test "sw" {}'
+put_file r42 pkg/verify/sync_linear_tests.blood 'test "sl" {}'
 put_file r42 pkg/verify/verify_tests.blood 'test "v" {}'
+put_file r42 pkg/verify/sub/nested_tests.blood 'test "n" {}'
 put_file r42 pkg/verify/conc.blood 'fn conc() -> u32 { 1 }'
-put_file r42 pkg/verify/other.blood 'fn other() -> u32 { 1 }'
+put_file r42 pkg/verify/shrink.blood 'fn shrink() -> u32 { 1 }'
+put_file r42 pkg/verify/verify_walks.blood 'fn walk_helper() -> u32 { 1 }'
+put_file r42 pkg/verify/package.blood 'package verify'
+put_file r42 pkg/verify/sub/helper.blood 'fn h() -> u32 { 1 }'
+put_file r42 pkg/verify/README.md 'doc 1'
+put_file r42 std/sync/channel.blood 'fn ch() -> u32 { 1 }'
+put_file r42 std/sync/channel_tests.blood 'test "ch" {}'
+put_file r42 std/sync/sub/wait.blood 'fn w() -> u32 { 1 }'
+put_file r42 std/other.blood 'fn o() -> u32 { 1 }'
+put_file r42 std/other_tests.blood 'test "o" {}'
 commit_all r42 base
+
 put_file r42 pkg/verify/conc.blood 'fn conc() -> u32 { 2 }'
 commit_all r42 edit-conc
-check_select r42 "conc.blood selects conc_models_tests.blood and package-root verify_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+check_select r42 "pkg/verify/conc.blood expands to all pkg/verify test files" HEAD~1 HEAD 0 <<'EOF'
 pkg/verify/conc_models_tests.blood
+pkg/verify/shrink_cursor_tests.blood
+pkg/verify/sub/nested_tests.blood
+pkg/verify/sweep_tests.blood
+pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
 EOF
-put_file r42 pkg/verify/other.blood 'fn other() -> u32 { 2 }'
-commit_all r42 edit-other
-check_select r42 "unrelated pkg/verify file does not select conc_models_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+
+put_file r42 pkg/verify/shrink.blood 'fn shrink() -> u32 { 2 }'
+commit_all r42 edit-shrink
+check_select r42 "pkg/verify/shrink.blood expands to all pkg/verify test files" HEAD~1 HEAD 0 <<'EOF'
+pkg/verify/conc_models_tests.blood
+pkg/verify/shrink_cursor_tests.blood
+pkg/verify/sub/nested_tests.blood
+pkg/verify/sweep_tests.blood
+pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
+EOF
+
+put_file r42 pkg/verify/verify_walks.blood 'fn walk_helper() -> u32 { 2 }'
+commit_all r42 edit-walks-helper
+check_select r42 "pkg/verify/verify_walks.blood expands to all pkg/verify test files" HEAD~1 HEAD 0 <<'EOF'
+pkg/verify/conc_models_tests.blood
+pkg/verify/shrink_cursor_tests.blood
+pkg/verify/sub/nested_tests.blood
+pkg/verify/sweep_tests.blood
+pkg/verify/sync_linear_tests.blood
+pkg/verify/verify_tests.blood
+EOF
+
+put_file r42 pkg/verify/package.blood 'package verify # 2'
+commit_all r42 edit-verify-manifest
+check_select r42 "pkg/verify/package.blood expands to all pkg/verify test files" HEAD~1 HEAD 0 <<'EOF'
+pkg/verify/conc_models_tests.blood
+pkg/verify/shrink_cursor_tests.blood
+pkg/verify/sub/nested_tests.blood
+pkg/verify/sweep_tests.blood
+pkg/verify/sync_linear_tests.blood
+pkg/verify/verify_tests.blood
+EOF
+
+put_file r42 pkg/verify/sub/helper.blood 'fn h() -> u32 { 2 }'
+commit_all r42 edit-verify-nested
+check_select r42 "nested pkg/verify source expands to all pkg/verify test files" HEAD~1 HEAD 0 <<'EOF'
+pkg/verify/conc_models_tests.blood
+pkg/verify/shrink_cursor_tests.blood
+pkg/verify/sub/nested_tests.blood
+pkg/verify/sweep_tests.blood
+pkg/verify/sync_linear_tests.blood
+pkg/verify/verify_tests.blood
+EOF
+
+put_file r42 pkg/verify/shrink_cursor_tests.blood 'test "sc2" {}'
+commit_all r42 edit-verify-test-only
+check_select r42 "test-only edit under pkg/verify stays direct" HEAD~1 HEAD 0 <<'EOF'
+pkg/verify/shrink_cursor_tests.blood
+EOF
+
+put_file r42 pkg/verify/README.md 'doc 2'
+commit_all r42 edit-verify-readme
+check_select r42 "non-.blood edit under pkg/verify selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+put_file r42 std/sync/channel.blood 'fn ch() -> u32 { 2 }'
+commit_all r42 edit-sync-channel
+check_select r42 "std/sync/channel.blood selects sibling test and sync_linear_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+pkg/verify/sync_linear_tests.blood
+std/sync/channel_tests.blood
+EOF
+
+put_file r42 std/sync/sub/wait.blood 'fn w() -> u32 { 2 }'
+commit_all r42 edit-sync-nested
+check_select r42 "nested std/sync source selects sync_linear_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+pkg/verify/sync_linear_tests.blood
+EOF
+
+put_file r42 std/sync/channel_tests.blood 'test "ch2" {}'
+commit_all r42 edit-sync-test-only
+check_select r42 "test-only edit under std/sync does not select sync_linear_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+std/sync/channel_tests.blood
+EOF
+
+put_file r42 std/other.blood 'fn o() -> u32 { 2 }'
+commit_all r42 edit-std-other
+check_select r42 "unrelated std/ edit does not select sync_linear_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+std/other_tests.blood
 EOF
 
 # 42b. Editing each scalpel subject selects scalpel_tests.blood without suppressing sibling tests;
@@ -1911,7 +2192,8 @@ compiler/drive/scalpel_tests.blood
 EOF
 
 # 43. Live selector path guard: every non-exclusion `case` source pattern and `pick` target
-# in tools/ci-select-compiler-tests.sh must exist in the live tracked tree.
+# in the per-file `case $f in` block of tools/ci-select-compiler-tests.sh must exist in the
+# live tracked tree (the separate hot_sizes_tests.blood pick is checked in #45 below).
 r43_rc=0
 git -C "$repo" ls-files > "$tmp/r43.tracked" || r43_rc=$?
 if [ "$r43_rc" -ne 0 ] || [ ! -s "$tmp/r43.tracked" ]; then
@@ -2642,6 +2924,156 @@ EOF
     pass=$((pass + 1))
   fi
 fi
+
+# 44. Full-prefix expansion for compiler/own/ and compiler/prove/ (excluding covered strict_tests.blood).
+init_repo r44
+put_file r44 compiler/own/sig/foo.blood "fn f() -> u32 { 1 }"
+put_file r44 compiler/own/strict_tests.blood 'test "strict" {}'
+put_file r44 compiler/own/own_fuzz_tests.blood 'test "fuzz" {}'
+put_file r44 compiler/own/flow/bar_tests.blood 'test "bar" {}'
+put_file r44 compiler/own/README.md "doc 1"
+put_file r44 compiler/prove/kernel/step.blood "fn k() -> u32 { 1 }"
+put_file r44 compiler/prove/domain_tests.blood 'test "dom" {}'
+put_file r44 compiler/prove/bir/verify_tests.blood 'test "ver" {}'
+put_file r44 compiler/check/other_tests.blood 'test "other" {}'
+commit_all r44 base
+
+put_file r44 compiler/own/sig/foo.blood "fn f() -> u32 { 2 }"
+commit_all r44 edit-own
+check_select r44 "compiler/own/ edit expands all uncovered compiler/own/ tests only" HEAD~1 HEAD 0 <<'EOF'
+compiler/own/flow/bar_tests.blood
+compiler/own/own_fuzz_tests.blood
+EOF
+
+put_file r44 compiler/prove/kernel/step.blood "fn k() -> u32 { 2 }"
+commit_all r44 edit-prove
+check_select r44 "compiler/prove/ edit expands all compiler/prove/ tests only" HEAD~1 HEAD 0 <<'EOF'
+compiler/prove/bir/verify_tests.blood
+compiler/prove/domain_tests.blood
+EOF
+
+put_file r44 compiler/own/README.md "doc 2"
+commit_all r44 edit-own-doc
+check_select r44 "non-.blood edit under compiler/own/ selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+put_file r44 compiler/prove/domain_tests.blood 'test "dom2" {}'
+commit_all r44 edit-prove-test
+check_select r44 "compiler/prove/ test-file edit expands full prefix (matching std/crypto/)" HEAD~1 HEAD 0 <<'EOF'
+compiler/prove/bir/verify_tests.blood
+compiler/prove/domain_tests.blood
+EOF
+
+# 45. compiler/codegen/hot_sizes_tests.blood selection on non-test .blood edits under
+# compiler/, std/, and pkg/core/ (without shadowing existing case arms).
+if git -C "$repo" ls-files --error-unmatch compiler/codegen/hot_sizes_tests.blood >/dev/null 2>&1; then
+  printf 'ok   live hot_sizes_tests.blood target is tracked\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: live hot_sizes_tests.blood target is missing from tracked files\n' >&2
+  fail=$((fail + 1))
+fi
+
+init_repo r45
+put_file r45 compiler/codegen/hot_sizes_tests.blood 'test "sizes" {}'
+put_file r45 compiler/codegen/layout.blood 'fn layout() -> u32 { 1 }'
+put_file r45 compiler/llvm/llvm_frame_bounds_tests.blood 'test "fb" {}'
+put_file r45 compiler/bir/types.blood 'fn t() -> u32 { 1 }'
+put_file r45 compiler/bir/bir_tests.blood 'test "bir" {}'
+put_file r45 compiler/bir/README.md 'doc 1'
+put_file r45 compiler/eval/value.blood 'fn v() -> u32 { 1 }'
+put_file r45 compiler/eval/interp_test.blood 'fn it() -> u32 { 1 }'
+put_file r45 compiler/eval/interp_tests.blood 'test "interp" {}'
+put_file r45 compiler/query/schema.blood 'fn q() -> u32 { 1 }'
+put_file r45 compiler/query/schema_tests.blood 'test "q" {}'
+put_file r45 std/meta/nodes.blood 'fn n() -> u32 { 1 }'
+put_file r45 pkg/core/query.blood 'fn r() -> u32 { 1 }'
+put_file r45 pkg/core/contract_tests.blood 'test "c" {}'
+put_file r45 pkg/core/README.md 'doc 1'
+put_file r45 pkg/tls/foo.blood 'fn tls() -> u32 { 1 }'
+put_file r45 pkg/tls/foo_tests.blood 'test "tls" {}'
+commit_all r45 base
+
+put_file r45 compiler/bir/types.blood 'fn t() -> u32 { 2 }'
+commit_all r45 edit-bir-types
+check_select r45 "compiler/bir/types.blood selects bir_tests and hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/bir/bir_tests.blood
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+put_file r45 compiler/codegen/layout.blood 'fn layout() -> u32 { 2 }'
+commit_all r45 edit-layout
+check_select r45 "compiler/codegen/layout.blood keeps llvm_frame_bounds_tests and adds hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+compiler/llvm/llvm_frame_bounds_tests.blood
+EOF
+
+put_file r45 compiler/eval/value.blood 'fn v() -> u32 { 2 }'
+commit_all r45 edit-eval-value
+check_select r45 "compiler/eval/value.blood keeps interp_tests and adds hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+compiler/eval/interp_tests.blood
+EOF
+
+put_file r45 compiler/eval/interp_test.blood 'fn it() -> u32 { 2 }'
+commit_all r45 edit-eval-interp-test-src
+check_select r45 "non-test compiler/eval/interp_test.blood selects hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+put_file r45 compiler/query/schema.blood 'fn q() -> u32 { 2 }'
+commit_all r45 edit-query-schema
+check_select r45 "compiler/query/schema.blood selects hot_sizes_tests while keeping query tests covered" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+put_file r45 std/meta/nodes.blood 'fn n() -> u32 { 2 }'
+commit_all r45 edit-std-meta
+check_select r45 "std/meta/nodes.blood selects hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+put_file r45 pkg/core/query.blood 'fn r() -> u32 { 2 }'
+commit_all r45 edit-pkg-core
+check_select r45 "pkg/core/query.blood selects hot_sizes_tests without selecting pkg/core tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+put_file r45 compiler/bir/bir_tests.blood 'test "bir2" {}'
+commit_all r45 edit-bir-test-only
+check_select r45 "test-only edit under compiler/ does not select hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/bir/bir_tests.blood
+EOF
+
+put_file r45 pkg/core/contract_tests.blood 'test "c2" {}'
+commit_all r45 edit-pkg-core-test-only
+check_select r45 "test-only edit under pkg/core/ selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+put_file r45 compiler/bir/README.md 'doc 2'
+put_file r45 pkg/core/README.md 'doc 2'
+commit_all r45 edit-docs-only
+check_select r45 "non-.blood edits under compiler/ and pkg/core/ select nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+put_file r45 pkg/tls/foo.blood 'fn tls() -> u32 { 2 }'
+commit_all r45 edit-pkg-tls
+check_select r45 "pkg/tls/ edit does not select hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+pkg/tls/foo_tests.blood
+EOF
+
+r45_quoted_src=$(printf 'pkg/core/caf\303\251.blood')
+put_file r45 "$r45_quoted_src" 'fn q() -> u32 { 1 }'
+commit_all r45 add-quoted-pkg-core-src
+check_select r45 "quoted non-ASCII pkg/core/ source selects hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+r45_quoted_test=$(printf 'pkg/core/caf\303\251_tests.blood')
+put_file r45 "$r45_quoted_test" 'test "qt" {}'
+commit_all r45 add-quoted-pkg-core-test
+check_select r45 "quoted non-ASCII pkg/core/ test file selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

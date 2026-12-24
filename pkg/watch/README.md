@@ -61,7 +61,7 @@ defer watch.Watch.close(move w)
 let _root: Option<u32> = w.attach("/repo")
 let batch: Vec<watch.Event> = []
 let over: Vec<watch.Overflow> = []
-loop {
+while true {
     let n: u64 = w.next_batch(mut batch, 1000)?
     let _ = w.take_overflow(mut over)
     for e in batch {

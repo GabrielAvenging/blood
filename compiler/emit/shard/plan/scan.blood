@@ -218,6 +218,8 @@ priv fn emit_target_reach_scan(
     let export_name = f.export_name.clone()
     let c_syms: Vec<str> = []
     let seen_c = Set.new<str>()
+    let target_bit = emit_target_os_bit_opt(target)
+    let binds_objc = false
     let live_opt = match target {
         Option.Some(on) => compiler.target_live_blocks(f, types, on)
         Option.None => Option<Vec<bool>>.None
@@ -226,12 +228,13 @@ priv fn emit_target_reach_scan(
         Option.None => {
             for b in f.blocks {
                 for inst in b.insts {
-                    if inst.op is compiler.BirOp.CCall { sig, .. } && seen_c.insert_str_view(sig.symbol) {
-                        c_syms.push(sig.symbol.clone())
+                    if inst.op is compiler.BirOp.CCall { sig, .. } {
+                        if seen_c.insert_str_view(sig.symbol) { c_syms.push(sig.symbol.clone()) }
+                        if !binds_objc && emit_ccall_binds_objc(sig, target_bit) { binds_objc = true }
                     }
                 }
             }
-            TargetReachScan { pruned_callees: Option.None, pruned_any: false, c_syms, export_name }
+            TargetReachScan { pruned_callees: Option.None, pruned_any: false, c_syms, export_name, binds_objc }
         }
         Option.Some(live) => {
             let live_callees: Vec<blood.link.UnitId> = []
@@ -258,6 +261,7 @@ priv fn emit_target_reach_scan(
                     if inst.op is compiler.BirOp.CCall { sig, .. } {
                         if is_live {
                             if seen_c.insert_str_view(sig.symbol) { c_syms.push(sig.symbol.clone()) }
+                            if !binds_objc && emit_ccall_binds_objc(sig, target_bit) { binds_objc = true }
                         } else {
                             pruned_any = true
                         }
@@ -269,37 +273,7 @@ priv fn emit_target_reach_scan(
                 pruned_any,
                 c_syms,
                 export_name,
-            }
-        }
-    }
-}
-
-priv fn emit_target_push_unit_edges(
-    edge: blood.link.UnitEdges,
-    reach: TargetReachScan,
-    export_by_c_name: Map<str, Vec<blood.link.UnitId>>,
-    mut live: Set<blood.link.UnitId>,
-    mut work: Vec<blood.link.UnitId>,
-) {
-    match reach.pruned_callees {
-        Option.Some(callees) => {
-            for cid in callees {
-                if live.insert(cid) { work.push(cid) }
-            }
-        }
-        Option.None => {
-            for cid in edge.callees {
-                if live.insert(cid) { work.push(cid) }
-            }
-            for cid in edge.make_fn_targets {
-                if live.insert(cid) { work.push(cid) }
-            }
-        }
-    }
-    for sym in reach.c_syms {
-        if export_by_c_name.get_view(sym) is Option.Some(targets) {
-            for tid in targets.view_of() {
-                if live.insert(tid) { work.push(tid) }
+                binds_objc,
             }
         }
     }
@@ -319,6 +293,188 @@ priv fn emit_target_row_allowed(cu: blood.query.FinalUnit, target_bit: u8) -> bo
     (mask & target_bit) != 0u8
 }
 
+/// Shared BFS state for [[emit_target_dead_units]] and [[emit_target_dead_units_rows]].
+/// Tracks liveness by row index in `0..prog.units.len()` via a dense [[std.Worklist]] so callers
+/// borrow each row's edges and target-reach summary in place without cloning or building a
+/// `Set<UnitId>`.
+priv struct TargetDeadWalk {
+    priv index: TargetDeadWalk.Index
+    priv export_by_c_name: Map<str, Vec<blood.link.UnitId>>
+    priv ir_hook_rows: Vec<u64>
+    priv work: std.Worklist
+}
+
+/// Row-index lookup source chosen once in [[TargetDeadWalk.new]].
+priv enum TargetDeadWalk.Index {
+    /// `prog.unit_by_id` is a verified bijection onto `0..prog.units.len()`, so no duplicates exist.
+    Bundle
+    /// Fallback for empty or stale synthetic bundles and bundles with duplicate `UnitId` rows.
+    Local {
+        by_id: Map<blood.link.UnitId, u64>
+        duplicates: Map<blood.link.UnitId, Vec<u64>>
+    }
+}
+
+/// Whether `prog.unit_by_id` bijects `0..prog.units.len()`. Map keys are pairwise distinct, so
+/// verifying `idx < n && prog.units[idx].id == key` for all `n` entries proves every row index is
+/// hit once (and no duplicate `UnitId` rows exist) without hashing or allocating.
+priv fn TargetDeadWalk.bundle_index_exact(prog: blood.query.ClosedBundle) -> bool {
+    let n = prog.units.len()
+    let keys = prog.unit_by_id.keys_view()
+    if keys.len() != n { return false }
+    let vals = prog.unit_by_id.values_view()
+    for k in 0..n {
+        let idx = vals[k]
+        if idx >= n || prog.units[idx].id != keys[k] { return false }
+    }
+    true
+}
+
+/// Build the row-index lookup and empty worklist for `prog`.
+priv fn TargetDeadWalk.new(prog: blood.query.ClosedBundle) -> TargetDeadWalk {
+    let n = prog.units.len()
+    let index: TargetDeadWalk.Index = if TargetDeadWalk.bundle_index_exact(prog) {
+        .Bundle
+    } else {
+        let by_id: Map<blood.link.UnitId, u64> = Map.with_capacity(n)
+        let duplicates: Map<blood.link.UnitId, Vec<u64>> = Map.new()
+        for i in 0..n {
+            let uid = prog.units[i].id
+            let before = by_id.len()
+            let _ = by_id.ensure(uid, i)
+            if by_id.len() == before {
+                let slot = duplicates.ensure_default(uid)
+                duplicates.push_at(slot, i)
+            }
+        }
+        .Local { by_id, duplicates }
+    }
+    TargetDeadWalk {
+        index,
+        export_by_c_name: Map.new(),
+        ir_hook_rows: [],
+        work: std.Worklist.with_capacity(n),
+    }
+}
+
+priv fn TargetDeadWalk.mark_live(
+    index: TargetDeadWalk.Index,
+    bundle_by_id: Map<blood.link.UnitId, u64>,
+    uid: blood.link.UnitId,
+    mut work: std.Worklist,
+) {
+    match index {
+        .Bundle => {
+            let .Some(row) = bundle_by_id.get_cloned(uid) else { return }
+            let _ = work.push(row)
+        }
+        .Local { by_id, duplicates } => {
+            let .Some(first) = by_id.get_cloned(uid) else { return }
+            if !work.push(first) { return }
+            if !duplicates.is_empty() && duplicates.get_view(uid) is .Some(more) {
+                for extra in more.view_of() { let _ = work.push(extra) }
+            }
+        }
+    }
+}
+
+priv fn TargetDeadWalk.record_export(mut w: TargetDeadWalk, row_index: u64, uid: blood.link.UnitId, reach: TargetReachScan) {
+    let .Some(cname) = reach.export_name else { return }
+    for hook in compiler.RT_IR_CALLED_HOOKS {
+        if cname == hook {
+            w.ir_hook_rows.push(row_index)
+            break
+        }
+    }
+    let slot = w.export_by_c_name.ensure_str(cname, [])
+    w.export_by_c_name.push_at(slot, uid)
+}
+
+priv fn TargetDeadWalk.push_edges(
+    mut w: TargetDeadWalk,
+    bundle_by_id: Map<blood.link.UnitId, u64>,
+    edge: blood.link.UnitEdges,
+    reach: TargetReachScan,
+) {
+    match reach.pruned_callees {
+        .Some(callees) => {
+            for cid in callees {
+                TargetDeadWalk.mark_live(w.index, bundle_by_id, cid, mut w.work)
+            }
+        }
+        .None => {
+            for cid in edge.callees {
+                TargetDeadWalk.mark_live(w.index, bundle_by_id, cid, mut w.work)
+            }
+            for cid in edge.make_fn_targets {
+                TargetDeadWalk.mark_live(w.index, bundle_by_id, cid, mut w.work)
+            }
+        }
+    }
+    if !w.export_by_c_name.is_empty() {
+        for sym in reach.c_syms {
+            if w.export_by_c_name.get_view_str(sym) is .Some(targets) {
+                for tid in targets.view_of() {
+                    TargetDeadWalk.mark_live(w.index, bundle_by_id, tid, mut w.work)
+                }
+            }
+        }
+    }
+}
+
+priv fn TargetDeadWalk.seed_roots(mut w: TargetDeadWalk, prog: blood.query.ClosedBundle) {
+    let n = prog.units.len()
+    match prog.entry {
+        .Main { entry_unit, .. } => {
+            if entry_unit < n {
+                TargetDeadWalk.mark_live(w.index, prog.unit_by_id, prog.units[entry_unit].id, mut w.work)
+            }
+        }
+        .Exports { exports } => {
+            for e in exports {
+                TargetDeadWalk.mark_live(w.index, prog.unit_by_id, e.unit_id, mut w.work)
+            }
+        }
+        .Tests { cases, dispatch_unit } => {
+            if dispatch_unit < n {
+                TargetDeadWalk.mark_live(w.index, prog.unit_by_id, prog.units[dispatch_unit].id, mut w.work)
+            }
+            for c in cases {
+                TargetDeadWalk.mark_live(w.index, prog.unit_by_id, c.unit_id, mut w.work)
+            }
+        }
+    }
+    for r in prog.runtime {
+        if r.unit_index < n {
+            TargetDeadWalk.mark_live(w.index, prog.unit_by_id, prog.units[r.unit_index].id, mut w.work)
+        }
+    }
+    for uid in prog.rt_by_name.values_view() {
+        TargetDeadWalk.mark_live(w.index, prog.unit_by_id, uid, mut w.work)
+    }
+    if !w.ir_hook_rows.is_empty() {
+        let target_bit = blood.target_os_bit(emit_target_os_key_byte(prog.target))
+        for k in 0..w.ir_hook_rows.len() {
+            let row_index = w.ir_hook_rows[k]
+            if w.work.has_seen(row_index) { continue }
+            if !emit_target_row_allowed(prog.units[row_index], target_bit) { continue }
+            TargetDeadWalk.mark_live(w.index, prog.unit_by_id, prog.units[row_index].id, mut w.work)
+        }
+    }
+    for uid in prog.native_roots {
+        TargetDeadWalk.mark_live(w.index, prog.unit_by_id, uid, mut w.work)
+    }
+}
+
+priv fn TargetDeadWalk.dead_units(w: TargetDeadWalk, prog: blood.query.ClosedBundle) -> Set<blood.link.UnitId> {
+    let dead = Set.new()
+    if w.work.seen_len() == prog.units.len() { return dead }
+    for i in 0..prog.units.len() {
+        if !w.work.has_seen(i) { let _ = dead.insert(prog.units[i].id) }
+    }
+    dead
+}
+
 /// Units of `prog` no longer reachable on `prog.target` once target-dead branches
 /// (`compiler.target_live_blocks`) are pruned. Returns empty when no unit cut a target-dead
 /// call or C symbol reference, preserving synthetic bundles without target guards untouched.
@@ -330,107 +486,35 @@ priv fn emit_target_dead_units(
     reaches: [TargetReachScan],
 ) -> Set<blood.link.UnitId> {
     let n = prog.units.len()
-    if n == 0u64 || unit_edges.len < n || reaches.len < n { return Set.new<blood.link.UnitId>() }
+    if n == 0 || unit_edges.len() < n || reaches.len() < n { return Set.new() }
     let any_pruned = for i in 0..n { if reaches[i].pruned_any { break true } } else { false }
-    if !any_pruned { return Set.new<blood.link.UnitId>() }
-    let by_id = Map.with_capacity<blood.link.UnitId, u64>(n)
-    let dup_indices = Map.new<blood.link.UnitId, Vec<u64>>()
-    let export_by_c_name = Map.new<str, Vec<blood.link.UnitId>>()
-    let ir_hook_rows: Vec<u64> = []
-    for i in 0..n {
-        let uid = prog.units[i].id
-        if by_id.contains(uid) {
-            let slot = dup_indices.ensure_default<blood.link.UnitId, Vec<u64>>(uid)
-            dup_indices.push_at(slot, i)
-        } else {
-            by_id.insert(uid, i)
-        }
-        if reaches[i].export_name is Option.Some(cname) {
-            for hook in compiler.RT_IR_CALLED_HOOKS {
-                if cname == hook {
-                    ir_hook_rows.push(i)
-                    break
-                }
-            }
-            let slot = export_by_c_name.ensure_str(cname, Vec.new<blood.link.UnitId>())
-            export_by_c_name.push_at(slot, uid)
-        }
+    if !any_pruned { return Set.new() }
+    let walk = TargetDeadWalk.new(prog)
+    for i in 0..n { walk.record_export(i, prog.units[i].id, reaches[i]) }
+    walk.seed_roots(prog)
+    while walk.work.pop() is .Some(i) {
+        walk.push_edges(prog.unit_by_id, unit_edges[i], reaches[i])
     }
-    let live = Set.with_capacity<blood.link.UnitId>(n)
-    let work: Vec<blood.link.UnitId> = Vec.with_capacity(n)
-    match prog.entry {
-        blood.query.BundleEntry.Main { entry_unit, .. } => {
-            if entry_unit < n {
-                let uid = prog.units[entry_unit].id
-                if live.insert(uid) { work.push(uid) }
-            }
-        }
-        blood.query.BundleEntry.Exports { exports } => {
-            for e in exports {
-                if live.insert(e.unit_id) { work.push(e.unit_id) }
-            }
-        }
-        blood.query.BundleEntry.Tests { cases, dispatch_unit } => {
-            if dispatch_unit < n {
-                let uid = prog.units[dispatch_unit].id
-                if live.insert(uid) { work.push(uid) }
-            }
-            for c in cases {
-                if live.insert(c.unit_id) { work.push(c.unit_id) }
-            }
-        }
-    }
-    for r in prog.runtime {
-        if r.unit_index < n {
-            let uid = prog.units[r.unit_index].id
-            if live.insert(uid) { work.push(uid) }
-        }
-    }
-    for uid in prog.rt_by_name.values_view() {
-        if live.insert(uid) { work.push(uid) }
-    }
-    let target_bit = blood.target_os_bit(emit_target_os_key_byte(prog.target))
-    for row_i in ir_hook_rows {
-        let tid = prog.units[row_i].id
-        if live.contains(tid) { continue }
-        if !emit_target_row_allowed(prog.units[row_i], target_bit) { continue }
-        let _ = live.insert(tid)
-        work.push(tid)
-    }
-    while work.len() > 0u64 {
-        let uid = work.pop() ?? break
-        let Option.Some(first) = by_id.get_cloned(uid) else { continue }
-        emit_target_push_unit_edges(unit_edges[first], reaches[first], export_by_c_name, mut live, mut work)
-        if dup_indices.get_view(uid) is Option.Some(more) {
-            for extra_i in more.view_of() {
-                emit_target_push_unit_edges(unit_edges[extra_i], reaches[extra_i], export_by_c_name, mut live, mut work)
-            }
-        }
-    }
-    let dead = Set.new<blood.link.UnitId>()
-    for i in 0..n {
-        let uid = prog.units[i].id
-        if !live.contains(uid) { let _ = dead.insert(uid) }
-    }
-    dead
+    walk.dead_units(prog)
 }
 
-/// Same as [[emit_target_dead_units]], reading `edges` and `target_reach` directly from `rows`.
+/// Same as [[emit_target_dead_units]], borrowing `edges` and `target_reach` directly from `rows`
+/// without cloning.
 priv fn emit_target_dead_units_rows(
     prog: blood.query.ClosedBundle,
     rows: [CachedUnitScan],
 ) -> Set<blood.link.UnitId> {
     let n = prog.units.len()
-    if n == 0u64 || rows.len < n { return Set.new<blood.link.UnitId>() }
+    if n == 0 || rows.len() < n { return Set.new() }
     let any_pruned = for i in 0..n { if rows[i].target_reach.pruned_any { break true } } else { false }
-    if !any_pruned { return Set.new<blood.link.UnitId>() }
-    let unit_edges: Vec<blood.link.UnitEdges> = Vec.with_capacity(n)
-    let reaches: Vec<TargetReachScan> = Vec.with_capacity(n)
-    for i in 0..n {
-        unit_edges.push(rows[i].edges.clone())
-        reaches.push(rows[i].target_reach.clone())
+    if !any_pruned { return Set.new() }
+    let walk = TargetDeadWalk.new(prog)
+    for i in 0..n { walk.record_export(i, prog.units[i].id, rows[i].target_reach) }
+    walk.seed_roots(prog)
+    while walk.work.pop() is .Some(i) {
+        walk.push_edges(prog.unit_by_id, rows[i].edges, rows[i].target_reach)
     }
-    emit_target_dead_units(prog, unit_edges.view_of(), reaches.view_of())
+    walk.dead_units(prog)
 }
 
 /// Per-unit facts staged by uncached `emit_scan_flags` before target-reachability filtering.
@@ -484,7 +568,8 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
                 rleaf = Option.Some(sm)
             }
         }
-        reaches.push(emit_target_reach_scan(dec.function, dec.types, dec.refs, target_opt))
+        let reach = emit_target_reach_scan(dec.function, dec.types, dec.refs, target_opt)
+        reaches.push(move reach)
         unit_edges.push(emit_unit_edges(cu.id, dec.function, dec.refs)?)
         staged.push(UncachedScanRow {
             id: cu.id,
@@ -510,6 +595,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
     let heap_budget_units = Set.new<blood.link.UnitId>()
     let arena = ArenaUse.Absent; let proc = blood.link.ProcessUse.Absent
     let arena_pre_adopt = false
+    let unit_binds_objc = false
     let leaves: Vec<LeafCandSummary> = []
     let wops = Map.new<blood.link.UnitId, u64>()
     let calls = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>()
@@ -518,6 +604,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
     for row in move staged {
         let uid = row.id
         if has_dead && dead.contains(uid) { i += 1u64; continue }
+        if reaches[i].binds_objc { unit_binds_objc = true }
         if row.uses_arena { arena = ArenaUse.Used }
         if row.arena_pre_adopt { arena_pre_adopt = true }
         if row.process { proc = blood.link.ProcessUse.Used }
@@ -540,21 +627,43 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         arena, process: proc, arena_pre_adopt,
         step_cone: cones.step_cone, arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
         alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead,
+        unit_binds_objc,
     }, leaves, ReleaseShardHints { wops, calls, inline_class })
 }
 
-/// Whether a signature of this program binds an Objective-C selector/class, `blood_objc_try` guard,
-/// `objc_exception_throw`, or Apple block/autorelease-pool runtime hook (`objc_block_c_sig`): only
-/// then does libobjc's NSException unwinder walk a Blood frame and owe `uwtable` + guarded pool pop.
-pub fn emit_program_unwinds(prog: blood.query.ClosedBundle) -> bool {
-    for sig in prog.sigs.sig_table().view_of() { if emit_sig_binds_objc(sig) { break true } } else { false }
+/// Whether `value` is an Objective-C binding symbol (prefixed selector, super, class, or block),
+/// `blood_objc_try` guard, `objc_exception_throw`, or Apple block/autorelease-pool hook.
+priv fn emit_symbol_binds_objc(value: str) -> bool {
+    blood.ffi_binding_objc(blood.ffi_binding(value))
+        || compiler.is_objc_try_symbol(value)
+        || value == "objc_exception_throw"
+        || compiler.objc_block_c_sig(value) is .Some(_)
+}
+
+/// `blood.target_os_bit` for `target`, or `0` when `target` is absent/unknown.
+priv fn emit_target_os_bit_opt(target: Option<compiler.LlvmTarget>) -> u8 {
+    match target {
+        .Some(on) => blood.target_os_bit(compiler.target_os_tag(on))
+        .None => 0u8
+    }
+}
+
+/// Whether `sig` is allowed on `target_bit` (from `emit_target_os_bit_opt`) and binds Objective-C.
+priv fn emit_ccall_binds_objc(sig: compiler.CSignature, target_bit: u8) -> bool {
+    (target_bit == 0u8 || (sig.target_mask & target_bit) != 0u8) && emit_symbol_binds_objc(sig.symbol)
+}
+
+/// Whether any signature in `sigs` binds an Objective-C symbol.
+pub fn emit_sigs_bind_objc(sigs: blood.Sigs) -> bool {
+    for sig in sigs.sig_table().view_of() { if emit_sig_binds_objc(sig) { return true } }
+    false
 }
 
 pub fn emit_sig_binds_objc(sig: blood.Sig) -> bool {
     match sig.node {
-        blood.SigNode.Service { ops, foreign } => if foreign {
+        .Service { ops, foreign } => if foreign {
             for op in ops {
-                if op.symbol is Option.Some(value) && (blood.ffi_binding_objc(blood.ffi_binding(value)) || compiler.is_objc_try_symbol(value) || value == "objc_exception_throw" || compiler.objc_block_c_sig(value) is Option.Some) { break true }
+                if op.symbol is .Some(value) && emit_symbol_binds_objc(value) { break true }
             } else { false }
         } else { false }
         _ => false

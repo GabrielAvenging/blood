@@ -2,7 +2,10 @@
 
 Pure-Blood RESP2/RESP3 bounded incremental codec and Redis client (`namespace redis`). Zero `unsafe` and zero C FFI; depends on `std`, `pkg/tls`, and `pkg/tls/io` for optional TLS 1.3 (`rediss://`) connections. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`.
 
-> **Pre-1.0 / unaudited TLS:** TLS 1.3 (`rediss://`, `TlsMode.Require`, `TlsMode.VerifyFull`) runs on `pkg/tls` and `pkg/tls/io`, a custom pure-Blood TLS 1.3 implementation that has not yet undergone an independent external security audit (see `pkg/tls/README.md` and `SECURITY.md`).
+> [!WARNING]
+> **Blood TLS is early pre-alpha and unaudited. Do not use it in production.** APIs will change.
+>
+> `redis` uses TLS 1.3 (`rediss://`, `TlsMode.Require`, `TlsMode.VerifyFull`) via `pkg/tls/io` and [Blood's TLS 1.3 implementation](../tls/README.md) when configured with TLS. See the [security policy](../../.github/SECURITY.md).
 
 ## Modules
 

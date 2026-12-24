@@ -1,8 +1,9 @@
 # color
 
 Pure-Blood, zero-FFI color science (`caps: []`, no `unsafe`, no dependencies outside `std`). All
-per-pixel operations run with `@budget(max_heap_allocs: 0)`, evaluate curves and matrices in `f64`,
-preserve negative and HDR excursions, and map non-finite input channels to `0.0`.
+per-pixel operations allocate no heap memory (verified with `@budget(max_heap_allocs: 0)` in
+`color_tests.blood`), evaluate curves and matrices in `f64`, preserve negative and HDR excursions,
+and map non-finite input channels to `0.0`.
 
 ## Layout
 

@@ -47,7 +47,7 @@ from the AUR or `anomalyco/tap/<tool>` with Homebrew.
 The version is in [`compiler/ir/version.blood`](../compiler/ir/version.blood) and the tag is
 `v<version>`.
 
-1. Bump `compiler/ir/version.blood` and `BLOOD_VERSION` in `.github/workflows/windows.yml`.
+1. Bump `compiler/ir/version.blood` (`.github/workflows/windows.yml` reads it automatically).
 2. Run `sh tools/release-diff.sh`. It lists API changes, commits and breaking changes. Write
    `releases/pending/v<version>.md` from them, 4 KB at most, and check it with
    `blood-dev release-diff --check releases/pending/v<version>.md`.

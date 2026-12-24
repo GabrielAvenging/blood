@@ -13,13 +13,13 @@
 
 `ui.app.run` (`pkg/ui/app`): `draw: (S, mut ui.View<Msg>) -> ()`, `on: (mut S, move Msg, mut ui.Cmds<Msg>) -> ()` (inline closure or bare `fn`; use an inline closure when calling a `needs` function, as callback types cannot write `needs`). iOS/Web/manual loops use `ui.App<Msg>` + `ui.dispatch(mut w, mut app, msg)`; outside `on`, call `w.invalidate()`.
 
-Groups (`defer`-scoped blocks): `v.col`/`row`/`stack`/`scroll(key, ui.Box{..}) { mut v => ... }`, `grid`, `list`, memoized `col_rev`/`row_rev`; keep manual `open_*`/`end(move g)` in primitives with immediate `defer`.
+Groups (`defer`-scoped blocks): `v.col`/`row`/`stack`/`scroll(key, ui.Box{..}) { mut v => ... }`, indexed `row_ix`/`col_ix`, auto-keyed `vstack`/`hstack`/`zstack` (`_box`), borrowed-context `*_ctx`, `grid`, `list`, memoized `col_rev`/`row_rev` (skips capture around `v.canvas` or live text fields); keep manual `open_*`/`end(move g)` in primitives with immediate `defer` and direct `body(mut v)`.
 
 Leaves: `v.text`, `button`, `label`, `toggle`, `field`/`text_field`, `editor`, `image`, `canvas`, `rect` (unstyled leaves have `*_styled` except `field`/`text_field`); `v.on_click(move msg)`, `v.key(key, mods, msg)`, `ui.key("a").child("b")`.
 
 `ui.Box` is layout-only (`w`, `h = .Hug`, `gap`, `align`, `justify`, `pad = ui.Insets.unset()`, `style`; `with_pad{,_all,_xy}`; set `Box.pad` overrides `Style.pad`); `h: .Fill` fills vertically. `ui.Style` (`@derive(Eq, Hash, Copy)`) owns `pad`, `bg`, `hover_bg`, `pressed_bg`, `border`, `color`, `font`, `radius`, `corners`, `opacity`, `clip_children`, `transition`, overlays.
 
-Derive via `with_*` (`bg`/`pad_all`/`radius`/`corners`/`border`) or `ui.Style { ..., ..base }`; intern with `v.style(...)` (`Scene.intern_style` outside `draw`). `StyleId` is frame-scoped; no post-hoc setters.
+`ui.Box` defaults to `w: .Fill, h: .Hug` (contrast `tui.Box` below). `pressed_bg` wins when pressed or keyboard-focus-visible (falling back to `hover_bg`); explicit `bg: .Some(c)` disables auto-tinting, and there is no `hover_color`/`hover_border`. Derive via `with_*` or `ui.Style { ..., ..base }`; inline `style: v.style(...)` for one use, hoist `let st = v.style(...)` outside loops when reused, and never cache a `StyleId` across frames (no post-hoc setters; use `Scene.intern_style` outside `draw`). `ui.Color` stores linear RGBA: blend in encoded sRGB with `Color.over_srgb`/`mix_srgb` (plus `with_alpha`/`scale_alpha`) rather than interpolating linear channels. `ui.tokens.TextOverflow.FadeEnd { width }` sets `RichLine.fade_width` in raw `Pt64` (`1/64` pt) only on overflow.
 
 A whole app, to paste below `namespace app`:
 
@@ -52,10 +52,10 @@ Never write `Window.core.fb`/`sh.a11y_*`; measure via `v.measure_text`/`measure_
 
 `pkg/tui` gives retained-frame terminal UIs (whole-cell integer layout, focus, widgets, `View<Msg>`, `TestApp`), zero C, no `pkg/ui` desktop/GPU dependency.
 
-- Builders: `defer`-scoped trailing blocks `v.col`/`v.row`/`v.box`/`v.scroll`/`v.overlay`/`v.rich` with `{ v => ... }`, plus `v.keyed`/`v.indexed`; layout containers need no key, `v.col_keyed`/`v.row_keyed`/`v.box_keyed` give identity; stateful leaves (`v.scroll`, `v.overlay`, `v.button`, `v.canvas`) require `key: str`.
-- Leaves: `text`, `text_untrusted`, `span`, `button`, `canvas`, `input_box`, `tui.text_input`; always `v.text_untrusted` for external strings. `v.on_click(move msg)`, `v.on_hover(move msg)`, `v.on_backdrop_click(move msg)` attach inside/after a block.
+- Builders: `defer`-scoped trailing blocks `v.col`/`v.row`/`v.box`/`v.scroll`/`v.overlay`/`v.rich` with `{ v => ... }`, plus `v.keyed`/`v.indexed`. `tui.Box` defaults to `width: .Hug, height: .Hug, align: .Stretch` with defaulted flat `Copy` options (omit empty `tui.Box {}`). Layout containers need no key; `focusable: true` and `hover_background` require keyed containers (`*_keyed`, trapping if unkeyed; `to_scroll`/`to_overlay` drop `hover_background`). `v.scope_hovered()` returns `false` directly under `keyed`/`indexed` (use `v.is_hovered(v.child_id(k))` or `is_hovered_exact`). Stateful leaves (`v.scroll`, `v.overlay`, `v.button`, `v.canvas`) require `key: str`.
+- Leaves: `text`, `text_untrusted`, `span`, `button`, `canvas`, `input_box`, `tui.text_input`; always `v.text_untrusted` for external strings. `v.span` inside `v.rich` inherits foreground/background and ORs attributes; containers skip filling unset matching `bg`, so keep explicit `background:` only when a child can overlap an earlier sibling or overflowing `Row`. `v.on_click`, `v.on_hover`, and `v.on_backdrop_click` (overlay-only) attach inside/after a block.
 - Runtime: `tui.Runtime.new<Msg>(cols, rows, theme, caps, cfg)`; loop `tui.run(mut rt, mut state, config, wch, rx_ch, draw, on, on_event)`. Custom: `rt.poll_host`, `rt.step_bytes`, `rt.route_event`, `rt.keys.wait_deadline`; keep `draw` repeatable. Render `rt.render(now_ns, draw)` + `rt.flush(mut h)`.
 - Lists/text: `tui.VList.new(cap)` (`push`, `prepend`, `set_height`), `visible_range(viewport_h, overscan)` -> `first..end`, `offset_y`, mount in `v.scroll` with `vr.offset_y - vr.first_y`. `terminal.has_term_hazard(s)`, `terminal.sanitize(s)`; `s.str_width()`, `ui.tokens.fit(s, w, .Middle)`, `ui.tokens.wrap_break(...) -> { end, next, cols }`.
 - `pkg/terminal`: `terminal.Screen.new(look, cols, rows)`; `u.keys_from_start()` before each read; drain `u.read_event(input)` until `terminal.Event.None`; `u.wait_deadline(app_deadline)`. `u.present(rev)` fills `u.out` and returns its byte count (`0` if nothing changed); pass that to `h.show(mut u, bytes)` every turn.
 
-See also: `blood guide std`, `blood guide style`, `blood map --sig ui.app.run`
+See also: `pkg/ui/README.md`, `pkg/tui/README.md`, `pkg/tui/INTERFACE.md`, `blood guide std`, `blood guide style`

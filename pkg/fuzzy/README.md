@@ -6,9 +6,9 @@ no `unsafe`, and no allocation per candidate once a `Matcher` is warm.
 ## Quick start
 
 ```blood
-let m = Matcher.new(CaseMode.Smart)
+let m = fuzzy.Matcher.new(.Smart)
 let hit = m.match_indices(needle, hay)
-let top = m.rank_lines("foo bar", lines, 20, QueryMode.Fuzzy)
+let top = m.rank_lines("foo bar", lines, 20, .Fuzzy)
 ```
 
 ## API

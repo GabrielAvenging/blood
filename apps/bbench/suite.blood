@@ -147,6 +147,14 @@ priv fn run_cleanup(spec: CommandSpec, cwd: Option<str>, envp: Vec<str>, path_en
     .Ok(())
 }
 
+priv fn resolve_lock_dir(mode: LockMode) -> Option<str> needs { std.sys.Env } {
+    match mode {
+        .Off => .None,
+        .Default => .Some(std.path.join(std.sys.temp_dir(), DEFAULT_LOCK_DIR_NAME)),
+        .Dir { path } => .Some(path.clone()),
+    }
+}
+
 priv fn format_lock_lost(dir: str, epoch: u64, top: Option<u64>) -> SuiteError {
     let detail: str = match top {
         .Some(t) => "reclaimed at epoch $t",
@@ -230,6 +238,94 @@ priv fn release_suite_lock_quiet(move lease: SuiteLock) needs { std.sys.Fs, std.
     release_opt_lock_quiet(move lock)
 }
 
+/// Tracks host 1-minute load average before warmup/timed runs, peak across rounds, and after.
+@derive(Copy, std.Eq, std.Show)
+priv struct LoadTracker {
+    priv before: Option<f64>,
+    priv peak: Option<f64>,
+    priv after: Option<f64>,
+}
+
+priv fn load_tracker_new(initial: Option<f64>) -> LoadTracker {
+    let clean: Option<f64> = match initial {
+        .Some(v) if v.is_finite() && v >= 0.0 => .Some(v),
+        _ => .None,
+    }
+    LoadTracker { before: clean, peak: clean, after: clean }
+}
+
+priv fn load_tracker_record(mut t: LoadTracker, sample: Option<f64>) {
+    let .Some(v) = sample else { return }
+    if !v.is_finite() || v < 0.0 {
+        return
+    }
+    match t.before {
+        .None => t.before = .Some(v),
+        .Some(bf) => if !bf.is_finite() || bf < 0.0 { t.before = .Some(v) },
+    }
+    t.after = .Some(v)
+    match t.peak {
+        .None => t.peak = .Some(v),
+        .Some(pk) => if !pk.is_finite() || pk < 0.0 || v > pk { t.peak = .Some(v) },
+    }
+}
+
+priv fn load_threshold_decimals(limit: f64) -> u8 {
+    if limit > 0.0 && limit < 0.01 { 4u8 } else { 2u8 }
+}
+
+priv fn fmt_load_threshold(limit: f64) -> str {
+    fmt_f64(limit, load_threshold_decimals(limit))
+}
+
+/// Format an observed load that failed `cur <= limit` alongside `limit` at a shared decimal width,
+/// widening from `load_threshold_decimals(limit)` until the strings differ (so monotone rounding
+/// keeps finite `cur` strictly above `limit`), falling back to shortest round-trip decimals past
+/// 18 fractional digits.
+priv fn fmt_load_exceeded(cur: f64, limit: f64) -> (str, str) {
+    let dec: u8 = load_threshold_decimals(limit)
+    let lim_norm: f64 = if limit == 0.0 { 0.0 } else { limit }
+    if !cur.is_finite() {
+        return (fmt_f64(cur, dec), fmt_f64(lim_norm, dec))
+    }
+    let cur_s: str = fmt_f64(cur, dec)
+    let lim_s: str = fmt_f64(lim_norm, dec)
+    while cur_s == lim_s && dec < 18u8 {
+        dec += 1u8
+        cur_s = fmt_f64(cur, dec)
+        lim_s = fmt_f64(lim_norm, dec)
+    }
+    if cur_s == lim_s {
+        return ("$cur", "$lim_norm")
+    }
+    (move cur_s, move lim_s)
+}
+
+priv fn check_max_load_phase(load_1m: Option<f64>, max_load: Option<f64>, phase: str) -> Result<(), SuiteError> {
+    let .Some(limit) = max_load else { return .Ok(()) }
+    if !limit.is_finite() || limit < 0.0 {
+        return .Err(SuiteError.LoadTooHigh {
+            message: "--max-load must be a non-negative finite number",
+        })
+    }
+    let suffix: str = if phase.len() > 0u64 { " ($phase)" } else { "" }
+    match load_1m {
+        .Some(cur) => {
+            if !cur.is_finite() || cur > limit {
+                let (cur_s, lim_s) = fmt_load_exceeded(cur, limit)
+                .Err(SuiteError.LoadTooHigh {
+                    message: "host 1-minute load average $cur_s exceeds --max-load $lim_s$suffix",
+                })
+            } else {
+                .Ok(())
+            }
+        },
+        .None => .Err(SuiteError.LoadTooHigh {
+            message: "unable to read host 1-minute load average on this platform (--max-load ${fmt_load_threshold(limit)})$suffix",
+        }),
+    }
+}
+
 /// Runs the complete benchmark lifecycle: path validation, optional epoch lock and load gate,
 /// binary inspection, untimed parity preflight (BLAKE3 default or SHA-256 via `--verify-hash`), interleaved warmup, scheduled timed rounds
 /// (with optional Linux hardware PMU counters), statistical synthesis, and exit-code determination
@@ -276,8 +372,8 @@ priv fn execute_suite(opts: BenchOptions) -> Result<(SuiteReport, u8), SuiteErro
         .Ok(l) => l,
         .Err(e) => return .Err(e),
     }
-    let res: Result<(SuiteReport, u8), SuiteError> = match ingested {
-        .Some(bundle) => execute_suite_ingest_locked(opts, bundle, move baseline_path, baseline_rows, mut lease),
+    let res: Result<(SuiteReport, u8), SuiteError> = match move ingested {
+        .Some(bundle) => execute_suite_ingest_locked(opts, move bundle, move baseline_path, baseline_rows, mut lease),
         .None => execute_suite_locked(opts, move baseline_path, baseline_rows, mut lease),
     }
     match res {
@@ -692,16 +788,39 @@ priv fn execute_suite_locked(
     if load_tr.peak is .Some(pk) && pk > HIGH_LOAD_WARN_THRESHOLD {
         suite_notes.push("high host load: peak 1-minute load average was ${fmt_f64(pk, 2)} (> 1.0); timings may be noisy")
     }
-    let names: Vec<str> = Vec.with_capacity(num_cmds)
-    let raw_cmds: Vec<str> = Vec.with_capacity(num_cmds)
-    let row_bytes: Vec<Option<u64>> = Vec.with_capacity(num_cmds)
-    let row_coded: Vec<Option<u64>> = Vec.with_capacity(num_cmds)
-    for i in 0..num_cmds {
-        names.push(opts.commands[i].label.clone())
-        raw_cmds.push(opts.commands[i].raw.clone())
-        row_bytes.push(opts.input_bytes)
-        row_coded.push(if i < opts.coded_bytes.len() { .Some(opts.coded_bytes[i]) } else { .None })
+    // Internal invariant guard (reuses SuiteError.Process because SuiteError has no dedicated
+    // internal-error variant). Other per-arm vectors are filled to num_cmds or already indexed above.
+    if parities.len() != num_cmds || binaries.len() != num_cmds {
+        return .Err(.Process(
+            "internal invariant: live arm metadata length mismatch (expected ${num_cmds}: parities=${parities.len()}, binaries=${binaries.len()})",
+        ))
     }
+    let arms: Vec<ArmCapture> = Vec.with_capacity(num_cmds)
+    for step in 0..num_cmds {
+        let i: u64 = num_cmds - 1u64 - step
+        let (.Some(parity), .Some(binary), .Some(samples), .Some(rss_method)) = (
+            parities.try_pop(),
+            binaries.try_pop(),
+            collected.try_pop(),
+            rss_methods.try_pop(),
+        ) else {
+            return .Err(.Process("internal invariant: live arm metadata truncated at index ${i}"))
+        }
+        arms.push(ArmCapture {
+            name: opts.commands[i].label.clone(),
+            raw_cmd: opts.commands[i].raw.clone(),
+            parity,
+            disqualified: disqualified[i],
+            binary,
+            samples,
+            rss_floor: rss_floors[i],
+            rss_probe_count: .Some(rss_probe_counts[i]),
+            rss_method: .Some(rss_method),
+            input_bytes: opts.input_bytes,
+            coded_bytes: if i < opts.coded_bytes.len() { .Some(opts.coded_bytes[i]) } else { .None },
+        })
+    }
+    arms.reverse()
     let meta: SuiteReportMeta = SuiteReportMeta {
         host,
         warmup: opts.warmup,
@@ -717,19 +836,9 @@ priv fn execute_suite_locked(
         origin: RunOrigin.Live,
         hw_mux_min_pct: live_hw_mux_min_pct,
         suite_notes,
-        names,
-        raw_cmds,
-        parities,
-        disqualified,
-        binaries,
-        collected,
-        rss_floors,
-        rss_probe_counts,
-        rss_methods,
-        row_bytes,
-        row_coded,
+        arms,
         baseline_path,
         baseline_rows: baseline_rows.clone(),
     }
-    build_suite_report(opts, meta)
+    .Ok(build_suite_report(opts, meta))
 }

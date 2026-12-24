@@ -2550,7 +2550,7 @@ priv fn cold_strand_holder(m: std.sync.Mutex<u64>, running: std.sync.WaitFlag, d
     })
 }
 
-/// Cold-pool slot-0 stranding (blood-pain #210), played in a forked child on a fresh pool: slot 1
+/// Cold-pool slot-0 stranding, played in a forked child on a fresh pool: slot 1
 /// runs job `a`, which holds a `Mutex` until job `b` sets a `WaitFlag`; the owner (slot 0) forks
 /// `b`, then parks on that flag and on the mutex, never in `pool_wait`. Crediting the owner with
 /// running `b` itself left `b` queued behind the parked owner until both waits timed out.
@@ -11628,7 +11628,7 @@ test "pool_preempt_scan, bind, wake guard, and flag bits satisfy Track C4 invari
     assert std.rt.atomic_load_at<u64>(st0 + ST_PREEMPT, std.sync.Ordering.Acquire) == 0u64
     assert pool_ld(st0 + ST_PREEMPT_SINCE_NS) == 0u64
 
-    // pool_need_wake_after_seqcst wakes Clotmon for both DISARMED (2) and ARMED_IDLE (3),
+    // pool_need_wake_after_seqcst wakes Clotmon for DISARMED (2), ARMED_IDLE (3), and BACKOFF (4),
     // and stays silent for unstarted (0) and ARMED (1) when all runnable tokens are held.
     std.rt.atomic_store_at<u64>(page + POOL_TARGET_OFF, 2u64, std.sync.Ordering.SeqCst)
     std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 3u64, std.sync.Ordering.SeqCst)
@@ -11639,6 +11639,8 @@ test "pool_preempt_scan, bind, wake guard, and flag bits satisfy Track C4 invari
     std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_DISARMED, std.sync.Ordering.SeqCst)
     assert pool_need_wake_after_seqcst(page)
     std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_ARMED_IDLE, std.sync.Ordering.SeqCst)
+    assert pool_need_wake_after_seqcst(page)
+    std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_BACKOFF, .SeqCst)
     assert pool_need_wake_after_seqcst(page)
 
     // Passive tokens are rejected by block_token_held; pool_preempt_bind never caches synthetic pages.
@@ -12920,5 +12922,407 @@ test "pool_start reads cgroup once, mountinfo at most once, and skips cpu.max wh
             }
             assert (st_live & 127) == 0 && ((st_live >> 8) & 255) == 0
         }
+    }
+}
+
+priv fn idle_poll_wait_task(
+    move stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    move waits: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Poll } {
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_atomic(move waits)
+    let .Ok(p) = try std.sys.Poll.open() else { return }
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sync.Shared.with(stop, { a => a.load(.Acquire) }) == 0 {
+        let r = try std.sys.Poll.wait(mut p, mut events, .Some(50_000_000))
+        if r is .Ok(_) {
+            let _ = std.sync.Shared.with(waits, { a => a.fetch_add(1, .Relaxed) })
+        }
+    }
+    let _ = try std.sys.Poll.close(mut p)
+}
+
+/// Waits for compute-pool startup (`POOL_IDLE`/`POOL_STARTING` -> running/none) and rescue state
+/// `2`. Returns `(page, 1)` when rescue is active, `(0, 1)` when this host is ineligible for a
+/// rescue thread (`POOL_NONE` or tight thread budget), or `(0, code)` on timeout.
+priv fn idle_poll_await_rescue_ready(timeout_ms: u64, base_err: u64) -> (u64, u64) {
+    let page: u64 = 0
+    for _i in 0..timeout_ms {
+        let p = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+        if p != 0 {
+            let st = std.rt.atomic_load_at<u32>(p + POOL_STATE_OFF, .Acquire)
+            if st != POOL_IDLE && st != POOL_STARTING {
+                page = p
+                break
+            }
+        }
+        pr2937_sleep_ms(1)
+    }
+    if page == 0 { return (0, base_err) }
+    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) != POOL_RUNNING
+        || !pool_rescue_budget_ok(page)
+    {
+        return (0, 1)
+    }
+    if pr2937_await_u64(page + POOL_RESCUE_STATE_OFF, 2, timeout_ms) { return (page, 1) }
+    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) != POOL_RUNNING
+        || !pool_rescue_budget_ok(page)
+    {
+        return (0, 1)
+    }
+    (0, base_err + 1)
+}
+
+priv fn idle_poll_await_clotmon_state(page: u64, want: u32, timeout_ms: u64) -> bool {
+    for _i in 0..timeout_ms {
+        if std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst) == want { return true }
+        pr2937_sleep_ms(1)
+    }
+    false
+}
+
+/// Whether every live spawned slot other than `worker_slot` is parked and ineligible to retire,
+/// so an already-woken idle carrier (for example when slot 0 popped and ran the worker inline
+/// before slot 1 was scheduled) cannot take `P` mid-observation.
+priv fn idle_poll_other_slots_parked(page: u64, worker_slot: u64) -> bool {
+    let spawned = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .SeqCst)
+    for s in 0..spawned {
+        if s == worker_slot || pool_slot_dead(page, s) { continue }
+        if pool_slot_may_retire_on(page, s) { return false }
+        let pka = page_mask_word_at(page, POOL_PARKED_OFF, CH_PARKED_OFF, s >> 6)
+        let dpka = page_mask_word_at(page, POOL_DEEP_PARKED_OFF, CH_DEEP_PARKED_OFF, s >> 6)
+        let bit: u64 = 1 << (s & 63)
+        let pk = if pka != 0 { std.rt.atomic_load_at<u64>(pka, .SeqCst) } else { 0 }
+        let dpk = if dpka != 0 { std.rt.atomic_load_at<u64>(dpka, .SeqCst) } else { 0 }
+        if ((pk | dpk) & bit) == 0 { return false }
+    }
+    true
+}
+
+/// Wakes the rescue thread once and waits until it finishes a pass after this call and settles in
+/// `CLOTMON_STATE_DISARMED` with `POOL_RESCUE_NEEDED_OFF == 0`. Callers must have already quiesced
+/// the pool so no peer takes `P` or wakes rescue concurrently. Because `pool_rescue_loop` clears
+/// `DISARMED` before dropping `POOL_RESCUE_NEEDED_OFF`, observing `needed == 0` then
+/// `state == CLOTMON_STATE_DISARMED` is ordered after the top-of-loop `ARMED` store.
+priv fn idle_poll_await_clotmon_disarmed_settled(page: u64, timeout_ms: u64) -> bool {
+    pool_rescue_wake(page)
+    for _i in 0..timeout_ms {
+        let needed = std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst)
+        let state = std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst)
+        if needed == 0 && state == CLOTMON_STATE_DISARMED { return true }
+        pr2937_sleep_ms(1)
+    }
+    false
+}
+
+priv fn idle_poll_quiet_observer(
+    move s_ref: std.sync.Shared<std.sync.Atomic<u64>>,
+    move w_ref: std.sync.Shared<std.sync.Atomic<u64>>,
+    move r_ref: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    defer std.sync.Shared.release_atomic(move s_ref)
+    defer std.sync.Shared.release_atomic(move w_ref)
+    defer std.sync.Shared.release_atomic(move r_ref)
+    defer std.sync.Shared.with(s_ref, { a => a.store(1, .Release) })
+    let (page, ready_code) = idle_poll_await_rescue_ready(3000, 40)
+    if page == 0 {
+        std.sync.Shared.with(r_ref, { a => a.store(ready_code, .Release) })
+        return
+    }
+    if !idle_poll_await_clotmon_state(page, CLOTMON_STATE_BACKOFF, 3000) {
+        std.sync.Shared.with(r_ref, { a => a.store(42, .Release) })
+        return
+    }
+    let gen_before = std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst)
+    let waits_before = std.sync.Shared.with(w_ref, { a => a.load(.Acquire) })
+    let t0 = std.rt.monotonic_ns()
+    let enough_waits = false
+    for _i in 0..3000 {
+        pr2937_sleep_ms(10)
+        let elapsed = sub_sat_u64(std.rt.monotonic_ns(), t0)
+        let done_waits = std.sync.Shared.with(w_ref, { a => a.load(.Acquire) })
+        if elapsed >= 600_000_000 && done_waits >= waits_before + 32 {
+            enough_waits = true
+            break
+        }
+    }
+    let gen_after = std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst)
+    let armed_after = std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst)
+    let code: u64 = if !enough_waits {
+        43
+    } else if gen_after != gen_before {
+        44
+    } else if armed_after != CLOTMON_STATE_BACKOFF {
+        45
+    } else {
+        1
+    }
+    std.sync.Shared.with(r_ref, { a => a.store(code, .Release) })
+}
+
+priv fn idle_poll_quiet_rescue_child() {
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    let waits = std.sync.Shared.new_atomic<u64>(0)
+    let result = std.sync.Shared.new_atomic<u64>(0)
+    provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let obs = fork {
+                let s_ref = stop.share()
+                let w_ref = waits.share()
+                let r_ref = result.share()
+                idle_poll_quiet_observer(move s_ref, move w_ref, move r_ref)
+            }
+            provide { std.sys.Host, std.tasks.PoolTasks } {
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for _i in 0..4 {
+                        tasks.push_linear(fork {
+                            let s_ref = stop.share()
+                            let w_ref = waits.share()
+                            idle_poll_wait_task(move s_ref, move w_ref)
+                        })
+                    }
+                    Vec.drain_with(move tasks, { move t => t.join_ok() })
+                }
+            }
+            obs.join_ok()
+        }
+    }
+    let code = std.sync.Shared.with(result, { a => a.load(.Acquire) })
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move waits)
+    std.sync.Shared.release_atomic(move result)
+    if code != 1 { r5_child_exit(code.to_i32()) }
+    r5_child_exit(0)
+}
+
+priv fn disarmed_resume_busy_observer(
+    gate_a: u64,
+    move p_ref: std.sync.Shared<std.sync.Atomic<u64>>,
+    move s_ref: std.sync.Shared<std.sync.Atomic<u64>>,
+    move r_ref: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    defer std.sync.Shared.release_atomic(move p_ref)
+    defer std.sync.Shared.release_atomic(move s_ref)
+    defer std.sync.Shared.release_atomic(move r_ref)
+    defer {
+        std.sync.Shared.with(s_ref, { a => a.store(1, .Release) })
+        std.rt.atomic_store_at<u32>(gate_a, 1, .SeqCst)
+        std.rt.wake_one_u32(gate_a)
+    }
+    let (page, ready_code) = idle_poll_await_rescue_ready(3000, 50)
+    if page == 0 {
+        std.sync.Shared.with(r_ref, { a => a.store(ready_code, .Release) })
+        return
+    }
+    // Wait until the worker has surrendered its token via enter_blocking, no token is held,
+    // no work is queued, no carrier is booting, and every other live slot is parked. Bound the
+    // wait above `CARRIER_IDLE_NS` so a transiently over-spawned retiring slot can finish exiting.
+    let parked_timeout_ms = CARRIER_IDLE_NS / 1_000_000 + 2000
+    let parked = false
+    for _i in 0..parked_timeout_ms {
+        let p_tag = std.sync.Shared.with(p_ref, { a => a.load(.Acquire) })
+        if p_tag != 0
+            && pool_p_held_seqcst(page) == 0
+            && !pool_any_work_on(page)
+            && pool_booting_count_on(page) == 0
+            && idle_poll_other_slots_parked(page, p_tag - 1)
+        {
+            parked = true
+            break
+        }
+        pr2937_sleep_ms(1)
+    }
+    if !parked || !idle_poll_await_clotmon_disarmed_settled(page, 3000) {
+        std.sync.Shared.with(r_ref, { a => a.store(52, .Release) })
+        return
+    }
+    let gen_disarmed = std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst)
+    // Advance past the initial 230 +- 23 ms controller epoch while DISARMED so waking the worker
+    // deterministically hits the post-disarm CPU baseline -> BACKOFF -> ARMED_IDLE path.
+    pr2937_sleep_ms(300)
+    if std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst) != CLOTMON_STATE_DISARMED {
+        std.sync.Shared.with(r_ref, { a => a.store(55, .Release) })
+        return
+    }
+    if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst) != gen_disarmed {
+        std.sync.Shared.with(r_ref, { a => a.store(57, .Release) })
+        return
+    }
+    // Wake the single worker in place (exit_blocking -> pool_p_retake, zero enqueueing).
+    std.rt.atomic_store_at<u32>(gate_a, 1, .SeqCst)
+    std.rt.wake_one_u32(gate_a)
+    // Clotmon must wake from DISARMED, enter BACKOFF for its baseline slice, then observe
+    // sustained CPU, exit BACKOFF, and resume normal ~230 ms monitoring (`CLOTMON_STATE_ARMED_IDLE`).
+    let woke = false
+    for _i in 0..1000 {
+        if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst) != gen_disarmed
+            || std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst)
+                != CLOTMON_STATE_DISARMED
+        {
+            woke = true
+            break
+        }
+        pr2937_sleep_ms(1)
+    }
+    let entered_backoff = idle_poll_await_clotmon_state(page, CLOTMON_STATE_BACKOFF, 1000)
+    let resumed = idle_poll_await_clotmon_state(page, CLOTMON_STATE_ARMED_IDLE, 3000)
+    let code: u64 = if !woke {
+        53
+    } else if !entered_backoff {
+        56
+    } else if !resumed {
+        54
+    } else {
+        1
+    }
+    std.sync.Shared.with(r_ref, { a => a.store(code, .Release) })
+}
+
+priv fn disarmed_resume_busy_child() {
+    let gate_a = r5_zero_buf(8)
+    let parked = std.sync.Shared.new_atomic<u64>(0)
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    let result = std.sync.Shared.new_atomic<u64>(0)
+    provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let obs = fork {
+                let p_ref = parked.share()
+                let s_ref = stop.share()
+                let r_ref = result.share()
+                disarmed_resume_busy_observer(gate_a, move p_ref, move s_ref, move r_ref)
+            }
+            provide { std.sys.Host, std.tasks.PoolTasks } {
+                scope {
+                    let worker = fork {
+                        let p_ref = parked.share()
+                        let s_ref = stop.share()
+                        defer std.sync.Shared.release_atomic(move p_ref)
+                        defer std.sync.Shared.release_atomic(move s_ref)
+                        let tok = enter_blocking(.Readiness)
+                        let p = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+                        let slot_tag = if p != 0 {
+                            pool_slot_peek(p) + 1
+                        } else {
+                            POOL_MAX_SLOTS + 1
+                        }
+                        std.sync.Shared.with(p_ref, { a => a.store(slot_tag, .Release) })
+                        while std.rt.atomic_load_at<u32>(gate_a, .SeqCst) == 0 {
+                            std.rt.park_u32(gate_a, 0)
+                        }
+                        exit_blocking(tok)
+                        // Burn CPU without queueing work or calling pool_width().
+                        let acc: u64 = 1
+                        while std.sync.Shared.with(s_ref, { a => a.load(.Acquire) }) == 0 {
+                            for _k in 0..10_000 {
+                                acc = u64_add_wrap(acc, 1)
+                            }
+                            let _ = std.u64.black_box(acc)
+                        }
+                    }
+                    worker.join_ok()
+                }
+            }
+            obs.join_ok()
+        }
+    }
+    let code = std.sync.Shared.with(result, { a => a.load(.Acquire) })
+    std.sync.Shared.release_atomic(move parked)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move result)
+    rt_free(gate_a)
+    if code != 1 { r5_child_exit(code.to_i32()) }
+    r5_child_exit(0)
+}
+
+test "idle telemetry gate, backoff, and rescue wake invariants keep timed waits quiet" {
+    // Pure CPU quietness predicate: quiet below 100 permille, busy at/above 100, fail-open on 0/backwards.
+    assert pool_idle_cpu_quiet(1_000_000_000, 10_000_000, 1_230_000_000, 10_000_000)
+    assert pool_idle_cpu_quiet(1_000_000_000, 10_000_000, 1_230_000_000, 10_500_000)
+    assert pool_idle_cpu_quiet(1_000_000_000, 10_000_000, 1_230_000_000, 32_999_999)
+    assert !pool_idle_cpu_quiet(1_000_000_000, 10_000_000, 1_230_000_000, 33_000_000)
+    assert !pool_idle_cpu_quiet(1_000_000_000, 10_000_000, 1_230_000_000, 240_000_000)
+    assert !pool_idle_cpu_quiet(1_000_000_000, 0, 1_230_000_000, 10_000_000)
+    assert !pool_idle_cpu_quiet(1_000_000_000, 10_000_000, 1_230_000_000, 0)
+    assert !pool_idle_cpu_quiet(1_230_000_000, 10_000_000, 1_230_000_000, 10_000_000)
+    assert !pool_idle_cpu_quiet(1_230_000_000, 10_000_000, 1_000_000_000, 10_000_000)
+    assert !pool_idle_cpu_quiet(1_000_000_000, 10_000_000, 1_230_000_000, 9_999_999)
+
+    // Exponential idle probe backoff: 460 ms -> 920 ms -> 1.84 s -> 3.68 s -> 5 s cap (overflow-safe).
+    assert pool_idle_sample_backoff_ns(0) == POOL_IDLE_SAMPLE_MIN_NS
+    assert pool_idle_sample_backoff_ns(POOL_IDLE_SAMPLE_MIN_NS) == 920_000_000
+    assert pool_idle_sample_backoff_ns(920_000_000) == 1_840_000_000
+    assert pool_idle_sample_backoff_ns(1_840_000_000) == 3_680_000_000
+    assert pool_idle_sample_backoff_ns(3_680_000_000) == POOL_IDLE_SAMPLE_MAX_NS
+    assert pool_idle_sample_backoff_ns(POOL_IDLE_SAMPLE_MAX_NS) == POOL_IDLE_SAMPLE_MAX_NS
+    assert pool_idle_sample_backoff_ns(std.u64.MAX) == POOL_IDLE_SAMPLE_MAX_NS
+
+    if std.os.target_os() < 2 {
+        let c1 = std.rt.proc_cpu_ns()
+        let c2 = std.rt.proc_cpu_ns()
+        assert c1 > 0 && c2 >= c1
+    }
+
+    // On a live root page: pool_p_retake wakes DISARMED (preserving DISARMED => p_held == 0) and
+    // stays quiet on BACKOFF; pool_width_nudge_narrow wakes DISARMED and BACKOFF even when the
+    // probe flag is already 1, and stays quiet on ARMED_IDLE.
+    if std.os.target_os() < 2 && std.perf.steps() == 0 {
+        let st_unit = provide { std.r#test.TrapChild } {
+            std.r#test.run_child({ =>
+                let p = r5_zero_buf(POOL_PAGE_BYTES)
+                std.rt.atomic_store_at<u64>(p + POOL_PAGE_GEN_OFF, 11, .Release)
+                std.rt.atomic_store_at<u32>(p + POOL_STATE_OFF, POOL_RUNNING, .Release)
+                std.rt.atomic_store_at<u64>(p + POOL_WIDTH_OFF, 8, .Release)
+                std.rt.atomic_store_at<u64>(p + POOL_BASE_CAP_OFF, 8, .Release)
+                std.rt.atomic_store_at<u64>(p + POOL_BASE_TARGET_OFF, 4, .Release)
+                std.rt.atomic_store_at<u64>(p + POOL_TARGET_OFF, 4, .Release)
+                std.rt.atomic_store_at<u64>(p + POOL_SPAWNED_OFF, 4, .Release)
+                std.rt.atomic_store_at<u64>(p + POOL_RESCUE_STATE_OFF, 2, .SeqCst)
+                std.rt.atomic_store_at<u64>(p + POOL_RESCUE_SNAP_OFF, 1, .Release)
+                std.rt.atomic_store_at<u32>(p + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_BACKOFF, .SeqCst)
+                std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 0, .Release)
+                std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), p, .SeqCst)
+
+                // BACKOFF suppresses pool_p_retake nudges.
+                pool_p_retake(p, 1)
+                if !pool_slot_holds_p(p, 1) { r5_child_exit(10) }
+                if std.rt.atomic_load_at<u32>(p + POOL_RESCUE_GEN_OFF, .SeqCst) != 0 { r5_child_exit(11) }
+
+                // DISARMED is woken by pool_p_retake so resumed CPU work is never stranded.
+                std.rt.atomic_store_at<u32>(p + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_DISARMED, .SeqCst)
+                pool_p_retake(p, 2)
+                if !pool_slot_holds_p(p, 2) { r5_child_exit(12) }
+                let g_after_retake = std.rt.atomic_load_at<u32>(p + POOL_RESCUE_GEN_OFF, .SeqCst)
+                if g_after_retake == 0 { r5_child_exit(13) }
+
+                // Narrowed-to-1 width probe wakes BACKOFF even when probe flag is already 1, and stays quiet on ARMED_IDLE.
+                std.rt.atomic_store_at<u64>(p + POOL_TARGET_OFF, 1, .Release)
+                std.rt.atomic_store_at<u32>(p + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_BACKOFF, .SeqCst)
+                std.rt.atomic_store_at<u32>(p + POOL_WIDTH_PROBE_OFF, 1, .SeqCst)
+                std.rt.atomic_store_at<u32>(p + POOL_RESCUE_NEEDED_OFF, 0, .SeqCst)
+                pool_width_nudge_narrow(p)
+                let g1 = std.rt.atomic_load_at<u32>(p + POOL_RESCUE_GEN_OFF, .SeqCst)
+                if g1 == g_after_retake { r5_child_exit(14) }
+                std.rt.atomic_store_at<u32>(p + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_ARMED_IDLE, .SeqCst)
+                std.rt.atomic_store_at<u32>(p + POOL_RESCUE_NEEDED_OFF, 0, .SeqCst)
+                pool_width_nudge_narrow(p)
+                let g2 = std.rt.atomic_load_at<u32>(p + POOL_RESCUE_GEN_OFF, .SeqCst)
+                if g2 != g1 { r5_child_exit(15) }
+                r5_child_exit(0)
+            })?
+        }
+        assert (st_unit & 127) == 0 && ((st_unit >> 8) & 255) == 0
+
+        // Live end-to-end: timed Poll.wait tasks hold rescue in BACKOFF with zero peer nudges,
+        // and a tickless disarmed worker resuming busy CPU without enqueueing enters BACKOFF and re-arms sampling.
+        let st_quiet = provide { std.r#test.TrapChild } {
+            std.r#test.run_child({ => idle_poll_quiet_rescue_child() })?
+        }
+        assert (st_quiet & 127) == 0 && ((st_quiet >> 8) & 255) == 0
+
+        let st_resume = provide { std.r#test.TrapChild } {
+            std.r#test.run_child({ => disarmed_resume_busy_child() })?
+        }
+        assert (st_resume & 127) == 0 && ((st_resume >> 8) & 255) == 0
     }
 }

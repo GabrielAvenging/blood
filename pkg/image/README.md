@@ -103,13 +103,13 @@ fn duration_ms(bytes: [u8]) -> u64 fails { image.Error } {
     let total: u64 = 0
     while image.gif_next(bytes, mut reader)? is .Some(frame) {
         total += frame.delay_ms.to_u64()
-        // reader.frame is the composed Image until the next step.
+        // reader.frame() is the composed Image until the next step.
     }
     total
 }
 ```
 
-Pass the same input slice on every step. `reader.loop_count` is `None` until a
+Pass the same input slice on every step. `reader.loop_count()` is `None` until a
 loop extension appears and `Some(0)` for an infinite loop. The reader retains one
 canvas plus the prior rectangle when disposal requires it. A first image extending
 outside the logical screen is malformed. Later images clip to the canvas. A trailer

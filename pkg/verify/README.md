@@ -1,6 +1,6 @@
 # verify
 
-Pure Blood verification library (`caps: []`; `test_caps: [.Clock, .Env, .Stdio]` for its own test
+Pure Blood verification library (`caps: []`; `test_caps: [.Clock, .Env, .Scheduler, .Stdio]` for its own test
 batch). Bind a model once with `verify.spec<M, S, A>(model)` and drive every engine as a method on
 it, or run single-closure property, differential, and simulation tests over `std.Tape`. Those
 engines share one `FailureId`, one `std.Tape`, one `bt1_` replay token codec, one `ShrinkCursor`,

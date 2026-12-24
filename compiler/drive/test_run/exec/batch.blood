@@ -139,7 +139,7 @@ fn k2_refuse_batch_tail(
     mut r: K2Receipt,
 ) {
     for k in lo..hi {
-        r.choices[queued[group[k]].choice_idx].refusal = .Some("superseded before execution")
+        r.choices[queued[group[k]].choice_idx].refusal = .Some(K2_SUPERSEDED_EXEC_MSG)
     }
 }
 
@@ -348,10 +348,28 @@ fn k2_seed_ring_non_timeout_detail(t: blood.runner.SelectedTest, row: std.sys.By
     }
 }
 
-/// Effective guard mode for `t` under `policy`, matching `blood.runner`'s `resolved_guard`
-/// (which is package-private in `compiler/runner/selected_test_exec.blood`).
-priv fn k2_batch_guard(t: blood.runner.SelectedTest, policy: blood.runner.TestPolicy) -> blood.runner.GuardMode {
-    blood.runner.GuardMode.merge(t.effective_guard(), policy.effective_guard())
+/// Effective guard mode for `t` under `policy`, delegating to [[blood.runner.resolved_guard]].
+priv fn k2_batch_guard(
+    t: blood.runner.SelectedTest,
+    policy: blood.runner.TestPolicy,
+) -> blood.runner.GuardMode {
+    blood.runner.resolved_guard(t, policy)
+}
+
+/// Dispatch one leased window of `cmds[offset..]` via [[blood.runner.run_capture_batch_leased]],
+/// returning the submitted command count paired with captured rows on success.
+priv fn run_leased_window(
+    cmds: Vec<std.sys.Command>,
+    offset: u64,
+    jobs: u64,
+    gib_per_worker: u64,
+    limit: blood.runner.CaptureBatchLimit,
+) -> (u64, Option<Vec<std.sys.BytesOutput>>) needs { std.os.Libc, std.sys.Process } {
+    let capture = blood.runner.run_capture_batch_leased(cmds, offset, jobs, gib_per_worker, limit)
+    match move capture {
+        .Captured { submitted, rows } => (submitted, .Some(rows))
+        .Failed { submitted, .. } => (submitted, .None)
+    }
 }
 
 /// Preserve an initial non-timeout failure/crash as `.Failed` even if the bisection rerun passes
@@ -397,6 +415,7 @@ fn k2_record_refusal_and_evict(
     evict_obs: blood.runner.TestObservation,
     mut r: K2Receipt,
 ) needs { std.sys.Fs } {
+    if !(evict_obs.stop is .Complete) { r.retry_vetoed = true }
     r.choices[item.choice_idx].refusal = .Some(refusal_text.clone())
     r.choices[item.choice_idx].observation = .None
     k2_note_extra_revoke(mut h, r.choices[item.choice_idx], evict_obs.stop)
@@ -404,11 +423,18 @@ fn k2_record_refusal_and_evict(
     k2_verdict_settle(h, item.remembered, probe_c)
 }
 
-
-
+/// Whether `t` may join the concurrent native batch in [[k2_flush_native_batch]].
+/// Accepts `.Native`, `.Release`, and `.Guarded` host tests (matching [[k2_cohort_lane]]);
+/// direct `.Image` artifacts stay restricted to plain `.Native` via [[k2_cohort_lane]], while
+/// release, guarded, and sanitized cohorts run their linked `.Binary` concurrently up to
+/// [[k2_parallel_dispatch_width]].
 fn k2_batch_eligible(t: blood.runner.SelectedTest, cut: Option<str>, policy: blood.runner.TestPolicy, exec: K2Exec) -> bool needs { std.os.Libc } {
     if t.target != blood.drive_core.host_target_triple() || t.abi.vm_only() { return false }
-    if !(t.engine is .Native) || cut is .Some(_) || policy.trace { return false }
+    match t.engine {
+        .Native | .Release | .Guarded => ()
+        .Auto | .Vm => return false
+    }
+    if cut is .Some(_) || policy.trace { return false }
     if blood.drive_core.env_text("BLOOD_DEV_CAPTURE") != "" { return false }
     let tier: blood.query.TestTier = if t.process { .HostEffectful } else { t.cone.tier }
     // `.Seeds` is accepted only for `SeedRing`; `.Single` still requires `policy.source is .Default`.
@@ -419,11 +445,15 @@ fn k2_batch_eligible(t: blood.runner.SelectedTest, cut: Option<str>, policy: blo
         return false
     }
     match exec {
-        .Image(.X64(_), _, _) => std.os.linux() && blood.drive_core.env_text("BLOOD_DEV_JIT") != "0"
-        // On macOS, batch both cacheable cohorts (routed through the resident MAP_JIT worker in
-        // `k2_flush_native_batch` unless `BLOOD_DEV_JIT=0`) and host-effectful cohorts (via
-        // `posix_spawn`), leaving only `!cacheable && policy.jit` to `selected_native_launch`.
-        .Image(.Arm64(_), _, _) => k2_arm64_batch_eligible(std.os.macos(), tier.cacheable(), policy.jit)
+        .Image(dev_img, _, _) => match dev_img {
+            .X64(_) => k2_cohort_lane(t, .Assemble(.X64), policy) is .Some(.Direct(.X64))
+                && std.os.linux() && blood.drive_core.env_text("BLOOD_DEV_JIT") != "0"
+            // On macOS, batch both cacheable ARM64 cohorts (via the resident MAP_JIT worker in
+            // `k2_flush_native_batch` unless `BLOOD_DEV_JIT=0`) and host-effectful cohorts
+            // (via `posix_spawn`), leaving `!cacheable && policy.jit` to the refusal path.
+            .Arm64(_) => k2_cohort_lane(t, .Assemble(.Arm64), policy) is .Some(.Direct(.Arm64))
+                && k2_arm64_batch_eligible(std.os.macos(), tier.cacheable(), policy.jit)
+        }
         .Binary(_, _) => true
         .Bundle(_, _, _) => false
     }
@@ -542,7 +572,7 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
             continue
         }
         if !k2_live(owner, pin) {
-            for qi in group { r.choices[queued[qi].choice_idx].refusal = .Some("superseded before execution") }
+            for qi in group { r.choices[queued[qi].choice_idx].refusal = .Some(K2_SUPERSEDED_EXEC_MSG) }
             continue
         }
         let rep_exec = queued[group[0]].exec
@@ -580,6 +610,7 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
         let program = k2_native_batch_program(rep_exec, cwd)
         let cmds: Vec<std.sys.Command> = Vec.with_capacity(group.len())
         let isolated_ok = true
+        let group_gib = blood.runner.test_jobserver_gib_per_worker(.Off, .None)
         for k in 0..group.len() {
             let item = queued[group[k]]
             let v = k2_exec_validated(item.exec)
@@ -601,11 +632,11 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
                 isolated_ok = false
                 break
             }
-            blood.runner.apply_selected_child_env(
-                mut cmd,
-                k2_batch_guard(item.t, h.policy),
-                blood.runner.resolved_sanitizer(item.t, h.policy),
-            )
+            let item_guard = k2_batch_guard(item.t, h.policy)
+            let item_san = blood.runner.resolved_sanitizer(item.t, h.policy)
+            let item_gib = blood.runner.test_jobserver_gib_per_worker(item_guard, item_san)
+            if item_gib > group_gib { group_gib = item_gib }
+            blood.runner.apply_selected_child_env(mut cmd, item_guard, item_san)
             if item.t.abi.kind is .SeedRing { .. } {
                 cmd.args = k2_seed_ring_args(v.dispatch, item.t.span.start, item.t.span.count)
             }
@@ -685,9 +716,10 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
             let standalone_ran: u64 = 0u64
             if !jit_out.handled_all {
                 if arm64_iso {
-                    // Unsubmitted ARM64 JIT tail: dispatch in bounded `width` chunks, rechecking
-                    // `k2_live` before every chunk so supersession never launches the unstarted suffix.
-                    // (`k2_seed_ring_batch_eligible` requires `.Binary`, so `.SeedRing` never enters here.)
+                    // Unsubmitted ARM64 JIT tail: dispatch in acquired-lease chunks, rechecking
+                    // `k2_live` before every chunk so supersession never launches the unstarted
+                    // suffix. (`k2_seed_ring_batch_eligible` requires `.Binary`, so `.SeedRing`
+                    // never enters here.)
                     let off = jit_out.spawn_from
                     let total_t = group.len()
                     while off < total_t && !r.stopped {
@@ -695,11 +727,10 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
                             k2_refuse_batch_tail(queued, group, off, total_t, mut r)
                             break
                         }
-                        let rem = total_t - off
-                        let take = if rem < step_w { rem } else { step_w }
-                        let sub_cmds: Vec<std.sys.Command> = [cmds[off + k].clone() for k in 0u64..take]
-                        let rows = (try std.sys.run_capture_batch(sub_cmds, take)).ok()
-                        if rows is .Some(out_rows) && out_rows.len() == take {
+                        let (take, rows) = run_leased_window(
+                            cmds, off, step_w, group_gib, .LeaseWidth,
+                        )
+                        if rows is .Some(out_rows) && take > 0 && out_rows.len() == take {
                             for k in 0u64..take {
                                 let item = queued[group[off + k]]
                                 let row_ms = out_rows[k].elapsed_ms
@@ -723,15 +754,17 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
                     }
                 } else {
                     let total_b = group.len()
-                    let step_b = if h.fail_fast { step_w } else { total_b }
-                    let boff: u64 = 0u64
+                    let limit: blood.runner.CaptureBatchLimit = if h.fail_fast {
+                        .LeaseWidth
+                    } else {
+                        .All
+                    }
+                    let boff: u64 = 0
                     while boff < total_b && !r.stopped {
-                        let rem = total_b - boff
-                        let take = if rem < step_b { rem } else { step_b }
-                        let sub_cmds: Vec<std.sys.Command> = if take == total_b { cmds.clone() } else { [cmds[boff + k].clone() for k in 0u64..take] }
-                        let sub_w = if take < step_w { take } else { step_w }
-                        let rows = (try std.sys.run_capture_batch(sub_cmds, sub_w)).ok()
-                        if rows is .Some(out_rows) && out_rows.len() == take {
+                        let (take, rows) = run_leased_window(
+                            cmds, boff, step_w, group_gib, limit,
+                        )
+                        if rows is .Some(out_rows) && take > 0 && out_rows.len() == take {
                             for k in 0u64..take {
                                 let item = queued[group[boff + k]]
                                 let row_ms = out_rows[k].elapsed_ms

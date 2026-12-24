@@ -124,6 +124,21 @@ static inline uint32_t ui_run_band(const TextRun *tr) {
     return lane1 & UI_MAX_DRAW_BAND;
 }
 
+// Indexed, banded text uses lane 2 for presentation scale. A zero lane is identity.
+static inline float ui_run_scale(const TextRun *tr) {
+    if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return 1.0f;
+    float scale;
+    memcpy(&scale, (const uint8_t *)&tr->clip + 2 * sizeof(float), sizeof(scale));
+    return isfinite(scale) && scale > 0.0f ? scale : 1.0f;
+}
+
+// Shape in natural coordinates, then scale the glyph instances. Clip boxes stay in screen space.
+static inline TextRun ui_natural_run(const TextRun *tr, float scale) {
+    TextRun run = *tr;
+    run.rect /= scale;
+    return run;
+}
+
 static inline uint32_t ui_icon_band(const IconRun *ic) {
     if (!ic) return 0u;
     return (uint32_t)(ic->weight & UI_ICON_BAND_HI_MASK)

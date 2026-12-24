@@ -27,10 +27,38 @@ priv struct LspNavSpan {
     target: LspNavTarget
 }
 
+@derive(Copy, Eq)
+priv enum LspFieldHeadKind {
+    Qualified
+    VariantOnly
+}
+
+/// One projection step from a `match`, `is`, or `let`-pattern scrutinee to a nested pattern.
+priv enum LspPatStep {
+    Tuple { index: u64 }
+    /// Field inside a struct or enum-variant pattern (`head` is the final segment of the enclosing
+    /// pattern path).
+    Field { head: str, field: str, head_kind: LspFieldHeadKind }
+}
+
+/// A leading-dot enum variant pattern (e.g. `.Leader`, `.Some(x)`) recorded during surface
+/// navigation so post-check enrichment can attach its resolved enum owner from `Check`'s `Cfg`.
+priv struct LspImplicitPat {
+    /// File-absolute byte span of the enclosing `match`, `is`, or `let`-pattern expression.
+    priv anchor: blood.lsp.ByteSpan
+    /// File-absolute byte span of the leading-dot variant head (e.g. `.Leader`, `.Some`).
+    priv span: blood.lsp.ByteSpan
+    /// Variant name without the leading dot.
+    priv variant: str
+    /// Projection path from `anchor`'s scrutinee to this pattern.
+    priv steps: Vec<LspPatStep>
+}
+
 /// Sorted interval table of explicit type and lexical-local navigation spans for one snapshot.
 priv struct LspDocNav {
     spans: Vec<LspNavSpan> = []
     max_hi: Vec<u64> = []
+    priv implicit_pats: Vec<LspImplicitPat> = []
 }
 
 /// Workspace/dependency type-name lookup table built alongside `be.defs` during `lsp_index_from_read`.
@@ -78,7 +106,12 @@ priv struct LspNavCtx {
     self_target: Option<u64> = .None
     /// Written target path when inside an `impl` for a direct `.Path` type (for `Self.<suffix>` companion and variant pattern paths).
     priv self_path: Option<str> = .None
+    /// File-absolute span of the enclosing `match`, `is`, or `let`-pattern being walked.
+    priv pat_anchor: Option<blood.lsp.ByteSpan> = .None
+    /// Active projection steps below `pat_anchor`'s scrutinee.
+    priv pat_steps: Vec<LspPatStep> = []
     out: Vec<LspNavSpan> = []
+    priv implicit_pats: Vec<LspImplicitPat> = []
 }
 
 /// Whether `tag` names a definition valid in explicit type, trait, service, layer, bundle, or
@@ -349,28 +382,34 @@ priv fn lsp_nav_let_binder_span(raw: [u8], span: blood.TextSpan, name: str) -> O
     if lsp_nav_ident_matches(raw, id_sp, name) { .Some(id_sp) } else { .None }
 }
 
-/// Extracts the exact dotted head span of a written type or nominal pattern path (stopping
-/// before `<...>` type arguments, `{...}` fields, or `(...)` payloads, and stripping outer `(`).
-priv fn lsp_nav_head_span(raw: [u8], span: blood.TextSpan) -> Option<blood.lsp.ByteSpan> {
+/// Clamps `span` to `raw` and skips leading whitespace, comments, and outer `(`.
+priv fn lsp_nav_strip_outer_parens(raw: [u8], span: blood.TextSpan) -> (u64, u64) {
     let lim = if span.hi.to_u64() < raw.len() { span.hi.to_u64() } else { raw.len() }
     let p = span.lo.to_u64()
-    if p >= lim { return .None }
     while p < lim {
         p = lsp_nav_skip_ws_comments(raw, p, lim)
-        if p < lim && raw[p] == 40u8 {
-            p += 1u64
+        if p < lim && raw[p] == '(' {
+            p += 1
         } else {
             break
         }
     }
+    (p, lim)
+}
+
+/// Extracts the exact dotted head span of a written type or nominal pattern path (stopping
+/// before `<...>` type arguments, `{...}` fields, or `(...)` payloads, and stripping outer `(`).
+priv fn lsp_nav_head_span(raw: [u8], span: blood.TextSpan) -> Option<blood.lsp.ByteSpan> {
+    let (p, lim) = lsp_nav_strip_outer_parens(raw, span)
+    if p >= lim { return .None }
     let first = lsp_nav_read_ident_span(raw, p, lim) ?? return .None
     let head_lo = first.lo
     let head_hi = first.hi
     p = first.hi
     while p < lim {
         let q = lsp_nav_skip_ws_comments(raw, p, lim)
-        if q < lim && raw[q] == 46u8 {
-            let r = lsp_nav_skip_ws_comments(raw, q + 1u64, lim)
+        if q < lim && raw[q] == '.' {
+            let r = lsp_nav_skip_ws_comments(raw, q + 1, lim)
             if lsp_nav_read_ident_span(raw, r, lim) is .Some(seg) {
                 head_hi = seg.hi
                 p = seg.hi
@@ -380,6 +419,17 @@ priv fn lsp_nav_head_span(raw: [u8], span: blood.TextSpan) -> Option<blood.lsp.B
         break
     }
     .Some(blood.lsp.ByteSpan.new(head_lo, head_hi))
+}
+
+/// Extracts the exact leading-dot variant head span (`.Variant`, stopping before `(` or `{`,
+/// and stripping outer `(`) for an implicit enum variant pattern.
+priv fn lsp_nav_implicit_head_span(raw: [u8], span: blood.TextSpan) -> Option<blood.lsp.ByteSpan> {
+    let (p, lim) = lsp_nav_strip_outer_parens(raw, span)
+    if p >= lim || raw[p] != '.' { return .None }
+    let head_lo = p
+    let r = lsp_nav_skip_ws_comments(raw, p + 1, lim)
+    let seg = lsp_nav_read_ident_span(raw, r, lim) ?? return .None
+    .Some(blood.lsp.ByteSpan.new(head_lo, seg.hi))
 }
 
 priv fn lsp_nav_bind_local(mut ctx: LspNavCtx, name: str, span: blood.lsp.ByteSpan) {
@@ -618,16 +668,71 @@ priv fn lsp_nav_walk_pat(
             }
         }
         .Variant { path, fields, .. } => {
-            if emit_heads && !path.starts_with(".") && !blood.resolve.pat_bare_positional(path, fields) {
-                lsp_nav_emit_pat_path(mut ctx, item_ns, path, pat.span)
+            let leading = path.starts_with(".")
+            if emit_heads {
+                if !leading && !blood.resolve.pat_bare_positional(path, fields) {
+                    lsp_nav_emit_pat_path(mut ctx, item_ns, path, pat.span)
+                } else if leading && is_test {
+                    if ctx.pat_anchor is .Some(anchor) {
+                        let vname = path[1..path.len()]
+                        if vname.len() > 0 && !vname.contains(".") {
+                            let raw_v = ctx.raw.view_of()
+                            if lsp_nav_implicit_head_span(raw_v, pat.span) is .Some(hsp) {
+                                ctx.implicit_pats.push(LspImplicitPat {
+                                    anchor,
+                                    span: hsp,
+                                    variant: vname.clone(),
+                                    steps: ctx.pat_steps.clone(),
+                                })
+                            }
+                        }
+                    }
+                }
             }
-            for f in fields {
-                lsp_nav_walk_pat(mut ctx, surf, item_ns, f.pat, is_test, bind_locals, emit_heads, next)
+            if fields.len() > 0 && emit_heads && ctx.pat_anchor is .Some(_) {
+                // `k2_last_dot` ignores index-0 dots, so strip a leading `.` first.
+                let seg = lsp_last_segment(path)
+                let head = if leading && seg.starts_with(".") {
+                    seg[1..seg.len()].clone()
+                } else {
+                    seg.clone()
+                }
+                let step_mark = ctx.pat_steps.len()
+                for f in fields {
+                    ctx.pat_steps.push(.Field {
+                        head: head.clone(),
+                        field: f.name.clone(),
+                        head_kind: if leading { .VariantOnly } else { .Qualified },
+                    })
+                    lsp_nav_walk_pat(
+                        mut ctx, surf, item_ns, f.pat, is_test, bind_locals, emit_heads, next,
+                    )
+                    ctx.pat_steps.truncate(step_mark)
+                }
+            } else {
+                for f in fields {
+                    lsp_nav_walk_pat(
+                        mut ctx, surf, item_ns, f.pat, is_test, bind_locals, emit_heads, next,
+                    )
+                }
             }
         }
         .Tuple { items } => {
-            for it in items {
-                lsp_nav_walk_pat(mut ctx, surf, item_ns, it, is_test, bind_locals, emit_heads, next)
+            if items.len() > 0 && emit_heads && ctx.pat_anchor is .Some(_) {
+                let step_mark = ctx.pat_steps.len()
+                for i in 0..items.len() {
+                    ctx.pat_steps.push(.Tuple { index: i })
+                    lsp_nav_walk_pat(
+                        mut ctx, surf, item_ns, items[i], is_test, bind_locals, emit_heads, next,
+                    )
+                    ctx.pat_steps.truncate(step_mark)
+                }
+            } else {
+                for it in items {
+                    lsp_nav_walk_pat(
+                        mut ctx, surf, item_ns, it, is_test, bind_locals, emit_heads, next,
+                    )
+                }
             }
         }
         .Or { alts } => {
@@ -637,10 +742,13 @@ priv fn lsp_nav_walk_pat(
         }
         .Splice { expr } => {
             if emit_heads {
+                let scope = lsp_nav_push_pat_scope(mut ctx, .None)
                 lsp_nav_walk_expr(mut ctx, surf, item_ns, expr, next)
+                lsp_nav_pop_pat_scope(mut ctx, move scope)
             }
         }
         .QuoteVariant { owner, variant, fields, .. } => {
+            let scope = lsp_nav_push_pat_scope(mut ctx, .None)
             if emit_heads {
                 lsp_nav_walk_expr(mut ctx, surf, item_ns, owner, next)
                 if variant is .Some(v) {
@@ -650,6 +758,7 @@ priv fn lsp_nav_walk_pat(
             for f in fields {
                 lsp_nav_walk_pat(mut ctx, surf, item_ns, f.pat, is_test, bind_locals, emit_heads, next)
             }
+            lsp_nav_pop_pat_scope(mut ctx, move scope)
         }
     }
 }
@@ -693,10 +802,41 @@ priv fn lsp_nav_bind_cond_or(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: s
     }
 }
 
-priv fn lsp_nav_walk_arms(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, arms: Vec<blood.SurfaceArm>, depth: u32) {
+priv struct LspPatScope {
+    priv anchor: Option<blood.lsp.ByteSpan>
+    priv steps: Vec<LspPatStep>
+}
+
+priv fn lsp_nav_push_pat_scope(
+    mut ctx: LspNavCtx,
+    anchor: Option<blood.lsp.ByteSpan>,
+) -> LspPatScope {
+    let prev = LspPatScope {
+        anchor: ctx.pat_anchor,
+        steps: std.mem.take(mut ctx.pat_steps),
+    }
+    ctx.pat_anchor = anchor
+    prev
+}
+
+priv fn lsp_nav_pop_pat_scope(mut ctx: LspNavCtx, move scope: LspPatScope) {
+    ctx.pat_anchor = scope.anchor
+    ctx.pat_steps = move scope.steps
+}
+
+priv fn lsp_nav_walk_arms(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    item_ns: str,
+    arms: Vec<blood.SurfaceArm>,
+    pat_anchor: Option<blood.lsp.ByteSpan>,
+    depth: u32,
+) {
     for arm in arms {
         let mark = ctx.locals.len()
+        let scope = lsp_nav_push_pat_scope(mut ctx, pat_anchor)
         lsp_nav_walk_pat(mut ctx, surf, item_ns, arm.pat, true, true, true, depth)
+        lsp_nav_pop_pat_scope(mut ctx, move scope)
         if arm.guard is .Some(g) {
             lsp_nav_walk_expr(mut ctx, surf, item_ns, g, depth)
         }
@@ -817,7 +957,10 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
         }
         .Is { value, pat } => {
             lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
+            let anchor = blood.lsp.ByteSpan.new(expr.span.lo.to_u64(), expr.span.hi.to_u64())
+            let scope = lsp_nav_push_pat_scope(mut ctx, .Some(anchor))
             lsp_nav_walk_pat(mut ctx, surf, item_ns, pat, true, false, true, next)
+            lsp_nav_pop_pat_scope(mut ctx, move scope)
         }
         .Closure { params, ret, body } => {
             for p in params {
@@ -932,7 +1075,10 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
             if otherwise is .Some(o) {
                 lsp_nav_walk_expr(mut ctx, surf, item_ns, o, next)
             }
+            let anchor = blood.lsp.ByteSpan.new(expr.span.lo.to_u64(), expr.span.hi.to_u64())
+            let scope = lsp_nav_push_pat_scope(mut ctx, .Some(anchor))
             lsp_nav_walk_pat(mut ctx, surf, item_ns, pat, true, true, true, next)
+            lsp_nav_pop_pat_scope(mut ctx, move scope)
             cur = body
             continue
         }
@@ -964,11 +1110,12 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
         }
         .Match { scrutinee, arms } => {
             lsp_nav_walk_expr(mut ctx, surf, item_ns, scrutinee, next)
-            lsp_nav_walk_arms(mut ctx, surf, item_ns, arms, next)
+            let anchor = blood.lsp.ByteSpan.new(expr.span.lo.to_u64(), expr.span.hi.to_u64())
+            lsp_nav_walk_arms(mut ctx, surf, item_ns, arms, .Some(anchor), next)
         }
         .Try { body, arms, .. } => {
             lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
-            lsp_nav_walk_arms(mut ctx, surf, item_ns, arms, next)
+            lsp_nav_walk_arms(mut ctx, surf, item_ns, arms, .None, next)
         }
         .For { pat, ty, start, end, body, otherwise, .. } => {
             if ty is .Some(t) {
@@ -1279,7 +1426,12 @@ priv fn lsp_build_doc_nav(origin: LspNavOrigin, text: str, resolver: LspTypeReso
     for it in surf.items {
         lsp_nav_walk_item(mut ctx, surf, surf.ns, it, false, 0u32)
     }
-    let spans = move ctx.out
+    let (dedup, max_hi) = lsp_nav_finalize_spans(move ctx.out)
+    LspDocNav { spans: dedup, max_hi, implicit_pats: move ctx.implicit_pats }
+}
+
+/// Sorts, drops empty spans, deduplicates identical entries, and builds prefix `max_hi`.
+priv fn lsp_nav_finalize_spans(move spans: Vec<LspNavSpan>) -> (Vec<LspNavSpan>, Vec<u64>) {
     if spans.len() > 1u64 {
         spans.sort_by(|a: LspNavSpan, b: LspNavSpan| -> Ordering { lsp_nav_cmp_span(a, b) })
     }
@@ -1298,7 +1450,17 @@ priv fn lsp_build_doc_nav(origin: LspNavOrigin, text: str, resolver: LspTypeReso
         if i == 0u64 || hi > running { running = hi }
         max_hi.push(running)
     }
-    LspDocNav { spans: dedup, max_hi }
+    (dedup, max_hi)
+}
+
+/// Merges post-check navigation spans into `nav`, keeping sorted/dedup invariants.
+priv fn lsp_doc_nav_merge_spans(mut nav: LspDocNav, move extra: Vec<LspNavSpan>) {
+    if extra.len() == 0 { return }
+    let combined = std.mem.take(mut nav.spans)
+    combined.append_move(move extra)
+    let (dedup, max_hi) = lsp_nav_finalize_spans(move combined)
+    nav.spans = move dedup
+    nav.max_hi = move max_hi
 }
 
 /// Looks up the innermost navigation span at `offset` (strict half-open `[lo, hi)` beats

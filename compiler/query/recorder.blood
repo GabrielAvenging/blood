@@ -35,6 +35,7 @@ pub struct WaveRecorder {
     // a fault and continues cannot issue an answer until a clean retry.
     demands: Vec<blood_core.Selector> = []
     blocked: Option<Vec<u8>> = .None
+    priv blocked_provider: Option<blood_core.Product> = .None
     invalid: bool = false
     priv warm_programs: Vec<blood_core.DefId> = []
     // Products the member's next phase reads on every full pass (`FrontReads.hint`). Scheduling
@@ -336,7 +337,7 @@ priv struct HotProgramTables {
 
 /// The function frames of a deriver dominate decoding cost. Reuse them
 /// only within one wave, replaying the exact Behavior read on every hit.
-/// hand: keep the decoded frames separately until WaveRecorder can hold a BirModule (blood-pain #222).
+/// hand: keep the decoded frames separately until WaveRecorder can hold a BirModule.
 struct HotProgram {
     read: blood_core.Read
     wire: Vec<u8>
@@ -346,7 +347,7 @@ struct HotProgram {
 }
 
 /// Fully decoded deriver program and its derived lookup tables, shared read-only across every
-/// worker lane inside `Horizon` (never placed on `WaveRecorder`, avoiding blood-pain #222).
+/// worker lane inside `Horizon` (never placed on `WaveRecorder`).
 struct DecodedProgram {
     module: compiler.BirModule
     callees: Vec<Option<u32>>
@@ -473,7 +474,7 @@ const SHARED_BUCKETS_LIMIT: u64 = 65_536
 const SHARED_BINDINGS_LIMIT: u64 = 131_072
 
 /// Front decodes shared read-only across every lane through `Horizon` (never placed on
-/// `WaveRecorder`, avoiding blood-pain #222). Lifetime mirrors `DecodedProgramStore`:
+/// `WaveRecorder`). Lifetime mirrors `DecodedProgramStore`:
 /// `accept_ticket` evicts any re-settled member's rows, and only clean rounds fill or keep it.
 struct SharedFrontCache {
     signatures: Map<blood_core.DefId, (blood_core.Read, SigShellRow)> = Map.new()
@@ -1076,28 +1077,78 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
     }
 }
 
-/// Expand a quote's missing helper definitions into a cloned `world`, or return `.None` when
-/// `world` already holds every quoted definition.
+@derive(Copy, std.Eq, std.Hash)
+priv struct QuoteVisitKey {
+    priv hash: blood.Hash
+    priv role: blood.eval.PlanEffectRole
+}
+
+priv fn enqueue_quote_edges(
+    d: blood.Def,
+    role: blood.eval.PlanEffectRole,
+    mut seen: Set<QuoteVisitKey>,
+    mut todo: Vec<QuoteVisitKey>,
+) {
+    let _ = blood.eval.plan_any_effect_edge(d, role) { edge, next_role =>
+        if method_ref(d, edge) is .Some(lin) {
+            let key = QuoteVisitKey { hash: sig_identity(as_id(lin)), role: next_role }
+            if seen.insert(key) { todo.push(key) }
+        }
+        false
+    }
+}
+
+/// Expand a quote's missing helper definitions and the exact transitive effect edges classified by
+/// `blood.eval.plan_any_effect_edge` into a lazily cloned `world`. Returns `.None` when `world`
+/// already holds every reachable lineage-backed definition.
 priv fn expand_quote_helpers(
     mut r: WaveRecorder,
     world: blood.eval.World,
     quote_rows: [Option<blood.Hash>],
-    need_quotes: bool,
 ) -> Option<blood.eval.World> fails { blood_core.ReadFault } {
-    // A quote may call a helper absent from the target signature.
-    // Plan effect inference reads those helpers' declaration headers.
-    let missing = need_quotes && for ref in quote_rows { if ref is .Some(h) && !world.defs.contains(h) { break true } } else { false }
-    if !missing { return .None }
-    let expanded = world.clone()
-    let waiting: Option<blood_core.ReadFault> = .None
-    for ref in quote_rows {
+    let needs_walk = for ref in quote_rows {
         let .Some(h) = ref else { continue }
-        if expanded.defs.contains(h) { continue }
-        let lin = blood.ingest.slot_handle_lineage(h) ?? continue
-        try { reflect_member_cached(mut r, mut expanded, as_id(lin))? } catch { fault => record_need(mut r, mut waiting, fault)? }
+        match world.defs.get_view(h) {
+            .None => if blood.ingest.slot_handle_lineage(h) is .Some(_) { break true }
+            .Some(d) => if (blood.eval.plan_any_effect_edge(d, .Root) { edge, _ => method_ref(d, edge) is .Some(_) }) { break true }
+        }
+    } else { false }
+    if !needs_walk { return .None }
+    let todo: Vec<QuoteVisitKey> = []
+    let seen: Set<QuoteVisitKey> = Set.new()
+    let probed: Set<blood.Hash> = Set.new()
+    for ref in quote_rows {
+        if ref is .Some(h) {
+            let key = QuoteVisitKey { hash: h, role: .Root }
+            if seen.insert(key) { todo.push(key) }
+        }
+    }
+    let expanded: Option<blood.eval.World> = .None
+    let waiting: Option<blood_core.ReadFault> = .None
+    let cursor: u64 = 0
+    while cursor < todo.len() {
+        let item = todo[cursor]
+        cursor += 1
+        let found = {
+            let cur: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
+            if cur.defs.get_view(item.hash) is .Some(d) {
+                enqueue_quote_edges(d, item.role, mut seen, mut todo)
+                true
+            } else { false }
+        }
+        if found { continue }
+        let lin = blood.ingest.slot_handle_lineage(item.hash) ?? continue
+        if !probed.insert(item.hash) { continue }
+        let copy = match move expanded {
+            .Some(existing) => move existing
+            .None => world.clone()
+        }
+        try { reflect_member_cached(mut r, mut copy, as_id(lin))? } catch { fault => record_need(mut r, mut waiting, fault)? }
+        if copy.defs.get_view(item.hash) is .Some(d) { enqueue_quote_edges(d, item.role, mut seen, mut todo) }
+        expanded = .Some(move copy)
     }
     if waiting is .Some(fault) { fail fault }
-    .Some(expanded)
+    expanded
 }
 
 /// Re-prepare a cached lane program's native state after a downgrade to `.Unprepared`, keeping
@@ -1131,7 +1182,7 @@ priv fn derive_program(
     match move lane {
         .Some(t) => {
             defer { tables = .Some(move t) }
-            let expanded = expand_quote_helpers(mut r, world, t.quotes.rows, need_quotes)?
+            let expanded: Option<blood.eval.World> = if need_quotes { expand_quote_helpers(mut r, world, t.quotes.rows)? } else { .None }
             let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
             if t.native is .Unprepared && !(t.mode is .Vm) {
                 let want = blood.comptime.Target { target_os: world.target_os, ptr_width: world.ptr_width }
@@ -1142,7 +1193,7 @@ priv fn derive_program(
         },
         .None => {
             let quotes = blood.eval.quote_handles(m)
-            let expanded = expand_quote_helpers(mut r, world, quotes.rows, need_quotes)?
+            let expanded: Option<blood.eval.World> = if need_quotes { expand_quote_helpers(mut r, world, quotes.rows)? } else { .None }
             let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
             blood.comptime.comptime_derive(active, move seal, m, blood.eval.eval_callees(m), blood.eval.meta_host_table(m), quotes, std_syms)?
         },
@@ -1198,21 +1249,9 @@ impl FrontReads for WaveRecorder {
             if horizon_program_head(r.horizon, r.dag, id, need_quotes) is .Some((behavior, quote_rows, cold)) {
                 r.reads.push(behavior)
                 if cold && !r.warm_programs.contains(id) { r.warm_programs.push(id) }
-                // Clone `world` only when a quote row names a definition it lacks.
-                let missing = need_quotes && for ref in quote_rows { if ref is .Some(h) && !world.defs.contains(h) { break true } } else { false }
-                if missing {
-                    let expanded = world.clone()
-                    let waiting: Option<blood_core.ReadFault> = .None
-                    for ref in quote_rows {
-                        let .Some(h) = ref else { continue }
-                        if expanded.defs.contains(h) { continue }
-                        let lin = blood.ingest.slot_handle_lineage(h) ?? continue
-                        try { reflect_member_cached(mut r, mut expanded, as_id(lin))? } catch { fault => record_need(mut r, mut waiting, fault)? }
-                    }
-                    if waiting is .Some(fault) { fail fault }
-                    return .Some(horizon_derive(r.horizon, r.dag, id, expanded, move seal)?)
-                }
-                return .Some(horizon_derive(r.horizon, r.dag, id, world, move seal)?)
+                let expanded = expand_quote_helpers(mut r, world, quote_rows)?
+                let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
+                return .Some(horizon_derive(r.horizon, r.dag, id, active, move seal)?)
             }
             if !r.warm_programs.contains(id) { r.warm_programs.push(id) }
         }
@@ -1494,7 +1533,10 @@ impl FrontReads for WaveRecorder {
             if decoded.volatile && r.gap is .None { r.gap = .Some(.Unsealed) }
             if decoded.kind is .Blocked {
                 if had_entry { let _ = r.memo.reflections.remove(id) }
-                if r.blocked is .None { r.blocked = move decoded.blocked }
+                if r.blocked is .None {
+                    r.blocked = move decoded.blocked
+                    r.blocked_provider = .Some(provider)
+                }
                 fail blood_core.ReadFault.Unavailable
             }
             let read = blood_core.Read { selector, seen: decoded.seen }
@@ -1778,7 +1820,10 @@ priv fn observe_horizon_opt<T>(
     }
     if decoded.volatile && r.gap is .None { r.gap = .Some(.Unsealed) }
     if decoded.kind is .Blocked {
-        if r.blocked is .None { r.blocked = move decoded.blocked }
+        if r.blocked is .None {
+            r.blocked = move decoded.blocked
+            if selector is .Output(key) { r.blocked_provider = .Some(key.provider) }
+        }
         fail blood_core.ReadFault.Unavailable
     }
     r.reads.push(blood_core.Read { selector, seen: decoded.seen })
@@ -1826,7 +1871,10 @@ fn observe_settled(mut r: WaveRecorder, selector: blood_core.Selector) -> Option
     }
     if row.volatile && r.gap is .None { r.gap = .Some(.Unsealed) }
     if row.blocked is .Some(bytes) {
-        if r.blocked is .None { r.blocked = .Some(bytes) }
+        if r.blocked is .None {
+            r.blocked = .Some(bytes)
+            if selector is .Output(key) { r.blocked_provider = .Some(key.provider) }
+        }
         fail blood_core.ReadFault.Unavailable
     }
     if r.product.phase is .Expand && selector is .Input(key) && key.subject == r.product.subject && row.answer is .Some(.Ready(bytes)) {
@@ -2098,6 +2146,8 @@ struct Ticket {
     hints: Vec<blood_core.Product> = []
     // The worker's resolution of a `.Ready` tracked proposal's reads; Thread 0 checks it still holds.
     obs: ObsPre = ObsPre {}
+    // First refused provider that triggered `Finished.Blocked`, when observed via an `.Output` read.
+    priv blocked_provider: Option<blood_core.Product> = .None
 }
 struct Replies { tickets: Vec<Ticket> = [], timing: PhaseStats = PhaseStats {}, warm_programs: Vec<blood_core.DefId> = [] }
 
@@ -2388,6 +2438,7 @@ fn frontier_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJo
         r.memo = FrontMemo {}
         for pid in r.warm_programs { if !done.warm_programs.contains(pid) { done.warm_programs.push(pid) } }
         let gap = r.gap
+        let blocked_provider = r.blocked_provider
         let follow_budget = r.follow_budget
         let hints = move r.hints
         r.hints = []
@@ -2399,7 +2450,7 @@ fn frontier_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJo
             if proposal.evidence is .Tracked(entry) { obs = horizon_obs_pre(job.horizon, job.dag, product, entry.key.reads.view_of(), true) }
         }
         let pack_ns = std.rt.monotonic_ns() - end
-        done.tickets.push(Ticket { index, answer, gap, worker_ns: end - begin, pack_ns, follow_budget, hints, obs })
+        done.tickets.push(Ticket { index, answer, gap, worker_ns: end - begin, pack_ns, follow_budget, hints, obs, blocked_provider })
         done.timing.pack_ns += pack_ns
     }
     lane.memo = move memo

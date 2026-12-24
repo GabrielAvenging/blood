@@ -1542,28 +1542,279 @@ priv fn kg_has_any_placement(st: KittyGraphicsStore, image_id: u32) -> bool {
     false
 }
 
-priv fn kg_has_reachable_parent(
+/// Lookup key for a placement on one screen (`placement_id == 0` is the wildcard `Q=0` bucket).
+@derive(Copy)
+priv struct KgPlacementKey {
+    priv alt_screen: bool,
+    priv image_id: u32,
+    priv placement_id: u32,
+}
+
+@inline
+priv fn KgPlacementKey.matches(key: KgPlacementKey, p: KittyPlacement) -> bool {
+    p.alt_screen == key.alt_screen
+        && p.image_id == key.image_id
+        && (key.placement_id == 0 || p.placement_id == key.placement_id)
+}
+
+@inline
+priv fn KgPlacementKey.parent_of(p: KittyPlacement) -> Option<KgPlacementKey> {
+    match p.anchor {
+        .Relative { parent_image_id, parent_placement_id, .. } => .Some(KgPlacementKey {
+            alt_screen: p.alt_screen,
+            image_id: parent_image_id,
+            placement_id: parent_placement_id,
+        }),
+        .Absolute { .. } | .Virtual => .None,
+    }
+}
+
+/// Packs `(image_id, placement_id)` into one `u64`; `alt_screen` is intentionally omitted because
+/// callers dispatch into a per-screen `KgScreenLinks`.
+@inline
+priv fn KgPlacementKey.packed(key: KgPlacementKey) -> u64 {
+    (key.image_id.to_u64() << 32) | key.placement_id.to_u64()
+}
+
+/// One matching placement index plus its own resolved slot in the same screen's `KgScreenLinks`
+/// (`.None` when the placement is a non-relative root), so ancestor walks follow indices directly.
+@derive(Copy)
+priv struct KgParentHit {
+    priv idx: u64,
+    priv next_slot: Option<u64>,
+}
+
+/// First two strictly ascending placement indices matching one referenced `(image_id, placement_id)`.
+/// Two indices suffice for first-non-self lookup even when `pub placements` holds duplicate keys.
+@derive(Copy)
+priv enum KgParentHits {
+    Empty,
+    One(KgParentHit),
+    Two(KgParentHit, KgParentHit),
+}
+
+@inline
+priv fn KgParentHits.first_other(hits: KgParentHits, self_idx: u64) -> Option<KgParentHit> {
+    match hits {
+        .Empty => .None,
+        .One(a) => if a.idx != self_idx { .Some(a) } else { .None },
+        .Two(a, b) => if a.idx != self_idx { .Some(a) } else { .Some(b) },
+    }
+}
+
+/// Sorted `u64`-packed `(image_id, placement_id)` parent index for one screen, holding only the
+/// distinct keys referenced by included `.Relative` placements on that screen.
+priv struct KgScreenLinks {
+    priv keys: Vec<u64>,
+    priv hits: Vec<KgParentHits>,
+    priv has_exact: bool,
+    priv has_wildcard: bool,
+    /// Referenced keys in `hits` with fewer than two recorded matches.
+    priv unfilled: u64,
+}
+
+priv fn KgScreenLinks.empty() -> KgScreenLinks {
+    KgScreenLinks {
+        keys: Vec.new(),
+        hits: Vec.new(),
+        has_exact: false,
+        has_wildcard: false,
+        unfilled: 0,
+    }
+}
+
+@inline
+priv fn KgScreenLinks.push_key(mut tbl: KgScreenLinks, key: KgPlacementKey) {
+    if key.placement_id == 0 {
+        tbl.has_wildcard = true
+    } else {
+        tbl.has_exact = true
+    }
+    let packed = key.packed()
+    if tbl.keys.len() == 0 || tbl.keys[tbl.keys.len() - 1] != packed {
+        tbl.keys.push(packed)
+    }
+}
+
+priv fn KgScreenLinks.finalize_keys(mut tbl: KgScreenLinks) {
+    if tbl.keys.len() == 0 { return }
+    tbl.keys.sort_unstable()
+    tbl.keys.dedup()
+    tbl.unfilled = tbl.keys.len()
+    tbl.hits = Vec.filled(tbl.unfilled, .Empty)
+}
+
+/// Inline binary search over sorted `u64` keys (avoids the non-inlined `std.slice.partition_point`
+/// closure call on the per-placement probe loop).
+@inline
+priv fn KgScreenLinks.key_slot(tbl: KgScreenLinks, packed: u64) -> Option<u64> {
+    let keys = tbl.keys.view_of()
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if keys[mid] < packed {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < keys.len() && keys[lo] == packed { .Some(lo) } else { .None }
+}
+
+@inline
+priv fn KgScreenLinks.record_one(mut tbl: KgScreenLinks, packed: u64, idx: u64) {
+    let .Some(k) = tbl.key_slot(packed) else { return }
+    let hit = KgParentHit { idx, next_slot: .None }
+    match tbl.hits[k] {
+        .Empty => { tbl.hits[k] = .One(hit) },
+        .One(a) => {
+            tbl.hits[k] = .Two(a, hit)
+            tbl.unfilled -= 1
+        },
+        .Two(_, _) => {},
+    }
+}
+
+@inline
+priv fn KgScreenLinks.record(mut tbl: KgScreenLinks, p: KittyPlacement, idx: u64) {
+    if tbl.has_exact && p.placement_id != 0 {
+        let exact = KgPlacementKey { alt_screen: p.alt_screen, image_id: p.image_id, placement_id: p.placement_id }
+        tbl.record_one(exact.packed(), idx)
+    }
+    if tbl.has_wildcard {
+        let wildcard = KgPlacementKey { alt_screen: p.alt_screen, image_id: p.image_id, placement_id: 0 }
+        tbl.record_one(wildcard.packed(), idx)
+    }
+}
+
+/// Resolves `hit`'s own parent key to its slot in `tbl.keys`. For a pure `include` predicate,
+/// every included `.Relative` hit's parent key was inserted in pass 1 (even if unmatched, where
+/// its `hits` entry stays `.Empty`), so `.None` marks only non-relative roots.
+@inline
+priv fn KgScreenLinks.link_hit(tbl: KgScreenLinks, placements: [KittyPlacement], hit: KgParentHit) -> KgParentHit {
+    KgParentHit {
+        idx: hit.idx,
+        next_slot: match KgPlacementKey.parent_of(placements[hit.idx]) {
+            .Some(key) => tbl.key_slot(key.packed()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn KgScreenLinks.link_all(mut tbl: KgScreenLinks, placements: [KittyPlacement]) {
+    for k in 0..tbl.hits.len() {
+        match tbl.hits[k] {
+            .Empty => {},
+            .One(a) => { tbl.hits[k] = .One(tbl.link_hit(placements, a)) },
+            .Two(a, b) => { tbl.hits[k] = .Two(tbl.link_hit(placements, a), tbl.link_hit(placements, b)) },
+        }
+    }
+}
+
+@inline
+priv fn KgScreenLinks.walk_from(
+    tbl: KgScreenLinks,
+    first_packed: u64,
+    start_idx: u64,
+    stop_idx: Option<u64>,
+) -> Option<u64> {
+    let .Some(first_slot) = tbl.key_slot(first_packed) else {
+        return .None
+    }
+    let cur = start_idx
+    let slot = first_slot
+    let steps: u64 = 0
+    loop {
+        if steps == KG_PARENT_DEPTH_LIMIT {
+            return .None
+        }
+        let .Some(hit) = tbl.hits[slot].first_other(cur) else {
+            return .None
+        }
+        steps += 1
+        if stop_idx == .Some(hit.idx) {
+            return .Some(steps)
+        }
+        let .Some(next_slot) = hit.next_slot else {
+            return if stop_idx is .None { .Some(steps) } else { .None }
+        }
+        cur = hit.idx
+        slot = next_slot
+    }
+}
+
+/// Per-screen parent index of only the distinct parent keys referenced by included `.Relative`
+/// placements, implementing the same first-non-self rule as `KittyGraphicsStore.find_placement`.
+priv struct KgParentLinks {
+    priv primary: KgScreenLinks,
+    priv alt: KgScreenLinks,
+}
+
+/// Returns `.None` without allocating when no included placement is `.Relative`.
+/// `include` must be pure (consistent across both scans of `placements`).
+priv fn KgParentLinks.resolve(
     placements: [KittyPlacement],
-    reachable: [bool],
-    self_idx: u64,
-    parent_image_id: u32,
-    parent_placement_id: u32,
-    alt_screen: bool,
-) -> bool {
-    let i: u64 = 0u64
-    let n: u64 = placements.len()
-    while i < n {
-        if i != self_idx && reachable[i] {
-            if placements[i].alt_screen == alt_screen
-                && placements[i].image_id == parent_image_id
-                && (parent_placement_id == 0u32 || placements[i].placement_id == parent_placement_id)
-            {
-                return true
+    include: (u64, KittyPlacement) -> bool,
+) -> Option<KgParentLinks> {
+    let n = placements.len()
+    let primary = KgScreenLinks.empty()
+    let alt = KgScreenLinks.empty()
+    for i in 0..n {
+        let p = placements[i]
+        if KgPlacementKey.parent_of(p) is .Some(key) {
+            if include(i, p) {
+                if key.alt_screen {
+                    alt.push_key(key)
+                } else {
+                    primary.push_key(key)
+                }
             }
         }
-        i += 1u64
     }
-    false
+    if primary.keys.len() == 0 && alt.keys.len() == 0 {
+        return .None
+    }
+    primary.finalize_keys()
+    alt.finalize_keys()
+    for i in 0..n {
+        let p = placements[i]
+        let screen_unfilled = if p.alt_screen { alt.unfilled } else { primary.unfilled }
+        if screen_unfilled > 0 && include(i, p) {
+            if p.alt_screen {
+                alt.record(p, i)
+            } else {
+                primary.record(p, i)
+            }
+            if primary.unfilled == 0 && alt.unfilled == 0 {
+                break
+            }
+        }
+    }
+    primary.link_all(placements)
+    alt.link_all(placements)
+    .Some(KgParentLinks { primary: move primary, alt: move alt })
+}
+
+/// Walks at most `KG_PARENT_DEPTH_LIMIT` parent links from `start_idx` (which must have been
+/// included when `links` was resolved against `placements`). Returns `.Some(steps)` when the walk
+/// hits `stop_idx` (after `1..=KG_PARENT_DEPTH_LIMIT` hops when `.Some(_)`) or a non-relative root
+/// (`0..=KG_PARENT_DEPTH_LIMIT` hops when `.None`), and `.None` otherwise.
+priv fn KgParentLinks.walk_depth(
+    links: KgParentLinks,
+    placements: [KittyPlacement],
+    start_idx: u64,
+    stop_idx: Option<u64>,
+) -> Option<u64> {
+    let .Some(first_key) = KgPlacementKey.parent_of(placements[start_idx]) else {
+        return if stop_idx is .None { .Some(0) } else { .None }
+    }
+    let packed = first_key.packed()
+    if first_key.alt_screen {
+        links.alt.walk_from(packed, start_idx, stop_idx)
+    } else {
+        links.primary.walk_from(packed, start_idx, stop_idx)
+    }
 }
 
 priv fn kg_apply_placement_removals(
@@ -1572,55 +1823,26 @@ priv fn kg_apply_placement_removals(
     mut affected: Vec<u32>,
     track_affected: bool,
 ) -> bool {
-    let n: u64 = st.placements.len()
-    if n == 0u64 { return false }
-    let reachable: Vec<bool> = Vec.with_capacity<bool>(n)
-    let ri: u64 = 0u64
-    while ri < n {
-        let is_root: bool = !removed[ri] && !(st.placements[ri].anchor is .Relative { .. })
-        reachable.push(is_root)
-        ri += 1u64
-    }
-    let changed: bool = true
-    while changed {
-        changed = false
-        let i: u64 = 0u64
-        while i < n {
-            if !removed[i] && !reachable[i] {
-                let found_parent: bool = match st.placements[i].anchor {
-                    .Relative { parent_image_id, parent_placement_id, .. } => {
-                        kg_has_reachable_parent(
-                            st.placements.view_of(),
-                            reachable.view_of(),
-                            i,
-                            parent_image_id,
-                            parent_placement_id,
-                            st.placements[i].alt_screen,
-                        )
-                    },
-                    .Absolute { .. } => false,
-                    .Virtual => false,
-                }
-                if found_parent {
-                    reachable[i] = true
-                    changed = true
-                }
+    let n = st.placements.len()
+    if n == 0 { return false }
+    // Resolve every surviving placement's first-non-self parent once among `!removed` entries
+    // and keep only placements reaching a root within `KG_PARENT_DEPTH_LIMIT` links. Dropping
+    // cycles and deep chains preserves the depth bound across `Q=0` fallback; a `Q=0` child
+    // whose active parent is cascade-removed in this batch drops with that parent rather than
+    // re-probing later siblings, and compacting surviving entries preserves every survivor's
+    // first-non-self parent.
+    let placements = st.placements.view_of()
+    if KgParentLinks.resolve(placements, { i, _ => !removed[i] }) is .Some(links) {
+        for i in 0..n {
+            if !removed[i] && links.walk_depth(placements, i, .None) is .None {
+                removed[i] = true
             }
-            i += 1u64
         }
     }
-    let wi: u64 = 0u64
-    while wi < n {
-        if !reachable[wi] {
-            removed[wi] = true
-        }
-        wi += 1u64
-    }
-    let write: u64 = 0u64
-    let any: bool = false
-    let i: u64 = 0u64
-    while i < n {
-        let p: KittyPlacement = st.placements[i]
+    let write: u64 = 0
+    let any = false
+    for i in 0..n {
+        let p = st.placements[i]
         if removed[i] {
             any = true
             if track_affected {
@@ -1628,9 +1850,8 @@ priv fn kg_apply_placement_removals(
             }
         } else {
             st.placements[write] = p
-            write += 1u64
+            write += 1
         }
-        i += 1u64
     }
     st.placements.truncate(write)
     any
@@ -1814,38 +2035,36 @@ priv fn kg_ceil_scale_u32(
     }
 }
 
-priv fn kg_find_parent_placement(
+/// Returns the first placement matching `key` (`key.placement_id == 0` matches any placement of
+/// `key.image_id`), optionally skipping `exclude_idx`.
+priv fn KittyGraphicsStore.find_placement(
     st: KittyGraphicsStore,
-    parent_image_id: u32,
-    parent_placement_id: u32,
-    alt_screen: bool,
+    key: KgPlacementKey,
+    exclude_idx: Option<u64>,
 ) -> Option<u64> {
-    let i: u64 = 0u64
-    let n: u64 = st.placements.len()
-    while i < n {
-        let p: KittyPlacement = st.placements[i]
-        if p.alt_screen == alt_screen
-            && p.image_id == parent_image_id
-            && (parent_placement_id == 0u32 || p.placement_id == parent_placement_id)
-        {
+    for i in 0..st.placements.len() {
+        if exclude_idx != .Some(i) && key.matches(st.placements[i]) {
             return .Some(i)
         }
-        i += 1u64
     }
     .None
 }
 
 /// Validates the ancestor chain starting at `start_idx` (link 1 of the candidate relative
-/// placement). Rejects direct self-parent (`SelfParent` -> `EINVAL`), cycles up to
-/// `KG_PARENT_DEPTH_LIMIT` links (`ParentCycle` -> `ECYCLE`), deeper chains
-/// (`ParentTooDeep` -> `ETOODEEP`), and missing ancestors (`AncestorNotFound` -> `ENOENT`).
+/// placement) and returns its link count (`1..=KG_PARENT_DEPTH_LIMIT`). Each ancestor hop excludes
+/// `cur_idx` to match first-non-self wildcard resolution. Rejects direct self-parent
+/// (`SelfParent` -> `EINVAL`), cycles up to `KG_PARENT_DEPTH_LIMIT` links (`ParentCycle` ->
+/// `ECYCLE`), deeper chains (`ParentTooDeep` -> `ETOODEEP`), and missing ancestors
+/// (`AncestorNotFound` -> `ENOENT`). An unrelated ancestor cycle injected directly into
+/// `pub placements` (not encountering the candidate named placement within `KG_PARENT_DEPTH_LIMIT`
+/// links) stops at `KG_PARENT_DEPTH_LIMIT` with `ParentTooDeep`; encountering the candidate within
+/// that limit reports `SelfParent` or `ParentCycle` first.
 priv fn kg_validate_parent_chain(
     st: KittyGraphicsStore,
     start_idx: u64,
     child_image_id: u32,
     child_placement_id: u32,
-    alt_screen: bool,
-) fails { KgErr } {
+) -> u64 fails { KgErr } {
     let cur_idx = start_idx
     let depth: u64 = 1
     loop {
@@ -1860,23 +2079,63 @@ priv fn kg_validate_parent_chain(
                     }
                     fail .ParentCycle
                 }
-                match anc.anchor {
-                    .Relative { parent_image_id, parent_placement_id, .. } => {
-                        if depth == KG_PARENT_DEPTH_LIMIT {
-                            fail .ParentTooDeep
-                        }
-                        cur_idx = match kg_find_parent_placement(st, parent_image_id, parent_placement_id, alt_screen) {
-                            .Some(next_idx) => next_idx,
-                            .None => fail .AncestorNotFound,
-                        }
-                        depth += 1
-                    },
-                    .Absolute { .. } | .Virtual => return,
+                let .Some(key) = KgPlacementKey.parent_of(anc) else {
+                    return depth
                 }
+                if depth == KG_PARENT_DEPTH_LIMIT {
+                    fail .ParentTooDeep
+                }
+                cur_idx = match st.find_placement(key, .Some(cur_idx)) {
+                    .Some(next_idx) => next_idx,
+                    .None => fail .AncestorNotFound,
+                }
+                depth += 1
             },
             .None => fail .AncestorNotFound,
         }
     }
+}
+
+/// Returns whether replacing `root_idx` in place at depth `anc_depth` (`1..=KG_PARENT_DEPTH_LIMIT`)
+/// keeps every placement resolving through `root_idx` within `KG_PARENT_DEPTH_LIMIT` links.
+/// Checking up to `KG_PARENT_DEPTH_LIMIT` upward steps per node is exact even if a deeper path
+/// existed, because its prefix node at distance `KG_PARENT_DEPTH_LIMIT - anc_depth + 1` is also
+/// visited.
+priv fn KittyGraphicsStore.descendants_fit(
+    st: KittyGraphicsStore,
+    root_idx: u64,
+    anc_depth: u64,
+) -> bool {
+    let placements = st.placements.view_of()
+    let root = placements[root_idx]
+    let alt_screen = root.alt_screen
+    let has_child = for i in 0..placements.len() {
+        if i != root_idx {
+            if KgPlacementKey.parent_of(placements[i]) is .Some(key) {
+                if key.matches(root) {
+                    break true
+                }
+            }
+        }
+    } else {
+        false
+    }
+    if !has_child {
+        return true
+    }
+    let .Some(links) = KgParentLinks.resolve(placements, { _, p => p.alt_screen == alt_screen }) else {
+        return true
+    }
+    for i in 0..placements.len() {
+        if i != root_idx && placements[i].alt_screen == alt_screen {
+            if links.walk_depth(placements, i, .Some(root_idx)) is .Some(steps) {
+                if anc_depth + steps > KG_PARENT_DEPTH_LIMIT {
+                    return false
+                }
+            }
+        }
+    }
+    true
 }
 
 priv fn kg_place_image(
@@ -1895,14 +2154,29 @@ priv fn kg_place_image(
     if cmd.is_virtual && cmd.parent_image_id != 0u32 {
         fail .VirtualRelative
     }
+    let replace_idx: Option<u64> = if cmd.placement_id != 0 {
+        st.find_placement(KgPlacementKey { alt_screen, image_id, placement_id: cmd.placement_id }, .None)
+    } else {
+        .None
+    }
     let anchor: KittyPlacementAnchor = if cmd.is_virtual {
         .Virtual
-    } else if cmd.parent_image_id != 0u32 {
-        let parent_idx = match kg_find_parent_placement(st, cmd.parent_image_id, cmd.parent_placement_id, alt_screen) {
+    } else if cmd.parent_image_id != 0 {
+        let parent_key = KgPlacementKey {
+            alt_screen,
+            image_id: cmd.parent_image_id,
+            placement_id: cmd.parent_placement_id,
+        }
+        let parent_idx = match st.find_placement(parent_key, .None) {
             .Some(pi) => pi,
             .None => fail .ParentNotFound,
         }
-        kg_validate_parent_chain(st, parent_idx, image_id, cmd.placement_id, alt_screen)?
+        let anc_depth = kg_validate_parent_chain(st, parent_idx, image_id, cmd.placement_id)?
+        if replace_idx is .Some(ri) {
+            if !st.descendants_fit(ri, anc_depth) {
+                fail .ParentTooDeep
+            }
+        }
         .Relative {
             parent_image_id: cmd.parent_image_id,
             parent_placement_id: cmd.parent_placement_id,
@@ -1964,21 +2238,6 @@ priv fn kg_place_image(
         z_index: cmd.z_index,
     }
 
-    let replace_idx: Option<u64> = .None
-    if cmd.placement_id != 0u32 {
-        let i: u64 = 0u64
-        let n: u64 = st.placements.len()
-        while i < n {
-            if st.placements[i].alt_screen == alt_screen
-                && st.placements[i].image_id == image_id
-                && st.placements[i].placement_id == cmd.placement_id
-            {
-                replace_idx = .Some(i)
-                break
-            }
-            i += 1u64
-        }
-    }
     if replace_idx is .Some(ri) {
         st.placements[ri] = placement
     } else {
@@ -2975,7 +3234,7 @@ pub fn KittyGraphicsStore.place_rgba(
     let cmd: KittyCommand = KittyCommand {
         action: .TransmitAndDisplay,
         format: .Rgba32,
-        quiet: .All,
+        quiet: .Silent,
         width,
         height,
         ..kg_default_command()
@@ -3004,16 +3263,11 @@ pub fn KittyGraphicsStore.place_rgba(
             pixel_size,
         )?
         kg_finish_dispatch_rev(mut st, before_imgs, before_pls, before_used, before_gen, outcome.dirty)
-        KittyExecResult {
-            reply: .None,
-            cursor_dx: outcome.cursor_dx,
-            cursor_dy: outcome.cursor_dy,
-            dirty: outcome.dirty,
-        }
+        kg_make_ok_result(cmd, outcome)
     } catch {
-        _ => {
+        err => {
             kg_finish_dispatch_rev(mut st, before_imgs, before_pls, before_used, before_gen, false)
-            kg_empty_result()
+            kg_make_err_result(cmd, err)
         },
     }
 }

@@ -925,6 +925,476 @@ priv fn build_single_blob_pack(claimed_size: u64, payload: [u8]) -> Vec<u8> {
     p
 }
 
+priv fn write_test_pack(dir: str, stem: str, oid: Oid, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(std.path.join(dir, "${stem}.idx"), build_test_idx([oid], [12u64]))?
+    let compressed = std.compress.deflate.deflate_zlib(payload)
+    std.sys.Fs.write(std.path.join(dir, "${stem}.pack"), build_single_blob_pack(payload.len(), compressed.view_of()))?
+}
+
+priv fn hardlink_git_test_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+}
+
+@derive(Copy)
+priv struct GitIoCounts {
+    priv lists: u64 = 0
+    priv stats: u64 = 0
+    priv bulk_reads: u64 = 0
+    priv open_files: u64 = 0
+    priv open_limit: u64 = std.u64.MAX
+    priv fail_stat_at: u64 = 0
+}
+
+priv layer CountGitFs(counts: std.sync.Shared<std.sync.Mutex<GitIoCounts>>): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        counts.with_mutex { st => st.lists += 1 }
+        std.sys.Fs.list(dir)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        counts.with_mutex { st => st.stats += 1 }
+        std.sys.Fs.stat(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if (counts.with_mutex { st => st.open_files >= st.open_limit }) {
+            fail std.sys.io_of(std.os.EMFILE, path)
+        }
+        let fd = std.sys.Fs.open(path, how)?
+        counts.with_mutex { st => st.open_files += 1 }
+        fd
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        if (counts.with_mutex { st => st.fail_stat_at != 0 && st.open_files == st.fail_stat_at }) {
+            fail std.sys.io_of(std.os.ENOMEM, "")
+        }
+        std.sys.Fs.stat_fd(fd)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        counts.with_mutex { st => st.open_files -= 1 }
+        std.sys.Fs.close(move fd)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at == 0 && len > 12 { counts.with_mutex { st => st.bulk_reads += 1 } }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "alternate admission excludes repeated aliases and the primary while retaining distinct stores" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-alternates")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let reader = std.path.join(tmp.path(), "reader")
+        let primary = std.path.join(reader, "objects")
+        let alt = std.path.join(tmp.path(), "alt/objects")
+        let nested = std.path.join(tmp.path(), "nested/objects")
+        let shared = std.path.join(tmp.path(), "shared/objects")
+        let indirect = std.path.join(tmp.path(), "indirect/objects")
+        let a = Oid.from_sha1([0x51u8; 20])
+        let b = Oid.from_sha1([0x52u8; 20])
+        let c = Oid.from_sha1([0x53u8; 20])
+        write_test_pack(std.path.join(primary, "pack"), "a", a, b"primary")?
+        write_test_pack(std.path.join(alt, "pack"), "b", b, b"alternate")?
+        write_test_pack(std.path.join(nested, "pack"), "c", c, b"nested")?
+        let loose = write_test_loose_object(shared, .Blob, b"shared pack directory, distinct loose object")?
+        let indirect_oid = write_test_loose_object(indirect, .Blob, b"not a direct alternate")?
+        write_rel(alt, "info/alternates", "${indirect}\n")?
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "nested/child"))?
+        std.sys.Fs.symlink(alt, std.path.join(tmp.path(), "alias"))?
+        std.sys.Fs.symlink(primary, std.path.join(tmp.path(), "self"))?
+        std.sys.Fs.symlink(std.path.join(tmp.path(), "nested/child"), std.path.join(tmp.path(), "point"))?
+        std.sys.Fs.symlink(std.path.join(alt, "pack"), std.path.join(shared, "pack"))?
+        let lines: str = "\n# ignored comment\r\n.\n../../self\n../../alt/./objects/\n../../alias/\n../../point/../objects\n../../shared/objects\n../../missing\n../.././missing\n\n"
+        for _ in 0u64..2048u64 { lines.push("../../alt/objects\n") }
+        write_rel(primary, "info/alternates", lines)?
+        let repo = Repo { root: "", git_dir: reader.clone(), common_dir: reader.clone(), prefix: "", bare: true }
+        let counts = std.sync.Shared.new_mutex(GitIoCounts {})
+        defer std.sync.Shared.release_mutex(move counts)
+        let store = provide { CountGitFs(counts) } { git.object.Store.open(repo)? }
+        assert (counts.with_mutex { st => st.lists }) == 4
+        let before = counts.with_mutex { st => st.stats }
+        provide { CountGitFs(counts) } { assert !store.exists(Oid.zero(.Sha1)) }
+        assert (counts.with_mutex { st => st.stats }) - before == 5
+        assert std.bytes.eq(store.read_blob(a)?.view_of(), b"primary")
+        assert std.bytes.eq(store.read_blob(b)?.view_of(), b"alternate")
+        assert std.bytes.eq(store.read_blob(c)?.view_of(), b"nested")
+        assert std.bytes.eq(store.read_blob(loose)?.view_of(), b"shared pack directory, distinct loose object")
+        assert !store.exists(indirect_oid)
+        assert store.resolve_prefix(b.short_hex(7))? == b
+        provide { UnidentifiedGitFs } {
+            let before_lists = counts.with_mutex { st => st.lists }
+            let unidentified = provide { CountGitFs(counts) } { git.object.Store.open(repo)? }
+            assert (counts.with_mutex { st => st.lists }) - before_lists == 4
+            let before_stats = counts.with_mutex { st => st.stats }
+            provide { CountGitFs(counts) } { assert !unidentified.exists(Oid.zero(.Sha1)) }
+            assert (counts.with_mutex { st => st.stats }) - before_stats == 5
+            assert std.bytes.eq(unidentified.read_blob(c)?.view_of(), b"nested")
+            assert std.bytes.eq(unidentified.read_blob(loose)?.view_of(), b"shared pack directory, distinct loose object")
+            assert !unidentified.exists(indirect_oid)
+        }
+        // Filesystems that alias case variants must admit the physical directory only once.
+        let case_alias = std.path.join(tmp.path(), "ALT/OBJECTS")
+        if std.sys.Fs.exists(case_alias)? {
+            lines.push("../../ALT/OBJECTS/\n")
+            write_rel(primary, "info/alternates", lines)?
+            let before_lists = counts.with_mutex { st => st.lists }
+            let same = provide { CountGitFs(counts) } { git.object.Store.open(repo)? }
+            assert (counts.with_mutex { st => st.lists }) - before_lists == 4
+            assert std.bytes.eq(same.read_blob(b)?.view_of(), b"alternate")
+        }
+        std.sys.Fs.symlink("loop", std.path.join(tmp.path(), "loop"))?
+        lines.push("../../loop\n")
+        write_rel(primary, "info/alternates", lines)?
+        assert try { let _ = git.object.Store.open(repo)?; false } catch {
+            std.sys.IoError { kind: .Other { code }, .. } => code == std.os.ELOOP,
+            e => fail e,
+        }
+    }
+}
+
+test "pack admission propagates resource failures rechecking hardlinked sources" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-pack-fd-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let first = std.path.join(tmp.path(), "first")
+        let alias = std.path.join(tmp.path(), "alias")
+        let oid = Oid.from_sha1([0x51u8; 20])
+        write_test_pack(first, "a", oid, b"payload")?
+        std.sys.Fs.make_dir_all(alias)?
+        let pack = std.path.join_in(std.path.host_flavor(), first, "a.pack")
+        let idx = std.path.join_in(std.path.host_flavor(), first, "a.idx")
+        hardlink_git_test_file(pack, std.path.join(alias, "b.pack"))?
+        hardlink_git_test_file(idx, std.path.join(alias, "b.idx"))?
+        let ps = git.pack.Set.open_dir(.Sha1, first)?
+        // Reopening the pack needs a second descriptor; reopening the index needs a third
+        // while both candidates are open. Neither an open nor an fstat failure admits a row.
+        for required in [2u64, 3u64] {
+            let source: view str = if required == 2 { pack[0..pack.len()] } else { idx[0..idx.len()] }
+            for stat_failure in [false, true] {
+                let state = if stat_failure {
+                    GitIoCounts { fail_stat_at: required }
+                } else {
+                    GitIoCounts { open_limit: required - 1 }
+                }
+                let counts = std.sync.Shared.new_mutex(state)
+                defer std.sync.Shared.release_mutex(move counts)
+                let expected = if stat_failure { std.os.ENOMEM } else { std.os.EMFILE }
+                provide { CountGitFs(counts) } {
+                    assert try { ps.append_dir(alias)?; false } catch {
+                        std.sys.IoError { kind: .Other { code }, path } => code == expected && path == source,
+                        e => fail e,
+                    }
+                }
+                assert (counts.with_mutex { st => st.open_files }) == 0
+                assert ps.pack_count() == 1
+            }
+        }
+        ps.append_dir(alias)?
+        assert ps.pack_count() == 1
+        assert std.bytes.eq(ps.read(oid)?.data.view_of(), b"payload")
+    }
+}
+
+test "pack admission shares disk files independently without merging distinct index and pack pairings" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-pack-admission")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "pack")
+        let a = Oid.from_sha1([0x51u8; 20])
+        let b = Oid.from_sha1([0x52u8; 20])
+        let c_bytes = [0x51u8; 20]
+        c_bytes[19] = 0x53u8
+        let c = Oid.from_sha1(c_bytes)
+        let other_oid = Oid.from_sha1([0x54u8; 20])
+        write_test_pack(dir, "a", a, b"first")?
+        let idx = std.path.join(dir, "a.idx")
+        let pack = std.path.join(dir, "a.pack")
+        hardlink_git_test_file(idx, std.path.join(dir, "b.idx"))?
+        hardlink_git_test_file(pack, std.path.join(dir, "b.pack"))?
+        hardlink_git_test_file(idx, std.path.join(dir, "c.idx"))?
+        let other = std.compress.deflate.deflate_zlib(b"other")
+        std.sys.Fs.write(std.path.join(dir, "c.pack"), build_single_blob_pack(5, other.view_of()))?
+        std.sys.Fs.write(std.path.join(dir, "d.idx"), build_test_idx([b], [12u64]))?
+        hardlink_git_test_file(pack, std.path.join(dir, "d.pack"))?
+        // The same unverified trailer and OID are allowed in a physically distinct pair.
+        write_test_pack(dir, "e", a, b"third")?
+        std.sys.Fs.write(std.path.join(dir, "f.idx"), build_test_idx([other_oid], [12u64]))?
+        hardlink_git_test_file(std.path.join(dir, "c.pack"), std.path.join(dir, "f.pack"))?
+        let counts = std.sync.Shared.new_mutex(GitIoCounts {})
+        defer std.sync.Shared.release_mutex(move counts)
+        let ps = provide { CountGitFs(counts) } { git.pack.Set.open_dir(.Sha1, dir)? }
+        assert ps.pack_count() == 5
+        assert (counts.with_mutex { st => st.bulk_reads }) == 4
+        provide { CountGitFs(counts) } {
+            assert std.bytes.eq(ps.read(a)?.data.view_of(), b"first")
+            assert std.bytes.eq(ps.read(b)?.data.view_of(), b"first")
+            assert std.bytes.eq(ps.read(other_oid)?.data.view_of(), b"other")
+        }
+        assert (counts.with_mutex { st => st.bulk_reads }) == 6
+        let matches: Vec<Oid> = []
+        ps.find_prefix(a.short_hex(7), 4, mut matches)
+        assert matches.len() == 1
+        assert matches[0] == a
+        let alias = if std.os.target() is .Windows { std.path.join(dir, ".") } else {
+            let linked = std.path.join(tmp.path(), "alias")
+            std.sys.Fs.symlink(dir, linked)?
+            linked
+        }
+        ps.append_dir(alias)?
+        assert ps.pack_count() == 5
+        write_test_pack(dir, "z", c, b"new")?
+        ps.append_dir(dir)?
+        assert ps.pack_count() == 6
+        assert std.bytes.eq(ps.read(c)?.data.view_of(), b"new")
+        let both: Vec<Oid> = []
+        ps.find_prefix(a.short_hex(7), 2, mut both)
+        assert both.len() == 2
+        assert both[0] == a
+        assert both[1] == c
+    }
+}
+
+priv fn rewrite_git_test_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (before, after) = {
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let before = std.sys.Fs.stat_fd(fd)?
+        std.sys.Fs.truncate(fd, 0)?
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.set_times_fd(fd, .Omit, .At(before.modified))?
+        let after = std.sys.Fs.stat_fd(fd)?
+        // Exercise ctime-only invalidation where available; make the rewrite observable on
+        // filesystems with coarse or absent ctime.
+        if before.changed == after.changed {
+            std.sys.Fs.set_times_fd(fd, .Omit, .At(std.time.Timestamp { ns: before.modified.ns + 2_000_000_000 }))?
+        }
+        (before, after)
+    }
+    assert before.file_id() == after.file_id()
+    assert before.len == after.len
+}
+
+test "pack admission rescans same-inode rewritten indexes and cached pack data" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-pack-rewrite")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "pack")
+        let a = Oid.from_sha1([0x51u8; 20])
+        let b = Oid.from_sha1([0x52u8; 20])
+        write_test_pack(dir, "a", a, b"first")?
+        let ps = git.pack.Set.open_dir(.Sha1, dir)?
+        assert std.bytes.eq(ps.read(a)?.data.view_of(), b"first")
+        let no_ids = provide { UnidentifiedGitFs } { git.pack.Set.open_dir(.Sha1, dir)? }
+        provide { UnidentifiedGitFs } {
+            assert std.bytes.eq(no_ids.read(a)?.data.view_of(), b"first")
+        }
+        rewrite_git_test_file(std.path.join(dir, "a.idx"), build_test_idx([b], [12u64]).view_of())?
+        let compressed = std.compress.deflate.deflate_zlib(b"other")
+        rewrite_git_test_file(std.path.join(dir, "a.pack"), build_single_blob_pack(5, compressed.view_of()).view_of())?
+        ps.append_dir(dir)?
+        assert std.bytes.eq(ps.read(b)?.data.view_of(), b"other")
+        provide { UnidentifiedGitFs } {
+            no_ids.append_dir(dir)?
+            assert std.bytes.eq(no_ids.read(b)?.data.view_of(), b"other")
+        }
+    }
+}
+
+/// The fixture has one index (>1 KiB) and one small pack at a time. Their IDs are reused after
+/// unlink, and neither timestamp distinguishes the versions, as on a coarse filesystem.
+priv layer RecycledGitFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        let id: u64 = if st.len >= 1024 { 1 } else { 2 }
+        std.sys.Stat {
+            inode: id, inode_hi: 0, dev: 0,
+            modified: std.time.Timestamp { ns: 0 }, changed: std.time.Timestamp { ns: 0 }, ..st
+        }
+    }
+    ..
+}
+
+test "pack admission rescans recycled IDs at different paths" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-pack-recycle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "pack")
+        let a = Oid.from_sha1([0x51u8; 20])
+        let b = Oid.from_sha1([0x52u8; 20])
+        write_test_pack(dir, "a", a, b"first")?
+        provide { RecycledGitFs } {
+            let ps = git.pack.Set.open_dir(.Sha1, dir)?
+            assert std.bytes.eq(ps.read(a)?.data.view_of(), b"first")
+            std.sys.Fs.remove(std.path.join(dir, "a.idx"))?
+            std.sys.Fs.remove(std.path.join(dir, "a.pack"))?
+            write_test_pack(dir, "b", b, b"other")?
+            ps.append_dir(dir)?
+            assert std.bytes.eq(ps.read(b)?.data.view_of(), b"other")
+        }
+    }
+}
+
+test "pack admission reads a surviving alias when the first pack path disappears or is replaced" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-pack-surviving-alias")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = Oid.from_sha1([0x51u8; 20])
+        let b = Oid.from_sha1([0x52u8; 20])
+        for large in [false, true] {
+            let dir = std.path.join(tmp.path(), if large { "large" } else { "small" })
+            write_test_pack(dir, "a", a, b"first")?
+            let first = std.path.join(dir, "a.pack")
+            if large {
+                let fd = std.sys.Fs.open(first, .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.truncate(fd, 8_388_609)?
+            }
+            std.sys.Fs.write(std.path.join(dir, "b.idx"), build_test_idx([b], [12u64]))?
+            hardlink_git_test_file(first, std.path.join(dir, "b.pack"))?
+            let ps = git.pack.Set.open_dir(.Sha1, dir)?
+            let no_ids = provide { UnidentifiedGitFs } { git.pack.Set.open_dir(.Sha1, dir)? }
+            if large {
+                let previous = std.sys.Fs.stat(first)?
+                let wrong = std.compress.deflate.deflate_zlib(b"other")
+                std.sys.Fs.write(first, build_single_blob_pack(5, wrong.view_of()))?
+                let fd = std.sys.Fs.open(first, .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.truncate(fd, previous.len)?
+                std.sys.Fs.set_times_fd(fd, .Omit, .At(previous.modified))?
+            } else {
+                std.sys.Fs.remove(first)?
+                let remaining = std.path.join(dir, "b.pack")
+                let st = std.sys.Fs.stat(remaining)?
+                std.sys.Fs.set_times(remaining, .Omit, .At(std.time.Timestamp { ns: st.modified.ns + 2_000_000_000 }))?
+            }
+            assert std.bytes.eq(ps.read(b)?.data.view_of(), b"first")
+            provide { UnidentifiedGitFs } {
+                assert std.bytes.eq(no_ids.read(b)?.data.view_of(), b"first")
+            }
+        }
+        if !(std.os.target() is .Windows) {
+            let dir = std.path.join(tmp.path(), "symlink")
+            write_test_pack(dir, "a", a, b"first")?
+            let first = std.path.join(dir, "a.pack")
+            let hidden = std.path.join(dir, "retained")
+            hardlink_git_test_file(first, hidden)?
+            let ps = git.pack.Set.open_dir(.Sha1, dir)?
+            std.sys.Fs.remove(first)?
+            std.sys.Fs.symlink(hidden, first)?
+            // Even a link to the originally admitted inode must not be followed on reopen.
+            assert try { let _ = ps.read(a)?; false } catch {
+                std.sys.IoError { kind: .Other { code }, .. } => code == std.os.ELOOP,
+                e => fail e,
+            }
+        }
+    }
+}
+
+test "pack admission prefix matching keeps distinct OIDs in discovery order for large limits" {
+    let oids: Vec<Oid> = []
+    let offsets: Vec<u64> = []
+    for i in 0u64..1024u64 {
+        let raw = [0x51u8; 20]
+        let suffix = 1023u64 - i
+        raw[18] = (suffix >> 8u64).to_u8()
+        raw[19] = (suffix & 255u64).to_u8()
+        let oid = Oid.from_sha1(raw)
+        for _ in 0u64..2u64 { oids.push(oid); offsets.push(12) }
+    }
+    let raw = build_test_idx(oids.view_of(), offsets.view_of())
+    let ix = git.pack.parse_idx(.Sha1, raw.view_of())?
+    let direct: Vec<Oid> = [oids[2]]
+    ix.find_prefix(b"5151", std.u64.MAX, mut direct)
+    assert direct.len() == 1024
+    assert direct[0] == oids[2]
+    assert direct[1] == oids[0]
+    for i in 2u64..1024u64 { assert direct[i] == oids[i * 2] }
+    let ps = git.pack.Set.empty(.Sha1)
+    let packed = build_single_blob_pack(0, std.compress.deflate.deflate_zlib(b"").view_of())
+    ps.add_memory(raw.view_of(), packed.view_of())?
+    ps.add_memory(raw.view_of(), packed.view_of())?
+    let all: Vec<Oid> = [oids[2]]
+    ps.find_prefix(b"5151", std.u64.MAX, mut all)
+    assert all == direct
+}
+
+priv layer UnidentifiedGitFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        std.sys.Stat { inode: 0, inode_hi: 0, ..st }
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        std.sys.Stat { inode: 0, inode_hi: 0, ..st }
+    }
+    ..
+}
+
+test "alternate admission limits only unidentified directories" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.MemFs } {
+        let primary = "/reader/objects"
+        let repo = Repo { root: "", git_dir: "/reader", common_dir: "/reader", prefix: "", bare: true }
+        let lines: str = ""
+        for i in 0u64..255u64 {
+            let alt: str = "/alt${i}"
+            std.sys.Fs.make_dir_all(alt)?
+            lines.push("${alt}\n")
+        }
+        let before_limit = write_test_loose_object("/alt254", .Blob, b"at limit")?
+        write_rel(primary, "info/alternates", lines)?
+        provide { UnidentifiedGitFs } {
+            let store = git.object.Store.open(repo)?
+            assert std.bytes.eq(store.read_blob(before_limit)?.view_of(), b"at limit")
+        }
+        let past_limit = write_test_loose_object("/alt255", .Blob, b"past limit")?
+        lines.push("/alt255\n")
+        write_rel(primary, "info/alternates", lines)?
+        provide { UnidentifiedGitFs } {
+            assert try { let _ = git.object.Store.open(repo)?; false } catch {
+                std.sys.IoError { kind: .Invalid, .. } => true,
+                e => fail e,
+            }
+        }
+        let identified = git.object.Store.open(repo)?
+        assert std.bytes.eq(identified.read_blob(past_limit)?.view_of(), b"past limit")
+    }
+}
+
+test "pack admission without physical IDs uses resolved paths and bounds total index bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-no-file-id")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "pack")
+        let a = Oid.from_sha1([0x51u8; 20])
+        let b = Oid.from_sha1([0x52u8; 20])
+        write_test_pack(dir, "a", a, b"first")?
+        write_test_pack(dir, "b", b, b"second")?
+        let alias = if std.os.target() is .Windows { std.path.join(dir, ".") } else {
+            let linked = std.path.join(tmp.path(), "alias")
+            std.sys.Fs.symlink(dir, linked)?
+            linked
+        }
+        provide { UnidentifiedGitFs } {
+            let ps = git.pack.Set.open_dir(.Sha1, dir)?
+            ps.append_dir(alias)?
+            assert ps.pack_count() == 2
+            assert std.bytes.eq(ps.read(a)?.data.view_of(), b"first")
+            assert std.bytes.eq(ps.read(b)?.data.view_of(), b"second")
+            write_test_pack(dir, "z", a, b"third")?
+            let fd = std.sys.Fs.open(std.path.join(dir, "z.idx"), .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 268_435_456)?
+            assert try { ps.append_dir(dir)?; false } catch {
+                Error.BadPackIndex { at: 0 } => true,
+                e => fail e,
+            }
+            assert ps.pack_count() == 2
+        }
+    }
+}
+
 priv fn apply_delta_res(base: [u8], delta: [u8], max_out: u64) -> Result<Vec<u8>, Error> {
     try { .Ok(git.pack.apply_delta(base, delta, max_out)?) } catch { e => .Err(e) }
 }

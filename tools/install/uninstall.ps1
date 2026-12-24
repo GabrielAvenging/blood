@@ -33,6 +33,21 @@ $ErrorActionPreference = "Stop"
 # Pure helpers (safe to unit-test by dot-sourcing tools/install/uninstall.ps1)
 # ---------------------------------------------------------------------------
 
+function Remove-BloodTrailingSeparators {
+    <#
+    .SYNOPSIS
+        Trims trailing backslashes from a normalized Windows path while keeping the
+        rooted separator on both X:\ and \\?\X:\ drive roots.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Path)
+
+    if ([string]::IsNullOrEmpty($Path) -or -not $Path.EndsWith('\')) { return $Path }
+    $trimmed = $Path.TrimEnd('\')
+    if ($trimmed -match '^(?:\\\\\?\\)?[A-Za-z]:$') { return $trimmed + '\' }
+    if ([string]::IsNullOrEmpty($trimmed)) { return $Path }
+    return $trimmed
+}
+
 function Normalize-BloodUninstallPathSegment {
     param([string]$Segment)
     if ($null -eq $Segment) { return "" }
@@ -42,13 +57,7 @@ function Normalize-BloodUninstallPathSegment {
     }
     if ($s.Length -eq 0) { return "" }
     $s = $s.Replace('/', '\')
-    while ($s.Length -gt 1 -and $s.EndsWith('\')) {
-        if ($s.Length -eq 3 -and [char]::IsLetter($s[0]) -and $s[1] -eq ':' -and $s[2] -eq '\') {
-            break
-        }
-        $s = $s.Substring(0, $s.Length - 1)
-    }
-    return $s
+    return Remove-BloodTrailingSeparators -Path $s
 }
 
 function Remove-BloodUserPathEntry {
@@ -145,14 +154,7 @@ function Get-BloodNormalizedExtendedPath {
     } else {
         ConvertTo-BloodExtendedPath -Path ([System.IO.Path]::GetFullPath($Path))
     }
-    if ($ext.Length -gt 1 -and $ext.EndsWith('\')) {
-        $trimmed = $ext.TrimEnd('\')
-        if ($trimmed.Length -eq 6 -and $trimmed.StartsWith('\\?\') -and [char]::IsLetter($trimmed[4]) -and $trimmed[5] -eq ':') {
-            return $trimmed + '\'
-        }
-        return $trimmed
-    }
-    return $ext
+    return Remove-BloodTrailingSeparators -Path $ext
 }
 
 function Get-BloodAttributesOrNull {
@@ -291,6 +293,47 @@ function Assert-BloodDestinationPathChainSafe {
     }
 }
 
+function ConvertTo-BloodManifestEntries {
+    <#
+    .SYNOPSIS
+        Validates, normalizes, and deduplicates a single manifest path list
+        (owned_files, owned_dirs, or owned_tombstones) strictly inside Root.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)]$Manifest,
+        [Parameter(Mandatory = $true)][string]$PropertyName
+    )
+
+    $rootNorm = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath($Root))
+    $rootPrefix = if ($rootNorm.EndsWith('\')) { $rootNorm } else { $rootNorm + '\' }
+    $items = New-Object System.Collections.Generic.List[object]
+    $seen = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    $prop = $Manifest.PSObject.Properties[$PropertyName]
+    if ($null -eq $prop) { return @() }
+    foreach ($entry in @($prop.Value)) {
+        if ($null -eq $entry -or $entry -isnot [string]) {
+            throw "Refusing unsafe manifest $PropertyName entry: '$entry'"
+        }
+        $relStr = $entry.Replace('/', '\')
+        if ([string]::IsNullOrWhiteSpace($relStr) -or -not (Test-BloodPathInsideRoot -RootFull $rootNorm -RelativePath $relStr)) {
+            throw "Refusing unsafe manifest $PropertyName entry: '$entry'"
+        }
+        $full = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath((Join-Path $rootNorm $relStr)))
+        $relNorm = $full.Substring($rootPrefix.Length)
+        if ($seen.Add($relNorm)) {
+            $items.Add([pscustomobject]@{
+                Collection = $PropertyName
+                Raw        = $relStr
+                Full       = $full
+                RelNorm    = $relNorm
+                Ext        = Get-BloodNormalizedExtendedPath -Path $full
+            })
+        }
+    }
+    return $items.ToArray()
+}
+
 function Assert-BloodManifestDestinationsSafe {
     <#
     .SYNOPSIS
@@ -304,43 +347,51 @@ function Assert-BloodManifestDestinationsSafe {
         [AllowNull()]$Manifest
     )
 
+    $rootNorm = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath($Root))
     foreach ($relDir in @("bin", "share", "share\blood")) {
-        $fullDir = [System.IO.Path]::GetFullPath((Join-Path $Root $relDir))
-        Assert-BloodDestinationPathChainSafe -Root $Root -Path $fullDir -IncludePath
+        $fullDir = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath((Join-Path $rootNorm $relDir)))
+        Assert-BloodDestinationPathChainSafe -Root $rootNorm -Path $fullDir -IncludePath
     }
     if ($null -eq $Manifest) { return }
-    foreach ($spec in @(
-        @{ Prop = "owned_files"; Label = "owned_files" },
-        @{ Prop = "owned_dirs"; Label = "owned_dirs" },
-        @{ Prop = "owned_tombstones"; Label = "owned_tombstones" }
-    )) {
-        $prop = $Manifest.PSObject.Properties[$spec.Prop]
-        if ($null -eq $prop) { continue }
-        foreach ($entry in @($prop.Value)) {
-            $relStr = ([string]$entry).Replace('/', '\')
-            if ([string]::IsNullOrWhiteSpace($relStr)) {
-                throw "Refusing unsafe manifest $($spec.Label) entry: '$entry'"
-            }
-            if (-not (Test-BloodPathInsideRoot -RootFull $Root -RelativePath $relStr)) {
-                throw "Refusing unsafe manifest $($spec.Label) entry: '$entry'"
-            }
-            $fullPath = [System.IO.Path]::GetFullPath((Join-Path $Root $relStr))
-            Assert-BloodDestinationPathChainSafe -Root $Root -Path $fullPath
+    foreach ($propName in @("owned_files", "owned_dirs", "owned_tombstones")) {
+        foreach ($entry in @(ConvertTo-BloodManifestEntries -Root $rootNorm -Manifest $Manifest -PropertyName $propName)) {
+            Assert-BloodDestinationPathChainSafe -Root $rootNorm -Path $entry.Full
         }
     }
     $slotProp = $Manifest.PSObject.Properties['std_store_slot']
-    if ($null -ne $slotProp -and -not [string]::IsNullOrWhiteSpace([string]$slotProp.Value)) {
-        $slotLeaf = ([string]$slotProp.Value).Trim()
+    if ($null -ne $slotProp -and $null -ne $slotProp.Value) {
+        if ($slotProp.Value -isnot [string]) {
+            throw "Refusing unsafe manifest std_store_slot entry: '$($slotProp.Value)'"
+        }
+        $slotRaw = $slotProp.Value
+        if ($slotRaw.Length -eq 0) { return }
         $invalidChars = [System.IO.Path]::GetInvalidFileNameChars()
-        if ($slotLeaf -eq "." -or $slotLeaf -eq ".." -or $slotLeaf.Contains('\') -or $slotLeaf.Contains('/') -or $slotLeaf.Contains(':') -or $slotLeaf.IndexOfAny($invalidChars) -ge 0) {
-            throw "Refusing unsafe manifest std_store_slot entry: '$($slotProp.Value)'"
+        if ($slotRaw -ne $slotRaw.Trim() -or
+            $slotRaw -eq "." -or
+            $slotRaw -eq ".." -or
+            $slotRaw.EndsWith('.') -or
+            $slotRaw.Equals("std-store.current", [System.StringComparison]::OrdinalIgnoreCase) -or
+            $slotRaw.Contains('\') -or
+            $slotRaw.Contains('/') -or
+            $slotRaw.Contains(':') -or
+            $slotRaw.IndexOfAny($invalidChars) -ge 0) {
+            throw "Refusing unsafe manifest std_store_slot entry: '$slotRaw'"
         }
-        $slotRel = "share\blood\$slotLeaf"
-        if (-not (Test-BloodPathInsideRoot -RootFull $Root -RelativePath $slotRel)) {
-            throw "Refusing unsafe manifest std_store_slot entry: '$($slotProp.Value)'"
+        $slotRel = "share\blood\$slotRaw"
+        if (-not (Test-BloodPathInsideRoot -RootFull $rootNorm -RelativePath $slotRel)) {
+            throw "Refusing unsafe manifest std_store_slot entry: '$slotRaw'"
         }
-        $slotFull = [System.IO.Path]::GetFullPath((Join-Path $Root $slotRel))
-        Assert-BloodDestinationPathChainSafe -Root $Root -Path $slotFull
+        $shareBloodFull = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath((Join-Path $rootNorm "share\blood")))
+        $slotFull = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath((Join-Path $shareBloodFull $slotRaw)))
+        $slotParent = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetDirectoryName($slotFull))
+        $slotNormLeaf = [System.IO.Path]::GetFileName($slotFull)
+        if ([string]::IsNullOrEmpty($slotParent) -or
+            [string]::IsNullOrEmpty($slotNormLeaf) -or
+            -not $slotParent.Equals($shareBloodFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+            -not $slotNormLeaf.Equals($slotRaw, [System.StringComparison]::Ordinal)) {
+            throw "Refusing unsafe manifest std_store_slot entry: '$slotRaw'"
+        }
+        Assert-BloodDestinationPathChainSafe -Root $rootNorm -Path $slotFull
     }
 }
 
@@ -402,6 +453,54 @@ function Remove-BloodPathForce {
     }
 }
 
+function Assert-BloodPathNotUnexpectedDirectory {
+    param(
+        [Parameter(Mandatory = $true)][System.IO.FileAttributes]$Attributes,
+        [Parameter(Mandatory = $true)][string]$DisplayPath
+    )
+
+    $isDir = (($Attributes -band [System.IO.FileAttributes]::Directory) -ne 0)
+    $isReparse = (($Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    if ($isDir -and -not $isReparse) {
+        throw "Refusing to uninstall: expected file at '$DisplayPath', found a directory."
+    }
+}
+
+function Remove-BloodFileNonRecursive {
+    <#
+    .SYNOPSIS
+        Removes a single owned file or unlinks a file/directory reparse point
+        without recursing. Fails closed if Path is a non-reparse directory,
+        outside Root, or behind a reparse-point ancestor. Returns $true when
+        an entry was removed and $false when it was already missing.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [AllowNull()][AllowEmptyString()][string]$Path,
+        [string]$DisplayPath = ""
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $label = if ([string]::IsNullOrEmpty($DisplayPath)) { $Path } else { $DisplayPath }
+    Assert-BloodOwnedPathChainSafe -Root $Root -Path $Path
+    $ext = Get-BloodNormalizedExtendedPath -Path $Path
+    $attrs = Get-BloodAttributesOrNull -Path $ext
+    if ($null -eq $attrs) { return $false }
+    Assert-BloodPathNotUnexpectedDirectory -Attributes $attrs -DisplayPath $label
+    $isDir = (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0)
+    $isReparse = (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    if ($isDir) {
+        [System.IO.Directory]::Delete($ext, $false)
+        return $true
+    }
+    if ((-not $isReparse) -and (($attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0)) {
+        $attrs = $attrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        [System.IO.File]::SetAttributes($ext, $attrs)
+    }
+    [System.IO.File]::Delete($ext)
+    return $true
+}
+
 function Send-BloodUninstallSettingChange {
     if (-not ("Blood.Win32Native" -as [type])) {
         $sig = @'
@@ -441,6 +540,54 @@ namespace Blood {
     )
 }
 
+$script:BloodTombstoneStampPattern = '\d{8}T\d{9}Z(?:-[0-9a-fA-F]{6})?'
+
+function New-BloodTombstoneStamp {
+    return [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ") + "-" + ([guid]::NewGuid().ToString('N').Substring(0, 6))
+}
+
+function New-BloodTombstonePath {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExtendedPath,
+        [Parameter(Mandatory = $true)][string]$DisplayPath,
+        [string]$Stamp = "",
+        [switch]$PreserveExtension
+    )
+
+    if ([string]::IsNullOrEmpty($Stamp)) { $Stamp = New-BloodTombstoneStamp }
+    $parentExt = [System.IO.Path]::GetDirectoryName($ExtendedPath)
+    if ($PreserveExtension) {
+        $stem = [System.IO.Path]::GetFileNameWithoutExtension($ExtendedPath)
+        $ext = [System.IO.Path]::GetExtension($ExtendedPath)
+        $tombName = ".$stem.old-$Stamp$ext"
+    } else {
+        $leaf = [System.IO.Path]::GetFileName($ExtendedPath)
+        $tombName = ".$leaf.old-$Stamp"
+    }
+    if ($tombName.Length -gt 255) {
+        throw (New-Object System.IO.PathTooLongException("Cannot create tombstone name longer than 255 characters: '$tombName'"))
+    }
+    $tombExt = if ($parentExt.EndsWith('\')) { $parentExt + $tombName } else { $parentExt + '\' + $tombName }
+    $normDisplay = if ($DisplayPath.StartsWith('\\?\') -or $DisplayPath.StartsWith('\\.\')) {
+        Remove-BloodTrailingSeparators -Path $DisplayPath
+    } else {
+        Remove-BloodTrailingSeparators -Path ($DisplayPath.Replace('/', '\'))
+    }
+    $parentNormal = [System.IO.Path]::GetDirectoryName($normDisplay)
+    $tombDisplay = if ([string]::IsNullOrEmpty($parentNormal)) {
+        $tombExt
+    } elseif ($parentNormal.EndsWith('\')) {
+        $parentNormal + $tombName
+    } else {
+        $parentNormal + '\' + $tombName
+    }
+    return [pscustomobject]@{
+        Name         = $tombName
+        ExtendedPath = $tombExt
+        DisplayPath  = $tombDisplay
+    }
+}
+
 function Test-BloodUninstallOwnedStdStoreDirName {
     param([string]$Name)
     if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
@@ -458,9 +605,10 @@ function Test-BloodUninstallOwnedTombstoneItem {
     )
 
     if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    $stampPat = $script:BloodTombstoneStampPattern
     if ($Scope -eq "share-blood") {
         if (-not $IsDirectory) { return $false }
-        if ($Name -notmatch '^\.(.+)\.old-\d{8}T\d{9}Z(?:-[0-9a-fA-F]{6})?$') { return $false }
+        if ($Name -notmatch ('^\.(.+)\.old-' + $stampPat + '$')) { return $false }
         $slotName = $Matches[1]
         if (Test-BloodUninstallOwnedStdStoreDirName -Name $slotName) { return $true }
         $relDir = "share\blood\$slotName"
@@ -473,7 +621,7 @@ function Test-BloodUninstallOwnedTombstoneItem {
     }
 
     if ($IsDirectory) { return $false }
-    if ($Name -notmatch '^\.(.+)\.old-\d{8}T\d{9}Z(?:-[0-9a-fA-F]{6})?(\.[^.\\/:*?"<>|]+)?$') { return $false }
+    if ($Name -notmatch ('^\.(.+)\.old-' + $stampPat + '(\.[^.\\/:*?"<>|]+)?$')) { return $false }
     $origName = $Matches[1] + $(if ($Matches.ContainsKey(2) -and $null -ne $Matches[2]) { $Matches[2] } else { "" })
     $relFile = if ($Scope -eq "bin") { "bin\$origName" } else { $origName }
     foreach ($of in $OwnedFiles) {
@@ -503,12 +651,12 @@ function Test-BloodUninstallBloodBinaryRelPath {
     param([AllowNull()][AllowEmptyString()][string]$RelativePath)
 
     if ([string]::IsNullOrWhiteSpace($RelativePath)) { return $false }
-    $rel = $RelativePath.Replace('/', '\').TrimEnd('\')
+    $rel = Remove-BloodTrailingSeparators -Path ($RelativePath.Replace('/', '\'))
     if (-not $rel.StartsWith("bin\", [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
     $leaf = $rel.Substring(4)
     if ($leaf.Contains('\')) { return $false }
     if ($leaf -imatch '^blood(?:-[^\\/:*?"<>|]+)?\.exe$') { return $true }
-    return ($leaf -imatch '^\.blood(?:-[^\\/:*?"<>|]+)?\.old-\d{8}T\d{9}Z(?:-[0-9a-fA-F]{6})?\.exe$')
+    return ($leaf -imatch ('^\.blood(?:-[^\\/:*?"<>|]+)?\.old-' + $script:BloodTombstoneStampPattern + '\.exe$'))
 }
 
 function Test-BloodUninstallStdStoreDirRelPath {
@@ -524,30 +672,38 @@ function Test-BloodUninstallStdStoreDirRelPath {
     )
 
     if ([string]::IsNullOrWhiteSpace($RelativePath)) { return $false }
-    $rel = $RelativePath.Replace('/', '\').TrimEnd('\')
+    $rel = Remove-BloodTrailingSeparators -Path ($RelativePath.Replace('/', '\'))
     if (-not $rel.StartsWith("share\blood\", [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
     $leaf = $rel.Substring(12)
     if ($leaf.Contains('\')) { return $false }
-    if (-not [string]::IsNullOrWhiteSpace($ActiveSlotName) -and $leaf.Equals($ActiveSlotName.Trim(), [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (-not [string]::IsNullOrEmpty($ActiveSlotName) -and $leaf.Equals($ActiveSlotName, [System.StringComparison]::OrdinalIgnoreCase)) {
         return $true
     }
     return (Test-BloodUninstallOwnedStdStoreDirName -Name $leaf)
 }
 
-function Remove-BloodTrailingSeparators {
-    <#
-    .SYNOPSIS
-        Trims trailing backslashes from a normalized Windows path while keeping the
-        rooted separator on both X:\ and \\?\X:\ drive roots.
-    #>
-    param([AllowNull()][AllowEmptyString()][string]$Path)
+function Test-BloodRelPathStrictAncestor {
+    param(
+        [Parameter(Mandatory = $true)][string]$Ancestor,
+        [Parameter(Mandatory = $true)][string]$Descendant
+    )
 
-    if ([string]::IsNullOrEmpty($Path) -or -not $Path.EndsWith('\')) { return $Path }
-    if ($Path -match '^(?:\\\\\?\\)?[A-Za-z]:\\$') { return $Path }
-    $trimmed = $Path.TrimEnd('\')
-    if ($trimmed -match '^(?:\\\\\?\\)?[A-Za-z]:$') { return $trimmed + '\' }
-    if ([string]::IsNullOrEmpty($trimmed)) { return $Path }
-    return $trimmed
+    if ($Ancestor.Length -ge $Descendant.Length) { return $false }
+    return $Descendant.StartsWith($Ancestor + '\', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-BloodRelPathInsideAny {
+    param(
+        [Parameter(Mandatory = $true)][string]$RelativePath,
+        [AllowEmptyCollection()][string[]]$Prefixes
+    )
+
+    foreach ($pref in $Prefixes) {
+        if ($RelativePath.StartsWith($pref, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Test-BloodUninstallLockException {
@@ -597,6 +753,34 @@ function Test-BloodPathMissingExtended {
     }
 }
 
+function Test-BloodPathMissingSafe {
+    param([Parameter(Mandatory = $true)][string]$ExtendedPath)
+
+    try {
+        return (Test-BloodPathMissingExtended -ExtendedPath $ExtendedPath)
+    } catch {
+        return $false
+    }
+}
+
+function Assert-BloodExpectedFileKind {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExtendedPath,
+        [Parameter(Mandatory = $true)][string]$DisplayPath
+    )
+
+    try {
+        $attrs = Get-BloodAttributesOrNull -Path $ExtendedPath
+        if ($null -eq $attrs) { return }
+        Assert-BloodPathNotUnexpectedDirectory -Attributes $attrs -DisplayPath $DisplayPath
+    } catch {
+        if (Test-BloodUninstallLockException -ErrorRecord $_) {
+            return
+        }
+        throw
+    }
+}
+
 function Get-BloodDirectoryEntriesExtended {
     param([Parameter(Mandatory = $true)][string]$DirPath)
 
@@ -604,6 +788,9 @@ function Get-BloodDirectoryEntriesExtended {
     $attrs = Get-BloodAttributesOrNull -Path $ext
     if ($null -eq $attrs) { return @() }
     if (($attrs -band [System.IO.FileAttributes]::Directory) -eq 0) { return @() }
+    if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to enumerate reparse point directory '$DirPath'."
+    }
     return @([System.IO.Directory]::GetFileSystemEntries($ext))
 }
 
@@ -624,13 +811,162 @@ function Remove-BloodDirectoryItem {
     }
 }
 
+function Remove-BloodPathOrDefer {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$ExtendedPath,
+        [Parameter(Mandatory = $true)][string]$DisplayPath,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$DeferredSet,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$DeferredFiles,
+        [switch]$AllowDirectory,
+        [switch]$RenameOnLock,
+        [string]$TombstoneStamp = "",
+        [string]$WarnLabel = ""
+    )
+
+    if ($DeferredSet.Contains($ExtendedPath)) {
+        return [pscustomobject]@{ Status = "AlreadyDeferred"; DeferredPath = $DisplayPath }
+    }
+    $label = if ([string]::IsNullOrEmpty($WarnLabel)) { $DisplayPath } else { $WarnLabel }
+    $confirmedNonDir = $false
+    try {
+        $attrs = Get-BloodAttributesOrNull -Path $ExtendedPath
+        if ($null -eq $attrs) {
+            return [pscustomobject]@{ Status = "Missing"; DeferredPath = "" }
+        }
+        $confirmedNonDir = (($attrs -band [System.IO.FileAttributes]::Directory) -eq 0)
+        if ($AllowDirectory) {
+            Remove-BloodPathForce -Root $Root -Path $ExtendedPath
+            return [pscustomobject]@{ Status = "Removed"; DeferredPath = "" }
+        }
+        if (Remove-BloodFileNonRecursive -Root $Root -Path $ExtendedPath -DisplayPath $label) {
+            return [pscustomobject]@{ Status = "Removed"; DeferredPath = "" }
+        }
+        return [pscustomobject]@{ Status = "Missing"; DeferredPath = "" }
+    } catch {
+        $rmErr = $_
+        if (Test-BloodPathMissingSafe -ExtendedPath $ExtendedPath) {
+            return [pscustomobject]@{ Status = "Missing"; DeferredPath = "" }
+        }
+        if (-not (Test-BloodUninstallLockException -ErrorRecord $rmErr)) {
+            throw $rmErr
+        }
+        if ($RenameOnLock -and $confirmedNonDir) {
+            $tomb = New-BloodTombstonePath -ExtendedPath $ExtendedPath -DisplayPath $DisplayPath -Stamp $TombstoneStamp -PreserveExtension
+            try {
+                [System.IO.File]::Move($ExtendedPath, $tomb.ExtendedPath)
+                if ($DeferredSet.Add($tomb.ExtendedPath)) { $DeferredFiles.Add($tomb.DisplayPath) }
+                Write-Warning "File '$label' is in use; renamed to '$($tomb.DisplayPath)' for post-exit cleanup."
+                return [pscustomobject]@{ Status = "Deferred"; DeferredPath = $tomb.DisplayPath }
+            } catch {
+                $mvErr = $_
+                if (Test-BloodPathMissingSafe -ExtendedPath $ExtendedPath) {
+                    return [pscustomobject]@{ Status = "Missing"; DeferredPath = "" }
+                }
+                if (-not (Test-BloodUninstallLockException -ErrorRecord $mvErr)) {
+                    throw $mvErr
+                }
+                if ($DeferredSet.Add($ExtendedPath)) { $DeferredFiles.Add($DisplayPath) }
+                Write-Warning "Could not remove locked file '$label': $mvErr"
+                return [pscustomobject]@{ Status = "Deferred"; DeferredPath = $DisplayPath }
+            }
+        }
+        if ($DeferredSet.Add($ExtendedPath)) { $DeferredFiles.Add($DisplayPath) }
+        Write-Warning "Could not remove '$label': $rmErr"
+        return [pscustomobject]@{ Status = "Deferred"; DeferredPath = $DisplayPath }
+    }
+}
+
+function Invoke-BloodTombstoneSweep {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [AllowEmptyCollection()][object[]]$ManifestTombstones = @(),
+        [AllowEmptyCollection()][object[]]$ScanScopes = @(),
+        [AllowEmptyCollection()][string[]]$OwnedFiles = @(),
+        [AllowEmptyCollection()][string[]]$OwnedDirs = @(),
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$DeferredSet,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$DeferredFiles,
+        [switch]$DetectBloodBinary
+    )
+
+    $bloodDeferred = $false
+    foreach ($tb in $ManifestTombstones) {
+        $allowDir = (-not $DetectBloodBinary) -and $tb.RelNorm.StartsWith("share\blood\", [System.StringComparison]::OrdinalIgnoreCase)
+        $res = Remove-BloodPathOrDefer `
+            -Root $Root `
+            -ExtendedPath $tb.Ext `
+            -DisplayPath $tb.Full `
+            -DeferredSet $DeferredSet `
+            -DeferredFiles $DeferredFiles `
+            -AllowDirectory:$allowDir
+        if ($DetectBloodBinary -and
+            ($res.Status -eq "Deferred" -or $res.Status -eq "AlreadyDeferred") -and
+            (Test-BloodUninstallBloodBinaryRelPath -RelativePath $tb.RelNorm)) {
+            $bloodDeferred = $true
+        }
+    }
+    foreach ($scopeSpec in $ScanScopes) {
+        try {
+            foreach ($entryExt in @(Get-BloodDirectoryEntriesExtended -DirPath $scopeSpec.Dir)) {
+                $leaf = [System.IO.Path]::GetFileName($entryExt)
+                if (-not ($leaf.Length -ge 7 -and
+                    $leaf.StartsWith('.', [System.StringComparison]::Ordinal) -and
+                    $leaf.IndexOf('.old-', 1, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                    continue
+                }
+                $entryAttrs = Get-BloodAttributesOrNull -Path $entryExt
+                if ($null -eq $entryAttrs) { continue }
+                $isDir = (($entryAttrs -band [System.IO.FileAttributes]::Directory) -ne 0)
+                if (-not (Test-BloodUninstallOwnedTombstoneItem -Name $leaf -IsDirectory $isDir -Scope $scopeSpec.Scope -OwnedFiles $OwnedFiles -OwnedDirs $OwnedDirs)) {
+                    continue
+                }
+                $itemFull = Join-Path $scopeSpec.Dir $leaf
+                $itemRelNorm = if ($scopeSpec.Scope -eq "bin") {
+                    "bin\$leaf"
+                } elseif ($scopeSpec.Scope -eq "share-blood") {
+                    "share\blood\$leaf"
+                } else {
+                    $leaf
+                }
+                $allowDir = ($scopeSpec.Scope -eq "share-blood")
+                $res = Remove-BloodPathOrDefer `
+                    -Root $Root `
+                    -ExtendedPath $entryExt `
+                    -DisplayPath $itemFull `
+                    -DeferredSet $DeferredSet `
+                    -DeferredFiles $DeferredFiles `
+                    -AllowDirectory:$allowDir
+                if ($DetectBloodBinary -and
+                    ($res.Status -eq "Deferred" -or $res.Status -eq "AlreadyDeferred") -and
+                    (Test-BloodUninstallBloodBinaryRelPath -RelativePath $itemRelNorm)) {
+                    $bloodDeferred = $true
+                }
+            }
+        } catch {
+            $scanErr = $_
+            if (-not (Test-BloodUninstallLockException -ErrorRecord $scanErr)) { throw $scanErr }
+            $scanExt = Get-BloodNormalizedExtendedPath -Path $scopeSpec.Dir
+            if (-not (Test-BloodPathMissingSafe -ExtendedPath $scanExt)) {
+                if ($DeferredSet.Add($scanExt)) { $DeferredFiles.Add($scopeSpec.Dir) }
+                if ($DetectBloodBinary) {
+                    $bloodDeferred = $true
+                    Write-Warning "Could not inspect '$($scopeSpec.Dir)' for running Blood tombstones; deferring std-store cleanup: $scanErr"
+                } else {
+                    Write-Warning "Could not inspect '$($scopeSpec.Dir)' for tombstones: $scanErr"
+                }
+            }
+        }
+    }
+    return $bloodDeferred
+}
+
 function Remove-BloodStdStoreDirectoryAtomic {
     <#
     .SYNOPSIS
         Removes an owned std-store directory all-or-nothing from its live path: renames
-        it to a hidden sibling tombstone first so NTFS rejects the move if any descendant
-        file is open or memory-mapped, then deletes the tombstone. Reparse points and
-        non-directories are removed directly without renaming.
+        it to a dot-prefixed sibling tombstone first so NTFS rejects the move if any
+        descendant file handle is open, then deletes the tombstone. Reparse
+        points and non-directories are removed directly without renaming.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$Root,
@@ -649,57 +985,254 @@ function Remove-BloodStdStoreDirectoryAtomic {
         if (Remove-BloodDirectoryItem -Root $Root -DirPath $DirPath) {
             return [pscustomobject]@{ Removed = $true; DeferredPath = "" }
         }
-        if (Test-BloodPathMissingExtended -ExtendedPath $ext) {
+        if (Test-BloodPathMissingSafe -ExtendedPath $ext) {
             return [pscustomobject]@{ Removed = $true; DeferredPath = "" }
         }
         return [pscustomobject]@{ Removed = $false; DeferredPath = $DirPath }
     }
 
-    $parentExt = [System.IO.Path]::GetDirectoryName($ext)
-    $leaf = [System.IO.Path]::GetFileName($ext)
-    $stamp = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ") + "-" + ([guid]::NewGuid().ToString('N').Substring(0, 6))
-    $tombName = ".$leaf.old-$stamp"
-    if ($tombName.Length -gt 255) {
-        throw (New-Object System.IO.PathTooLongException("Cannot create tombstone name longer than 255 characters: '$tombName'"))
-    }
-    $tombExt = if ($parentExt.EndsWith('\')) { $parentExt + $tombName } else { $parentExt + '\' + $tombName }
-    $normalizedDir = if ($DirPath.StartsWith('\\?\') -or $DirPath.StartsWith('\\.\')) {
-        $DirPath.TrimEnd('\')
-    } else {
-        $DirPath.Replace('/', '\').TrimEnd('\')
-    }
-    $parentNormal = [System.IO.Path]::GetDirectoryName($normalizedDir)
-    $tombNormal = if ([string]::IsNullOrEmpty($parentNormal)) {
-        $tombExt
-    } elseif ($parentNormal.EndsWith('\')) {
-        $parentNormal + $tombName
-    } else {
-        $parentNormal + '\' + $tombName
-    }
+    $tomb = New-BloodTombstonePath -ExtendedPath $ext -DisplayPath $DirPath
 
     try {
-        [System.IO.Directory]::Move($ext, $tombExt)
+        [System.IO.Directory]::Move($ext, $tomb.ExtendedPath)
     } catch {
-        if (Test-BloodPathMissingExtended -ExtendedPath $ext) {
+        $mvErr = $_
+        if (Test-BloodPathMissingSafe -ExtendedPath $ext) {
             return [pscustomobject]@{ Removed = $true; DeferredPath = "" }
         }
-        if (Test-BloodUninstallLockException -ErrorRecord $_) {
+        if (Test-BloodUninstallLockException -ErrorRecord $mvErr) {
             return [pscustomobject]@{ Removed = $false; DeferredPath = $DirPath }
         }
-        throw
+        throw $mvErr
     }
 
     try {
-        Remove-BloodPathForce -Root $Root -Path $tombExt
+        Remove-BloodPathForce -Root $Root -Path $tomb.ExtendedPath
         return [pscustomobject]@{ Removed = $true; DeferredPath = "" }
     } catch {
-        if (Test-BloodPathMissingExtended -ExtendedPath $tombExt) {
+        $rmErr = $_
+        if (Test-BloodPathMissingSafe -ExtendedPath $tomb.ExtendedPath) {
             return [pscustomobject]@{ Removed = $true; DeferredPath = "" }
         }
-        if (Test-BloodUninstallLockException -ErrorRecord $_) {
-            return [pscustomobject]@{ Removed = $false; DeferredPath = $tombNormal }
+        if (Test-BloodUninstallLockException -ErrorRecord $rmErr) {
+            return [pscustomobject]@{ Removed = $false; DeferredPath = $tomb.DisplayPath }
         }
-        throw
+        throw $rmErr
+    }
+}
+
+function New-BloodUninstallPlan {
+    <#
+    .SYNOPSIS
+        Builds a single validated removal plan with explicit file, dir, slot,
+        tombstone, current-pointer, and self roles before any mutation occurs.
+        Consolidates entries strictly inside (or equal to, for slot tombstones)
+        an owned std-store slot, rejects conflicting overlaps and ancestors that
+        would bypass std-store or binary deferral, and refuses unexpected
+        directories at expected file paths.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)]$Manifest
+    )
+
+    $rootNorm = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath($Root))
+    $currentPtrRel = "share\blood\std-store.current"
+    $manifestRel = ".blood-install-manifest.json"
+    $selfRel = "uninstall.ps1"
+
+    $activeSlotName = ""
+    $slotProp = $Manifest.PSObject.Properties['std_store_slot']
+    if ($null -ne $slotProp -and $null -ne $slotProp.Value) {
+        $activeSlotName = [string]$slotProp.Value
+    }
+    $hasStdStoreSlot = ($activeSlotName.Length -gt 0)
+
+    $rawFiles = @(ConvertTo-BloodManifestEntries -Root $rootNorm -Manifest $Manifest -PropertyName "owned_files")
+    $rawDirs = @(ConvertTo-BloodManifestEntries -Root $rootNorm -Manifest $Manifest -PropertyName "owned_dirs")
+    $rawTombs = @(ConvertTo-BloodManifestEntries -Root $rootNorm -Manifest $Manifest -PropertyName "owned_tombstones")
+
+    $slots = New-Object System.Collections.Generic.List[object]
+    $slotRelSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    $allDirRelSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    $allOwnedFileRels = New-Object System.Collections.Generic.List[string]
+    $allOwnedDirRels = New-Object System.Collections.Generic.List[string]
+    $allOwnedDirSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addSlot = {
+        param([string]$Raw, [string]$RelNorm, [string]$Full, [string]$Ext)
+        if ($slotRelSet.Add($RelNorm)) {
+            $slots.Add([pscustomobject]@{ Role = "Slot"; Raw = $Raw; Full = $Full; RelNorm = $RelNorm; Ext = $Ext })
+        }
+        if ($allOwnedDirSet.Add($RelNorm)) { $allOwnedDirRels.Add($RelNorm) }
+        [void]$allDirRelSet.Add($RelNorm)
+    }
+
+    if ($hasStdStoreSlot) {
+        $slotRel = "share\blood\$activeSlotName"
+        $slotFull = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath((Join-Path $rootNorm $slotRel)))
+        & $addSlot $slotRel $slotRel $slotFull (Get-BloodNormalizedExtendedPath -Path $slotFull)
+    }
+    foreach ($d in $rawDirs) {
+        if ($d.RelNorm.Equals($currentPtrRel, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $d.RelNorm.Equals($manifestRel, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $d.RelNorm.Equals($selfRel, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing conflicting manifest owned_dirs entry '$($d.Raw)': reserved file path."
+        }
+        if (Test-BloodUninstallStdStoreDirRelPath -RelativePath $d.RelNorm -ActiveSlotName $activeSlotName) {
+            & $addSlot $d.Raw $d.RelNorm $d.Full $d.Ext
+        } else {
+            if ($allOwnedDirSet.Add($d.RelNorm)) { $allOwnedDirRels.Add($d.RelNorm) }
+            [void]$allDirRelSet.Add($d.RelNorm)
+        }
+    }
+    foreach ($t in $rawTombs) {
+        if (Test-BloodUninstallStdStoreDirRelPath -RelativePath $t.RelNorm -ActiveSlotName $activeSlotName) {
+            & $addSlot $t.Raw $t.RelNorm $t.Full $t.Ext
+        }
+    }
+
+    $slotPrefixes = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $slots) { $slotPrefixes.Add($s.RelNorm + '\') }
+    $slotPrefixArr = @($slotPrefixes)
+
+    $ownedCurrentPtr = $false
+    $ownedUninstall = $null
+    $fileRelSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in $rawFiles) {
+        $allOwnedFileRels.Add($f.RelNorm)
+        if ($f.RelNorm.Equals($currentPtrRel, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $ownedCurrentPtr = $true
+        } elseif ($f.RelNorm.Equals($selfRel, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $ownedUninstall = [pscustomobject]@{ Role = "Self"; Raw = $f.Raw; Full = $f.Full; RelNorm = $f.RelNorm; Ext = $f.Ext }
+        } elseif (-not $f.RelNorm.Equals($manifestRel, [System.StringComparison]::OrdinalIgnoreCase)) {
+            [void]$fileRelSet.Add($f.RelNorm)
+        }
+    }
+    foreach ($t in $rawTombs) {
+        if ($t.RelNorm.Equals($currentPtrRel, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $ownedCurrentPtr = $true
+        }
+    }
+
+    $manageCurrentPtr = ($ownedCurrentPtr -or $hasStdStoreSlot)
+    $protectedTargets = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $slots) { $protectedTargets.Add($s.RelNorm) }
+    $protectedTargets.Add($currentPtrRel)
+    $protectedTargets.Add("bin\blood.exe")
+    $protectedTargets.Add($manifestRel)
+    if ($null -ne $ownedUninstall) { $protectedTargets.Add($selfRel) }
+    foreach ($f in $rawFiles) {
+        if (Test-BloodUninstallBloodBinaryRelPath -RelativePath $f.RelNorm) { $protectedTargets.Add($f.RelNorm) }
+    }
+    foreach ($t in $rawTombs) {
+        if (Test-BloodUninstallBloodBinaryRelPath -RelativePath $t.RelNorm) { $protectedTargets.Add($t.RelNorm) }
+    }
+
+    $allNonTombRels = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $allDirRelSet) { $allNonTombRels.Add($r) }
+    foreach ($r in $allOwnedFileRels) { $allNonTombRels.Add($r) }
+    $allRels = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $allNonTombRels) { $allRels.Add($r) }
+    foreach ($t in $rawTombs) { $allRels.Add($t.RelNorm) }
+
+    $dirs = New-Object System.Collections.Generic.List[object]
+    $dirAdded = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($d in $rawDirs) {
+        if ($slotRelSet.Contains($d.RelNorm)) { continue }
+        if (Test-BloodRelPathInsideAny -RelativePath $d.RelNorm -Prefixes $slotPrefixArr) { continue }
+        foreach ($target in $protectedTargets) {
+            if (Test-BloodRelPathStrictAncestor -Ancestor $d.RelNorm -Descendant $target) {
+                throw "Refusing conflicting manifest owned_dirs entry '$($d.Raw)': it is an ancestor of protected path '$target'."
+            }
+        }
+        if ($dirAdded.Add($d.RelNorm)) {
+            $dirs.Add([pscustomobject]@{ Role = "Dir"; Raw = $d.Raw; Full = $d.Full; RelNorm = $d.RelNorm; Ext = $d.Ext })
+        }
+    }
+
+    $files = New-Object System.Collections.Generic.List[object]
+    foreach ($f in $rawFiles) {
+        if ($allDirRelSet.Contains($f.RelNorm)) {
+            throw "Refusing conflicting manifest owned_files entry '$($f.Raw)': also declared as a directory."
+        }
+        foreach ($other in $allRels) {
+            if (Test-BloodRelPathStrictAncestor -Ancestor $f.RelNorm -Descendant $other) {
+                throw "Refusing conflicting manifest owned_files entry '$($f.Raw)': overlaps nested path '$other'."
+            }
+        }
+        if ($f.RelNorm.Equals($manifestRel, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $f.RelNorm.Equals($selfRel, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $f.RelNorm.Equals($currentPtrRel, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        if (Test-BloodRelPathInsideAny -RelativePath $f.RelNorm -Prefixes $slotPrefixArr) { continue }
+        $files.Add([pscustomobject]@{ Role = "File"; Raw = $f.Raw; Full = $f.Full; RelNorm = $f.RelNorm; Ext = $f.Ext })
+    }
+
+    $binTombstones = New-Object System.Collections.Generic.List[object]
+    $otherTombstones = New-Object System.Collections.Generic.List[object]
+    foreach ($t in $rawTombs) {
+        if ($t.RelNorm.Equals($selfRel, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing conflicting manifest owned_tombstones entry '$($t.Raw)': reserved file path."
+        }
+        if ($t.RelNorm.Equals($manifestRel, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $t.RelNorm.Equals($currentPtrRel, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $slotRelSet.Contains($t.RelNorm)) {
+            continue
+        }
+        if (Test-BloodRelPathInsideAny -RelativePath $t.RelNorm -Prefixes $slotPrefixArr) { continue }
+        foreach ($target in $protectedTargets) {
+            if (Test-BloodRelPathStrictAncestor -Ancestor $t.RelNorm -Descendant $target) {
+                throw "Refusing conflicting manifest owned_tombstones entry '$($t.Raw)': it is an ancestor of protected path '$target'."
+            }
+        }
+        foreach ($live in $allNonTombRels) {
+            if (Test-BloodRelPathStrictAncestor -Ancestor $t.RelNorm -Descendant $live) {
+                throw "Refusing conflicting manifest owned_tombstones entry '$($t.Raw)': it is an ancestor of owned path '$live'."
+            }
+        }
+        if ($fileRelSet.Contains($t.RelNorm) -or $allDirRelSet.Contains($t.RelNorm)) { continue }
+        $tObj = [pscustomobject]@{ Role = "Tombstone"; Raw = $t.Raw; Full = $t.Full; RelNorm = $t.RelNorm; Ext = $t.Ext }
+        if ($t.RelNorm.StartsWith("bin\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $binTombstones.Add($tObj)
+        } else {
+            $otherTombstones.Add($tObj)
+        }
+    }
+
+    # Verify expected file-role entries are not non-reparse directories before mutating PATH.
+    foreach ($f in $files) {
+        Assert-BloodExpectedFileKind -ExtendedPath $f.Ext -DisplayPath $f.Raw
+    }
+    if ($null -ne $ownedUninstall) {
+        Assert-BloodExpectedFileKind -ExtendedPath $ownedUninstall.Ext -DisplayPath $ownedUninstall.Raw
+    }
+    if ($manageCurrentPtr) {
+        $ptrFull = Join-Path $rootNorm $currentPtrRel
+        Assert-BloodExpectedFileKind -ExtendedPath (Get-BloodNormalizedExtendedPath -Path $ptrFull) -DisplayPath $currentPtrRel
+    }
+    foreach ($bt in $binTombstones) {
+        Assert-BloodExpectedFileKind -ExtendedPath $bt.Ext -DisplayPath $bt.Raw
+    }
+    foreach ($ot in $otherTombstones) {
+        if (-not $ot.RelNorm.StartsWith("share\blood\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            Assert-BloodExpectedFileKind -ExtendedPath $ot.Ext -DisplayPath $ot.Raw
+        }
+    }
+
+    return [pscustomobject]@{
+        ActiveSlotName   = $activeSlotName
+        HasStdStoreSlot  = $hasStdStoreSlot
+        ManageCurrentPtr = $manageCurrentPtr
+        OwnedUninstall   = $ownedUninstall
+        Files            = $files.ToArray()
+        Slots            = $slots.ToArray()
+        Dirs             = $dirs.ToArray()
+        BinTombstones    = $binTombstones.ToArray()
+        OtherTombstones  = $otherTombstones.ToArray()
+        OwnedFileRels    = $allOwnedFileRels.ToArray()
+        OwnedDirRels     = $allOwnedDirRels.ToArray()
     }
 }
 
@@ -810,101 +1343,44 @@ function Invoke-BloodUninstall {
 
     $manifestPath = Join-Path $resolvedRoot ".blood-install-manifest.json"
     $manifestExt = Get-BloodNormalizedExtendedPath -Path $manifestPath
-    if ($null -eq (Get-BloodAttributesOrNull -Path $manifestExt)) {
+    $manifestAttrs = Get-BloodAttributesOrNull -Path $manifestExt
+    if ($null -eq $manifestAttrs) {
         throw "Refusing to uninstall: ownership manifest not found at '$manifestPath'."
+    }
+    if (($manifestAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to uninstall: ownership manifest '$manifestPath' is a reparse point (junction or symlink), which is not supported."
+    }
+    if (($manifestAttrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+        throw "Refusing to uninstall: ownership manifest '$manifestPath' is a directory, not a file."
     }
 
     $manifestRaw = [System.IO.File]::ReadAllText($manifestExt)
-    $manifest = $manifestRaw | ConvertFrom-Json
+    $manifest = $null
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $manifest = ConvertFrom-Json -InputObject $manifestRaw -NoEnumerate
+    } else {
+        $manifest = ConvertFrom-Json -InputObject $manifestRaw
+    }
+    if ($null -eq $manifest -or $manifest -isnot [pscustomobject]) {
+        throw "Refusing to uninstall: ownership manifest at '$manifestPath' is empty or not a JSON object."
+    }
     $productProp = $manifest.PSObject.Properties['product']
-    $productVal = if ($null -ne $productProp) { $productProp.Value } else { "" }
-    if ($productVal -ne "blood") {
+    $productVal = $null
+    if ($null -ne $productProp) { $productVal = $productProp.Value }
+    if ($productVal -isnot [string] -or $productVal -ne "blood") {
         throw "Refusing to uninstall: unexpected manifest product '$productVal'."
     }
 
-    # Preflight bin, share\blood and every manifest-owned destination ancestor and build the
+    # Preflight bin, share\blood, every manifest-owned destination ancestor, and build the
     # full validated removal plan BEFORE mutating user PATH or deleting any file or directory.
     Assert-BloodManifestDestinationsSafe -Root $resolvedRoot -Manifest $manifest
+    $plan = New-BloodUninstallPlan -Root $resolvedRoot -Manifest $manifest
 
-    $rootPrefix = if ($resolvedRoot.EndsWith('\')) { $resolvedRoot } else { $resolvedRoot + '\' }
     $binDir = Join-Path $resolvedRoot "bin"
     $shareBloodDir = Join-Path $resolvedRoot "share\blood"
     $currentPtrRel = "share\blood\std-store.current"
     $currentPtrPath = Join-Path $resolvedRoot $currentPtrRel
-
-    $activeSlotName = ""
-    $slotProp = $manifest.PSObject.Properties['std_store_slot']
-    if ($null -ne $slotProp -and -not [string]::IsNullOrWhiteSpace([string]$slotProp.Value)) {
-        $activeSlotName = ([string]$slotProp.Value).Trim()
-    }
-    $hasStdStoreSlot = (-not [string]::IsNullOrWhiteSpace($activeSlotName))
-
-    $plannedFiles = New-Object System.Collections.Generic.List[object]
-    $manifestOwnedFiles = New-Object System.Collections.Generic.List[string]
-    $ownedFilesProp = $manifest.PSObject.Properties['owned_files']
-    if ($null -ne $ownedFilesProp) {
-        foreach ($rf in @($ownedFilesProp.Value)) {
-            $rfStr = ([string]$rf).Replace('/', '\')
-            if (-not (Test-BloodPathInsideRoot -RootFull $resolvedRoot -RelativePath $rfStr)) {
-                throw "Refusing unsafe manifest owned_files entry: '$rf'"
-            }
-            $rfFull = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath((Join-Path $resolvedRoot $rfStr)))
-            $rfNorm = $rfFull.Substring($rootPrefix.Length)
-            $manifestOwnedFiles.Add($rfNorm)
-            $plannedFiles.Add([pscustomobject]@{ Raw = $rfStr; Full = $rfFull; RelNorm = $rfNorm })
-        }
-    }
-    $manifestOwnedFilesArr = @($manifestOwnedFiles)
-
-    $rawDirs = New-Object System.Collections.Generic.List[string]
-    $ownedDirsProp = $manifest.PSObject.Properties['owned_dirs']
-    if ($null -ne $ownedDirsProp) {
-        foreach ($relDir in @($ownedDirsProp.Value)) {
-            $rawDirs.Add(([string]$relDir).Replace('/', '\'))
-        }
-    }
-    if ($hasStdStoreSlot) {
-        $rawDirs.Add("share\blood\$activeSlotName")
-    }
-    $plannedDirs = New-Object System.Collections.Generic.List[object]
-    $manifestOwnedDirs = New-Object System.Collections.Generic.List[string]
-    $stdStorePrefixes = New-Object System.Collections.Generic.List[string]
-    $stdStorePrefixSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($rd in $rawDirs) {
-        if (-not (Test-BloodPathInsideRoot -RootFull $resolvedRoot -RelativePath $rd)) {
-            throw "Refusing unsafe manifest owned_dirs entry: '$rd'"
-        }
-        $rdFull = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath((Join-Path $resolvedRoot $rd)))
-        $rdNorm = $rdFull.Substring($rootPrefix.Length)
-        $manifestOwnedDirs.Add($rdNorm)
-        $isSlot = Test-BloodUninstallStdStoreDirRelPath -RelativePath $rdNorm -ActiveSlotName $activeSlotName
-        if ($isSlot) {
-            $pref = $rdNorm + '\'
-            if ($stdStorePrefixSet.Add($pref)) { $stdStorePrefixes.Add($pref) }
-        }
-        $plannedDirs.Add([pscustomobject]@{ Raw = $rd; Full = $rdFull; RelNorm = $rdNorm; IsStdStore = $isSlot })
-    }
-    $manifestOwnedDirsArr = @($manifestOwnedDirs)
-
-    $binTombstones = New-Object System.Collections.Generic.List[object]
-    $otherTombstones = New-Object System.Collections.Generic.List[object]
-    $ownedTombsProp = $manifest.PSObject.Properties['owned_tombstones']
-    if ($null -ne $ownedTombsProp) {
-        foreach ($tRel in @($ownedTombsProp.Value)) {
-            $tStr = ([string]$tRel).Replace('/', '\')
-            if (-not (Test-BloodPathInsideRoot -RootFull $resolvedRoot -RelativePath $tStr)) {
-                throw "Refusing unsafe manifest owned_tombstones entry: '$tRel'"
-            }
-            $tFull = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath((Join-Path $resolvedRoot $tStr)))
-            $tNorm = $tFull.Substring($rootPrefix.Length)
-            $tObj = [pscustomobject]@{ Full = $tFull; RelNorm = $tNorm }
-            if ($tNorm.StartsWith("bin\", [System.StringComparison]::OrdinalIgnoreCase)) {
-                $binTombstones.Add($tObj)
-            } else {
-                $otherTombstones.Add($tObj)
-            }
-        }
-    }
+    $currentPtrExt = Get-BloodNormalizedExtendedPath -Path $currentPtrPath
 
     # 1. Remove HKCU\Environment\Path entry (preserving REG_EXPAND_SZ) BEFORE deleting any
     #    installed files, uninstall.ps1, or the ownership manifest so a failed registry write
@@ -924,7 +1400,12 @@ function Invoke-BloodUninstall {
         $pRes = Remove-BloodUserPathRegistry -EntriesToRemove @($pathCandidates) -RegistrySubKey $EnvRegistrySubKey
         $pathChanged = [bool]$pRes.Changed
         if ($pathChanged) {
-            Write-Host "Removed Blood bin entry from user PATH (REG_EXPAND_SZ preserved) and broadcast WM_SETTINGCHANGE."
+            $isEnvSubKey = ([string]::IsNullOrWhiteSpace($EnvRegistrySubKey) -or $EnvRegistrySubKey.Equals("Environment", [System.StringComparison]::OrdinalIgnoreCase))
+            if ($isEnvSubKey) {
+                Write-Host "Removed Blood bin entry from user PATH (REG_EXPAND_SZ preserved) and broadcast WM_SETTINGCHANGE."
+            } else {
+                Write-Host "Removed Blood bin entry from user PATH (REG_EXPAND_SZ preserved)."
+            }
         }
     } elseif ($NoPathUpdate) {
         Write-Host "Skipped user PATH update (-NoPathUpdate)."
@@ -936,288 +1417,208 @@ function Invoke-BloodUninstall {
     $deferredFiles = New-Object System.Collections.Generic.List[string]
     $deferredSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
     $bloodBinaryDeferred = $false
-    $ts = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ") + "-" + ([guid]::NewGuid().ToString('N').Substring(0, 6))
+    $ts = New-BloodTombstoneStamp
 
-    # 2. Remove manifest-owned files only, deferring uninstall.ps1 until DeferredCount == 0,
-    #    deferring share\blood\std-store.current until after Blood binaries and bin\ tombstones
-    #    are checked, and collapsing any file strictly inside an owned std-store directory into
-    #    Step 4's atomic slot operation so no slot file is deleted individually.
-    $ownedUninstallRel = $null
-    $ownedCurrentPtr = $false
-    foreach ($pf in $plannedFiles) {
-        $relStr = $pf.Raw
-        $fullPath = $pf.Full
-        $relNorm = $pf.RelNorm
-        if ($relNorm.Equals("uninstall.ps1", [System.StringComparison]::OrdinalIgnoreCase)) {
-            $ownedUninstallRel = $relStr
-            continue
-        }
-        if ($relNorm.Equals($currentPtrRel, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $ownedCurrentPtr = $true
-            continue
-        }
-        $insideStdStore = $false
-        foreach ($pref in $stdStorePrefixes) {
-            if ($relNorm.StartsWith($pref, [System.StringComparison]::OrdinalIgnoreCase)) {
-                $insideStdStore = $true
-                break
-            }
-        }
-        if ($insideStdStore) { continue }
-        $fullExt = Get-BloodNormalizedExtendedPath -Path $fullPath
-        if ($null -eq (Get-BloodAttributesOrNull -Path $fullExt)) { continue }
-        $isBloodBin = Test-BloodUninstallBloodBinaryRelPath -RelativePath $relNorm
-        try {
-            Remove-BloodPathForce -Root $resolvedRoot -Path $fullExt
-            $removedFiles.Add($relStr)
-        } catch {
-            if (Test-BloodPathMissingExtended -ExtendedPath $fullExt) { continue }
-            if (-not (Test-BloodUninstallLockException -ErrorRecord $_)) { throw }
-            # If executable is currently locked/running, leaf-rename to tombstone so bin\ is clear.
-            $dirExt = [System.IO.Path]::GetDirectoryName($fullExt)
-            $stem = [System.IO.Path]::GetFileNameWithoutExtension($fullExt)
-            $ext = [System.IO.Path]::GetExtension($fullExt)
-            $tombName = ".$stem.old-$ts$ext"
-            if ($tombName.Length -gt 255) {
-                throw (New-Object System.IO.PathTooLongException("Cannot create tombstone name longer than 255 characters: '$tombName'"))
-            }
-            $tombExt = if ($dirExt.EndsWith('\')) { $dirExt + $tombName } else { $dirExt + '\' + $tombName }
-            $dirNormal = [System.IO.Path]::GetDirectoryName($fullPath)
-            $tombstone = if ([string]::IsNullOrEmpty($dirNormal)) { $tombExt } elseif ($dirNormal.EndsWith('\')) { $dirNormal + $tombName } else { $dirNormal + '\' + $tombName }
-            try {
-                [System.IO.File]::Move($fullExt, $tombExt)
-                if ($deferredSet.Add($tombExt)) { $deferredFiles.Add($tombstone) }
-                Write-Warning "File '$relStr' is in use; renamed to '$tombstone' for post-exit cleanup."
-            } catch {
-                if (Test-BloodPathMissingExtended -ExtendedPath $fullExt) { continue }
-                if (-not (Test-BloodUninstallLockException -ErrorRecord $_)) { throw }
-                if ($deferredSet.Add($fullExt)) { $deferredFiles.Add($fullPath) }
-                Write-Warning "Could not remove locked file '$relStr': $_"
-            }
-            if ($isBloodBin) {
-                $bloodBinaryDeferred = $true
-            }
+    # 2. Remove manifest-owned files non-recursively (uninstall.ps1, std-store.current, and
+    #    files inside owned std-store slots are separated into their own plan roles).
+    foreach ($pf in @($plan.Files)) {
+        $res = Remove-BloodPathOrDefer `
+            -Root $resolvedRoot `
+            -ExtendedPath $pf.Ext `
+            -DisplayPath $pf.Full `
+            -DeferredSet $deferredSet `
+            -DeferredFiles $deferredFiles `
+            -RenameOnLock `
+            -TombstoneStamp $ts `
+            -WarnLabel $pf.Raw
+        if ($res.Status -eq "Removed") {
+            $removedFiles.Add($pf.Raw)
+        } elseif (($res.Status -eq "Deferred" -or $res.Status -eq "AlreadyDeferred") -and
+            (Test-BloodUninstallBloodBinaryRelPath -RelativePath $pf.RelNorm)) {
+            $bloodBinaryDeferred = $true
         }
     }
 
     # 3. Clean up unlocked installer-owned bin\ tombstones BEFORE touching std-store.current
     #    or std-store slots, so a rerun while a previously renamed bin\.blood.old-*.exe is
     #    still running preserves the active std-store until that process exits.
-    foreach ($tb in $binTombstones) {
-        $tFull = $tb.Full
-        $tRelNorm = $tb.RelNorm
-        $tExt = Get-BloodNormalizedExtendedPath -Path $tFull
-        if ($null -eq (Get-BloodAttributesOrNull -Path $tExt)) { continue }
-        if ($deferredSet.Contains($tExt)) {
-            if (Test-BloodUninstallBloodBinaryRelPath -RelativePath $tRelNorm) { $bloodBinaryDeferred = $true }
-            continue
-        }
-        try {
-            Remove-BloodPathForce -Root $resolvedRoot -Path $tExt
-        } catch {
-            if (Test-BloodPathMissingExtended -ExtendedPath $tExt) { continue }
-            if (-not (Test-BloodUninstallLockException -ErrorRecord $_)) { throw }
-            if ($deferredSet.Add($tExt)) { $deferredFiles.Add($tFull) }
-            if (Test-BloodUninstallBloodBinaryRelPath -RelativePath $tRelNorm) { $bloodBinaryDeferred = $true }
-            Write-Warning "Could not remove '$tFull': $_"
-        }
-    }
-    try {
-        foreach ($entryExt in (Get-BloodDirectoryEntriesExtended -DirPath $binDir)) {
-            $leaf = [System.IO.Path]::GetFileName($entryExt)
-            if (-not ($leaf.StartsWith('.') -and $leaf.Contains('.old-'))) { continue }
-            $entryAttrs = Get-BloodAttributesOrNull -Path $entryExt
-            if ($null -eq $entryAttrs) { continue }
-            $isDir = (($entryAttrs -band [System.IO.FileAttributes]::Directory) -ne 0)
-            if (-not (Test-BloodUninstallOwnedTombstoneItem -Name $leaf -IsDirectory $isDir -Scope "bin" -OwnedFiles $manifestOwnedFilesArr -OwnedDirs $manifestOwnedDirsArr)) {
-                continue
-            }
-            $itemFull = Join-Path $binDir $leaf
-            $itemRelNorm = "bin\$leaf"
-            if ($deferredSet.Contains($entryExt)) {
-                if (Test-BloodUninstallBloodBinaryRelPath -RelativePath $itemRelNorm) { $bloodBinaryDeferred = $true }
-                continue
-            }
-            try {
-                Remove-BloodPathForce -Root $resolvedRoot -Path $entryExt
-            } catch {
-                if (Test-BloodPathMissingExtended -ExtendedPath $entryExt) { continue }
-                if (-not (Test-BloodUninstallLockException -ErrorRecord $_)) { throw }
-                if ($deferredSet.Add($entryExt)) { $deferredFiles.Add($itemFull) }
-                if (Test-BloodUninstallBloodBinaryRelPath -RelativePath $itemRelNorm) { $bloodBinaryDeferred = $true }
-                Write-Warning "Could not remove '$itemFull': $_"
-            }
-        }
-    } catch {
-        if (-not (Test-BloodUninstallLockException -ErrorRecord $_)) { throw }
-        $binExt = Get-BloodNormalizedExtendedPath -Path $binDir
-        if (-not (Test-BloodPathMissingExtended -ExtendedPath $binExt)) {
-            if ($deferredSet.Add($binExt)) { $deferredFiles.Add($binDir) }
-            $bloodBinaryDeferred = $true
-            Write-Warning "Could not inspect '$binDir' for running Blood tombstones; deferring std-store cleanup: $_"
-        }
+    if (Invoke-BloodTombstoneSweep `
+        -Root $resolvedRoot `
+        -ManifestTombstones @($plan.BinTombstones) `
+        -ScanScopes @(@{ Dir = $binDir; Scope = "bin" }) `
+        -OwnedFiles @($plan.OwnedFileRels) `
+        -OwnedDirs @($plan.OwnedDirRels) `
+        -DeferredSet $deferredSet `
+        -DeferredFiles $deferredFiles `
+        -DetectBloodBinary) {
+        $bloodBinaryDeferred = $true
     }
 
     # Remove or defer share\blood\std-store.current once Blood executable status is known.
-    $currentPtrExt = Get-BloodNormalizedExtendedPath -Path $currentPtrPath
-    if (($ownedCurrentPtr -or $hasStdStoreSlot) -and ($null -ne (Get-BloodAttributesOrNull -Path $currentPtrExt))) {
+    if ($plan.ManageCurrentPtr) {
         if ($bloodBinaryDeferred) {
-            if ($deferredSet.Add($currentPtrExt)) { $deferredFiles.Add($currentPtrPath) }
-            Write-Warning "Deferred removal of '$currentPtrRel' because a Blood executable is still in use. Close running blood processes and re-run uninstall.ps1 to finish cleanup."
-        } else {
             try {
-                Remove-BloodPathForce -Root $resolvedRoot -Path $currentPtrExt
-                $removedFiles.Add($currentPtrRel)
-            } catch {
-                if (Test-BloodPathMissingExtended -ExtendedPath $currentPtrExt) {
-                    # Already removed concurrently.
-                } elseif (Test-BloodUninstallLockException -ErrorRecord $_) {
+                $ptrAttrs = Get-BloodAttributesOrNull -Path $currentPtrExt
+                if ($null -ne $ptrAttrs) {
                     if ($deferredSet.Add($currentPtrExt)) { $deferredFiles.Add($currentPtrPath) }
-                    Write-Warning "Could not remove '$currentPtrPath': $_"
-                } else {
-                    throw
+                    Write-Warning "Deferred removal of '$currentPtrRel' because a Blood executable is still in use. Close running blood processes and re-run uninstall.ps1 to finish cleanup."
                 }
+            } catch {
+                $ptrErr = $_
+                if (-not (Test-BloodUninstallLockException -ErrorRecord $ptrErr)) { throw $ptrErr }
+                if ($deferredSet.Add($currentPtrExt)) { $deferredFiles.Add($currentPtrPath) }
+                Write-Warning "Could not inspect '$currentPtrPath': $ptrErr"
+            }
+        } else {
+            $ptrRes = Remove-BloodPathOrDefer `
+                -Root $resolvedRoot `
+                -ExtendedPath $currentPtrExt `
+                -DisplayPath $currentPtrPath `
+                -DeferredSet $deferredSet `
+                -DeferredFiles $deferredFiles
+            if ($ptrRes.Status -eq "Removed") {
+                $removedFiles.Add($currentPtrRel)
             }
         }
     }
 
     # 4. Remove ONLY manifest-owned directories (never blindly sweeping unrelated share\blood\std-store*
-    #    directories absent from the manifest). Defer owned std-store directories while a Blood
-    #    executable is still deferred, collapse nested descendants into their enclosing std-store
-    #    slot, and remove unlocked std-store directories all-or-nothing via rename-to-tombstone
-    #    so a mapped pack leaves the slot intact instead of partially deleted.
-    $sweptDirs = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($pd in $plannedDirs) {
-        $relDir = $pd.Raw
-        $fullDir = $pd.Full
-        $relNorm = $pd.RelNorm
-        $insideStdStore = $false
-        foreach ($pref in $stdStorePrefixes) {
-            if ($relNorm.StartsWith($pref, [System.StringComparison]::OrdinalIgnoreCase)) {
-                $insideStdStore = $true
-                break
-            }
-        }
-        if ($insideStdStore) { continue }
-        if (-not $sweptDirs.Add($fullDir)) { continue }
-        $fullDirExt = Get-BloodNormalizedExtendedPath -Path $fullDir
-        if ($null -eq (Get-BloodAttributesOrNull -Path $fullDirExt)) { continue }
-        $isStdStoreDir = $pd.IsStdStore
-        if ($bloodBinaryDeferred -and $isStdStoreDir) {
-            if ($deferredSet.Add($fullDirExt)) { $deferredFiles.Add($fullDir) }
-            Write-Warning "Deferred removal of directory '$relDir' because a Blood executable is still in use. Close running blood processes and re-run uninstall.ps1 to finish cleanup."
+    #    directories absent from the manifest). Defer owned std-store slots while a Blood executable is
+    #    still deferred, and remove unlocked std-store slots all-or-nothing via rename-to-tombstone so
+    #    a mapped pack leaves the slot intact instead of partially deleted.
+    foreach ($pd in (@($plan.Slots) + @($plan.Dirs))) {
+        $isSlot = ($pd.Role -eq "Slot")
+        try {
+            $dirAttrs = Get-BloodAttributesOrNull -Path $pd.Ext
+        } catch {
+            $dirErr = $_
+            if (-not (Test-BloodUninstallLockException -ErrorRecord $dirErr)) { throw $dirErr }
+            if ($deferredSet.Add($pd.Ext)) { $deferredFiles.Add($pd.Full) }
+            Write-Warning "Could not inspect directory '$($pd.Raw)': $dirErr"
             continue
         }
-        if ($isStdStoreDir) {
-            $rmRes = Remove-BloodStdStoreDirectoryAtomic -Root $resolvedRoot -DirPath $fullDir
+        if ($null -eq $dirAttrs) { continue }
+        if ($isSlot -and $bloodBinaryDeferred) {
+            if ($deferredSet.Add($pd.Ext)) { $deferredFiles.Add($pd.Full) }
+            Write-Warning "Deferred removal of directory '$($pd.Raw)' because a Blood executable is still in use. Close running blood processes and re-run uninstall.ps1 to finish cleanup."
+            continue
+        }
+        if ($isSlot) {
+            $rmRes = Remove-BloodStdStoreDirectoryAtomic -Root $resolvedRoot -DirPath $pd.Full
             if ($rmRes.Removed) {
-                $removedFiles.Add($relDir)
+                $removedFiles.Add($pd.Raw)
             } else {
-                $defKey = Get-BloodNormalizedExtendedPath -Path $rmRes.DeferredPath
-                if ($deferredSet.Add($defKey)) { $deferredFiles.Add($rmRes.DeferredPath) }
-                Write-Warning "Directory '$relDir' is locked by a running process (e.g. mapped std-store pack). Close running blood processes and re-run uninstall.ps1 to finish cleanup."
+                $defPath = $rmRes.DeferredPath
+                $defKey = Get-BloodNormalizedExtendedPath -Path $defPath
+                if ($deferredSet.Add($defKey)) { $deferredFiles.Add($defPath) }
+                $defSuffix = if (-not $defPath.Equals($pd.Full, [System.StringComparison]::OrdinalIgnoreCase)) { " (moved to '$defPath')" } else { "" }
+                Write-Warning "Directory '$($pd.Raw)'$defSuffix is locked by a running process (e.g. mapped std-store pack). Close running blood processes and re-run uninstall.ps1 to finish cleanup."
             }
-        } elseif (Remove-BloodDirectoryItem -Root $resolvedRoot -DirPath $fullDir) {
-            $removedFiles.Add($relDir)
-        } else {
-            if ($deferredSet.Add($fullDirExt)) { $deferredFiles.Add($fullDir) }
-            Write-Warning "Directory '$relDir' is locked by a running process (e.g. mapped std-store pack). Close running blood processes and re-run uninstall.ps1 to finish cleanup."
+        } elseif (Remove-BloodDirectoryItem -Root $resolvedRoot -DirPath $pd.Full) {
+            $removedFiles.Add($pd.Raw)
+        } elseif (-not (Test-BloodPathMissingSafe -ExtendedPath $pd.Ext)) {
+            if ($deferredSet.Add($pd.Ext)) { $deferredFiles.Add($pd.Full) }
+            Write-Warning "Directory '$($pd.Raw)' is locked by a running process (e.g. mapped std-store pack). Close running blood processes and re-run uninstall.ps1 to finish cleanup."
         }
     }
 
     # 5. Clean up remaining unlocked installer-owned tombstones outside bin\ (never arbitrary
     #    user files/dirs such as '.notes.old-draft\'); remove the manifest and uninstall.ps1
-    #    ONLY when no items were deferred. Delete the manifest first so a locked manifest
-    #    preserves uninstall.ps1 for retry, and restore it if removing uninstall.ps1 fails.
-    foreach ($tb in $otherTombstones) {
-        $tFull = $tb.Full
-        $tExt = Get-BloodNormalizedExtendedPath -Path $tFull
-        if ($null -eq (Get-BloodAttributesOrNull -Path $tExt)) { continue }
-        if ($deferredSet.Contains($tExt)) { continue }
-        try {
-            Remove-BloodPathForce -Root $resolvedRoot -Path $tExt
-        } catch {
-            if (Test-BloodPathMissingExtended -ExtendedPath $tExt) { continue }
-            if (-not (Test-BloodUninstallLockException -ErrorRecord $_)) { throw }
-            if ($deferredSet.Add($tExt)) { $deferredFiles.Add($tFull) }
-            Write-Warning "Could not remove '$tFull': $_"
-        }
-    }
-    foreach ($t in @(
-        @{ Dir = $shareBloodDir; Scope = "share-blood" },
-        @{ Dir = $resolvedRoot; Scope = "root" }
-    )) {
-        try {
-            foreach ($entryExt in (Get-BloodDirectoryEntriesExtended -DirPath $t.Dir)) {
-                $leaf = [System.IO.Path]::GetFileName($entryExt)
-                if (-not ($leaf.StartsWith('.') -and $leaf.Contains('.old-'))) { continue }
-                $entryAttrs = Get-BloodAttributesOrNull -Path $entryExt
-                if ($null -eq $entryAttrs) { continue }
-                $isDir = (($entryAttrs -band [System.IO.FileAttributes]::Directory) -ne 0)
-                if (-not (Test-BloodUninstallOwnedTombstoneItem -Name $leaf -IsDirectory $isDir -Scope $t.Scope -OwnedFiles $manifestOwnedFilesArr -OwnedDirs $manifestOwnedDirsArr)) {
-                    continue
-                }
-                if ($deferredSet.Contains($entryExt)) { continue }
-                $itemFull = Join-Path $t.Dir $leaf
-                try {
-                    Remove-BloodPathForce -Root $resolvedRoot -Path $entryExt
-                } catch {
-                    if (Test-BloodPathMissingExtended -ExtendedPath $entryExt) { continue }
-                    if (-not (Test-BloodUninstallLockException -ErrorRecord $_)) { throw }
-                    if ($deferredSet.Add($entryExt)) { $deferredFiles.Add($itemFull) }
-                    Write-Warning "Could not remove '$itemFull': $_"
-                }
-            }
-        } catch {
-            if (-not (Test-BloodUninstallLockException -ErrorRecord $_)) { throw }
-            $scanExt = Get-BloodNormalizedExtendedPath -Path $t.Dir
-            if (-not (Test-BloodPathMissingExtended -ExtendedPath $scanExt)) {
-                if ($deferredSet.Add($scanExt)) { $deferredFiles.Add($t.Dir) }
-                Write-Warning "Could not inspect '$($t.Dir)' for tombstones: $_"
-            }
-        }
-    }
+    #    ONLY when no items were deferred. Rename the manifest aside before removing uninstall.ps1
+    #    so a locked manifest preserves uninstall.ps1 and a failed uninstall.ps1 removal can move
+    #    the manifest back without delete-pending collisions.
+    [void](Invoke-BloodTombstoneSweep `
+        -Root $resolvedRoot `
+        -ManifestTombstones @($plan.OtherTombstones) `
+        -ScanScopes @(
+            @{ Dir = $shareBloodDir; Scope = "share-blood" },
+            @{ Dir = $resolvedRoot; Scope = "root" }
+        ) `
+        -OwnedFiles @($plan.OwnedFileRels) `
+        -OwnedDirs @($plan.OwnedDirRels) `
+        -DeferredSet $deferredSet `
+        -DeferredFiles $deferredFiles)
+
+    $manifestBackup = $null
+    $manifestBackupLeft = $false
     if ($deferredFiles.Count -eq 0) {
-        $manifestDeleted = $false
-        if ($null -ne (Get-BloodAttributesOrNull -Path $manifestExt)) {
+        if ($null -eq $plan.OwnedUninstall) {
+            [void](Remove-BloodPathOrDefer `
+                -Root $resolvedRoot `
+                -ExtendedPath $manifestExt `
+                -DisplayPath $manifestPath `
+                -DeferredSet $deferredSet `
+                -DeferredFiles $deferredFiles)
+        } else {
+            $manifestMoved = $false
+            $manifestBackup = New-BloodTombstonePath -ExtendedPath $manifestExt -DisplayPath $manifestPath -Stamp $ts -PreserveExtension
             try {
-                Remove-BloodPathForce -Root $resolvedRoot -Path $manifestExt
-                $manifestDeleted = $true
+                Assert-BloodOwnedPathChainSafe -Root $resolvedRoot -Path $manifestExt
+                $curManifestAttrs = Get-BloodAttributesOrNull -Path $manifestExt
+                if ($null -ne $curManifestAttrs) {
+                    if (($curManifestAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        throw "Refusing to uninstall: ownership manifest '$manifestPath' is a reparse point (junction or symlink), which is not supported."
+                    }
+                    Assert-BloodPathNotUnexpectedDirectory -Attributes $curManifestAttrs -DisplayPath $manifestPath
+                    [System.IO.File]::Move($manifestExt, $manifestBackup.ExtendedPath)
+                    $manifestMoved = $true
+                }
             } catch {
-                if (Test-BloodPathMissingExtended -ExtendedPath $manifestExt) {
-                    $manifestDeleted = $true
-                } elseif (Test-BloodUninstallLockException -ErrorRecord $_) {
+                $mErr = $_
+                if (Test-BloodPathMissingSafe -ExtendedPath $manifestExt) {
+                    $manifestMoved = $false
+                } elseif (Test-BloodUninstallLockException -ErrorRecord $mErr) {
                     if ($deferredSet.Add($manifestExt)) { $deferredFiles.Add($manifestPath) }
-                    Write-Warning "Could not remove '$manifestPath': $_"
+                    Write-Warning "Could not remove '$manifestPath': $mErr"
                 } else {
-                    throw
+                    throw $mErr
                 }
             }
-        }
-        if ($deferredFiles.Count -eq 0 -and $null -ne $ownedUninstallRel) {
-            $unFull = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath((Join-Path $resolvedRoot $ownedUninstallRel)))
-            $unExt = Get-BloodNormalizedExtendedPath -Path $unFull
-            if ($null -ne (Get-BloodAttributesOrNull -Path $unExt)) {
+
+            if ($deferredFiles.Count -eq 0) {
+                $un = $plan.OwnedUninstall
                 try {
-                    Remove-BloodPathForce -Root $resolvedRoot -Path $unExt
-                    $removedFiles.Add($ownedUninstallRel)
+                    if (Remove-BloodFileNonRecursive -Root $resolvedRoot -Path $un.Ext -DisplayPath $un.Raw) {
+                        $removedFiles.Add($un.Raw)
+                    }
                 } catch {
-                    if (-not (Test-BloodPathMissingExtended -ExtendedPath $unExt)) {
-                        if (-not (Test-BloodUninstallLockException -ErrorRecord $_)) {
-                            if ($manifestDeleted) {
-                                try { [System.IO.File]::WriteAllText($manifestExt, $manifestRaw, (New-Object System.Text.UTF8Encoding($false))) } catch {}
-                            }
-                            throw
-                        }
-                        if ($deferredSet.Add($unExt)) { $deferredFiles.Add($unFull) }
-                        if ($manifestDeleted) {
+                    $unErr = $_
+                    if (-not (Test-BloodPathMissingSafe -ExtendedPath $un.Ext)) {
+                        $restoreErr = $null
+                        if ($manifestMoved) {
                             try {
-                                [System.IO.File]::WriteAllText($manifestExt, $manifestRaw, (New-Object System.Text.UTF8Encoding($false)))
+                                [System.IO.File]::Move($manifestBackup.ExtendedPath, $manifestExt)
+                                $manifestMoved = $false
                             } catch {
-                                Write-Warning "Could not restore '$manifestPath' after failing to remove '$ownedUninstallRel': $_"
+                                $restoreErr = $_
                             }
                         }
-                        Write-Warning "Could not remove '$ownedUninstallRel': $_"
+                        if ($null -ne $restoreErr) {
+                            throw "Could not remove '$($un.Raw)' ($($unErr.Exception.Message)) and failed to restore ownership manifest '$manifestPath' ($($restoreErr.Exception.Message)). Manifest backup may remain at '$($manifestBackup.DisplayPath)'."
+                        }
+                        if (-not (Test-BloodUninstallLockException -ErrorRecord $unErr)) {
+                            throw $unErr
+                        }
+                        if ($deferredSet.Add($un.Ext)) { $deferredFiles.Add($un.Full) }
+                        Write-Warning "Could not remove '$($un.Raw)': $unErr"
+                    }
+                }
+            }
+
+            if ($deferredFiles.Count -eq 0 -and $manifestMoved) {
+                try {
+                    [void](Remove-BloodFileNonRecursive -Root $resolvedRoot -Path $manifestBackup.ExtendedPath -DisplayPath $manifestBackup.DisplayPath)
+                    $manifestMoved = $false
+                } catch {
+                    $mbErr = $_
+                    if (Test-BloodPathMissingSafe -ExtendedPath $manifestBackup.ExtendedPath) {
+                        $manifestMoved = $false
+                    } elseif (Test-BloodUninstallLockException -ErrorRecord $mbErr) {
+                        $manifestBackupLeft = $true
+                        if ($deferredSet.Add($manifestBackup.ExtendedPath)) { $deferredFiles.Add($manifestBackup.DisplayPath) }
+                        Write-Warning "Removed '$($plan.OwnedUninstall.Raw)', but could not remove manifest backup '$($manifestBackup.DisplayPath)': $mbErr"
+                    } else {
+                        throw $mbErr
                     }
                 }
             }
@@ -1251,6 +1652,8 @@ function Invoke-BloodUninstall {
 
     if ($rootRemoved) {
         Write-Host "Blood uninstalled cleanly from: $resolvedRoot"
+    } elseif ($manifestBackupLeft) {
+        Write-Host "Partially uninstalled Blood from: $resolvedRoot (removed uninstall.ps1, but could not remove manifest backup '$($manifestBackup.DisplayPath)'; remove it manually once unlocked)."
     } elseif ($deferredFiles.Count -gt 0) {
         Write-Host "Partially uninstalled Blood from: $resolvedRoot ($($deferredFiles.Count) locked item(s) deferred; kept uninstall.ps1 and .blood-install-manifest.json; close running blood processes and re-run uninstall.ps1 to finish cleanup)."
     } else {

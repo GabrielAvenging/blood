@@ -764,14 +764,33 @@ try {
     $atomicMapped = Join-Path $atomicSlot "mapped.pack"
     [System.IO.File]::WriteAllBytes($atomicMapped, [byte[]]@(9, 8, 7, 6))
     $atomicMmf = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($atomicMapped, [System.IO.FileMode]::Open, [NullString]::Value, 0, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
-    $atomicView = $atomicMmf.CreateViewAccessor(0, 0, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+    $atomicView = $null
+    $atomicDeferredTomb = $null
     try {
+        $atomicView = $atomicMmf.CreateViewAccessor(0, 0, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
         $atomicMapRes = Remove-BloodStdStoreDirectoryAtomic -Root $atomicRoot -DirPath $atomicSlot
-        Assert-True ((-not $atomicMapRes.Removed) -and ($atomicMapRes.DeferredPath -eq $atomicSlot)) "Remove-BloodStdStoreDirectoryAtomic defers slot when a child view is memory-mapped"
-        Assert-True (Test-Path -LiteralPath $atomicSibling) "Remove-BloodStdStoreDirectoryAtomic preserves sibling sysroot.k2 while a child view is mapped"
-    } finally {
-        $atomicView.Dispose()
+        Assert-True ((-not $atomicMapRes.Removed) -and ($atomicMapRes.DeferredPath -eq $atomicSlot)) "Remove-BloodStdStoreDirectoryAtomic defers slot while mapping handle is open"
+        Assert-True (Test-Path -LiteralPath $atomicSibling) "Remove-BloodStdStoreDirectoryAtomic preserves sibling sysroot.k2 while mapping handle is open"
+        # After closing the MemoryMappedFile handle while keeping the view alive, NTFS either
+        # removes the slot cleanly, defers the live slot intact, or defers its renamed tombstone.
         $atomicMmf.Dispose()
+        $atomicMmf = $null
+        $atomicViewOnlyRes = Remove-BloodStdStoreDirectoryAtomic -Root $atomicRoot -DirPath $atomicSlot
+        Assert-True ($atomicView.ReadByte(0) -eq 9) "Mapped view stays readable after disposing MemoryMappedFile handle during slot removal"
+        if ($atomicViewOnlyRes.Removed) {
+            Assert-True (-not (Test-Path -LiteralPath $atomicSlot)) "Handle-closed mapped view slot removal removed the slot cleanly"
+        } elseif ($atomicViewOnlyRes.DeferredPath -eq $atomicSlot) {
+            Assert-True (Test-Path -LiteralPath $atomicSibling) "Handle-closed mapped view deferral kept slot and sibling intact"
+        } else {
+            Assert-True ((-not (Test-Path -LiteralPath $atomicSlot)) -and (Test-Path -LiteralPath $atomicViewOnlyRes.DeferredPath)) "Handle-closed mapped view deferral moved live slot to deferred tombstone"
+            $atomicDeferredTomb = $atomicViewOnlyRes.DeferredPath
+        }
+    } finally {
+        if ($null -ne $atomicView) { $atomicView.Dispose() }
+        if ($null -ne $atomicMmf) { $atomicMmf.Dispose() }
+    }
+    if ($null -ne $atomicDeferredTomb) {
+        Remove-BloodPathForce -Root $atomicRoot -Path $atomicDeferredTomb
     }
     $atomicDone = Remove-BloodStdStoreDirectoryAtomic -Root $atomicRoot -DirPath $atomicSlot
     Assert-True ($atomicDone.Removed -and -not (Test-Path -LiteralPath $atomicSlot)) "Remove-BloodStdStoreDirectoryAtomic removes the slot after unlock"
@@ -804,47 +823,437 @@ try {
     Remove-BloodPathForce -Root $WorkDir -Path $atomicAncRoot
     Remove-BloodPathForce -Root $WorkDir -Path $atomicAncOutside
 
-    # Malformed std_store_slot (including leading whitespace + traversal) fails closed before mutating PATH
+    function Set-TestRegistryDenySetValue {
+        param(
+            [Parameter(Mandatory = $true)][string]$SubKey,
+            [Parameter(Mandatory = $true)][System.Security.AccessControl.RegistryAccessRule]$Rule,
+            [Parameter(Mandatory = $true)][bool]$Deny
+        )
+        $rights = [System.Security.AccessControl.RegistryRights]::ReadPermissions -bor [System.Security.AccessControl.RegistryRights]::ChangePermissions
+        $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $rights)
+        if ($null -eq $k) {
+            if ($Deny) { throw "Registry subkey not found: $SubKey" }
+            return
+        }
+        try {
+            $acl = $k.GetAccessControl()
+            if ($Deny) {
+                $acl.AddAccessRule($Rule)
+            } else {
+                $acl.RemoveAccessRuleAll($Rule)
+            }
+            $k.SetAccessControl($acl)
+        } finally {
+            $k.Dispose()
+        }
+    }
+
+    function Set-TestPathDenyRule {
+        param(
+            [Parameter(Mandatory = $true)][string]$Path,
+            [Parameter(Mandatory = $true)][System.Security.AccessControl.FileSystemRights]$Rights,
+            [Parameter(Mandatory = $true)][bool]$Deny
+        )
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($user, $Rights, "Deny")
+        $acl = Get-Acl -LiteralPath $Path
+        if ($Deny) {
+            $acl.AddAccessRule($rule)
+        } else {
+            $acl.RemoveAccessRuleAll($rule)
+        }
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
+
+    # Test-BloodUninstallLockException excludes path-too-long and not-found errors (including wrapped)
+    $mkErr = {
+        param([System.Exception]$Ex)
+        New-Object System.Management.Automation.ErrorRecord($Ex, "TestErr", [System.Management.Automation.ErrorCategory]::NotSpecified, $null)
+    }
+    Assert-True (Test-BloodUninstallLockException -ErrorRecord (& $mkErr (New-Object System.IO.IOException "sharing violation"))) "Lock classifier accepts IOException"
+    Assert-True (Test-BloodUninstallLockException -ErrorRecord (& $mkErr (New-Object System.UnauthorizedAccessException "access denied"))) "Lock classifier accepts UnauthorizedAccessException"
+    Assert-True (-not (Test-BloodUninstallLockException -ErrorRecord (& $mkErr (New-Object System.IO.PathTooLongException "too long")))) "Lock classifier excludes PathTooLongException"
+    Assert-True (-not (Test-BloodUninstallLockException -ErrorRecord (& $mkErr (New-Object System.IO.FileNotFoundException "missing file")))) "Lock classifier excludes FileNotFoundException"
+    Assert-True (-not (Test-BloodUninstallLockException -ErrorRecord (& $mkErr (New-Object System.IO.DirectoryNotFoundException "missing dir")))) "Lock classifier excludes DirectoryNotFoundException"
+    Assert-True (-not (Test-BloodUninstallLockException -ErrorRecord (& $mkErr (New-Object System.IO.IOException("outer", (New-Object System.IO.PathTooLongException "inner")))))) "Lock classifier excludes IOException wrapping PathTooLongException"
+
+    # Malformed std_store_slot (whitespace, traversal, trailing dots, non-string) fails closed before mutating PATH
     $badSlotRoot = Join-Path $WorkDir "uninstall-bad-slot"
-    New-Item -ItemType Directory -Force -Path (Join-Path $badSlotRoot "bin") | Out-Null
-    [System.IO.File]::WriteAllText((Join-Path $badSlotRoot "bin\blood.exe"), "exe")
-    $badSlotManifest = [ordered]@{
-        schema_version = 1
-        product = "blood"
-        version = "0.0.1"
-        std_store_slot = " ..\..\..\x"
-        path_updated = $true
-        owned_files = @("bin\blood.exe")
-        owned_dirs = @()
-        owned_tombstones = @()
-    }
-    [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), ($badSlotManifest | ConvertTo-Json -Depth 4))
-    $badSlotThrew = $false
+    $badSlotBin = Join-Path $badSlotRoot "bin"
+    $badSlotShare = Join-Path $badSlotRoot "share\blood"
+    $badSlotRegSubKey = "Software\BloodInstallerBadSlot-" + [guid]::NewGuid().ToString('N')
+    New-Item -ItemType Directory -Force -Path $badSlotBin, $badSlotShare | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $badSlotBin "blood.exe"), "exe")
+    [System.IO.File]::WriteAllText((Join-Path $badSlotShare "keep.txt"), "keep")
     try {
-        [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -EnvRegistrySubKey $testRegSubKey)
-    } catch {
-        if ($_.Exception.Message -match 'std_store_slot') { $badSlotThrew = $true }
+        $bsk = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($badSlotRegSubKey)
+        try {
+            $bsk.SetValue("Path", "%SystemRoot%\system32;$badSlotBin", [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        } finally {
+            $bsk.Dispose()
+        }
+        $badSlotCases = @(" ..\..\..\x", ".", "..", "...", ". .", "std-store-custom.", " std-store-ok", "std-store-ok ", "   ", "std-store.current")
+        foreach ($badSlotVal in $badSlotCases) {
+            $badSlotManifest = [ordered]@{
+                schema_version = 1
+                product = "blood"
+                version = "0.0.1"
+                std_store_slot = $badSlotVal
+                path_updated = $true
+                owned_files = @("bin\blood.exe")
+                owned_dirs = @()
+                owned_tombstones = @()
+            }
+            [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), ($badSlotManifest | ConvertTo-Json -Depth 4))
+            $badSlotThrew = $false
+            try {
+                [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -EnvRegistrySubKey $badSlotRegSubKey)
+            } catch {
+                if ($_.Exception.Message -match 'std_store_slot') { $badSlotThrew = $true }
+            }
+            Assert-True $badSlotThrew "Invoke-BloodUninstall rejects malformed std_store_slot='$badSlotVal' in preflight"
+            Assert-True ((Test-Path -LiteralPath (Join-Path $badSlotBin "blood.exe")) -and (Test-Path -LiteralPath (Join-Path $badSlotShare "keep.txt"))) "Malformed std_store_slot='$badSlotVal' left bin\blood.exe and share\blood\keep.txt untouched"
+            $bsSnap = Get-RegistryPathSnapshot -SubKey $badSlotRegSubKey
+            Assert-True ($bsSnap.Value.IndexOf($badSlotBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Malformed std_store_slot='$badSlotVal' left seeded isolated PATH untouched"
+        }
+
+        # Null/non-object manifest and non-string product fail with clean Refusing to uninstall
+        foreach ($badJson in @("null", "[]", '[{"product":"blood"}]', '{"product":["blood"]}')) {
+            [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), $badJson)
+            $badJsonThrew = $false
+            try {
+                [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -NoPathUpdate)
+            } catch {
+                if ($_.Exception.Message -match 'Refusing to uninstall') { $badJsonThrew = $true }
+            }
+            Assert-True $badJsonThrew "Invoke-BloodUninstall rejects malformed manifest JSON '$badJson'"
+        }
+        [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), '{"product":"blood","std_store_slot":["std-store-ok"]}')
+        $badSlotArrThrew = $false
+        try {
+            [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -NoPathUpdate)
+        } catch {
+            if ($_.Exception.Message -match 'std_store_slot') { $badSlotArrThrew = $true }
+        }
+        Assert-True $badSlotArrThrew "Invoke-BloodUninstall rejects non-string array std_store_slot"
+
+        # Unexpected non-empty directory at an owned_files path fails closed before mutating PATH
+        $unexpectedDir = Join-Path $badSlotBin "bdev.exe"
+        New-Item -ItemType Directory -Force -Path $unexpectedDir | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $unexpectedDir "user-keep.txt"), "keep-dir")
+        $dirFileManifest = [ordered]@{
+            schema_version = 1
+            product = "blood"
+            version = "0.0.1"
+            path_updated = $true
+            owned_files = @("bin\blood.exe", "bin\bdev.exe")
+            owned_dirs = @()
+            owned_tombstones = @()
+        }
+        [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), ($dirFileManifest | ConvertTo-Json -Depth 4))
+        $dirFileThrew = $false
+        try {
+            [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -EnvRegistrySubKey $badSlotRegSubKey)
+        } catch {
+            if ($_.Exception.Message -match 'expected file') { $dirFileThrew = $true }
+        }
+        Assert-True $dirFileThrew "Invoke-BloodUninstall rejects unexpected directory at owned_files path before mutating PATH"
+        Assert-True ((Test-Path -LiteralPath (Join-Path $unexpectedDir "user-keep.txt")) -and (Test-Path -LiteralPath (Join-Path $badSlotBin "blood.exe"))) "Unexpected directory refusal preserved directory contents and bin\blood.exe"
+        $dfSnap = Get-RegistryPathSnapshot -SubKey $badSlotRegSubKey
+        Assert-True ($dfSnap.Value.IndexOf($badSlotBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Unexpected directory refusal left isolated PATH untouched"
+        Remove-BloodPathForce -Root $WorkDir -Path $unexpectedDir
+
+        # Unexpected directory at a root-level owned_tombstones path also fails closed before mutating PATH
+        $unexpectedTombDir = Join-Path $badSlotRoot ".LICENSE.old-20261212T010203456Z"
+        New-Item -ItemType Directory -Force -Path $unexpectedTombDir | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $unexpectedTombDir "tomb-keep.txt"), "keep-tomb")
+        $dirTombManifest = [ordered]@{
+            schema_version = 1; product = "blood"; version = "0.0.1"; path_updated = $true
+            owned_files = @("bin\blood.exe"); owned_dirs = @(); owned_tombstones = @(".LICENSE.old-20261212T010203456Z")
+        }
+        [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), ($dirTombManifest | ConvertTo-Json -Depth 4))
+        $dirTombThrew = $false
+        try {
+            [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -EnvRegistrySubKey $badSlotRegSubKey)
+        } catch {
+            if ($_.Exception.Message -match 'expected file') { $dirTombThrew = $true }
+        }
+        Assert-True $dirTombThrew "Invoke-BloodUninstall rejects unexpected directory at root-level owned_tombstones before mutating PATH"
+        Assert-True (Test-Path -LiteralPath (Join-Path $unexpectedTombDir "tomb-keep.txt")) "Root-level tombstone directory refusal preserved directory contents"
+        $dtSnap = Get-RegistryPathSnapshot -SubKey $badSlotRegSubKey
+        Assert-True ($dtSnap.Value.IndexOf($badSlotBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Root-level tombstone directory refusal left isolated PATH untouched"
+        Remove-BloodPathForce -Root $WorkDir -Path $unexpectedTombDir
+
+        # owned_dirs=@("bin") is rejected even when no bin\blood*.exe entry is declared
+        $binOnlyManifest = [ordered]@{
+            schema_version = 1; product = "blood"; version = "0.0.1"; path_updated = $true
+            owned_files = @(); owned_dirs = @("bin"); owned_tombstones = @()
+        }
+        [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), ($binOnlyManifest | ConvertTo-Json -Depth 4))
+        $binOnlyThrew = $false
+        try {
+            [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -EnvRegistrySubKey $badSlotRegSubKey)
+        } catch {
+            if ($_.Exception.Message -match 'conflicting manifest') { $binOnlyThrew = $true }
+        }
+        Assert-True $binOnlyThrew "Invoke-BloodUninstall rejects owned_dirs=bin even without a declared bin\blood*.exe"
+
+        # Conflicting ancestor owned_dirs / owned_tombstones (share, share\blood, bin) are rejected before mutating PATH
+        $ancSlot = "std-store-0.0.1-abcdef012345"
+        New-Item -ItemType Directory -Force -Path (Join-Path $badSlotShare $ancSlot) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $badSlotShare "$ancSlot\sysroot.k2"), "sysroot")
+        [System.IO.File]::WriteAllText((Join-Path $badSlotShare "std-store.current"), "$ancSlot`n")
+        foreach ($ancCase in @(
+            @{ Dirs = @("share"); Tombs = @(); Label = "owned_dirs=share" },
+            @{ Dirs = @("share\blood"); Tombs = @(); Label = "owned_dirs=share\blood" },
+            @{ Dirs = @("bin"); Tombs = @(); Label = "owned_dirs=bin" },
+            @{ Dirs = @(); Tombs = @("share\blood"); Label = "owned_tombstones=share\blood" },
+            @{ Dirs = @(); Tombs = @("share"); Label = "owned_tombstones=share" }
+        )) {
+            $ancManifest = [ordered]@{
+                schema_version = 1
+                product = "blood"
+                version = "0.0.1"
+                std_store_slot = $ancSlot
+                path_updated = $true
+                owned_files = @("bin\blood.exe", "share\blood\std-store.current")
+                owned_dirs = $ancCase.Dirs
+                owned_tombstones = $ancCase.Tombs
+            }
+            [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), ($ancManifest | ConvertTo-Json -Depth 4))
+            $ancThrew = $false
+            try {
+                [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -EnvRegistrySubKey $badSlotRegSubKey)
+            } catch {
+                if ($_.Exception.Message -match 'conflicting manifest') { $ancThrew = $true }
+            }
+            Assert-True $ancThrew "Invoke-BloodUninstall rejects ancestor entry ($($ancCase.Label)) in preflight"
+            Assert-True (Test-Path -LiteralPath (Join-Path $badSlotShare "$ancSlot\sysroot.k2")) "Ancestor refusal ($($ancCase.Label)) preserved std-store slot"
+            $ancSnap = Get-RegistryPathSnapshot -SubKey $badSlotRegSubKey
+            Assert-True ($ancSnap.Value.IndexOf($badSlotBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Ancestor refusal ($($ancCase.Label)) left isolated PATH untouched"
+        }
+
+        # Non-Environment subkey removal omits WM_SETTINGCHANGE from log message
+        $quietManifest = [ordered]@{
+            schema_version = 1; product = "blood"; version = "0.0.1"; path_updated = $true
+            owned_files = @("bin\blood.exe", "uninstall.ps1"); owned_dirs = @(); owned_tombstones = @()
+        }
+        Copy-Item -LiteralPath $uninstallScript -Destination (Join-Path $badSlotRoot "uninstall.ps1")
+        [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), ($quietManifest | ConvertTo-Json -Depth 4))
+        $quietRun = Invoke-PwshSubprocess -Arguments @("-File", (Join-Path $badSlotRoot "uninstall.ps1"), "-InstallRoot", $badSlotRoot, "-EnvRegistrySubKey", $badSlotRegSubKey)
+        $quietOut = ConvertTo-NormalizedProcessOutput ($quietRun.Stdout + $quietRun.Stderr)
+        Assert-True ($quietRun.ExitCode -eq 0 -and ($quietOut -match 'Removed Blood bin entry from user PATH') -and ($quietOut -notmatch 'WM_SETTINGCHANGE')) "Non-Environment subkey uninstall logs PATH removal without claiming WM_SETTINGCHANGE broadcast"
+    } finally {
+        try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($badSlotRegSubKey, $false) } catch {}
+        Remove-BloodPathForce -Root $WorkDir -Path $badSlotRoot
     }
-    Assert-True $badSlotThrew "Invoke-BloodUninstall rejects malformed whitespace-padded traversal std_store_slot in preflight"
-    Assert-True (Test-Path -LiteralPath (Join-Path $badSlotRoot "bin\blood.exe")) "Malformed std_store_slot refusal left bin\blood.exe untouched"
-    $badSlotDotDot = [ordered]@{
-        schema_version = 1
-        product = "blood"
-        version = "0.0.1"
-        std_store_slot = ".."
-        path_updated = $false
-        owned_files = @("bin\blood.exe")
-        owned_dirs = @()
-        owned_tombstones = @()
-    }
-    [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), ($badSlotDotDot | ConvertTo-Json -Depth 4))
-    $badSlotDotDotThrew = $false
+
+    # Remove-BloodFileNonRecursive rejects real directories and unlinks directory junctions without touching targets
+    $fnrRoot = Join-Path $WorkDir "fnr-root"
+    $fnrTarget = Join-Path $WorkDir "fnr-target"
+    New-Item -ItemType Directory -Force -Path $fnrRoot, $fnrTarget, (Join-Path $fnrRoot "real-dir") | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $fnrRoot "real-dir\stay.txt"), "stay")
+    [System.IO.File]::WriteAllText((Join-Path $fnrTarget "stay.txt"), "stay")
+    $fnrJunc = Join-Path $fnrRoot "dir-link"
+    & $env:ComSpec /c "mklink /J `"$fnrJunc`" `"$fnrTarget`"" | Out-Null
     try {
-        [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -NoPathUpdate)
-    } catch {
-        if ($_.Exception.Message -match 'std_store_slot') { $badSlotDotDotThrew = $true }
+        $fnrDirThrew = $false
+        try {
+            [void](Remove-BloodFileNonRecursive -Root $fnrRoot -Path (Join-Path $fnrRoot "real-dir"))
+        } catch {
+            if ($_.Exception.Message -match 'expected file') { $fnrDirThrew = $true }
+        }
+        Assert-True $fnrDirThrew "Remove-BloodFileNonRecursive refuses real directory"
+        Assert-True (Test-Path -LiteralPath (Join-Path $fnrRoot "real-dir\stay.txt")) "Remove-BloodFileNonRecursive preserved real directory contents"
+        Assert-True (Remove-BloodFileNonRecursive -Root $fnrRoot -Path $fnrJunc) "Remove-BloodFileNonRecursive unlinks directory junction"
+        Assert-True ((-not (Test-Path -LiteralPath $fnrJunc)) -and (Test-Path -LiteralPath (Join-Path $fnrTarget "stay.txt"))) "Remove-BloodFileNonRecursive removed junction link without touching target"
+    } finally {
+        if (Test-Path -LiteralPath $fnrJunc) { try { [System.IO.Directory]::Delete((ConvertTo-BloodExtendedPath -Path $fnrJunc), $false) } catch {} }
+        Remove-BloodPathForce -Root $WorkDir -Path $fnrRoot
+        Remove-BloodPathForce -Root $WorkDir -Path $fnrTarget
     }
-    Assert-True $badSlotDotDotThrew "Invoke-BloodUninstall rejects std_store_slot='..' in preflight"
+
+    # Reparse-point manifest and Get-BloodDirectoryEntriesExtended on a junction fail closed
+    $rpRoot = Join-Path $WorkDir "rp-manifest-root"
+    $rpTarget = Join-Path $WorkDir "rp-manifest-target"
+    New-Item -ItemType Directory -Force -Path $rpRoot, $rpTarget | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $rpTarget "secret.txt"), "secret")
+    $rpManifest = Join-Path $rpRoot ".blood-install-manifest.json"
+    & $env:ComSpec /c "mklink /J `"$rpManifest`" `"$rpTarget`"" | Out-Null
+    try {
+        $rpEnumThrew = $false
+        try {
+            [void](Get-BloodDirectoryEntriesExtended -DirPath $rpManifest)
+        } catch {
+            if ($_.Exception.Message -match 'reparse point') { $rpEnumThrew = $true }
+        }
+        Assert-True $rpEnumThrew "Get-BloodDirectoryEntriesExtended refuses to enumerate a reparse point"
+        $rpManThrew = $false
+        try {
+            [void](Invoke-BloodUninstall -InstallRoot $rpRoot -NoPathUpdate)
+        } catch {
+            if ($_.Exception.Message -match 'reparse point') { $rpManThrew = $true }
+        }
+        Assert-True $rpManThrew "Invoke-BloodUninstall rejects reparse-point manifest before reading"
+    } finally {
+        if (Test-Path -LiteralPath $rpManifest) { try { [System.IO.Directory]::Delete((ConvertTo-BloodExtendedPath -Path $rpManifest), $false) } catch {} }
+        Remove-BloodPathForce -Root $WorkDir -Path $rpRoot
+        Remove-BloodPathForce -Root $WorkDir -Path $rpTarget
+    }
+
+    # Case-insensitive tombstone prefilter sweeps uppercase .OLD- tombstones
+    $ciRoot = Join-Path $WorkDir "ci-tomb-root"
+    $ciBin = Join-Path $ciRoot "bin"
+    New-Item -ItemType Directory -Force -Path $ciBin | Out-Null
+    $ciTomb = Join-Path $ciBin ".BLOOD.OLD-20261212T010203456Z.EXE"
+    [System.IO.File]::WriteAllText($ciTomb, "old")
+    Copy-Item -LiteralPath $uninstallScript -Destination (Join-Path $ciRoot "uninstall.ps1")
+    [System.IO.File]::WriteAllText((Join-Path $ciRoot ".blood-install-manifest.json"), ([ordered]@{
+        schema_version = 1; product = "blood"; version = "0.0.1"; path_updated = $false
+        owned_files = @("bin\blood.exe", "uninstall.ps1"); owned_dirs = @(); owned_tombstones = @()
+    } | ConvertTo-Json -Depth 4))
+    $ciRes = Invoke-BloodUninstall -InstallRoot $ciRoot -NoPathUpdate
+    Assert-True ($ciRes.DeferredCount -eq 0 -and -not (Test-Path -LiteralPath $ciRoot)) "Case-insensitive tombstone sweep removes uppercase .BLOOD.OLD-*.EXE"
+
+    # Unreadable bin\ (ListDirectory denied) defers std-store cleanup, then finishes cleanly once restored
+    $ubRoot = Join-Path $WorkDir "unreadable-bin-root"
+    $ubBin = Join-Path $ubRoot "bin"
+    $ubSlot = "std-store-0.0.1-abcdef012345"
+    $ubSlotDir = Join-Path $ubRoot "share\blood\$ubSlot"
+    $ubPtr = Join-Path $ubRoot "share\blood\std-store.current"
+    $ubManifest = Join-Path $ubRoot ".blood-install-manifest.json"
+    $ubUninstall = Join-Path $ubRoot "uninstall.ps1"
+    New-Item -ItemType Directory -Force -Path $ubBin, $ubSlotDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $ubSlotDir "sysroot.k2"), "sysroot")
+    [System.IO.File]::WriteAllText($ubPtr, "$ubSlot`n")
+    Copy-Item -LiteralPath $uninstallScript -Destination $ubUninstall
+    [System.IO.File]::WriteAllText($ubManifest, ([ordered]@{
+        schema_version = 1; product = "blood"; version = "0.0.1"; std_store_slot = $ubSlot; path_updated = $false
+        owned_files = @("bin\blood.exe", "share\blood\std-store.current", "uninstall.ps1")
+        owned_dirs = @("share\blood\$ubSlot"); owned_tombstones = @()
+    } | ConvertTo-Json -Depth 4))
+    try {
+        Set-TestPathDenyRule -Path $ubBin -Rights ([System.Security.AccessControl.FileSystemRights]::ListDirectory) -Deny $true
+        $ubRun1 = Invoke-PwshSubprocess -Arguments @("-File", $ubUninstall, "-NoPathUpdate")
+        $ubOut1 = ConvertTo-NormalizedProcessOutput ($ubRun1.Stdout + $ubRun1.Stderr)
+        Assert-True ($ubRun1.ExitCode -eq 0 -and $ubOut1 -match 'deferring std-store cleanup') "Unreadable bin\ exits 0 and warns that std-store cleanup is deferred"
+        Assert-True ((Test-Path -LiteralPath $ubPtr) -and (Test-Path -LiteralPath (Join-Path $ubSlotDir "sysroot.k2"))) "Unreadable bin\ preserves std-store.current and std-store slot"
+        Assert-True ((Test-Path -LiteralPath $ubManifest) -and (Test-Path -LiteralPath $ubUninstall)) "Unreadable bin\ preserves manifest and uninstall.ps1"
+    } finally {
+        Set-TestPathDenyRule -Path $ubBin -Rights ([System.Security.AccessControl.FileSystemRights]::ListDirectory) -Deny $false
+    }
+    $ubRun2 = Invoke-PwshSubprocess -Arguments @("-File", $ubUninstall, "-NoPathUpdate")
+    Assert-True ($ubRun2.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $ubRoot)) "Retry after restoring bin\ ListDirectory removes install root cleanly"
+
+    # Delete-locked uninstall.ps1 restores the renamed manifest cleanly and succeeds on retry
+    $luRoot = Join-Path $WorkDir "locked-uninstall-root"
+    $luManifest = Join-Path $luRoot ".blood-install-manifest.json"
+    $luUninstall = Join-Path $luRoot "uninstall.ps1"
+    New-Item -ItemType Directory -Force -Path $luRoot | Out-Null
+    Copy-Item -LiteralPath $uninstallScript -Destination $luUninstall
+    $luManifestText = ([ordered]@{
+        schema_version = 1; product = "blood"; version = "0.0.1"; path_updated = $false
+        owned_files = @("uninstall.ps1"); owned_dirs = @(); owned_tombstones = @()
+    } | ConvertTo-Json -Depth 4)
+    [System.IO.File]::WriteAllText($luManifest, $luManifestText)
+    $luStream = [System.IO.File]::Open($luUninstall, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $luRun1 = Invoke-PwshSubprocess -Arguments @("-File", $luUninstall, "-NoPathUpdate")
+        $luOut1 = ConvertTo-NormalizedProcessOutput ($luRun1.Stdout + $luRun1.Stderr)
+        Assert-True ($luRun1.ExitCode -eq 0) "Delete-locked uninstall.ps1 exits 0 after restoring manifest"
+        Assert-True ((Test-Path -LiteralPath $luUninstall) -and (Test-Path -LiteralPath $luManifest) -and ([System.IO.File]::ReadAllText($luManifest) -eq $luManifestText)) "Delete-locked uninstall.ps1 restored exact manifest and kept uninstall.ps1"
+        Assert-True (@(Get-ChildItem -LiteralPath $luRoot -Filter "..blood-install-manifest.old-*" -Force -ErrorAction SilentlyContinue).Count -eq 0) "Delete-locked uninstall.ps1 left no stray manifest backup file"
+        Assert-True ($luOut1 -match 'kept uninstall\.ps1 and \.blood-install-manifest\.json') "Delete-locked uninstall.ps1 reports both files kept"
+    } finally {
+        $luStream.Dispose()
+    }
+    $luRun2 = Invoke-PwshSubprocess -Arguments @("-File", $luUninstall, "-NoPathUpdate")
+    Assert-True ($luRun2.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $luRoot)) "Retry after unlocking uninstall.ps1 removes both files and install root"
+
+    # Get-BloodAttributesOrNull lock throw on uninstall.ps1 stays inside restore try/catch and restores the manifest
+    $raRoot = Join-Path $WorkDir "getattrs-throw-uninstall-root"
+    $raManifest = Join-Path $raRoot ".blood-install-manifest.json"
+    $raUninstall = Join-Path $raRoot "uninstall.ps1"
+    $raDriver = Join-Path $WorkDir "getattrs-throw-driver.ps1"
+    New-Item -ItemType Directory -Force -Path $raRoot | Out-Null
+    Copy-Item -LiteralPath $uninstallScript -Destination $raUninstall
+    [System.IO.File]::WriteAllText($raManifest, $luManifestText)
+    $raScript = @"
+param([string]`$ScriptPath, [string]`$RootPath)
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+. `$ScriptPath
+`$script:OrigGetAttrs = (Get-Item function:Get-BloodAttributesOrNull).ScriptBlock
+function Get-BloodAttributesOrNull {
+    param([string]`$Path)
+    if (`$Path.EndsWith('\uninstall.ps1', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw (New-Object System.UnauthorizedAccessException 'simulated ReadAttributes denied')
+    }
+    return (& `$script:OrigGetAttrs -Path `$Path)
+}
+[void](Invoke-BloodUninstall -InstallRoot `$RootPath -NoPathUpdate)
+"@
+    [System.IO.File]::WriteAllText($raDriver, $raScript)
+    try {
+        $raRunAttr = Invoke-PwshSubprocess -Arguments @("-File", $raDriver, "-ScriptPath", $uninstallScript, "-RootPath", $raRoot)
+        Assert-True ($raRunAttr.ExitCode -eq 0) "Get-BloodAttributesOrNull lock throw on uninstall.ps1 exits 0 after restoring manifest"
+        Assert-True ((Test-Path -LiteralPath $raManifest) -and ([System.IO.File]::ReadAllText($raManifest) -eq $luManifestText) -and (Test-Path -LiteralPath $raUninstall)) "Get-BloodAttributesOrNull lock throw on uninstall.ps1 stays inside restore try/catch and keeps both files"
+        Assert-True (@(Get-ChildItem -LiteralPath $raRoot -Filter "..blood-install-manifest.old-*" -Force -ErrorAction SilentlyContinue).Count -eq 0) "Get-BloodAttributesOrNull lock throw left no stray manifest backup file"
+    } finally {
+        Remove-Item -LiteralPath $raDriver -Force -ErrorAction SilentlyContinue
+    }
+    $raRun2 = Invoke-PwshSubprocess -Arguments @("-File", $uninstallScript, "-InstallRoot", $raRoot, "-NoPathUpdate")
+    Assert-True ($raRun2.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $raRoot)) "Retry after Get-BloodAttributesOrNull lock throw removes install root"
+
+    # Failed manifest restore must exit non-zero with an accurate message (never exit 0)
+    $frRoot = Join-Path $WorkDir "failed-restore-root"
+    $frManifest = Join-Path $frRoot ".blood-install-manifest.json"
+    $frUninstall = Join-Path $frRoot "uninstall.ps1"
+    $frDriver = Join-Path $WorkDir "failed-restore-driver.ps1"
+    New-Item -ItemType Directory -Force -Path $frRoot | Out-Null
+    Copy-Item -LiteralPath $uninstallScript -Destination $frUninstall
+    [System.IO.File]::WriteAllText($frManifest, $luManifestText)
+    $frScript = @"
+param([string]`$ScriptPath, [string]`$RootPath, [string]`$ManifestPath)
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+. `$ScriptPath
+`$script:BlockManifestPath = `$ManifestPath
+`$script:OrigRemove = (Get-Item function:Remove-BloodFileNonRecursive).ScriptBlock
+function Remove-BloodFileNonRecursive {
+    param([string]`$Root, [string]`$Path, [string]`$DisplayPath = '')
+    if (`$Path.EndsWith('\uninstall.ps1', [System.StringComparison]::OrdinalIgnoreCase)) {
+        [void](New-Item -ItemType Directory -Force -Path `$script:BlockManifestPath)
+        throw (New-Object System.UnauthorizedAccessException 'simulated delete denied')
+    }
+    return (& `$script:OrigRemove -Root `$Root -Path `$Path -DisplayPath `$DisplayPath)
+}
+[void](Invoke-BloodUninstall -InstallRoot `$RootPath -NoPathUpdate)
+"@
+    [System.IO.File]::WriteAllText($frDriver, $frScript)
+    try {
+        $frRun = Invoke-PwshSubprocess -Arguments @("-File", $frDriver, "-ScriptPath", $uninstallScript, "-RootPath", $frRoot, "-ManifestPath", $frManifest)
+        $frOut = ConvertTo-NormalizedProcessOutput ($frRun.Stdout + $frRun.Stderr)
+        Assert-True ($frRun.ExitCode -ne 0) "Failed manifest restore exits non-zero"
+        Assert-True (($frOut -match 'uninstall\.ps1') -and ($frOut -match 'restore') -and ($frOut -notmatch 'kept uninstall\.ps1 and \.blood-install-manifest\.json')) "Failed manifest restore reports an accurate error without claiming both files were kept"
+        Assert-True ((Test-Path -LiteralPath $frUninstall) -and (@(Get-ChildItem -LiteralPath $frRoot -Filter "..blood-install-manifest.old-*" -Force -ErrorAction SilentlyContinue).Count -eq 1)) "Failed manifest restore leaves uninstall.ps1 and manifest backup intact"
+    } finally {
+        Remove-BloodPathForce -Root $WorkDir -Path $frRoot
+        Remove-Item -LiteralPath $frDriver -Force -ErrorAction SilentlyContinue
+    }
+
+    # Install root with a space and trailing backslash exercises Invoke-PwshSubprocess quoting
+    $spaceRoot = Join-Path $WorkDir "install space root"
+    New-Item -ItemType Directory -Force -Path (Join-Path $spaceRoot "bin") | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $spaceRoot "bin\blood.exe"), "exe")
+    Copy-Item -LiteralPath $uninstallScript -Destination (Join-Path $spaceRoot "uninstall.ps1")
+    [System.IO.File]::WriteAllText((Join-Path $spaceRoot ".blood-install-manifest.json"), ([ordered]@{
+        schema_version = 1; product = "blood"; version = "0.0.1"; path_updated = $false
+        owned_files = @("bin\blood.exe", "uninstall.ps1"); owned_dirs = @(); owned_tombstones = @()
+    } | ConvertTo-Json -Depth 4))
+    $spaceRun = Invoke-PwshSubprocess -Arguments @("-File", (Join-Path $spaceRoot "uninstall.ps1"), "-InstallRoot", ($spaceRoot + "\"), "-NoPathUpdate")
+    Assert-True ($spaceRun.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $spaceRoot)) "Uninstall succeeds for install root with space and trailing backslash"
 
     # K2 proof mtimes gate slot reuse exactly (UTC ticks), reject empty/V1/broken slots, work beyond MAX_PATH.
     $k2u = Join-Path $WorkDir "k2-unit"
@@ -2080,7 +2489,6 @@ try {
     $retryProc = $null
     $retryCurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
     $retryDenyRule = New-Object System.Security.AccessControl.RegistryAccessRule($retryCurrentUser, "SetValue", "Deny")
-    $aclRights = [System.Security.AccessControl.RegistryRights]::ReadPermissions -bor [System.Security.AccessControl.RegistryRights]::ChangePermissions
     try {
         $rrk = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($retryRegSubKey)
         try {
@@ -2160,14 +2568,7 @@ try {
         $retryProc = $null
         Assert-True $retryExited "Mock blood.exe exited cleanly after stop signal"
 
-        $aclKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($retryRegSubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $aclRights)
-        try {
-            $aclObj = $aclKey.GetAccessControl()
-            $aclObj.AddAccessRule($retryDenyRule)
-            $aclKey.SetAccessControl($aclObj)
-        } finally {
-            $aclKey.Dispose()
-        }
+        Set-TestRegistryDenySetValue -SubKey $retryRegSubKey -Rule $retryDenyRule -Deny $true
 
         # Uninstall without -NoPathUpdate must fail before deleting manifest, uninstall.ps1, or remaining files.
         $retryUn2 = Invoke-PwshSubprocess -Arguments @(
@@ -2184,14 +2585,7 @@ try {
         Assert-True ($regWhileDenied.Value.IndexOf($retryBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Isolated PATH still contains Blood bin after denied registry write"
 
         # Restore write access and rerun with trailing backslash on -InstallRoot -> finishes cleanly.
-        $aclKey2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($retryRegSubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $aclRights)
-        try {
-            $aclObj2 = $aclKey2.GetAccessControl()
-            $aclObj2.RemoveAccessRuleAll($retryDenyRule)
-            $aclKey2.SetAccessControl($aclObj2)
-        } finally {
-            $aclKey2.Dispose()
-        }
+        Set-TestRegistryDenySetValue -SubKey $retryRegSubKey -Rule $retryDenyRule -Deny $false
 
         $retryUn3 = Invoke-PwshSubprocess -Arguments @(
             "-File", $retryUninstall,
@@ -2221,14 +2615,7 @@ try {
         } finally {
             $rrkClean.Dispose()
         }
-        $aclKey3 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($retryRegSubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $aclRights)
-        try {
-            $aclObj3 = $aclKey3.GetAccessControl()
-            $aclObj3.AddAccessRule($retryDenyRule)
-            $aclKey3.SetAccessControl($aclObj3)
-        } finally {
-            $aclKey3.Dispose()
-        }
+        Set-TestRegistryDenySetValue -SubKey $retryRegSubKey -Rule $retryDenyRule -Deny $true
         $roUn = Invoke-PwshSubprocess -Arguments @(
             "-File", (Join-Path $roRoot "uninstall.ps1"),
             "-InstallRoot", $roRoot,
@@ -2237,14 +2624,7 @@ try {
         Assert-True ($roUn.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $roRoot)) "Uninstall succeeds when SetValue is denied and PATH no longer contains Blood bin"
 
         # Standalone #3145: fresh install with denied SetValue keeps bin\blood.exe and manifest across retries.
-        $aclKey4 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($retryRegSubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $aclRights)
-        try {
-            $aclObj4 = $aclKey4.GetAccessControl()
-            $aclObj4.RemoveAccessRuleAll($retryDenyRule)
-            $aclKey4.SetAccessControl($aclObj4)
-        } finally {
-            $aclKey4.Dispose()
-        }
+        Set-TestRegistryDenySetValue -SubKey $retryRegSubKey -Rule $retryDenyRule -Deny $false
         $aclOnlyRoot = Join-Path $WorkDir "install-acl-only"
         $aclOnlyInst = Invoke-PwshSubprocess -Arguments @(
             "-File", $installScript,
@@ -2255,14 +2635,7 @@ try {
             "-EnvRegistrySubKey", $retryRegSubKey
         )
         Assert-True ($aclOnlyInst.ExitCode -eq 0) "Standalone ACL test install exits 0"
-        $aclKey5 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($retryRegSubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $aclRights)
-        try {
-            $aclObj5 = $aclKey5.GetAccessControl()
-            $aclObj5.AddAccessRule($retryDenyRule)
-            $aclKey5.SetAccessControl($aclObj5)
-        } finally {
-            $aclKey5.Dispose()
-        }
+        Set-TestRegistryDenySetValue -SubKey $retryRegSubKey -Rule $retryDenyRule -Deny $true
         $aclOnlyUn1 = Invoke-PwshSubprocess -Arguments @(
             "-File", (Join-Path $aclOnlyRoot "uninstall.ps1"),
             "-InstallRoot", $aclOnlyRoot,
@@ -2275,20 +2648,15 @@ try {
             "-EnvRegistrySubKey", $retryRegSubKey
         )
         Assert-True ($aclOnlyUn2.ExitCode -ne 0 -and (ConvertTo-NormalizedProcessOutput ($aclOnlyUn2.Stdout + $aclOnlyUn2.Stderr)) -notmatch 'ownership manifest not found') "Repeat uninstall with denied SetValue still reports registry error instead of missing manifest"
-        $aclKey6 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($retryRegSubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $aclRights)
-        try {
-            $aclObj6 = $aclKey6.GetAccessControl()
-            $aclObj6.RemoveAccessRuleAll($retryDenyRule)
-            $aclKey6.SetAccessControl($aclObj6)
-        } finally {
-            $aclKey6.Dispose()
-        }
+        Set-TestRegistryDenySetValue -SubKey $retryRegSubKey -Rule $retryDenyRule -Deny $false
         $aclOnlyUn3 = Invoke-PwshSubprocess -Arguments @(
             "-File", (Join-Path $aclOnlyRoot "uninstall.ps1"),
             "-InstallRoot", $aclOnlyRoot,
             "-EnvRegistrySubKey", $retryRegSubKey
         )
         Assert-True ($aclOnlyUn3.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $aclOnlyRoot)) "Standalone ACL retry after restoring write access removes install root"
+        $regAfterAclOnly = Get-RegistryPathSnapshot -SubKey $retryRegSubKey
+        Assert-True ($regAfterAclOnly.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString -and $regAfterAclOnly.Value -eq "%SystemRoot%\system32") "Standalone ACL retry removed Blood bin and preserved REG_EXPAND_SZ"
 
         # Locked manifest held open with FileShare.Read preserves uninstall.ps1 so retry completes cleanly.
         $lmRoot = Join-Path $WorkDir "install-locked-manifest"
@@ -2310,22 +2678,79 @@ try {
         }
         $lmUn2 = Invoke-PwshSubprocess -Arguments @("-File", (Join-Path $lmRoot "uninstall.ps1"), "-NoPathUpdate")
         Assert-True ($lmUn2.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $lmRoot)) "Retry uninstall after unlocking manifest removes both and install root"
+
+        # Overlapping owned_files, owned_dirs, and owned_tombstones (plus ancestor rejection) against a running blood.exe
+        $ovRoot = Join-Path $WorkDir "install-overlap-running"
+        $ovInst = Invoke-PwshSubprocess -Arguments @(
+            "-File", $installScript,
+            "-ArchivePath", $pkg2.ArchivePath,
+            "-ChecksumsPath", $pkg2.ChecksumsPath,
+            "-InstallRoot", $ovRoot,
+            "-SkipDoctor",
+            "-NoPathUpdate"
+        )
+        Assert-True ($ovInst.ExitCode -eq 0) "Overlap running-exe test install exits 0"
+        $ovBlood = Join-Path $ovRoot "bin\blood.exe"
+        $ovPtr = Join-Path $ovRoot "share\blood\std-store.current"
+        $ovSlotDir = Join-Path $ovRoot "share\blood\$v2Slot"
+        $ovManifestPath = Join-Path $ovRoot ".blood-install-manifest.json"
+        $ovUninstall = Join-Path $ovRoot "uninstall.ps1"
+        $ovSlotRel = "share\blood\$v2Slot"
+        $ovSysroot = Join-Path $ovSlotDir "sysroot.k2"
+        $ovSysrootBefore = [System.IO.File]::ReadAllText($ovSysroot)
+        $ovNestedSentinel = Join-Path $ovSlotDir "k2-std\overlap-sentinel.txt"
+        New-Item -ItemType Directory -Force -Path (Join-Path $ovSlotDir "k2-std") | Out-Null
+        [System.IO.File]::WriteAllText($ovNestedSentinel, "sentinel")
+        $ovOrigManifest = [System.IO.File]::ReadAllText($ovManifestPath) | ConvertFrom-Json
+        $ovOrigManifest.owned_files = @(@($ovOrigManifest.owned_files) + @("$ovSlotRel\sysroot.k2"))
+        $ovOrigManifest.owned_dirs = @(@($ovOrigManifest.owned_dirs) + @("$ovSlotRel\k2-std"))
+        $ovOrigManifest.owned_tombstones = @($ovSlotRel, "$ovSlotRel\sysroot.k2", "share\blood\std-store.current")
+        $ovManifestJson = ($ovOrigManifest | ConvertTo-Json -Depth 4)
+        [System.IO.File]::WriteAllText($ovManifestPath, $ovManifestJson)
+        $ovReady = Join-Path $WorkDir "ov-blood.ready"
+        $ovStop = Join-Path $WorkDir "ov-blood.stop"
+        $ovPsi = New-Object System.Diagnostics.ProcessStartInfo
+        $ovPsi.FileName = $ovBlood
+        $ovPsi.Arguments = "--hold-lock `"$ovReady`" `"$ovStop`""
+        $ovPsi.WorkingDirectory = $WorkDir
+        $ovPsi.UseShellExecute = $false
+        $ovPsi.CreateNoWindow = $true
+        $retryProc = [System.Diagnostics.Process]::Start($ovPsi)
+        for ($w = 0; $w -lt 100 -and -not (Test-Path -LiteralPath $ovReady); $w++) { Start-Sleep -Milliseconds 25 }
+        Assert-True ((Test-Path -LiteralPath $ovReady) -and (-not $retryProc.HasExited)) "Overlap mock blood.exe is running"
+
+        $ovUn1 = Invoke-PwshSubprocess -Arguments @("-File", $ovUninstall, "-InstallRoot", $ovRoot, "-NoPathUpdate")
+        Assert-True ($ovUn1.ExitCode -eq 0) "Uninstall with overlapping owned_files/owned_dirs/owned_tombstones exits 0 while blood.exe runs"
+        Assert-True ((Test-Path -LiteralPath $ovPtr) -and (Test-Path -LiteralPath $ovSysroot) -and ([System.IO.File]::ReadAllText($ovSysroot) -eq $ovSysrootBefore) -and (Test-Path -LiteralPath $ovNestedSentinel)) "Overlapping manifest collections preserve std-store.current, slot, and nested k2-std while blood.exe runs"
+        Assert-True ((Test-Path -LiteralPath $ovManifestPath) -and (Test-Path -LiteralPath $ovUninstall)) "Overlapping manifest collections preserve manifest and uninstall.ps1 while blood.exe runs"
+
+        # Ancestor owned_dirs entry while blood.exe tombstone is running is refused before touching std-store
+        $ovAncObj = [ordered]@{
+            schema_version = 1; product = "blood"; version = "0.0.2"; std_store_slot = $v2Slot; path_updated = $false
+            owned_files = @("bin\blood.exe", "share\blood\std-store.current", "uninstall.ps1")
+            owned_dirs = @("share\blood", $ovSlotRel); owned_tombstones = @("share")
+        }
+        [System.IO.File]::WriteAllText($ovManifestPath, ($ovAncObj | ConvertTo-Json -Depth 4))
+        $ovAncRun = Invoke-PwshSubprocess -Arguments @("-File", $ovUninstall, "-InstallRoot", $ovRoot, "-NoPathUpdate")
+        Assert-True ($ovAncRun.ExitCode -ne 0 -and (Test-Path -LiteralPath $ovSysroot) -and (Test-Path -LiteralPath $ovPtr)) "Ancestor owned_dirs/owned_tombstones refused while blood.exe runs without deleting std-store"
+
+        [System.IO.File]::WriteAllText($ovManifestPath, $ovManifestJson)
+        [System.IO.File]::WriteAllText($ovStop, "stop")
+        $ovExited = $retryProc.WaitForExit(5000)
+        if (-not $ovExited) { try { $retryProc.Kill() } catch {} }
+        $retryProc.Dispose()
+        $retryProc = $null
+        Assert-True $ovExited "Overlap mock blood.exe exited cleanly"
+
+        $ovUn2 = Invoke-PwshSubprocess -Arguments @("-File", $ovUninstall, "-InstallRoot", $ovRoot, "-NoPathUpdate")
+        Assert-True ($ovUn2.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $ovRoot)) "Retry uninstall with overlapping manifest removes root after blood.exe exits"
     } finally {
         if ($null -ne $retryProc) {
             if (-not $retryProc.HasExited) { try { $retryProc.Kill() } catch {} }
             $retryProc.Dispose()
         }
         try {
-            $cleanupKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($retryRegSubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $aclRights)
-            if ($null -ne $cleanupKey) {
-                try {
-                    $cleanupAcl = $cleanupKey.GetAccessControl()
-                    $cleanupAcl.RemoveAccessRuleAll($retryDenyRule)
-                    $cleanupKey.SetAccessControl($cleanupAcl)
-                } finally {
-                    $cleanupKey.Dispose()
-                }
-            }
+            Set-TestRegistryDenySetValue -SubKey $retryRegSubKey -Rule $retryDenyRule -Deny $false
             [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($retryRegSubKey, $false)
         } catch {}
     }

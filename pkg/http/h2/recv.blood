@@ -407,6 +407,7 @@ priv fn h2_grpc_frame(mut c: H2Conn, frame_kind: Option<H2FrameKind>, flags: H2F
             if p.len() > 0u64 && p.len() <= 64u64 {
                 let hit: u8 = h2_grpc_cache_lookup(c, p, 0u64, p.len(), gn0, cnt0, cap0)
                 if hit < 4u8 {
+                    hpack_begin_block(mut c.decoder, p.len())
                     let hc = c.grpc_hdr_cache[hit.to_u64()]
                     c.grpc_hdr_last = hit
                     let head = H2GrpcHead {
@@ -425,9 +426,15 @@ priv fn h2_grpc_frame(mut c: H2Conn, frame_kind: Option<H2FrameKind>, flags: H2F
                 }
             }
             let decoded: (H2GrpcHead, H2Meta) = try {
-                hpack_grpc_decode(mut c.decoder, p, c.cfg.max_header_fields, c.cfg.max_header_list, id, end, mut c.grpc_scratch)?
+                // Ignored streams still need compression synchronization, but no fields.
+                let ignored = h2_discard_after_goaway(c, id) || (!is_idle_req && h2_recently_reset(c, id))
+                let max_fields = if ignored { 0 } else { c.cfg.max_header_fields }
+                hpack_grpc_decode(mut c.decoder, p, max_fields, c.cfg.max_header_list, id, end, mut c.grpc_scratch)?
             } catch {
-                _ => { fail h2_error(0, .Compression) }
+                err => match err {
+                    .WorkLimit => fail h2_error(0, .EnhanceYourCalm),
+                    .Compression | .ListTooLarge => fail h2_error(0, .Compression),
+                },
             }
             let (head, meta) = decoded
             if p.len() > 0 && p.len() <= 64 && (p[0] & 0xe0u8) != 0x20u8 {
@@ -633,6 +640,7 @@ pub fn H2Conn.try_grpc_unary(
     if dlen_u32 > c.recv_window || dlen_u32 > h2_stream_limit(c.cfg) { return H2GrpcUnary {} }
 
     // Commit request & emit batched connection WINDOW_UPDATE if crossing 50%.
+    hpack_begin_block(mut c.decoder, hlen)
     c.grpc_hdr_last = cslot
     c.last_request = id
     c.frames_received += if d_flags == 0x01u8 { 2u64 } else { 3u64 }
@@ -844,26 +852,30 @@ priv fn h2_fragment(mut c: H2Conn, block: H2Block, flags: H2Flags, fragment: [u8
         return .None
     }
     c.block = .None
-    // Decode *before* deciding whether this is a closed or refused stream.
-    // Otherwise the next valid stream could use an unknown dynamic index.
+    // Synchronize HPACK even for ignored streams and promises, without materializing fields
+    // that will be discarded. Otherwise a later stream could use an unknown dynamic index.
     // A complete single-frame field block decodes directly from the input slice;
     // only multi-frame HEADERS+CONTINUATION blocks need the compressed scratch buffer.
+    let locally_reset = h2_recently_reset(c, block.id)
+    let ignored = locally_reset || block.promise is .Some { .. } || h2_discard_after_goaway(c, block.id)
+    let max_fields = if ignored { 0 } else { c.cfg.max_header_fields }
     let decoded = if c.compressed.len() == 0 {
-        try hpack_decode_limits(mut c.decoder, fragment, c.cfg.max_header_fields, c.cfg.max_header_list, false)
+        try hpack_decode_limits(mut c.decoder, fragment, max_fields, c.cfg.max_header_list, .Deferred)
     } else {
         c.compressed.push_bytes(fragment)
-        let done = try hpack_decode_limits(mut c.decoder, c.compressed.view_of(), c.cfg.max_header_fields, c.cfg.max_header_list, false)
+        let done = try hpack_decode_limits(mut c.decoder, c.compressed.view_of(), max_fields, c.cfg.max_header_list, .Deferred)
         c.compressed.truncate_zeroize(0)
         done
     }
     if decoded is .Err(.Compression) { fail h2_error(0, .Compression) }
+    if decoded is .Err(.WorkLimit) { fail h2_error(0, .EnhanceYourCalm) }
     if block.promise is .Some(id) {
         // A promise needs a parent stream that is still open, or one we locally reset: a promise
         // on a retired stream is STREAM_CLOSED, not a new exchange (RFC 9113 §6.6).
         let parent_open: bool = if h2_find(c, block.id) is .Some(i) {
             !(c.streams[i].incoming is .Complete)
         } else { false }
-        if !parent_open && !h2_recently_reset(c, block.id) { fail h2_error(0, .StreamClosed) }
+        if !parent_open && !locally_reset { fail h2_error(0, .StreamClosed) }
         h2_note_reset(mut c)?
         h2_note_local_reset(mut c, id)
         h2_control(mut out, .RstStream, id, h2_number(.Cancel))
@@ -872,7 +884,7 @@ priv fn h2_fragment(mut c: H2Conn, block: H2Block, flags: H2Flags, fragment: [u8
     let id = block.id
     // A locally reset stream is remembered before parity so in-flight fields on a promise we
     // cancelled are ignored. An unpromised even stream is still a client's connection error.
-    if h2_recently_reset(c, id) { return .None }
+    if locally_reset { return .None }
     if c.role is .Client && id & 1 == 0 { fail h2_error(0, .Protocol) }
     let slot = if h2_find(c, id) is .Some(i) {
         i

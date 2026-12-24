@@ -1125,6 +1125,130 @@ test "HTTP/2 receive_grpc rejects pseudo order duplicate pseudo and over-limit h
     assert swire3.len() == 13 && swire3.byte(3) == 3u8 && swire3.byte(12) == 11u8
 }
 
+test "HTTP/2 gRPC shares HPACK work across fast and fragmented blocks on a reset stream" {
+    let (_client, server) = h2_s_pair(H2Config.streaming(), H2Config.streaming())?
+    let wire = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let name = std.text.repeat("x", 4063)
+    let initial = std.bytes.Bytes.new()
+    hpack_encode(h2_t_req_fields("/svc/Method", 1), false, mut initial)
+    initial.push_byte(0x40)
+    hpack_put_str(mut initial, name)
+    hpack_put_str(mut initial, "a")
+    h2_t_push_headers(mut wire, 1, H2Flags.none().with_end_headers(), initial)
+    let at: u64 = 0
+    assert server.receive_grpc(wire.view_of(), mut at, mut out)? is .GrpcHeaders { .. }
+    server.cancel(1, mut out)
+    wire.clear()
+    out.clear()
+
+    let churn = std.bytes.Bytes.new()
+    for _i in 0..20 { churn.push_bytes([0x7e, 1, 'b']) }
+    h2_prefix(mut wire, .Headers, H2Flags.none(), 1, 1)
+    wire.push_byte(0x7e)
+    h2_prefix(mut wire, .Continuation, H2Flags.none().with_end_headers(), 1, churn.len() - 1)
+    wire.push_bytes(churn.view_range(1, churn.len()))
+    let live = std.bytes.Bytes.new()
+    hpack_encode(h2_t_req_fields("/svc/Method", 1), false, mut live)
+    live.push_byte(0xbe)
+    h2_t_push_headers(mut wire, 3, H2Flags.none().with_end_headers(), live)
+    at = 0
+    let .GrpcHeaders { head } = server.receive_grpc(wire.view_of(), mut at, mut out)? else { assert false; return }
+    assert head.stream == 3 && head.status_err_kind == H2_GRPC_ERR_OK
+    assert h2_text(head.custom_fields, name)? == "b"
+
+    wire.clear()
+    out.clear()
+    at = 0
+    h2_t_push_headers(mut wire, 1, H2Flags.none().with_end_headers(), churn)
+    assert (try server.receive_grpc(wire.view_of(), mut at, mut out)) is .Err(H2Error { stream: 0, code: .EnhanceYourCalm })
+    assert out.len() == 17 && out.byte(3) == 7 && out.byte(16) == 11
+}
+
+@derive(Copy)
+priv enum H2CreditPath { Cached, Fragmented, Unary, UnaryMiss }
+
+test "HTTP/2 credits cached, fragmented and fused gRPC headers exactly once" {
+    for route in [H2CreditPath.Cached, .Fragmented, .Unary, .UnaryMiss] {
+        let (_client, server) = h2_s_pair(H2Config.streaming(), H2Config.streaming())?
+        let wire = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let initial = std.bytes.Bytes.new()
+        hpack_encode(h2_t_req_fields("/svc/Method", 1), false, mut initial)
+        h2_t_inc_name(mut initial, std.text.repeat("x", 3010), "")
+        h2_t_push_headers(mut wire, 1, H2Flags.none().with_end_headers(), initial)
+        let at: u64 = 0
+        assert server.receive_grpc(wire.view_of(), mut at, mut out)? is .GrpcHeaders { .. }
+        assert server.send_grpc_ok(1, b"", mut out)?
+        server.cancel(1, mut out)
+        wire.clear()
+        out.clear()
+
+        // Leave little credit without completing any streams, then prime the read-only cache.
+        let drain = std.bytes.Bytes.new()
+        for _i in 0..45 { h2_t_inc_indexed(mut drain, 62, "") }
+        h2_t_push_headers(mut wire, 1, H2Flags.none().with_end_headers(), drain)
+        h2_t_push_headers(mut wire, 3, H2Flags.none().with_end_headers(), h2_t_req_prime_block("/svc/Echo"))
+        h2_t_push_headers(mut wire, 5, H2Flags.none().with_end_headers(), h2_t_req_indexed_block())
+        at = 0
+        for id in [3u32, 5] {
+            let .GrpcHeaders { head } = server.receive_grpc(wire.view_of(), mut at, mut out)? else { assert false; return }
+            assert head.stream == id && head.status_err_kind == H2_GRPC_ERR_OK
+        }
+        assert at == wire.len()
+        wire.clear()
+
+        let indexed = h2_t_req_indexed_block()
+        if route is .Fragmented {
+            h2_prefix(mut wire, .Headers, H2Flags.none(), 7, 1)
+            wire.push_byte(indexed.byte(0))
+            h2_prefix(mut wire, .Continuation, H2Flags.none().with_end_headers(), 7, indexed.len() - 1)
+            wire.push_bytes(indexed.view_range(1, indexed.len()))
+        } else {
+            h2_t_push_headers(mut wire, 7, H2Flags.none().with_end_headers(), indexed)
+        }
+        h2_prefix(mut wire, .Data, H2Flags.none().with_end_stream(), 7, 6)
+        wire.push_byte(0)
+        wire.push_u32_be(1)
+        wire.push_byte('a')
+        at = 0
+        if route is .Unary {
+            let result = server.try_grpc_unary(wire.view_of(), mut at, 1, mut out)
+            assert result.ok && result.stream == 7
+            server.abort_grpc_unary(7, result.frame_pos, mut out)
+        } else {
+            if route is .UnaryMiss {
+                for _i in 0..8 {
+                    let result = server.try_grpc_unary(wire.view_of(), mut at, 0, mut out)
+                    assert !result.ok && at == 0 && out.len() == 0
+                }
+            }
+            let .GrpcHeaders { head } = server.receive_grpc(wire.view_of(), mut at, mut out)? else { assert false; return }
+            assert head.stream == 7 && head.status_err_kind == H2_GRPC_ERR_OK
+            assert server.receive_grpc(wire.view_of(), mut at, mut out)? is .DataSlice { stream: 7, .. }
+        }
+        assert at == wire.len()
+        wire.clear()
+
+        // Four copies of the long name fit only if stream 7 earned its 9 wire bytes of credit.
+        let last = h2_t_req_indexed_block()
+        h2_t_inc_indexed(mut last, 69, "")
+        for _i in 0..3 { h2_t_inc_indexed(mut last, 62, "") }
+        h2_t_push_headers(mut wire, 1, H2Flags.none().with_end_headers(), last)
+        at = 0
+        assert server.receive_grpc(wire.view_of(), mut at, mut out)? is .None
+        assert at == wire.len()
+        wire.clear()
+
+        // Repeated speculation must not have earned enough credit for a fifth copy.
+        let extra = std.bytes.Bytes.new()
+        h2_t_inc_indexed(mut extra, 62, "")
+        h2_t_push_headers(mut wire, 1, H2Flags.none().with_end_headers(), extra)
+        at = 0
+        assert (try server.receive_grpc(wire.view_of(), mut at, mut out)) is .Err(H2Error { stream: 0, code: .EnhanceYourCalm })
+    }
+}
+
 test "HTTP/2 try_grpc_unary fuses cached HEADERS+DATA, supports 2-frame DATA, abort, invalidation, lazy release, and has_complete_frame" {
     let (_client, server) = h2_s_pair(H2Config.streaming(), H2Config.streaming())?
     let swire = std.bytes.Bytes.new()

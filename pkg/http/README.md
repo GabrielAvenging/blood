@@ -198,6 +198,7 @@ Call `socket.next(deadline)` until streams complete; match replies by stream ID.
 
 - Buffered defaults: 256 active streams, 1 MiB per body, 8 MiB queued body bytes per direction; streaming uses explicit credit and caller-owned events/output.
 - Frames are at most 16 KiB; field blocks permit 64 KiB compressed and decoded including HPACK overhead, 128 fields and 64 continuations; `Hpack` decoder: 4 KiB dynamic table and RFC 7541 Huffman; `Hpack` encoder: static indices and uncompressed never-indexed literals with a zero-sized dynamic table.
+- An oversized field list normally resets only its stream while HPACK stays synchronized. To bound decoder work, copying dynamic names for incremental indexing spends a connection-wide allowance: 128 KiB of burst, 64 bytes per compressed byte decoded and 4 KiB per cleanly completed stream, with at most 128 KiB saved between blocks. Exhaustion closes the connection with `ENHANCE_YOUR_CALM`, including for ignored/reset streams; fully indexed fields do not spend this allowance.
 - Push is disabled; no HTTP/1.1 Upgrade to h2c, CONNECT tunnel, priority tree or automatic fallback; gRPC framing/metadata/compression live outside `pkg/http`; no transparent content decompression.
 
 ## TLS 1.3, package shape and tests

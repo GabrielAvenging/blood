@@ -284,26 +284,41 @@ priv const TI_SAVED_CAP: u64 = 256;
 /// overlong CSI triggers `c.fin == 2` and transitions into bounded `CsiDrain`.
 priv const TI_SAVED_MAX: u64 = TI_CSI_MAX + 1;
 
-priv fn ti_interrupt(input: [u8], mut d: Decoder, at: u64, lead: TiLead, now: u64) -> Event {
-    // A prefix longer than `Decoder.saved` cannot be an interrupted key: leave it unsaved rather
-    // than overrunning the 256-byte array.
+/// Saves `input[d.at..at]` into `d.saved` when it fits without overrunning the 256-byte buffer.
+priv fn ti_save_prefix(input: [u8], mut d: Decoder, at: u64) {
     if at > d.at && at - d.at <= TI_SAVED_CAP && d.saved_len <= TI_SAVED_CAP - (at - d.at) {
         for i in d.at..at { d.saved[d.saved_len] = input[i]; d.saved_len += 1 }
     }
+}
+
+/// Saves any interrupted key prefix before `at` and enters `InputMode.String` for `kind` anchored
+/// at `now`, resetting `d.string_ready`.
+priv fn ti_enter_string(input: [u8], mut d: Decoder, at: u64, kind: ReplyKind, now: u64) {
+    ti_save_prefix(input, mut d, at)
     d.at = at
+    d.mode = .String { kind, deadline: ti_deadline_add(now, REPLY_TIMEOUT_NS) }
+    d.scan = at + ti_reply_prefix(kind).len()
+    d.string_ready = false
+}
+
+priv fn ti_interrupt(input: [u8], mut d: Decoder, at: u64, lead: TiLead, now: u64) -> Event {
     match lead {
         .String { kind } => {
-            d.mode = .String { kind, deadline: ti_deadline_add(now, REPLY_TIMEOUT_NS) }
-            d.scan = at + ti_reply_prefix(kind).len()
+            ti_enter_string(input, mut d, at, kind, now)
             ti_string(input, mut d, kind)
         },
         .Report { ev, end, proto, is_cpr, resumed } => {
+            ti_save_prefix(input, mut d, at)
             d.at = end
             if resumed { d.resumed = true }
             ti_set_meta(mut d, ti_span(at, end), proto, is_cpr, ti_span(0, 0))
             ev
         },
-        _ => .None,
+        _ => {
+            ti_save_prefix(input, mut d, at)
+            d.at = at
+            .None
+        },
     }
 }
 
@@ -330,7 +345,9 @@ priv fn ti_stream_key(input: [u8], mut d: Decoder, final: bool, now: u64, truste
 
 /// Expires any active `InputMode.String`, `InputMode.Paste`, or `InputMode.CsiDrain` whose nonzero
 /// `deadline <= now` by discarding bytes already scanned (`d.scan` or `seen`, never bytes from a
-/// later read) and returning to `InputMode.Key`. Streaming pastes (`deadline == 0`) never expire.
+/// later read) and returning to `InputMode.Key`. Streaming pastes (`deadline == 0`) never expire,
+/// and an `InputMode.String` with an already-latched terminator (`string_ready`) is not expired
+/// until decoded.
 pub fn decoder_expire(mut d: Decoder, now: u64) {
     match d.mode {
         .String { kind: _, deadline } => if !d.string_ready && deadline != 0 && now >= deadline {
@@ -379,7 +396,7 @@ priv fn ti_next_event_at(
     if !(d.mode is .Key) {
         ti_clamp(mut d, input.len())
         decoder_expire(mut d, now)
-    } else if d.at > input.len() || d.scan > input.len() || d.saved_len > TI_SAVED_CAP || d.paste_seg_n > 0 || d.paste_streaming {
+    } else if d.at > input.len() || d.scan > input.len() || d.saved_len > TI_SAVED_CAP || d.paste_seg_n > 0 || d.paste_streaming || d.string_ready {
         ti_clamp(mut d, input.len())
     }
     if ti_at_needs_compact(d) {
@@ -651,24 +668,32 @@ priv fn ti_starts_host_report(bytes: [u8]) -> bool {
     c.marker == 61 && c.inter == 0 && c.fin == 't' && (c.p0 == 48 || c.p0 == 49)
 }
 
+/// Scans `input[d.at..]` (up to `TI_SAVED_MAX`) for the first embedded `ESC` whose non-`Key`
+/// `ti_lead` interrupts an incomplete key prefix; returns `.None` if no such `ESC` exists or an
+/// earlier key completes before it.
+priv fn ti_find_lead(d: Decoder, input: [u8]) -> Option<(u64, TiLead)> {
+    if !(d.mode is .Key) || d.at >= input.len() { return .None }
+    let start: u64 = d.at
+    let room: u64 = TI_SAVED_MAX - std.num.min(d.saved_len, TI_SAVED_CAP)
+    let end: u64 = std.num.min(input.len(), start + room)
+    loop (i: u64 = start) {
+        let hit: u64 = if i < end && input[i] == 27 { i } else { std.bytes.find_byte(input, i, end, 27) }
+        if hit >= end { break .None }
+        let k: TiPiece = ti_key_piece(d, input[start..hit], false, false)
+        if !(k.ev is .None) { break .None }
+        let lead: TiLead = ti_lead(input, hit, false, d.form, false, d.options)
+        if lead is .Key { continue(hit + 1) }
+        break .Some((hit, lead))
+    }
+}
+
 /// Whether `ti_stream_key` on `prev` (`d.mode is .Key`) stalls on a `TiLead.Wait` prefix that
 /// commits to `TiLead.String` when `final = true` (e.g. `ESC ] 1`, `ESC P 1`), ignoring any
 /// queued Kitty text scalars so `ti_decode_step` can promote overdue prefixes while draining them.
 priv fn ti_has_promotable_str_at(d: Decoder, prev: [u8]) -> bool {
-    if !(d.mode is .Key) || d.at >= prev.len() { return false }
-    let start: u64 = d.at
-    let room: u64 = TI_SAVED_MAX - std.num.min(d.saved_len, TI_SAVED_CAP)
-    let end: u64 = std.num.min(prev.len(), start + room)
-    loop (i: u64 = start) {
-        let hit: u64 = if i < end && prev[i] == 27 { i } else { std.bytes.find_byte(prev, i, end, 27) }
-        if hit >= end { break false }
-        let k: TiPiece = ti_key_piece(d, prev[start..hit], false, false)
-        if !(k.ev is .None) { break false }
-        match ti_lead(prev, hit, false, d.form, false, d.options) {
-            .Wait => break ti_lead(prev, hit, true, d.form, false, d.options) is .String { .. },
-            .Key => continue(hit + 1),
-            _ => break false,
-        }
+    match ti_find_lead(d, prev) {
+        .Some((hit, .Wait)) => ti_lead(prev, hit, true, d.form, false, d.options) is .String { .. },
+        _ => false,
     }
 }
 
@@ -690,28 +715,8 @@ priv fn ti_compact_stream(mut d: Decoder, mut buf: std.bytes.Bytes, mut observed
 /// (without completing an earlier key), enters `InputMode.String` anchored at `now` so queued
 /// Kitty text drains cannot delay the string's absolute expiry.
 priv fn ti_commit_queued_string(input: [u8], mut d: Decoder, now: u64) {
-    if !(d.mode is .Key) || d.at >= input.len() { return }
-    let start: u64 = d.at
-    let room: u64 = TI_SAVED_MAX - std.num.min(d.saved_len, TI_SAVED_CAP)
-    let end: u64 = std.num.min(input.len(), start + room)
-    loop (i: u64 = start) {
-        let hit: u64 = if i < end && input[i] == 27 { i } else { std.bytes.find_byte(input, i, end, 27) }
-        if hit >= end { break }
-        let k: TiPiece = ti_key_piece(d, input[start..hit], false, false)
-        if !(k.ev is .None) { break }
-        match ti_lead(input, hit, false, d.form, false, d.options) {
-            .String { kind } => {
-                if hit > d.at && hit - d.at <= TI_SAVED_CAP && d.saved_len <= TI_SAVED_CAP - (hit - d.at) {
-                    for j in d.at..hit { d.saved[d.saved_len] = input[j]; d.saved_len += 1 }
-                }
-                d.at = hit
-                d.mode = .String { kind, deadline: ti_deadline_add(now, REPLY_TIMEOUT_NS) }
-                d.scan = hit + ti_reply_prefix(kind).len()
-                break
-            },
-            .Key => continue(hit + 1),
-            _ => break,
-        }
+    if ti_find_lead(d, input) is .Some((hit, .String { kind })) {
+        ti_enter_string(input, mut d, hit, kind, now)
     }
 }
 
@@ -816,6 +821,46 @@ priv fn ti_streaming_paste_host_report(
     .Some(rep_ev)
 }
 
+/// Pops one queued Kitty text scalar from `d.text` and, on untrusted reads that appended new
+/// bytes, advances overdue promotable prefixes, expires overdue strings, commits newly arrived
+/// string prefixes, and scans non-terminating string payload before updating `observed`/`deadline`.
+priv fn ti_drain_queued_text(
+    bytes: [u8],
+    mut d: Decoder,
+    mut observed: u64,
+    mut deadline: u64,
+    now: u64,
+    trusted_report: bool,
+) -> Event {
+    if !(d.mode is .Key) || d.at > bytes.len() || d.scan > bytes.len() || d.saved_len > TI_SAVED_CAP || d.paste_seg_n > 0 || d.paste_streaming || d.string_ready {
+        ti_clamp(mut d, bytes.len())
+    }
+    let obs: u64 = std.num.min(observed, bytes.len())
+    let prev: [u8] = bytes[0..obs]
+    let ev: Event = next_event_at(prev, mut d, false, now)
+    if !(ev is .None) && !trusted_report && observed != bytes.len() && !ti_at_needs_compact(d) {
+        if d.mode is .Key && deadline != 0 && now >= deadline && ti_has_promotable_str_at(d, prev) {
+            let _ = ti_stream_key(prev, mut d, true, deadline, false)
+        }
+        if d.mode is .String { .. } {
+            decoder_expire(mut d, now)
+        }
+        if d.mode is .Key && !ti_at_needs_compact(d) {
+            ti_commit_queued_string(bytes, mut d, now)
+        }
+        if d.mode is .String { kind, deadline: str_due } {
+            if !d.string_ready && (str_due == 0 || now < str_due) {
+                ti_scan_string_payload(bytes, mut d, kind)
+            }
+        }
+        if !ti_at_needs_compact(d) {
+            observed = bytes.len()
+            deadline = decoder_deadline(d, bytes.len(), false, now)
+        }
+    }
+    ev
+}
+
 priv fn ti_decode_step(
     bytes: [u8],
     mut d: Decoder,
@@ -826,34 +871,10 @@ priv fn ti_decode_step(
 ) -> Event {
     let unchanged: bool = observed == bytes.len()
     if d.text_i < d.text_n {
-        let obs: u64 = std.num.min(observed, bytes.len())
-        let prev: [u8] = bytes[0..obs]
-        let ev: Event = next_event_at(prev, mut d, false, now)
-        if !(ev is .None) {
-            if !trusted_report && observed != bytes.len() {
-                if !ti_at_needs_compact(d) {
-                    if d.mode is .Key && deadline != 0 && now >= deadline && ti_has_promotable_str_at(d, prev) {
-                        let _ = ti_stream_key(prev, mut d, true, deadline, false)
-                    }
-                    if d.mode is .String { .. } {
-                        decoder_expire(mut d, now)
-                    }
-                    if d.mode is .Key && !ti_at_needs_compact(d) {
-                        ti_commit_queued_string(bytes, mut d, now)
-                    }
-                    if d.mode is .String { kind, deadline: str_due } {
-                        if !d.string_ready && (str_due == 0 || now < str_due) {
-                            ti_scan_string_payload(bytes, mut d, kind)
-                        }
-                    }
-                }
-                observed = bytes.len()
-                deadline = decoder_deadline(d, bytes.len(), false, now)
-            }
-            return ev
-        }
+        let ev = ti_drain_queued_text(bytes, mut d, mut observed, mut deadline, now, trusted_report)
+        if !(ev is .None) { return ev }
     }
-    if !(d.mode is .Key) || d.at > bytes.len() || d.scan > bytes.len() || d.saved_len > TI_SAVED_CAP || d.paste_seg_n > 0 || d.paste_streaming {
+    if !(d.mode is .Key) || d.at > bytes.len() || d.scan > bytes.len() || d.saved_len > TI_SAVED_CAP || d.paste_seg_n > 0 || d.paste_streaming || d.string_ready {
         ti_clamp(mut d, bytes.len())
     }
     if d.report_needs_compact && observed <= TI_SPAN_MAX {

@@ -37,12 +37,21 @@ extern "C" {
 #define BLOOD_ANDROID_EV_COMMIT      16u
 #define BLOOD_ANDROID_EV_A11Y_ACTION 17u
 #define BLOOD_ANDROID_EV_KEY_UP      18u
+#define BLOOD_ANDROID_EV_DRAG_START  20u  // BloodView: first sample past touch slop
 
 // Request bitfield returned by blood_android_event (matching ui.android.Surface.requests).
 // Bits 8..31 carry the active editor's UTF-8 byte budget (0 closes the IME session).
 #define BLOOD_ANDROID_REQ_WANTS_FRAME    1u
 #define BLOOD_ANDROID_REQ_WANTS_KEYBOARD 2u
 #define BLOOD_ANDROID_REQ_SNAPSHOT       4u
+// Read only from the reply to BLOOD_ANDROID_EV_KEY: the app used the key. Back arrives as
+// UI_KEY_ESCAPE; without this bit the host leaves it to Android, which finishes the activity.
+#define BLOOD_ANDROID_REQ_HANDLED        8u
+// Active View.on_drag gesture on the surface (matching ui.ios.REQ_DRAGGING).
+#define BLOOD_ANDROID_REQ_DRAGGING       16u
+// BloodView: background behind both system bars. Neither bit leaves the window unchanged.
+#define BLOOD_ANDROID_REQ_LIGHT_BACKGROUND 32u
+#define BLOOD_ANDROID_REQ_DARK_BACKGROUND  64u
 #define BLOOD_ANDROID_EDITOR_BYTES_SHIFT 8u
 #define BLOOD_ANDROID_MAX_EDITOR_BYTES   0x00FFFFFFu
 

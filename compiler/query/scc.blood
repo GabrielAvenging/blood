@@ -279,6 +279,7 @@ struct SolveState {
     // ascending `members` slot order as `(index, packed_fault)`.
     recorders: Vec<WaveRecorder> = []
     work: Vec<AccessWork> = []
+    loan_rejected: Vec<(u64, Vec<u8>)> = []
     loan_blocked: Vec<(u64, Vec<u8>)> = []
     loan_survivors: Vec<blood_core.Product> = []
     // Other groups iterate until both answers and ordered peer sites agree.
@@ -487,13 +488,15 @@ fn solve_rounds<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: 
             .Fallback => {
                 state.recorders.clear()
                 state.work.clear()
+                state.loan_rejected.clear()
                 state.loan_blocked.clear()
                 state.loan_survivors.clear()
                 state.pass = .IterateLoans
             }
-            .IterateSurvivors(blocked, survivors) => {
+            .IterateSurvivors(rejected, blocked, survivors) => {
                 state.recorders.clear()
                 state.work.clear()
+                state.loan_rejected = move rejected
                 state.loan_blocked = move blocked
                 state.loan_survivors = move survivors
                 state.current.clear()
@@ -506,7 +509,7 @@ fn solve_rounds<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: 
             }
         }
     }
-    let has_deferred = state.loan_blocked.len() != 0
+    let has_deferred = state.loan_rejected.len() != 0 || state.loan_blocked.len() != 0
     let group_len = if has_deferred { state.loan_survivors.len() } else { members.len() }
     while state.round < SCC_SAFETY_ROUNDS {
         while state.batch.len() < group_len {
@@ -547,9 +550,12 @@ fn solve_rounds<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: 
                 block_peer_readers(state.loan_survivors, state.sites, mut state.batch)
                 try { prepare_group_ranks(mut cache, mut wave, state.loan_survivors, state.batch.view_of())? } catch { fault => fail QueryFault.Cache(fault) }
             }
+            let deferred_rej = move state.loan_rejected
+            state.loan_rejected = []
+            accept_refused_members(mut cache, mut wave, fence, members.view_of(), .Rejected, move deferred_rej)?
             let deferred = move state.loan_blocked
             state.loan_blocked = []
-            accept_blocked_members(mut cache, mut wave, fence, members.view_of(), move deferred)?
+            accept_refused_members(mut cache, mut wave, fence, members.view_of(), .Blocked, move deferred)?
             let survivors = move state.loan_survivors
             state.loan_survivors = []
             state.batch.reverse()
@@ -824,7 +830,8 @@ fn nominal_ring(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: W
                 let (effects, _) = sig_contract(row.sig.node)
                 let facts = blood.own.recursive_facts(row.sig)
                 let is_interp = defs[i].kind is .Fn { func } && func.interpolator
-                rows = sig_outputs(move row, move facts, is_interp)
+                let mask = if defs[i].kind is .Fn { func } { func.target_mask } else { 255u8 }
+                rows = sig_outputs(move row, move facts, is_interp, mask)
                 rows.push(blood_core.Output { facet: .Effects, answer: .Ready(blood_core.packed(effects)) })
                 rows.push(blood_core.Output { facet: .Abi, answer: .Ready(blood_core.packed(Option<blood.link.CalleeAbi>.None)) })
             }
@@ -878,8 +885,10 @@ priv fn refused_product_fault(wave: Wave, product: blood_core.Product) -> Option
 /// those members as blocked, validates every remaining member's required peer
 /// reads from its current typed body, propagates `Blocked` backwards via an
 /// `O(N + E)` reverse BFS without entering `.IterateLoans`, and solves only
-/// surviving components (iterating only those survivors if `solve_access`
-/// returns `.None`). Blocked-reader policy: secondary ownership errors on
+/// surviving components through `solve_access_outcome`: `.Solved` accepts the
+/// batch, `.Rejected` settles `SccRejected` components directly (deferring any
+/// unsettled remainder), and `.Fallback` iterates only those survivors.
+/// Blocked-reader policy: secondary ownership errors on
 /// members that transitively read a refused peer or blocked external provider
 /// wait until that upstream refusal is fixed; every member's own `.Check` and
 /// every surviving unblocked component still runs and reports normally. A
@@ -917,8 +926,11 @@ fn group_loans(mut cache: Cache, mut wave: Wave, members: Vec<blood_core.Product
 priv enum AccessRingStep {
     Done
     Fallback
-    IterateSurvivors(Vec<(u64, Vec<u8>)>, Vec<blood_core.Product>)
+    IterateSurvivors(Vec<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>, Vec<blood_core.Product>)
 }
+
+@derive(Copy)
+priv enum AccessRefusalKind { Rejected, Blocked }
 
 priv fn collect_blocked_entries(cause_of: [Option<u64>], causes: [Vec<u8>]) -> Vec<(u64, Vec<u8>)> {
     let out: Vec<(u64, Vec<u8>)> = []
@@ -930,13 +942,195 @@ priv fn collect_blocked_entries(cause_of: [Option<u64>], causes: [Vec<u8>]) -> V
     out
 }
 
-priv fn accept_blocked_members(mut cache: Cache, mut wave: Wave, fence: blood_core.PublishFence, members: [blood_core.Product], move entries: Vec<(u64, Vec<u8>)>) needs { std.sys.Fs } fails { QueryFault } {
+/// Accept pre-built refused (`Rejected` or `Blocked`) access proposals as `RunOnly(.UnknownReach)`.
+/// Callers accept `Rejected` entries before `Blocked` entries so root causes enter `wave.issues`
+/// before blocked propagation entries.
+priv fn accept_refused_members(mut cache: Cache, mut wave: Wave, fence: blood_core.PublishFence, members: [blood_core.Product], kind: AccessRefusalKind, move entries: Vec<(u64, Vec<u8>)>) needs { std.sys.Fs } fails { QueryFault } {
     for entry in move entries {
         let (idx, bytes) = move entry
-        let output = blood_core.Output { facet: .Diagnostics, answer: .Blocked(move bytes) }
+        let answer: blood_core.Answer = match kind {
+            .Rejected => .Rejected(move bytes)
+            .Blocked => .Blocked(move bytes)
+        }
+        let output = blood_core.Output { facet: .Diagnostics, answer }
         let proposal = blood_core.Proposal { fence, outputs: [output], evidence: .RunOnly(.UnknownReach) }
         accept_task(mut cache, mut wave, members[idx], move proposal)?
     }
+}
+
+/// Canonical order for `.Member` access products by stable `DefId`, used so `solve_scc_sigs_with`
+/// and multi-SCC refusal ordering are invariant under ring rotation.
+priv fn cmp_product_def_id(a: blood_core.Product, b: blood_core.Product) -> std.Ordering {
+    match (a.subject, b.subject) {
+        (.Member(ia), .Member(ib)) => cmp_def_id_order(ia, ib)
+        _ => .Equal
+    }
+}
+
+/// Resolve `id`'s qualified diagnostic label matching `qualified_name` (`inst_label`) directly
+/// from the pinned wave snapshot and `std` package metadata, without needing a recorder round.
+/// Every grouped member already reads its own `Binding` during `.Loans` prep; using `fetch_input`
+/// still admits the page through the scheduler boundary so `Unavailable`/`Corrupt`/`Superseded`
+/// and malformed payloads propagate instead of silently dropping the label.
+priv fn access_member_label(mut owner: blood.store_v2.Session, wave: Wave, fence: blood_core.PublishFence, id: blood_core.DefId) -> str needs { std.sys.Fs } fails { QueryFault } {
+    let key = blood.store_v2.member(id, .Binding)
+    let input = fetch_input(mut owner, fence, key)?
+    let bytes = input.bytes ?? fail QueryFault.Read(.Inconsistent)
+    let name = try { decode_answer<blood_core.DefName>(bytes.view_of())? } catch { fault => fail QueryFault.Read(fault) }
+    let label = display_name(name)
+    if name.pkg == "std" {
+        let trusted = match wave.parameters.get_view(pkg_meta_key("std")) {
+            .Some(raw) => {
+                let meta = try { decode_answer<blood.PkgMeta>(raw.view_of())? } catch { fault => fail QueryFault.Read(fault) }
+                meta.trust is .Std
+            }
+            .None => false
+        }
+        if trusted { return label }
+    }
+    "${name.pkg}:$label"
+}
+
+/// Build reverse caller lists over `0..n` from both `adjacency` (called edges) and recorded peer
+/// sites so blocked propagation never misses a peer dependency when an access SCC rejects.
+priv fn push_access_rev_edges(n: u64, members: [blood_core.Product], adjacency: Map<u64, Vec<u64>>, mut rev: Vec<Vec<u64>>) -> Map<blood_core.Product, u64> {
+    let pos = Map.with_capacity<blood_core.Product, u64>(n)
+    for i in 0..n { pos.insert(members[i], i) }
+    for i in 0..n {
+        if adjacency.get_view(i) is .Some(callees) {
+            for callee in callees.view_of() {
+                if callee < n && callee != i { rev[callee].push(i) }
+            }
+        }
+    }
+    pos
+}
+
+priv fn add_peer_rev(pos: Map<blood_core.Product, u64>, caller: u64, peers: [blood_core.OutputKey], mut rev: Vec<Vec<u64>>) {
+    for key in peers {
+        let .Some(callee) = pos.get_cloned(key.provider) else { continue }
+        if callee != caller { rev[callee].push(caller) }
+    }
+}
+
+/// Settle one or more `SccRejected` components returned by `solve_access_outcome` without falling
+/// back to `.IterateLoans` (where a rejected peer's absent summary can flip-flop until
+/// `CycleNoConvergence`). Rejected members are accepted with `.Rejected`, callers reachable via
+/// `rejection.rev` with `.Blocked`, independent clean members via `accept_access`, and any
+/// remaining non-rejected fallback survivors (e.g. `SccGap`) are deferred to `.IterateSurvivors`
+/// without accepting anything until they settle.
+priv fn settle_access_rejection(
+    mut cache: Cache,
+    mut owner: blood.store_v2.Session,
+    mut wave: Wave,
+    fence: blood_core.PublishFence,
+    members: [blood_core.Product],
+    move prior_blocked: Vec<(u64, Vec<u8>)>,
+    surv_to_all: [u64],
+    move rejection: AccessRejection,
+) -> AccessRingStep needs { std.sys.Fs } fails { QueryFault } {
+    let n_all = members.len()
+    let n_surv = surv_to_all.len()
+    if rejection.rejected.len() == 0 || rejection.rev.len() != n_surv { return .Fallback }
+    if fence != cache.pin.fence { fail QueryFault.Source(.Superseded) }
+    let causes: Vec<Vec<u8>> = []
+    let cause_ids = Map.new<Vec<u8>, u64>()
+    let cause_of = Vec.filled<Option<u64>>(n_all, .None)
+    let is_rejected = Vec.filled<bool>(n_all, false)
+    let seeds = Vec.with_capacity<(u64, u64)>(n_all)
+    let AccessRejection { rejected, rev, solved_indices, solved_batch, fallback } = move rejection
+    for entry in move prior_blocked {
+        let (idx, bytes) = move entry
+        if idx >= n_all || cause_of[idx] is .Some(_) { return .Fallback }
+        let ci = intern_fault_cause(mut causes, mut cause_ids, move bytes)
+        cause_of[idx] = .Some(ci)
+    }
+    for entry in move rejected {
+        let (si, diags) = move entry
+        if si >= n_surv || diags.len() == 0 { return .Fallback }
+        let gi = surv_to_all[si]
+        if gi >= n_all || is_rejected[gi] || cause_of[gi] is .Some(_) { return .Fallback }
+        let .Member(id) = members[gi].subject else { return .Fallback }
+        let label = access_member_label(mut owner, wave, fence, id)?
+        let bytes = blood_core.packed(inst_conduct_fault(label, ConductFault.Rejected { stage: .Access, diags }))
+        let ci = intern_fault_cause(mut causes, mut cause_ids, move bytes)
+        cause_of[gi] = .Some(ci)
+        is_rejected[gi] = true
+        seeds.push((gi, ci))
+    }
+    let rev_all: Vec<Vec<u64>> = [[] for _ in 0..n_all]
+    for si in 0..n_surv {
+        let g_callee = surv_to_all[si]
+        for s_caller in rev[si].view_of() {
+            if s_caller < n_surv && s_caller != si {
+                let g_caller = surv_to_all[s_caller]
+                if g_caller != g_callee { rev_all[g_callee].push(g_caller) }
+            }
+        }
+    }
+    propagate_peer_blocks(n_all, rev_all.view_of(), causes.view_of(), mut seeds, mut cause_of)
+    let rejected_entries: Vec<(u64, Vec<u8>)> = []
+    let blocked_entries: Vec<(u64, Vec<u8>)> = []
+    for i in 0..n_all {
+        let .Some(ci) = cause_of[i] else { continue }
+        // hand: clone until `Answer.Rejected`/`Answer.Blocked` share interned fault bytes
+        let bytes = causes[ci].clone()
+        if is_rejected[i] { rejected_entries.push((i, move bytes)) } else { blocked_entries.push((i, move bytes)) }
+    }
+    if rejected_entries.len() > 1 {
+        rejected_entries.sort_by(|a: (u64, Vec<u8>), b: (u64, Vec<u8>)| -> std.Ordering {
+            cmp_product_def_id(members[a.0], members[b.0])
+        })
+    }
+    if blocked_entries.len() > 1 {
+        blocked_entries.sort_by(|a: (u64, Vec<u8>), b: (u64, Vec<u8>)| -> std.Ordering {
+            cmp_product_def_id(members[a.0], members[b.0])
+        })
+    }
+    let has_fallback = for si in fallback {
+        if si < n_surv && cause_of[surv_to_all[si]] is .None { break true }
+    } else { false }
+    let clean_members: Vec<blood_core.Product> = []
+    let clean_proposals: Vec<blood_core.Proposal> = []
+    let clean_solve_ns: u64 = 0
+    let clean_total_ns: u64 = 0
+    if !has_fallback {
+        match move solved_batch {
+            .Some(batch) if batch.proposals.len() == solved_indices.len() => {
+                let LoanBatch { proposals, solve_ns, total_ns } = move batch
+                clean_solve_ns = solve_ns
+                clean_total_ns = total_ns
+                // `LoanBatch.proposals` is stored in reverse order of `solved_indices`.
+                for si in solved_indices {
+                    let prop = proposals.pop() ?? return .Fallback
+                    if si < n_surv && cause_of[surv_to_all[si]] is .None {
+                        clean_members.push(members[surv_to_all[si]])
+                        clean_proposals.push(move prop)
+                    }
+                }
+                clean_proposals.reverse()
+            }
+            _ => ()
+        }
+    }
+    let accounted = Vec.filled<bool>(n_all, false)
+    for e in rejected_entries { accounted[e.0] = true }
+    for e in blocked_entries { accounted[e.0] = true }
+    let survivors: Vec<blood_core.Product> = []
+    if has_fallback || (clean_members.len() + rejected_entries.len() + blocked_entries.len() != n_all) {
+        for i in 0..n_all {
+            if !accounted[i] { survivors.push(members[i]) }
+        }
+    }
+    if survivors.len() != 0 {
+        return .IterateSurvivors(move rejected_entries, move blocked_entries, move survivors)
+    }
+    accept_refused_members(mut cache, mut wave, fence, members, .Rejected, move rejected_entries)?
+    accept_refused_members(mut cache, mut wave, fence, members, .Blocked, move blocked_entries)?
+    if clean_members.len() != 0 {
+        accept_access(mut cache, mut wave, clean_members, LoanBatch { proposals: move clean_proposals, solve_ns: clean_solve_ns, total_ns: clean_total_ns })?
+    }
+    .Done
 }
 
 /// Settle a `.Loans` group that observed at least one directly blocked member
@@ -944,12 +1138,14 @@ priv fn accept_blocked_members(mut cache: Cache, mut wave: Wave, fence: blood_co
 /// peer graph exclusively from each unblocked member's freshly gathered
 /// `r.peers` (never from stale `prior_ring` links or scheduling hints), marks
 /// reachable readers `Blocked` deterministically, and solves surviving
-/// components through `solve_access`. If `solve_access` returns `.None` on the
-/// survivors, returns `.IterateSurvivors` so only those survivors iterate and
-/// nothing is accepted until they converge (preserving the blocked-reader
-/// policy and unwinding cleanly on `RingDemand`). Returns `.Fallback` without
-/// accepting any member if a survivor carries an indexed `header.group`.
-priv fn finish_blocked_access_ring(mut cache: Cache, owner: blood.store_v2.Session, mut wave: Wave, members: Vec<blood_core.Product>, move recorders: Vec<WaveRecorder>, move work: Vec<AccessWork>, move blocked: Vec<(u64, Vec<u8>)>, width: u64) -> AccessRingStep needs { std.sys.Fs } fails { QueryFault } {
+/// components through `solve_access_outcome`: `.Solved` accepts the batch,
+/// `.Rejected` settles `SccRejected` components via `settle_access_rejection`
+/// (deferring any unsettled remainder without premature acceptance), and
+/// `.Fallback` returns `.IterateSurvivors` so only those survivors iterate
+/// until they converge (preserving the blocked-reader policy and unwinding
+/// cleanly on `RingDemand`). Returns `.Fallback` without accepting any member
+/// if a survivor carries an indexed `header.group`.
+priv fn finish_blocked_access_ring(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, members: Vec<blood_core.Product>, move recorders: Vec<WaveRecorder>, move work: Vec<AccessWork>, move blocked: Vec<(u64, Vec<u8>)>, width: u64) -> AccessRingStep needs { std.sys.Fs } fails { QueryFault } {
     let n = members.len()
     let ready_count = recorders.len()
     if work.len() != ready_count || ready_count + blocked.len() != n { return .Fallback }
@@ -965,6 +1161,7 @@ priv fn finish_blocked_access_ring(mut cache: Cache, owner: blood.store_v2.Sessi
         seeds.push((idx, ci))
     }
     let surv_members: Vec<blood_core.Product> = []
+    let surv_to_all: Vec<u64> = []
     let surv_recorders: Vec<WaveRecorder> = []
     let surv_work: Vec<AccessWork> = []
     if ready_count != 0 {
@@ -978,14 +1175,11 @@ priv fn finish_blocked_access_ring(mut cache: Cache, owner: blood.store_v2.Sessi
         let rev: Vec<Vec<u64>> = [[] for _ in 0..n]
         for rk in 0..ready_count {
             let caller = ready_member[rk]
-            for key in recorders[rk].peers.view_of() {
-                let .Some(callee) = pos.get_cloned(key.provider) else { continue }
-                if callee != caller { rev[callee].push(caller) }
-            }
+            add_peer_rev(pos, caller, recorders[rk].peers.view_of(), mut rev)
         }
         propagate_peer_blocks(n, rev.view_of(), causes.view_of(), mut seeds, mut cause_of)
         // Reverse before popping so surviving members keep ascending `members` order
-        // while blocked recorders and CFGs drop before `solve_access` runs.
+        // while blocked recorders and CFGs drop before `solve_access_outcome` runs.
         recorders.reverse()
         work.reverse()
         for rk in 0..ready_count {
@@ -995,22 +1189,31 @@ priv fn finish_blocked_access_ring(mut cache: Cache, owner: blood.store_v2.Sessi
             if cause_of[idx] is .Some(_) { continue }
             if w.check.cfg.header.group is .Some(_) { return .Fallback }
             surv_members.push(members[idx])
+            surv_to_all.push(idx)
             surv_recorders.push(move r)
             surv_work.push(move w)
         }
     }
     let fence = owner.view().fence()
     let solved_opt: Option<LoanBatch> = if surv_members.len() != 0 {
-        let .Some(batch) = solve_access(surv_members, fence, wave.domains.access, move surv_recorders, move surv_work, width) else {
-            return .IterateSurvivors(collect_blocked_entries(cause_of.view_of(), causes.view_of()), move surv_members)
+        match solve_access_outcome(surv_members, fence, wave.domains.access, move surv_recorders, move surv_work, width) {
+            .Solved(batch) => {
+                if batch.proposals.len() != surv_members.len() { fail QueryFault.Invalid }
+                .Some(move batch)
+            }
+            .Rejected(rejection) => {
+                let prior = collect_blocked_entries(cause_of.view_of(), causes.view_of())
+                return settle_access_rejection(mut cache, mut owner, mut wave, fence, members.view_of(), move prior, surv_to_all.view_of(), move rejection)?
+            }
+            .Fallback => {
+                return .IterateSurvivors([], collect_blocked_entries(cause_of.view_of(), causes.view_of()), move surv_members)
+            }
         }
-        if batch.proposals.len() != surv_members.len() { fail QueryFault.Invalid }
-        .Some(move batch)
     } else { .None }
     if fence != cache.pin.fence { fail QueryFault.Source(.Superseded) }
     // Accept blocked members before surviving tracked proposals so `wave.gap`
     // and `wave.issues` reflect the refusal during `store_ticket`.
-    accept_blocked_members(mut cache, mut wave, fence, members.view_of(), collect_blocked_entries(cause_of.view_of(), causes.view_of()))?
+    accept_refused_members(mut cache, mut wave, fence, members.view_of(), .Blocked, collect_blocked_entries(cause_of.view_of(), causes.view_of()))?
     match move solved_opt {
         .Some(solved) => accept_access(mut cache, mut wave, surv_members, move solved)?
         .None => ()
@@ -1050,12 +1253,21 @@ fn access_ring<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: b
     let blocked = move state.loan_blocked
     state.loan_blocked = []
     if blocked.len() != 0 {
-        return finish_blocked_access_ring(mut cache, owner, mut wave, members, move recorders, move work, move blocked, width)?
+        return finish_blocked_access_ring(mut cache, mut owner, mut wave, members, move recorders, move work, move blocked, width)?
     }
     // Honor the caller's width so a one-worker request keeps the ring solve on one thread.
-    let .Some(solved) = solve_access(members, owner.view().fence(), wave.domains.access, move recorders, move work, width) else { return .Fallback }
-    accept_access(mut cache, mut wave, members, move solved)?
-    .Done
+    let fence = owner.view().fence()
+    match solve_access_outcome(members, fence, wave.domains.access, move recorders, move work, width) {
+        .Solved(solved) => {
+            accept_access(mut cache, mut wave, members, move solved)?
+            .Done
+        }
+        .Rejected(rejection) => {
+            let identity = [i for i in 0..n]
+            settle_access_rejection(mut cache, mut owner, mut wave, fence, members.view_of(), [], identity.view_of(), move rejection)?
+        }
+        .Fallback => .Fallback
+    }
 }
 
 struct LoanBatch {
@@ -1063,6 +1275,23 @@ struct LoanBatch {
     solve_ns: u64
     total_ns: u64
 }
+
+priv struct AccessRejection {
+    rejected: Vec<(u64, Vec<blood.Diag>)>
+    rev: Vec<Vec<u64>>
+    solved_indices: Vec<u64>
+    solved_batch: Option<LoanBatch>
+    fallback: Vec<u64>
+}
+
+priv enum AccessSolveOutcome {
+    Solved(LoanBatch)
+    Rejected(AccessRejection)
+    Fallback
+}
+
+@derive(Copy)
+priv enum SccMemberMark { Pending, Failed, Fallback }
 
 /// The ownership solver borrows the assembled inputs. Reuse the exact
 /// graphs and environments for planning instead of copying a whole SCC.
@@ -1173,36 +1402,66 @@ priv fn access_proposals_ready(proposals: [blood_core.Proposal], expected: u64) 
 /// keeping self-recursion on `self_row`), and every cross-SCC edge reads the
 /// callee's settled `FactsSig` from `base_callees` instead of a group slot so
 /// non-recursive callers keep `total = true` and surviving sub-cycles still run
-/// jointly from `sg_top_sig`.
-fn solve_access_sccs(members: Vec<blood_core.Product>, fence: blood_core.PublishFence, domain: blood_core.DomainDigest, sccs: Vec<Vec<u64>>, move recorders: Vec<WaveRecorder>, move inputs: Vec<blood.own.SccMemberInput>, move tails: Vec<AccessTail>, begin: u64, width: u64) -> Option<LoanBatch> {
+/// jointly from `sg_top_sig`. Components that fail with `SccRejected` are collected
+/// so callers in the split group are blocked without entering `.IterateLoans`, while
+/// independent clean components still lower and `SccGap`/`Unsupported` components
+/// stay on the fallback path.
+priv fn solve_access_sccs_outcome(members: Vec<blood_core.Product>, fence: blood_core.PublishFence, domain: blood_core.DomainDigest, adjacency: Map<u64, Vec<u64>>, move sccs: Vec<Vec<u64>>, move recorders: Vec<WaveRecorder>, move inputs: Vec<blood.own.SccMemberInput>, move tails: Vec<AccessTail>, begin: u64, width: u64) -> AccessSolveOutcome {
     let n = members.len()
     let rec_by = Map.new<u64, WaveRecorder>()
     let inp_by = Map.new<u64, blood.own.SccMemberInput>()
     let tail_by = Map.new<u64, AccessTail>()
     for off in 0..n {
         let i = n - off - 1
-        rec_by.insert(i, recorders.pop() ?? return .None)
-        inp_by.insert(i, inputs.pop() ?? return .None)
-        tail_by.insert(i, tails.pop() ?? return .None)
+        rec_by.insert(i, recorders.pop() ?? return .Fallback)
+        inp_by.insert(i, inputs.pop() ?? return .Fallback)
+        tail_by.insert(i, tails.pop() ?? return .Fallback)
     }
     let solved_sigs = Map.new<u64, blood.FactsSig>()
     // A later component reads only an earlier one's solved summary, never its lowering, so every
-    // member lowers after the last solve, in one batch. A refusal still fails the whole group.
+    // surviving clean member lowers after the last solve, in one batch.
     let slot_member: Vec<u64> = []
     let slots: Vec<AccessFinish> = []
+    let rejected: Vec<(u64, Vec<blood.Diag>)> = []
+    let marks: Vec<SccMemberMark> = []
     let solve_ns: u64 = 0
     let local_pos = Vec.new<Option<u32>>()
-    for comp in sccs {
-        if comp.len() == 0 { return .None }
+    for comp in move sccs {
+        if comp.len() == 0 { return .Fallback }
+        if marks.len() != 0 {
+            let dep: SccMemberMark = .Pending
+            for idx in comp {
+                if adjacency.get_view(idx) is .Some(callees) {
+                    for target in callees.view_of() {
+                        if target < n && marks[target] is .Failed { dep = .Failed; break }
+                        if target < n && marks[target] is .Fallback && dep is .Pending { dep = .Fallback }
+                    }
+                }
+                if dep is .Failed { break }
+            }
+            if !(dep is .Pending) {
+                for idx in comp { marks[idx] = dep }
+                continue
+            }
+        }
+        let has_group = for idx in comp {
+            let .Some(inp) = inp_by.get_view(idx) else { return .Fallback }
+            if inp.cfg.header.group is .Some(_) { break true }
+        } else { false }
+        if has_group {
+            if marks.len() == 0 { marks = Vec.filled<SccMemberMark>(n, .Pending) }
+            for idx in comp { marks[idx] = .Fallback }
+            continue
+        }
         let singleton = comp.len() == 1
         if !singleton {
+            comp.sort_by(|a: u64, b: u64| -> std.Ordering { cmp_product_def_id(members[a], members[b]) })
             if local_pos.len() == 0 { local_pos = Vec.filled<Option<u32>>(n, .None) }
             for k in 0..comp.len() { local_pos[comp[k]] = .Some(k.to_u32()) }
         }
         let sub_inputs: Vec<blood.own.SccMemberInput> = []
         for idx in comp {
-            let inp = inp_by.remove(idx) ?? return .None
-            if inp.cfg.header.group is .Some(_) { return .None }
+            let inp = inp_by.remove(idx) ?? return .Fallback
             let raw = move inp.slot_to_member
             inp.slot_to_member = []
             if singleton {
@@ -1210,8 +1469,8 @@ fn solve_access_sccs(members: Vec<blood_core.Product>, fence: blood_core.Publish
                     let .Some(m) = raw[j] else { continue }
                     let target = m.to_u64()
                     if target == idx { continue }
-                    let sig = solved_sigs.get_cloned(target) ?? return .None
-                    if j >= inp.base_callees.len() { return .None }
+                    let sig = solved_sigs.get_cloned(target) ?? return .Fallback
+                    if j >= inp.base_callees.len() { return .Fallback }
                     inp.base_callees[j] = .Some(sig)
                 }
             } else {
@@ -1222,8 +1481,8 @@ fn solve_access_sccs(members: Vec<blood_core.Product>, fence: blood_core.Publish
                         if local_pos[target] is .Some(local) {
                             .Some(local)
                         } else {
-                            let sig = solved_sigs.get_cloned(target) ?? return .None
-                            if j >= inp.base_callees.len() { return .None }
+                            let sig = solved_sigs.get_cloned(target) ?? return .Fallback
+                            if j >= inp.base_callees.len() { return .Fallback }
                             inp.base_callees[j] = .Some(sig)
                             .None
                         }
@@ -1238,44 +1497,108 @@ fn solve_access_sccs(members: Vec<blood_core.Product>, fence: blood_core.Publish
             for idx in comp { local_pos[idx] = .None }
         }
         let step_begin = std.rt.monotonic_ns()
-        let sub_solved = blood.own.solve_scc_sigs_with(sub_inputs, width) ?? return .None
+        let solved_res: Result<Vec<blood.own.CheckedBody>, Option<(u64, Vec<blood.Diag>)>> = try {
+            Result.Ok(blood.own.solve_scc_sigs_with(sub_inputs, width)?)
+        } catch {
+            blood.own.SccRejected { member, diags } => {
+                if member < comp.len() && diags.len() != 0 {
+                    Result.Err(.Some((comp[member], move diags)))
+                } else {
+                    Result.Err(.None)
+                }
+            }
+            _ => Result.Err(.None)
+        }
         solve_ns += std.rt.monotonic_ns() - step_begin
+        let sub_solved = match move solved_res {
+            .Ok(rows) => move rows
+            .Err(.Some(entry)) => {
+                rejected.push(move entry)
+                if marks.len() == 0 { marks = Vec.filled<SccMemberMark>(n, .Pending) }
+                for idx in comp { marks[idx] = .Failed }
+                continue
+            }
+            .Err(.None) => {
+                if marks.len() == 0 { marks = Vec.filled<SccMemberMark>(n, .Pending) }
+                for idx in comp { marks[idx] = .Fallback }
+                continue
+            }
+        }
         for off in 0..comp.len() {
             let idx = comp[comp.len() - off - 1]
-            let r = rec_by.remove(idx) ?? return .None
-            let row = tail_by.remove(idx) ?? return .None
-            let check = sub_inputs.pop() ?? return .None
-            let solution = sub_solved.pop() ?? return .None
+            let r = rec_by.remove(idx) ?? return .Fallback
+            let row = tail_by.remove(idx) ?? return .Fallback
+            let check = sub_inputs.pop() ?? return .Fallback
+            let solution = sub_solved.pop() ?? return .Fallback
             solved_sigs.insert(idx, solution.facts.sig.clone())
             slot_member.push(idx)
             let job = AccessFinishJob { r: move r, row: move row, check: move check, solution: move solution }
             slots.push(AccessFinish { product: members[idx], job: .Some(move job) })
         }
     }
-    let lowered = finish_access_all(fence, domain, move slots, width) ?? return .None
-    if slot_member.len() != n || !access_proposals_ready(lowered.view_of(), n) { return .None }
+    if rejected.len() != 0 {
+        let rev: Vec<Vec<u64>> = [[] for _ in 0..n]
+        let pos = push_access_rev_edges(n, members.view_of(), adjacency, mut rev)
+        for i in 0..n {
+            if rec_by.get_view(i) is .Some(r) { add_peer_rev(pos, i, r.peers.view_of(), mut rev) }
+        }
+        for k in 0..slot_member.len() {
+            if slots[k].job is .Some(job) { add_peer_rev(pos, slot_member[k], job.r.peers.view_of(), mut rev) }
+        }
+        let fallback: Vec<u64> = []
+        for i in 0..n {
+            if marks[i] is .Fallback { fallback.push(i) }
+        }
+        let solved_indices: Vec<u64> = []
+        let solved_batch: Option<LoanBatch> = .None
+        if fallback.len() == 0 && slots.len() != 0 {
+            let ns = slot_member.len()
+            if finish_access_all(fence, domain, move slots, width) is .Some(lowered) && access_proposals_ready(lowered.view_of(), ns) {
+                let out_by = Map.new<u64, blood_core.Proposal>()
+                for off in 0..ns {
+                    let proposal = lowered.pop() ?? return .Fallback
+                    out_by.insert(slot_member[ns - off - 1], move proposal)
+                }
+                let proposals: Vec<blood_core.Proposal> = []
+                for i in 0..n {
+                    if out_by.contains(i) { solved_indices.push(i) }
+                }
+                for off in 0..solved_indices.len() {
+                    let idx = solved_indices[solved_indices.len() - off - 1]
+                    proposals.push(out_by.remove(idx) ?? return .Fallback)
+                }
+                solved_batch = .Some(LoanBatch { proposals, solve_ns, total_ns: std.rt.monotonic_ns() - begin })
+            } else {
+                for idx in slot_member { fallback.push(idx) }
+            }
+        }
+        return .Rejected(AccessRejection { rejected, rev, solved_indices, solved_batch, fallback })
+    }
+    if marks.len() != 0 { return .Fallback }
+    let lowered = finish_access_all(fence, domain, move slots, width) ?? return .Fallback
+    if slot_member.len() != n || !access_proposals_ready(lowered.view_of(), n) { return .Fallback }
     let out_by = Map.new<u64, blood_core.Proposal>()
     for off in 0..n {
-        let proposal = lowered.pop() ?? return .None
+        let proposal = lowered.pop() ?? return .Fallback
         out_by.insert(slot_member[n - off - 1], move proposal)
     }
     let proposals: Vec<blood_core.Proposal> = []
     for off in 0..n {
         let i = n - off - 1
-        proposals.push(out_by.remove(i) ?? return .None)
+        proposals.push(out_by.remove(i) ?? return .Fallback)
     }
-    .Some(LoanBatch { proposals, solve_ns, total_ns: std.rt.monotonic_ns() - begin })
+    .Solved(LoanBatch { proposals, solve_ns, total_ns: std.rt.monotonic_ns() - begin })
 }
 
-/// This kernel has no source, cache, or publication capability. A refusal,
-/// new demand or non-function member returns the entire component to the
-/// ordinary solver. No partial assumption is ever a worker proposal.
-fn solve_access(members: Vec<blood_core.Product>, fence: blood_core.PublishFence, domain: blood_core.DomainDigest, move recorders: Vec<WaveRecorder>, move work: Vec<AccessWork>, width: u64) -> Option<LoanBatch> {
+/// Solve an access ring and distinguish an explicit `SccRejected` ownership refusal from a gap,
+/// lowering refusal, or non-function fallback. Keeps `solve_access`'s `Option<LoanBatch>` contract
+/// intact for `stage_cone.blood` and speculative warm prior-ring workers.
+priv fn solve_access_outcome(members: Vec<blood_core.Product>, fence: blood_core.PublishFence, domain: blood_core.DomainDigest, move recorders: Vec<WaveRecorder>, move work: Vec<AccessWork>, width: u64) -> AccessSolveOutcome {
     let n = members.len()
-    if n == 0 || recorders.len() != n || work.len() != n { return .None }
+    if n == 0 || recorders.len() != n || work.len() != n { return .Fallback }
     let positions = Map.new<blood.ingest.Lineage, u32>()
     for i in 0..n {
-        let .Member(id) = members[i].subject else { return .None }
+        let .Member(id) = members[i].subject else { return .Fallback }
         positions.insert(as_lineage(id), i.to_u32())
     }
     let inputs: Vec<blood.own.SccMemberInput> = []
@@ -1303,28 +1626,106 @@ fn solve_access(members: Vec<blood_core.Product>, fence: blood_core.PublishFence
     // Recompute the true SCCs over the collected calls so a broken ring is
     // solved dependencies-first instead of forcing `total = false` across a
     // one-way call edge.
-    let sccs = components(adjacency, reach) ?? return .None
+    let sccs = components(adjacency, reach) ?? return .Fallback
     if sccs.len() > 1 {
-        return solve_access_sccs(members, fence, domain, sccs, move recorders, move inputs, move tails, begin, width)
+        return solve_access_sccs_outcome(members, fence, domain, adjacency, move sccs, move recorders, move inputs, move tails, begin, width)
     }
-    if sccs.len() != 1 { return .None }
-    if n == 1 && inputs[0].cfg.header.group is .None { inputs[0].slot_to_member = [] }
+    if sccs.len() != 1 { return .Fallback }
+    let has_group = for inp in inputs {
+        if inp.cfg.header.group is .Some(_) { break true }
+    } else { false }
+    if n == 1 && !has_group { inputs[0].slot_to_member = [] }
+    // Canonicalize member order by ascending `DefId` when no indexed `header.group` is present
+    // so `solve_scc_sigs_with` runs identically and names the same `SccRejected.member` across
+    // ring rotations (indexed groups pin `Callee.Member { index }` to caller positions).
+    let order: Vec<u64> = []
+    if n > 1 && !has_group {
+        order = [i for i in 0..n]
+        order.sort_by(|a: u64, b: u64| -> std.Ordering { cmp_product_def_id(members[a], members[b]) })
+        let sorted = for k in 0..n { if order[k] != k { break false } } else { true }
+        if sorted {
+            order.clear()
+        } else {
+            let rank = Vec.filled<u32>(n, 0u32)
+            for k in 0..n { rank[order[k]] = k.to_u32() }
+            let inp_slots: Vec<Option<blood.own.SccMemberInput>> = [Option.None for _ in 0..n]
+            for off in 0..n { inp_slots[n - off - 1] = .Some(inputs.pop() ?? return .Fallback) }
+            let canon = Vec.with_capacity<blood.own.SccMemberInput>(n)
+            for k in 0..n {
+                let idx = order[k]
+                let inp = std.mem.replace<Option<blood.own.SccMemberInput>>(mut inp_slots[idx], Option.None) ?? return .Fallback
+                for j in 0..inp.slot_to_member.len() {
+                    if inp.slot_to_member[j] is .Some(m) {
+                        let mu = m.to_u64()
+                        if mu >= n { return .Fallback }
+                        inp.slot_to_member[j] = .Some(rank[mu])
+                    }
+                }
+                canon.push(move inp)
+            }
+            inputs = move canon
+        }
+    }
     let solve_begin = std.rt.monotonic_ns()
-    let solved = blood.own.solve_scc_sigs_with(inputs, width) ?? return .None
+    // Note: `solve_scc_sigs_with` surfaces only the first rejected member (canonicalized above)
+    // and does not yet distinguish post-widening rejections; both are tracked in `compiler/own/`.
+    let solved = try {
+        blood.own.solve_scc_sigs_with(inputs, width)?
+    } catch {
+        blood.own.SccRejected { member, diags } => {
+            if has_group || member >= n || diags.len() == 0 { return .Fallback }
+            let orig = if order.len() != 0 { order[member] } else { member }
+            let rev: Vec<Vec<u64>> = [[] for _ in 0..n]
+            let pos = push_access_rev_edges(n, members.view_of(), adjacency, mut rev)
+            for i in 0..n { add_peer_rev(pos, i, recorders[i].peers.view_of(), mut rev) }
+            return .Rejected(AccessRejection {
+                rejected: [(orig, move diags)],
+                rev,
+                solved_indices: [],
+                solved_batch: .None,
+                fallback: [],
+            })
+        }
+        _ => return .Fallback
+    }
     let solve_ns = std.rt.monotonic_ns() - solve_begin
+    if order.len() != 0 {
+        let check_slots: Vec<Option<blood.own.SccMemberInput>> = [Option.None for _ in 0..n]
+        let sol_slots: Vec<Option<blood.own.CheckedBody>> = [Option.None for _ in 0..n]
+        for off in 0..n {
+            let orig = order[n - off - 1]
+            check_slots[orig] = .Some(inputs.pop() ?? return .Fallback)
+            sol_slots[orig] = .Some(solved.pop() ?? return .Fallback)
+        }
+        for idx in 0..n {
+            inputs.push(std.mem.replace<Option<blood.own.SccMemberInput>>(mut check_slots[idx], Option.None) ?? return .Fallback)
+            solved.push(std.mem.replace<Option<blood.own.CheckedBody>>(mut sol_slots[idx], Option.None) ?? return .Fallback)
+        }
+    }
     let slots: Vec<AccessFinish> = []
     for i in 0..n {
         let product = members[n - i - 1]
-        let r = recorders.pop() ?? return .None
-        let row = tails.pop() ?? return .None
-        let check = inputs.pop() ?? return .None
-        let solution = solved.pop() ?? return .None
+        let r = recorders.pop() ?? return .Fallback
+        let row = tails.pop() ?? return .Fallback
+        let check = inputs.pop() ?? return .Fallback
+        let solution = solved.pop() ?? return .Fallback
         let job = AccessFinishJob { r: move r, row: move row, check: move check, solution: move solution }
         slots.push(AccessFinish { product, job: .Some(move job) })
     }
-    let proposals = finish_access_all(fence, domain, move slots, width) ?? return .None
-    if !access_proposals_ready(proposals.view_of(), n) { return .None }
-    .Some(LoanBatch { proposals, solve_ns, total_ns: std.rt.monotonic_ns() - begin })
+    let proposals = finish_access_all(fence, domain, move slots, width) ?? return .Fallback
+    if !access_proposals_ready(proposals.view_of(), n) { return .Fallback }
+    .Solved(LoanBatch { proposals, solve_ns, total_ns: std.rt.monotonic_ns() - begin })
+}
+
+/// This kernel has no source, cache, or publication capability. A refusal,
+/// new demand or non-function member returns `.None` so callers fall back to
+/// the coordinator (`access_ring` calls `solve_access_outcome` directly to surface
+/// `SccRejected` without re-iterating). No partial assumption is ever a worker proposal.
+fn solve_access(members: Vec<blood_core.Product>, fence: blood_core.PublishFence, domain: blood_core.DomainDigest, move recorders: Vec<WaveRecorder>, move work: Vec<AccessWork>, width: u64) -> Option<LoanBatch> {
+    match solve_access_outcome(members, fence, domain, move recorders, move work, width) {
+        .Solved(batch) => .Some(move batch)
+        .Rejected(_) | .Fallback => .None
+    }
 }
 
 fn accept_access(mut cache: Cache, mut wave: Wave, members: Vec<blood_core.Product>, move solved: LoanBatch) needs { std.sys.Fs } fails { QueryFault } {

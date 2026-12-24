@@ -439,6 +439,69 @@ test "ClientReactorCore handles InProgress connect, multi-addr fallback, and ful
     }
 }
 
+test "ClientReactorCore keeps header bytes that are not UTF-8 and returns the connection to the idle pool" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer orc_close_fd(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = orc_cfg_local()
+        let core = ClientReactorCore.open(cfg)?
+        defer core.shutdown()
+        let _ = core.submit_open(orc_prep_get(cfg, "http://127.0.0.1:$port/")?, std.sys.Clock.now())
+        let srv = std.sys.Net.accept_nonblocking(listener)?
+        defer orc_close_fd(move srv)
+        let _ = core.poll_once(.Some(1_000_000))?
+        std.sys.Net.send(srv, b"HTTP/1.1 999 Denied\r\nX-Name: caf\xe9\r\nTransfer-Encoding: chunked\r\nConnection: Transfer-Encoding\r\n\r\n2\r\nno\r\n0\r\n\r\n")?
+        let _ = core.poll_once(.Some(1_000_000))?
+        let .Ok(opened) = orc_take_single_open(mut core) else { assert false; return }
+        let (status, headers, body) = OpenedResponse.into_parts(move opened)
+        assert status == 999 && headers.get_bytes("X-Name") == .Some(b"caf\xe9")
+        assert core.submit_read(body, 16, std.sys.Clock.now()) is .Ok(_)
+        assert orc_take_single_read(mut core) is .Ok(chunk) && chunk.done && orc_bytes_eq_str(chunk.data, "no")
+        assert core.idle_count() == 1
+        assert core.submit_close(move body, false, std.sys.Clock.now()) is .Ok((_, true))
+        orc_discard_events(mut core)
+    }
+}
+
+test "ClientReactorCore never pools a connection whose interim 1xx reply closes or upgrades it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer orc_close_fd(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = orc_cfg_local()
+        let end = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        for (token, pooled) in [("Transfer-Encoding", true), ("Transfer-Encoding, close", false), ("Upgrade", false)] {
+            let interim = "HTTP/1.1 103 Early Hints\r\nConnection: $token\r\n\r\n"
+            let wire = "$interim$end"
+            // One read, one read per head, then a read that ends inside the Connection line.
+            for cut in [wire.len(), interim.len(), interim.len() - 6] {
+                let core = ClientReactorCore.open(cfg)?
+                defer core.shutdown()
+                let _ = core.submit_open(orc_prep_get(cfg, "http://127.0.0.1:$port/")?, std.sys.Clock.now())
+                let srv = std.sys.Net.accept_nonblocking(listener)?
+                defer orc_close_fd(move srv)
+                let _ = core.poll_once(.Some(1_000_000))?
+                orc_send_str(srv, wire[..cut])?
+                let _ = core.poll_once(.Some(1_000_000))?
+                if !core.has_events() {
+                    orc_send_str(srv, wire[cut..])?
+                    let _ = core.poll_once(.Some(1_000_000))?
+                }
+                if pooled {
+                    let .Ok(opened) = orc_take_single_open(mut core) else { assert false; return }
+                    orc_drop_opened(move opened)
+                    assert core.idle_count() == 1
+                } else {
+                    let refused = orc_take_open_err(mut core)
+                    assert refused is .Some((.Response { kind: .Malformed { .. }, .. }, _))
+                    assert core.idle_count() == 0
+                }
+            }
+        }
+    }
+}
+
 test "ClientReactorCore handles POST short-write + EAGAIN faults and empty HEAD/204 responses" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         std.sim.TapeCtrl.seed(42u64)
@@ -2135,7 +2198,7 @@ test "ClientReactorCore breaks out of stuck POLLERR + WouldBlock without spinnin
 }
 
 // ---------------------------------------------------------------------------
-// 13. R2 review regression tests (4 P1s)
+// 13. Queued-waiter expiry, PreparedOpen isolation, BodyIdle cancel, and Expect 100-continue edge cases
 // ---------------------------------------------------------------------------
 
 test "ClientReactorCore expired queued waiter drained on close does not double-release on cancel_all" {
@@ -3370,5 +3433,297 @@ test "ClientReactorCore rejects expired total_dl before reusing an idle pooled c
         assert core.reuses() == 0u64 && core.dials() == 1u64 && core.idle_count() == 1u64
         assert orc_take_open_err(mut core) is .Some((ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Total, .. }, .. }, _))
         core.shutdown()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-address connect budgets: split deadline, failover, and timeout phases
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct OrcDelayState {
+    delay_a: u64 = 0u64,
+    delay_b: u64 = 0u64,
+}
+
+priv shareable service OrcDelayCtrl {
+    fn set(delay_a: u64, delay_b: u64);
+    fn delay_for(addr: u32) -> u64;
+}
+
+priv layer OrcDelayMem: OrcDelayCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<OrcDelayState>> = std.sync.Shared.new_mutex<OrcDelayState>(OrcDelayState {})
+    fn set(delay_a: u64, delay_b: u64) {
+        std.sync.Shared.with_mutex<OrcDelayState, ()>(st, |mut s: OrcDelayState| {
+            s.delay_a = delay_a
+            s.delay_b = delay_b
+        })
+    }
+    fn delay_for(addr: u32) -> u64 {
+        std.sync.Shared.with_mutex<OrcDelayState, u64>(st, |mut s: OrcDelayState| -> u64 {
+            if addr == 0x7f00_0001u32 { s.delay_a } else if addr == 0x7f00_0002u32 || addr == 0x7f00_0003u32 { s.delay_b } else { 0u64 }
+        })
+    }
+}
+
+priv layer OrcDelayNet: std.sys.Net needs { OrcBaseNet, OrcDelayCtrl, std.sim.NetCtrl } {
+    fn socket(family: std.sys.IpFamily, k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { OrcBaseNet.open_fd(family, k)? }
+    fn listen(a: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { OrcBaseNet.listen(a, options)? }
+    fn accept(l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { OrcBaseNet.accept(l)? }
+    fn accept_nonblocking(l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { OrcBaseNet.accept_nb(l)? }
+    fn connect(a: std.sys.SocketAddr, t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { OrcBaseNet.connect(a, t)? }
+    fn connect_start(a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let delay_ns: u64 = match a {
+            .V4 { ip, .. } => OrcDelayCtrl.delay_for(ip.bits()),
+            .V6 { .. } => 0u64,
+        }
+        let prev: std.sim.NetFaults = std.sim.NetCtrl.faults()
+        let f: std.sim.NetFaults = prev
+        f.base_delay_ns = delay_ns
+        std.sim.NetCtrl.set_faults(f)
+        let res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+            Result.Ok(OrcBaseNet.connect_start(a)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        std.sim.NetCtrl.set_faults(prev)
+        match move res {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { OrcBaseNet.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { OrcBaseNet.set_nb(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { OrcBaseNet.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { OrcBaseNet.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { OrcBaseNet.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { OrcBaseNet.send_v2(fd, a, b)? }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { Option.None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } { OrcBaseNet.recv_upto(fd, mut into, spare)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { OrcBaseNet.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { OrcBaseNet.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { OrcBaseNet.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { OrcBaseNet.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { OrcBaseNet.recv_from(fd, mut into, max)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { OrcBaseNet.close(move fd)? }
+}
+
+test "fetch_split_deadline splits remaining time safely across addresses" {
+    assert fetch_split_deadline(100u64, 100u64, 2u64) == 100u64
+    assert fetch_split_deadline(101u64, 100u64, 2u64) == 100u64
+    assert fetch_split_deadline(0u64, 100u64, 0u64) == 100u64
+    assert fetch_split_deadline(0u64, 100u64, 1u64) == 100u64
+    assert fetch_split_deadline(10u64, 11u64, 4u64) == 11u64
+    assert fetch_split_deadline(10u64, 12u64, 4u64) == 11u64
+    assert fetch_split_deadline(0u64, std.u64.MAX, 2u64) == std.u64.MAX / 2u64
+    assert fetch_split_deadline(std.u64.MAX - 10u64, std.u64.MAX, 2u64) == std.u64.MAX - 5u64
+}
+
+test "ClientReactorCore splits connect deadline across addresses and fails over when first hangs" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, OrcDelayMem } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcDelayNet } {
+                let listener: std.os.Fd = std.sys.Net.listen(
+                    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0002u32), 0u16),
+                    std.sys.ListenOptions { backlog: 4 },
+                )?
+                defer orc_close_fd(move listener)
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let base_fds: u64 = std.sim.NetCtrl.open_socket_count()
+                let cfg: ClientReactorConfig = orc_cfg_local()
+                let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+                errdefer core.shutdown()
+
+                OrcDelayCtrl.set(5_000_000_000u64, 1_000_000u64)
+                let t0: u64 = std.sys.Clock.now()
+                let req: ClientRequest = ClientRequest.get("http://127.0.0.2:${port}/split")
+                    .with_timeout(ClientTimeout { connect_ms: 100u64, headers_ms: 5000u64, total_ms: 5000u64, idle_ms: 5000u64 })
+                let prep: PreparedOpen = cfg.prepare_request(move req, Option.None, ["127.0.0.1", "127.0.0.2"])?
+                let _ = core.submit_open(move prep, t0)
+                assert core.dials() == 1u64
+                assert core.next_deadline_ns() == Option.Some(t0 + 50_000_000u64)
+
+                let _ = core.poll_once(Option.Some(100_000_000u64))?
+                assert core.dials() == 2u64
+                assert core.next_deadline_ns() == Option.Some(t0 + 100_000_000u64)
+
+                let _ = core.poll_once(Option.Some(5_000_000u64))?
+                {
+                    let srv: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?
+                    defer orc_close_fd(move srv)
+                    let req_text: str = orc_recv_all_now(srv)
+                    assert orc_str_contains(req_text, "GET /split HTTP/1.1\r\n")
+                    orc_send_str(srv, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?
+                    for _ in 0u64..4u64 {
+                        let _ = core.poll_once(Option.Some(1_000_000u64))?
+                        if core.has_events() { break }
+                    }
+                }
+
+                let opened: OpenedResponse = match orc_take_single_open(mut core) {
+                    .Ok(r) => r,
+                    .Err(_) => { core.shutdown(); assert false; return },
+                }
+                let (st, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+                assert st == 200u16
+                assert core.submit_read(body, 16u64, std.sys.Clock.now()) is .Ok(_)
+                match orc_take_single_read(mut core) {
+                    .Ok(ch) => assert ch.done && orc_bytes_eq_str(ch.data, "ok"),
+                    .Err(_) => assert false,
+                }
+                let _ = core.submit_close(move body, false, std.sys.Clock.now())
+                orc_discard_events(mut core)
+                core.shutdown()
+                assert std.sim.NetCtrl.open_socket_count() == base_fds
+            }
+        }
+    }
+}
+
+test "ClientReactorCore splits remaining connect budget after immediate ECONNREFUSED" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, OrcDelayMem } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcDelayNet } {
+                let cfg: ClientReactorConfig = orc_cfg_local()
+                OrcDelayCtrl.set(0u64, 1_000_000u64)
+                {
+                    let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+                    errdefer core.shutdown()
+                    let t0: u64 = std.sys.Clock.now()
+                    let req: ClientRequest = ClientRequest.get("http://127.0.0.2:8080/refused")
+                        .with_timeout(ClientTimeout { connect_ms: 100u64, headers_ms: 5000u64, total_ms: 5000u64, idle_ms: 5000u64 })
+                    let prep: PreparedOpen = cfg.prepare_request(move req, Option.None, ["127.0.0.1", "127.0.0.2"])?
+                    let _ = core.submit_open(move prep, t0)
+                    assert core.dials() == 2u64
+                    assert core.next_deadline_ns() == Option.Some(t0 + 100_000_000u64)
+                    core.shutdown()
+                }
+                {
+                    let core3: ClientReactorCore = ClientReactorCore.open(cfg)?
+                    errdefer core3.shutdown()
+                    let t1: u64 = std.sys.Clock.now()
+                    let req3: ClientRequest = ClientRequest.get("http://127.0.0.2:8080/refused3")
+                        .with_timeout(ClientTimeout { connect_ms: 100u64, headers_ms: 5000u64, total_ms: 5000u64, idle_ms: 5000u64 })
+                    let prep3: PreparedOpen = cfg.prepare_request(move req3, Option.None, ["127.0.0.1", "127.0.0.2", "127.0.0.3"])?
+                    let _ = core3.submit_open(move prep3, t1)
+                    assert core3.dials() == 2u64
+                    assert core3.next_deadline_ns() == Option.Some(t1 + 50_000_000u64)
+                    core3.shutdown()
+                }
+            }
+        }
+    }
+}
+
+test "ClientReactorCore splits connect timeout across hanging addresses and fails with Connect phase" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, OrcDelayMem } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcDelayNet } {
+                let cfg: ClientReactorConfig = orc_cfg_local()
+                let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+                errdefer core.shutdown()
+                OrcDelayCtrl.set(5_000_000_000u64, 5_000_000_000u64)
+                let t0: u64 = std.sys.Clock.now()
+                let req: ClientRequest = ClientRequest.get("http://127.0.0.2:8080/hang-connect")
+                    .with_timeout(ClientTimeout { connect_ms: 100u64, headers_ms: 5000u64, total_ms: 5000u64, idle_ms: 5000u64 })
+                let prep: PreparedOpen = cfg.prepare_request(move req, Option.None, ["127.0.0.1", "127.0.0.2"])?
+                let _ = core.submit_open(move prep, t0)
+                assert core.dials() == 1u64
+                assert core.next_deadline_ns() == Option.Some(t0 + 50_000_000u64)
+                std.sim.ClockCtrl.advance(50_000_000u64)
+                let _ = core.poll_once(Option.Some(0u64))?
+                assert core.dials() == 2u64
+                assert core.next_deadline_ns() == Option.Some(t0 + 100_000_000u64)
+                std.sim.ClockCtrl.advance(50_000_000u64)
+                let _ = core.poll_once(Option.Some(0u64))?
+                assert core.dials() == 2u64
+                assert orc_take_open_err(mut core) is .Some((ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Connect }, .. }, false))
+                core.shutdown()
+            }
+        }
+    }
+}
+
+test "ClientReactorCore splits total-only timeout across hanging addresses and fails with Total phase" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, OrcDelayMem } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcDelayNet } {
+                let cfg: ClientReactorConfig = orc_cfg_local()
+                let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+                errdefer core.shutdown()
+                OrcDelayCtrl.set(5_000_000_000u64, 5_000_000_000u64)
+                let t0: u64 = std.sys.Clock.now()
+                let req: ClientRequest = ClientRequest.get("http://127.0.0.2:8080/hang-total")
+                    .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 5000u64, total_ms: 100u64, idle_ms: 5000u64 })
+                let prep: PreparedOpen = cfg.prepare_request(move req, Option.None, ["127.0.0.1", "127.0.0.2"])?
+                let _ = core.submit_open(move prep, t0)
+                assert core.dials() == 1u64
+                assert core.next_deadline_ns() == Option.Some(t0 + 50_000_000u64)
+                std.sim.ClockCtrl.advance(50_000_000u64)
+                let _ = core.poll_once(Option.Some(0u64))?
+                assert core.dials() == 2u64
+                assert core.next_deadline_ns() == Option.Some(t0 + 100_000_000u64)
+                std.sim.ClockCtrl.advance(50_000_000u64)
+                let _ = core.poll_once(Option.Some(0u64))?
+                assert core.dials() == 2u64
+                assert orc_take_open_err(mut core) is .Some((ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Total }, .. }, false))
+                core.shutdown()
+            }
+        }
+    }
+}
+
+test "ClientReactorCore stops failover when connect deadline expires before timer handling" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, OrcDelayMem } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcDelayNet } {
+                let cfg: ClientReactorConfig = orc_cfg_local()
+                let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+                errdefer core.shutdown()
+                OrcDelayCtrl.set(5_000_000_000u64, 5_000_000_000u64)
+                let t0: u64 = std.sys.Clock.now()
+                let req: ClientRequest = ClientRequest.get("http://127.0.0.2:8080/expired")
+                    .with_timeout(ClientTimeout { connect_ms: 100u64, headers_ms: 5000u64, total_ms: 5000u64, idle_ms: 5000u64 })
+                let prep: PreparedOpen = cfg.prepare_request(move req, Option.None, ["127.0.0.1", "127.0.0.2"])?
+                let _ = core.submit_open(move prep, t0)
+                assert core.next_deadline_ns() == Option.Some(t0 + 50_000_000u64)
+                assert core.dials() == 1u64
+                std.sim.ClockCtrl.advance(120_000_000u64)
+                let _ = core.poll_once(Option.Some(0u64))?
+                assert core.dials() == 1u64
+                assert orc_take_open_err(mut core) is .Some((ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Connect }, .. }, false))
+                core.shutdown()
+            }
+        }
+    }
+}
+
+test "ClientReactorCore restores full open deadline from split attempt deadline for TLS handshake" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, OrcDelayMem } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcDelayNet } {
+                std.sim.TapeCtrl.seed(99u64)
+                std.sim.ClockCtrl.set_wall_base(1_750_000_000i64 * 1_000_000_000i64)
+                let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                defer orc_close_fd(move listener)
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let cfg: ClientReactorConfig = ClientReactorConfig.default().with_allow_private_ips(true)
+                let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+                errdefer core.shutdown()
+                OrcDelayCtrl.set(1_000_000u64, 1_000_000u64)
+                let t0: u64 = std.sys.Clock.now()
+                let req: ClientRequest = ClientRequest.get("https://127.0.0.1:${port}/tls")
+                    .with_timeout(ClientTimeout { connect_ms: 100u64, headers_ms: 5000u64, total_ms: 5000u64, idle_ms: 5000u64 })
+                let prep: PreparedOpen = cfg.prepare_request(move req, Option.Some(tls.TrustStore.new()), ["127.0.0.1", "127.0.0.2"])?
+                let _ = core.submit_open(move prep, t0)
+                assert core.dials() == 1u64
+                assert core.next_deadline_ns() == Option.Some(t0 + 50_000_000u64)
+                let _ = core.poll_once(Option.Some(5_000_000u64))?
+                assert core.dials() == 1u64
+                assert core.next_deadline_ns() == Option.Some(t0 + 100_000_000u64)
+                core.shutdown()
+            }
+        }
     }
 }

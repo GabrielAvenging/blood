@@ -32,7 +32,7 @@ The `.clone()` stays. Each name belongs to the new list, and the copy is worth s
 
 A dot call drops the mark on its receiver: `names.sort()` edits `names`, and only the verb says so. The [Blood Lexicon](lexicon.md) shows how to choose a verb that does.
 
-[language.md](../skills/blood/references/language.md) has the language rules, [traps.md](../skills/blood/references/traps.md) lists refusals, and [blood-defaults.md](blood-defaults.md) covers tradeoffs. File a GitHub `pain` issue before working around a gap. **Pre-alpha, zero back-compat:** no shims, legacy wrappers, or `@deprecated`; delete the old path and retarget callers, tests, and docs in the same change.
+[language.md](../skills/blood/references/language.md) has the language rules, [traps.md](../skills/blood/references/traps.md) lists refusals, and [blood-defaults.md](blood-defaults.md) covers tradeoffs. File a GitHub `pain` issue before working around a gap. **Pre-alpha, zero back-compat:** no shims, legacy wrappers, or `@deprecated`; delete the old path and retarget callers, tests, and docs in the same change (the rename tool migrates callers). Four small legacy surface spellings (`namespace foo;`, `@attr(key = val)`, `.len`, `Option.Some { value: }`) stay accepted in the parser for now with a lint warning and autofix/formatter normalization while tools emit only the canonical form.
 
 **Conventions map:** [everyday idioms](#5-everyday-idioms-prefer--avoid) · [folder layout](#packages-folders-and-files) · [visibility](#visibility) · [linting](#8-linting) · [build DSLs](#build-dsls-from-ordinary-functions) · [fluent configuration](#reusable-fluent-configuration) · [UI and TUI](guide/ui.md).
 
@@ -154,7 +154,7 @@ Tests infer failure rows. `main` defaults to propagating failures with `?`; opt 
 ## 7. Docs, names and tests
 
 - **`///` docs** only where name/types don't say it (contract, invariant, unit/range, ownership/ordering); `//` notes stay inside items across a branch write-back.
-- **Names:** `UpperCamel` types/variants, `snake_case` fns, `SCREAMING` consts; follow the [Blood Lexicon](lexicon.md) and avoid C-style prefixes ([No file-scope prefixes](#no-file-scope-prefixes), [Linting](#8-linting)). New public APIs spell out domain words (`width`, `height`, `foreground`, `background`, `padding`); keep established terms (`id`, `url`, `gpu`, `svg`).
+- **Names:** `UpperCamel` types/variants, `snake_case` fns, `SCREAMING` consts; follow the [Blood Lexicon](lexicon.md) and avoid C-style prefixes ([No file-scope prefixes](#no-file-scope-prefixes), [Linting](#8-linting)). Use full domain words by default unless strong prior art or ubiquity justifies a short form (`id`, `len`, `fd`, `url`, `gpu`, `svg`, `--json`); spell out `width`, `height`, `foreground`, `background`, `padding`, `Context`, `Options`, `Config`, `capacity()` *(target)*, and `Error` (never `*Err`; `.Err` is only for `Result`).
 - **Companion names:** a new `struct`, `enum`, `layer`, or `service` belonging to one type is `Owner.Companion`; package contracts and typed identifiers keep bare names ([Companion names](lexicon.md#companion-names)).
 - **Tests are sentences** (`test "a body edit keeps the sig hash"`), one `assert` per fact, real data, defaults before test literals.
 
@@ -177,15 +177,17 @@ When adding or changing a file dedicated to hand-tuned code, mark it if the tech
 - **Match real boundaries:** `pkg/ui/desktop` declares `name: "ui.desktop"` and `namespace ui.desktop` (optional-dependency sibling); never invent a subpackage for an internal split.
 - **Dot-chain extensions; flat nouns:** child `package.blood` only across a capability, FFI, or optional-dependency boundary (`ui.desktop`, `sql.pg`, `tls.io`, `http.tls`, `audio.sfx`); keep independent nouns flat (`http`, `toml`, `regex`, `gpu`, `color`, `motion`), never umbrellas (`pkg/text/toml`).
 - **Internal splits are plain subfolders:** no `package.blood`; facade `foo.blood` beside `foo/`; fold 3+ `x_*` into `x/`; no catch-all (`util/`, `misc/`, `helpers/`, `common/`) or stutter (`foo/foo.blood`). Keep parent's flat `namespace`; `internal/` is not a general split (see below).
-- **Breadth/size:** aim ~15 non-test `.blood` files per folder, flag >25; split files for mixed concepts/merge hotspots, not 800/1,000-line counts.
-- **Tests/apps:** `*_tests.blood` in a `"tests"` batch; apps/tools use `kebab-case` dirs/package names (`apps/blood-loc`, `entry: "blood_loc.main"`).
+- **Breadth/size:** aim for ~15 non-test `.blood` files per folder and review >25 as qualitative guidance; CI warns at 41 to 60 and fails above 60. Split files for mixed concepts or merge hotspots, not arbitrary line counts.
+- **Tests/apps/compiler packages:** `*_tests.blood` in a `"tests"` batch; apps/tools use `kebab-case` dirs/package names (`apps/blood-loc`, `entry: "blood_loc.main"`). Only libraries meant for applications belong in `pkg/`; compiler-only packages (such as `blood_core`, planned move from `pkg/core` once the rewrite engine lands) live under `compiler/`.
 - **`<pkg>.internal`:** `pub` helpers for tooling only (generated code, external fuzz) live in `namespace <pkg>.internal` in plain `internal/` with short names (`http.internal.register_leaf`); no stability promise, a stopgap until derive-only visibility. Elsewhere stay hidden per [Visibility](#visibility).
 
 ### Visibility
 
 **Live today (before bare flips to private):** [the parser still treats bare items as public](../compiler/syntax/parse_item_forms_tests.blood). Write `pub` on exported items and `pub struct` fields, and `priv` on hidden items and fields until bare flips; removing existing `priv` can change lookup.
 
-**Planned rule (`pub` only, no `priv` once migrated):** bare top-level items are package-private, bare struct fields `(pkg, ns)`-private, and `@sealed` marks sealed traits and services. Mark every exported item and exported `pub struct` field `pub`.
+**Planned rules (locked, not yet flipped):**
+- **Private by default (`pub` only, no `priv`):** bare top-level items are private, bare struct fields are private, and `@sealed` marks sealed traits and services. Mark true `pub` exports in this repo first, then flip the parser in one release; companion repos update when upgrading.
+- **Child-namespace privacy:** same-package child namespaces (`namespace p.worker`) gain home access to their parent's private items and fields while staying isolated from sibling namespaces (`p.cache`) and outside packages, replacing short file-scope prefixes.
 
 - **One owner:** each qualified name once per package; a second `p.helper` is a [duplicate](../compiler/ingest/declaration_tests.blood) even in another file or visibility. Locals/params may shadow; `Left.get`/`Right.get` differ; public names are unique across packages.
 - **Short names:** in `namespace p`, `helper()` can use a sibling file's `priv fn helper` in the same package; another package cannot reach it by declaring `namespace p`.
@@ -199,7 +201,7 @@ When adding or changing a file dedicated to hand-tuned code, mark it if the tech
 Never invent 2–4 letter Hungarian/file-scope prefixes (`osw_`, `osh_`, `ohx_`) on functions/types to simulate file scope.
 
 - **Methods/short names:** put public operations on their type as methods (`EventHub.publish(hub, ev)`, not `osh_publish(hub, ev)`); companion methods on distinct types don't collide. Keep free functions short (`core.version()`, not `core.ocr_version()`).
-- **Plain subfolders, not submodule namespaces:** see [Packages, folders, and files](#packages-folders-and-files). A file declaring `namespace app.worker` cannot call a free `priv fn` from `app` and has no [home access](#visibility) to `priv` fields of structs from `app`.
+- **Plain subfolders, not submodule namespaces:** see [Packages, folders, and files](#packages-folders-and-files). Today, a file declaring `namespace app.worker` cannot call a free `priv fn` from `app` and has no [home access](#visibility) to `priv` fields of structs from `app` (until the planned child-namespace privacy rule above lands).
 - **Match real visibility:** per [Visibility](#visibility), bare items parse as public (unique across packages) until the planned rule lands. A free `priv fn` hides from other packages but shares one-owner/short-name lookup among siblings (only a private companion such as `priv fn Box.secret` is file-local). Write `priv fn` on hidden helpers; check callers before removing `priv`.
 
 ## 8. Linting
@@ -227,18 +229,20 @@ Never invent 2–4 letter Hungarian/file-scope prefixes (`osw_`, `osh_`, `ohx_`)
 
 No formatting/size lints (`compiler/print/` owns formatting); never lint function/param/file length. Fix the root: add the missing primitive/type guard first, then migrate callers.
 
+**Planned lint governance (locked):** default rules for all repos cover real bugs and obvious waste only; the `lexicon` naming preset is a 1-line opt-in (enabled in this repo and companion repos); shareable declarative rule packs come from normal pinned `package.blood` packages (no raw URLs or procedural plugins); the four shrinking `.tsv` debt ratchets (`dual-accept`, `folder-shape`, `std-silent-clone`, `symbol`) retire after shadow-testing a Git merge-tip diff on `(rule, definition, occurrence)` (keeping `docs-budget.tsv` as a normal ceiling); and hardcoded path gates plus `Advice` severity retire once the merge-tip diff works.
+
 ## 9. Canonical API conventions
 
-1. **Sinks/cursors:** `*_into`/`pack`/`drain` put **`mut out` last**; appenders (`push_*`/`write_*`/`put_*`) put **`mut out` first** for UFCS; fixed-slice writers advance **`mut at: u64` in place**.
-2. **Three-tier access:** `v[i]`/`a.at(id)` traps `bounds_check`; `m.get(k)`/`v.get(i) -> T fails { NotFound }` clones on a hit and composes with `?`/`??`; `get_view` returns `Option<view T>`, `get_cloned` returns `Option<T>` for normal absence; `Map.lookup` clones and `Arena.get` returns `Option<T>`.
+1. **Sinks/cursors:** `*_into`/`pack`/`drain` put **`mut out` last**; in-place mutators and appenders (`push_*`/`write_*`/`put_*`/`pad_*`/`*_in_place`) put **`mut out` first**; fixed-slice writers advance **`mut at: u64` in place**.
+2. **Three-tier access:** today `v[i]`/`a.at(id)` traps `bounds_check`, `m.get(k)`/`v.get(i) -> T fails { NotFound }` clones on hit, `get_view` returns `Option<view T>`, `get_cloned` and `Map.lookup` clone, and `Arena.get` returns `Option<T>`. Locked target: remove `Map.lookup` first, then switch `get` to `Option<view T>` (add `Option.cloned()` for copies), add `require -> view T fails { NotFound }`, and drop `_view`/`_cloned`/`_opt`.
 3. **Search:** prefer `Option<u64>`. `[u8]`: `data.find_byte_opt(x)` returns `.None` on a miss; `find_byte(from, to, x)` returns `to`; the [`mask64` family](../std/bytes/ops.blood) returns a bit mask, zero on no match.
-4. **Ranges/spans/capacities:** half-open `(from, to)` (`std.Range` cursor `{ cur, end }`); compact slices `std.bytes.Span { off, len }` or `(at, len)`; inclusive `(lo, hi)`; `with_capacity`/`reserve`.
-5. **Views vs owners:** `*_view`/`*_views` takes `s: str` (borrow default; `s: view str` for view types), returns borrowed view/`[T]`, verified with `@budget(max_heap_allocs: 0)` on a private test helper (see §4). Allocating fns omit `view`.
-6. **Errors:** raise `fails { Error }` so `?`/`??` compose; use `Result<T, E>` for stored outcomes or unconsumed `move item: T` (`try_send`). Prefer `@derive(Copy)` enums over bools. [Error names](lexicon.md#2-packages-folders-files--errors) are in the Lexicon.
+4. **Ranges/spans/capacities:** half-open `(from, to)` (`std.Range` cursor `{ cur, end }`); compact slices `std.bytes.Span { off, len }` or `(at, len)`; inclusive `(lo, hi)`; `with_capacity`/`reserve`/`capacity()` *(target, replacing `cap()`)*; use ordinary `Vec` methods for linear values (the six `Vec.*_linear` wrappers are slated for removal).
+5. **Views vs owners:** `*_view`/`*_views` takes `s: str` (borrow default; `s: view str` for view types), returns borrowed view/`[T]`, verified with `@budget(max_heap_allocs: 0)` on a private test helper (see §4). Allocating fns omit `view`. For `as_*` conversions, expose `as_*` alone when borrowing is free (chain `.to_owned()` to copy) and `to_*` only when copying, validating, or unescaping.
+6. **Errors:** raise `fails { Error }` so `?`/`??` compose; use `Result<T, E>` for stored outcomes or unconsumed `move item: T` (`try_send`). Prefer `@derive(Copy)` enums over bools. [Error names and shapes](lexicon.md#2-packages-folders-files--errors) are in the Lexicon (never `*Err`; shared-field structs use `kind: Error.Kind` plus `at`, `line`, `column`, `message` in order).
 7. **`Options` vs `Config`:** `Options` (`@derive(Copy)`) holds per-call defaults/presets (`csv.Options.rfc4180()`); `Config` holds stateful setup (`http.Config`).
-8. **Reserve `try_*` for non-blocking calls in new APIs:** non-waiting calls returning `Option`/`Result` (`Mutex.try_with`, `Channel.try_{send,recv}`), never ordinary `fails` parsers (`cli.parse*`).
+8. **Reserve `try_*` for immediate attempts in new APIs:** calls that never block, wait, or grow/allocate (`Mutex.try_with`, `Channel.try_{send,recv}`, `Vec.try_push`), never ordinary `fails` parsers (`cli.parse*`).
 9. **Lifecycles/builders/cursors:** choose the verb from the [Lexicon](lexicon.md#5-lifecycle--resource-matrix). A linear handle's last call takes it by `move`, a builder ends in `finish(move self) -> Out` (`md.Out.finish`), a cursor has `next(mut self) -> Option<T>`, and a reader ends with `expect_end(r)`. AEAD uses `seal`/`open`.
-10. **CLI apps (`apps/*`):** align folder, package, and binary names; keep `main` in `main.blood`; derive `cli.Command` for help, version, completions, and usage; use `cli.report(move u)` for `cli.Usage`. For `EPIPE` errors, call `std.sys.Process.ignore_sigpipe()` before writing and use `std.sys.Stdio.write_out_or_broken_pipe`; for a conventional SIGPIPE exit, hold `std.sys.ignore_sigpipe_scoped()` and finish with `guard.reraise()` on a broken pipe or `guard.restore()` otherwise (inactive guards do nothing). A closed pipe is normal; report other I/O errors.
+10. **CLI apps (`apps/*`):** align folder, package, and binary names; keep `main` in `main.blood`; derive `cli.Command` for help, version, completions, and usage; use `cli.report(move u)` for `cli.Usage`; keep `--json` as the single alias for `--format=json`. For `EPIPE` errors, call `std.sys.Process.ignore_sigpipe()` before writing and use `std.sys.Stdio.write_out_or_broken_pipe`; for a conventional SIGPIPE exit, hold `std.sys.ignore_sigpipe_scoped()` and finish with `guard.reraise()` on a broken pipe or `guard.restore()` otherwise (inactive guards do nothing). A closed pipe is normal; report other I/O errors.
 
 ### Build DSLs from ordinary functions
 

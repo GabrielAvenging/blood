@@ -90,7 +90,7 @@ Every form in the left column checks on `dev`:
 | `provide { std.mem.Arena } { .. }` | `region { .. }` | Arena-allocated slices live inside the block |
 | `s.len()`, `xs.len()`, `v.len()` | `s.len` | The field form still works on text, slices and arrays |
 | `v.get_view(i)`, `m.get_view(k)`, `.get_cloned(..)` | `v.get(i)?` when absence is normal | `Option<view T>` borrows, `Option<T>` clones |
-| `dbg(expr)` | hand-written prints | On native targets, prints to stderr (discarded on Wasm), prefixed with `file:line` when source coordinates are present (omitting the prefix when unlocated); returns the value unchanged without cloning or requiring a service. Release builds (`blood build` without `--dev`, `blood run --release`, `blood test --release`, and `--emit ir` / `--emit-ir`, even with `--dev`) strip `std.dbg` even with `--symbols` (where supported), skipping `std.Show` and stderr output while still evaluating and returning `expr`; release `blood build`, `--emit ir` / `--emit-ir`, and `blood run --release` (when compiling; warm standalone-script cache hits do not replay it) emit `warning[dbg_in_release]`. In external dependencies, calling unshadowed `dbg(expr)` or `std.dbg`, or passing `std.dbg` as a callback/`fn` argument, fails `dbg_in_external` — remove it, or accept `needs { std.Log }` and log through `std.Log` (shadowed `dbg` is unaffected; stored generic `fn` values of `std.dbg` are rejected as unsupported) |
+| `dbg(expr)` | hand-written prints | On native targets, prints to stderr (discarded on Wasm), prefixed with `file:line` when source coordinates are present (omitting the prefix when unlocated); returns the value unchanged without cloning or requiring a service. Release builds (`blood build` without `--dev`, `blood run --release`, `blood test --release`, and `--emit ir` / `--emit-ir`, even with `--dev`) strip `std.dbg` even with `--symbols` (where supported), skipping `std.Show` and stderr output while still evaluating and returning `expr`, and emit `warning[dbg_in_release]` (warm standalone `blood run` cache hits do not replay it). In external dependencies, calling unshadowed `dbg(expr)` or `std.dbg`, or passing `std.dbg` as a callback/`fn` argument, fails `dbg_in_external` — remove it, or accept `needs { std.Log }` and log through `std.Log` (shadowed `dbg` is unaffected; stored generic `fn` values of `std.dbg` are rejected as unsupported) |
 | `for i in 0..n` / `for x in xs` | `for i: u64 in 0..n` / `for x: T in xs` | Also omit binder types in comprehensions (`[e * 2 for e in v]`) |
 | `[]` / `Map.new()` | `Vec.new<T>()` / `Map.new<K, V>()` | `[]` builds empty typed `Vec`, `Map`, or `Set` (`[:]` is refused) |
 | `return` / `break` | `return ()` / `break ()` | Bare exits return `()` |
@@ -314,8 +314,8 @@ Canonical syntax (`v0.0.17`+) uses brace closures and arrow types; unambiguous l
   use normal closure lowering rather than forced splicing. Struct literals (`Thing { a, b }`,
   `.{ a, b }`) have no depth-0 `=>`, so they stay distinct; a newline before `{` does not attach a
   trailing closure. Inside `if`, `while`, `match`, and `for` headers, parenthesize the callback or
-  call (`if xs.any({ x => x > 0 }) { ... }` or `if (xs.any { x => x > 0 }) { ... }`; `if`, `while`,
-  and `for` emit a targeted `syntax_error` hint — see `traps.md`).
+  call (`if xs.any({ x => x > 0 }) { ... }` or `if (xs.any { x => x > 0 }) { ... }`; each header
+  emits a targeted `syntax_error` hint; see `traps.md`).
 - **Zero-argument closures:** Prefer `retry() { refresh() }` (or `retry() {}`) for trailing calls;
   paren-free `retry { => refresh() }` also parses, and `{ => refresh() }` is required in argument
   position (`schedule({ => refresh() })`). `{ refresh() }` stays an ordinary eager block, and bare
@@ -489,10 +489,9 @@ the older field form `s.len` still parses on `str` and slices. `v[i]` borrows an
 
 ## Tests
 
-`test "what it checks" { assert <bool> }` beside the code. Every `assert` is one check and a
-failure lists which failed, printing concrete value diffs (including strings such as
-`"one" != "two"`, truncated when long); `<value not shown>` appears only when a value cannot
-be rendered.
+`test "what it checks" { assert <bool> }` beside the code. Every `assert` is one check; failures
+list which failed with concrete value diffs (e.g. `"one" != "two"`, truncated when long;
+`<value not shown>` only when unrenderable).
 
 ## Live today
 
@@ -501,12 +500,12 @@ be rendered.
 - **Slices & bytes:** `[T; N]` literals/`const`s, `str`, `Vec<T>`, and `Bytes` auto-borrow to `[T]`/`[u8]`; `mut [T; N]` coerces to `mut [T]`; open/bounded slicing and `[u8]` dot-calls (`std.bytes.*`) work -> `blood guide bytes`.
 - **Resources & files:** `linear` `std.os.{Fd, DirFd}` and `std.ReadMap` (`Fs.{mmap_ro_os, mmap_ro_fd}`, `std.os.mmap_ro`), `BorrowedFd`, `Fs.write_atomic`, symlink-safe `std.os.remove_all` -> `blood show --docs std.sys.Fs std.sys.Fs.write_atomic std.os.remove_all`.
 - **Layout, SIMD, FFI & derives:** `size_of<T>()`, `align_of<T>()`, `@align(N)`, `std.sync.CachePadded<T>`, `@repr(C|transparent|uN|iN)` and `@repr(C, uN|iN)`, `f16`, `std.simd`, WASM32 `--target`, `--emit cdylib`/`--emit staticlib` with `--emit-header` (`blood guide ffi`), and `@derive(Copy, Eq, Ord, Hash, Show, Default, std.SoA, std.Draw, bind.Pack, cli.Command, abi.C, abi.Metal)` (`std.SoA` emits `{T}.SoA` with `priv std.Vec<F>` columns sealed to `T`'s home namespace, `{T}.SoA.View` via `view_of`/`view_of_mut`, `{T}.SoA.Ref` via `get_view`, `{T}.SoA.Iter` via `iter`/`next`, `push(move v)`, `pop() -> Option<T>`, `swap_remove(i) -> T fails { NotFound }`, `set(i, move v) fails { NotFound }`, `new`/`with_capacity`/`len`/`is_empty`/`reserve`/`clear`/`truncate`, and `Default`). Use `abi.C` for C FFI declarations/headers and `abi.Metal` for raw 3D or custom shaders (desktop/iOS UIs use `pkg/ui`).
-- **WASM32:** `--target wasm32-unknown-unknown` (`wasm32`) is freestanding. `wasm32-wasip1` (`wasm32-wasi`, `wasi`, `wasip1`) supports `std.sys.Stdio` reads and writes. SIMD128 defaults on (`BLOOD_CPU=-mno-simd128` to disable). Linker: `wasm-ld` (`$BLOOD_WASM_LD`); `ld_flags` limits: `blood guide ffi`.
+- **WASM32:** single-threaded (`Tasks.width() == 1`; `PoolTasks` runs inline with no OS threads). `--target wasm32-unknown-unknown` (`wasm32`) is freestanding; `wasm32-wasip1` (`wasm32-wasi`, `wasi`, `wasip1`) supports `std.sys.Stdio` I/O. SIMD128 defaults on (`BLOOD_CPU=-mno-simd128` disables). Linker: `wasm-ld` (`$BLOOD_WASM_LD`); `ld_flags`: `blood guide ffi`.
 - **Native UI:** `pkg/ui/app` (`ui.app.run`, `ui.app.Runner`) for desktop, `ui.App<Msg>` via `ui.ios.Surface<Msg>` / `ui.web.Surface<Msg>` for iOS/Wasm, and shared `pkg/ui` (`ui.Scene.step`, `ui.Window`, `ui.FakeShell`, `ui.kit.*` in `pkg/ui/kit/`); `pkg/tui` over slab-free `pkg/terminal` (`terminal.Screen`, `pkg/ui/tokens`). UI and TUI call sites use scoped builders; manual `open_*`/`begin_*`/`end` calls belong only inside primitive builders -> `blood guide ui`.
-- **Generic derives, concurrency & verification:** generic `Eq`/`Show` derives (`skills/blood/examples/tour.blood`); `scope`/`all`/`race`/`race_ok`/`fork`, `PoolTasks` (`par_map`, `par_for`, `par_for_chunks_mut`, `par_map_dynamic`), linear `Task<T, E>`, `CancelToken`, `std.sync.{Shared, Mutex, WaitFlag}`; `std.Tape` + `@derive(std.Draw)`, `pkg/verify`, typed holes `?N: Type`, `blood test --trace` / `--fuzz`.
+- **Generic derives, concurrency & verification:** generic `Eq`/`Show` derives (`skills/blood/examples/tour.blood`); `scope`/`all`/`race`/`race_ok`/`fork`, `PoolTasks` (threads; inline on `wasm32`) & `Tasks.Deterministic` (`par_map`, `par_for`, `par_for_chunks_mut`, `par_map_dynamic`), linear `Task<T, E>`, `CancelToken`, `std.sync.{Shared, Mutex, WaitFlag}`; `std.Tape` + `@derive(std.Draw)`, `pkg/verify`, typed holes `?N: Type`, `blood test --trace` / `--fuzz`.
 
 ## Etiquette
 
-One statement per line (`;` is accepted, never needed, including on `namespace`); an empty block is `{}` (parses as `{ () }`); types,
+One statement per line (`;` optional, even on `namespace`); `{}` parses as `{ () }`; types,
 variants, traits and services are UpperCamel, everything else snake_case. State a fact once:
-derive it, or put it in one `const` table, before writing the same switch twice.
+derive it or use one `const` table before writing a switch twice.

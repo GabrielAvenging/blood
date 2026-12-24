@@ -963,10 +963,24 @@ put_file r28 pkg/ui/sub/inner/bar.blood 'fn bar() -> u32 { 1 }'
 put_file r28 pkg/ui/sub_bar_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/sub_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/bar_tests.blood 'test "t" {}'
-put_file r28 pkg/ui/ws/workspace.blood 'name "ws"'
+put_file r28 pkg/ui/ws/workspace.blood 'Workspace { members: [] }'
 put_file r28 pkg/ui/ws/item.blood 'fn item() -> u32 { 1 }'
 put_file r28 pkg/ui/ws/item_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/ws_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/modws/workspace.blood 'namespace ui.modws; fn ws() -> u32 { 1 }'
+put_file r28 pkg/ui/modws/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/modws/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/modws_tests.blood 'test "t" {}'
+mkdir -p "$tmp/r28/pkg/ui/wsdot"
+printf '\357\273\277#!/usr/bin/env blood\r// note\r\013\014. \013Workspace\014{ members: [] }\r' > "$tmp/r28/pkg/ui/wsdot/workspace.blood"
+put_file r28 pkg/ui/wsdot/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/wsdot/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/wsdot_tests.blood 'test "t" {}'
+mkdir -p "$tmp/r28/pkg/ui/symws"
+ln -s 'Workspace { members: [] }' "$tmp/r28/pkg/ui/symws/workspace.blood"
+put_file r28 pkg/ui/symws/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/symws/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/symws_tests.blood 'test "t" {}'
 commit_all r28 base
 put_file r28 compiler/emit/native/dev.blood 'fn dev() -> u32 { 2 }'
 commit_all r28 edit-emit-dev
@@ -989,6 +1003,12 @@ EOF
 put_file r28 compiler/codec/expr/read_stack.blood 'fn read_stack() -> u32 { 2 }'
 commit_all r28 edit-codec-expr-read-stack
 check_select r28 "folded source: codec/expr/read_stack.blood selects ancestor prefix suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/codec/codec_expr_tests.blood
+compiler/codec/tests/codec_expr_read_stack_tests.blood
+EOF
+put_file r28 compiler/codec/expr/read_work.blood 'fn read_work() -> u32 { 2 }'
+commit_all r28 edit-codec-expr-read-work
+check_select r28 "explicit arm: codec/expr/read_work.blood selects codec_expr and read_stack suites" HEAD~1 HEAD 0 <<'EOF'
 compiler/codec/codec_expr_tests.blood
 compiler/codec/tests/codec_expr_read_stack_tests.blood
 EOF
@@ -1034,6 +1054,91 @@ commit_all r28 edit-pkg-ui-ws-item
 check_select r28 "folded source: workspace boundary stops ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
 pkg/ui/ws/item_tests.blood
 EOF
+put_file r28 pkg/ui/modws/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-modws-item
+check_select r28 "folded source: Blood source workspace.blood does not stop ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/modws/item_tests.blood
+pkg/ui/modws_tests.blood
+EOF
+put_file r28 pkg/ui/wsdot/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-wsdot-item
+check_select r28 "folded source: BOM + #! + VT/FF + .Workspace manifest stops ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/wsdot/item_tests.blood
+EOF
+put_file r28 pkg/ui/symws/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-symws-item
+check_select r28 "folded source: git symlink 120000 workspace.blood does not stop ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/symws/item_tests.blood
+pkg/ui/symws_tests.blood
+EOF
+
+# Direct unit checks for tools/workspace-manifest.sh: bounds (16 MiB exact accept vs +1 reject),
+# NUL bytes, strict RFC 3629 UTF-8 (including valid multibyte at EOF and invalid bytes after head),
+# streaming performance on 1 MiB single-line and 50k-line inputs, and has_symlink_parent_under.
+wm_rc=0
+(
+  . "$repo/tools/workspace-manifest.sh"
+  # 1. Exact 16_777_216 bytes accepted; 16_777_217 bytes rejected.
+  hdr='Workspace { members: [] }
+'
+  hdr_len=${#hdr}
+  exact_pad=$((16777216 - hdr_len))
+  if ! { printf '%s' "$hdr"; dd if=/dev/zero bs=65536 count=256 2>/dev/null | tr '\000' ' ' | head -c "$exact_pad"; } | is_workspace_manifest_stream; then
+    exit 10
+  fi
+  if { printf '%s' "$hdr"; dd if=/dev/zero bs=65536 count=257 2>/dev/null | tr '\000' ' ' | head -c "$((exact_pad + 1))"; } | is_workspace_manifest_stream; then
+    exit 11
+  fi
+  # 2. NUL bytes rejected (both mid-head and after head).
+  if printf 'Workspace\000junk\n{\n' | is_workspace_manifest_stream; then
+    exit 12
+  fi
+  if printf 'Workspace {\000' | is_workspace_manifest_stream; then
+    exit 13
+  fi
+  # 3. Valid multibyte UTF-8 at EOF accepted; invalid UTF-8 rejected.
+  if ! printf 'Workspace { members: [] }\n// \364\217\277\277\355\237\277' | is_workspace_manifest_stream; then
+    exit 14
+  fi
+  if printf '\377Workspace { members: [] }\n' | is_workspace_manifest_stream; then
+    exit 15
+  fi
+  if printf 'Workspace { members: [] }\n\364\220\200\200' | is_workspace_manifest_stream; then
+    exit 16
+  fi
+  if printf 'Workspace { members: [] }\n\370\210\200\200\200' | is_workspace_manifest_stream; then
+    exit 17
+  fi
+  if printf 'Workspace { members: [] }\n\355\240\200' | is_workspace_manifest_stream; then
+    exit 18
+  fi
+  # 4. Streaming linear-time checks: 1 MiB single line (Workspace & source) and 50k lines.
+  if ! { printf 'Workspace { members: ["'; dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\000' 'a'; printf '"] }\n'; } | is_workspace_manifest_stream; then
+    exit 19
+  fi
+  if { printf 'namespace repro; // '; dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\000' 'a'; printf '\n'; } | is_workspace_manifest_stream; then
+    exit 20
+  fi
+  if ! awk 'BEGIN { print "Workspace { members: ["; for (i = 0; i < 50000; i++) print "  \"pkg/m" i "\","; print "] }" }' | is_workspace_manifest_stream; then
+    exit 21
+  fi
+  # 5. has_symlink_parent_under fails closed on leading `/` and `..` segments as well as symlinks.
+  hsp_dir="$tmp/hsp_check"
+  mkdir -p "$hsp_dir/real/sub"
+  ln -s "$hsp_dir/real" "$hsp_dir/link"
+  if ! has_symlink_parent_under "$hsp_dir" "/abs/workspace.blood"; then exit 22; fi
+  if ! has_symlink_parent_under "$hsp_dir" "../outside/workspace.blood"; then exit 23; fi
+  if ! has_symlink_parent_under "$hsp_dir" "real/../outside/workspace.blood"; then exit 24; fi
+  if ! has_symlink_parent_under "$hsp_dir" "link/workspace.blood"; then exit 25; fi
+  if has_symlink_parent_under "$hsp_dir" "real/sub/workspace.blood"; then exit 26; fi
+) || wm_rc=$?
+if [ "$wm_rc" -eq 0 ]; then
+  pass=$((pass + 1))
+  printf 'ok   workspace-manifest.sh streaming bounds, NUL, strict UTF-8, and confinement guards\n'
+else
+  fail=$((fail + 1))
+  printf 'FAIL workspace-manifest.sh streaming/confinement guard (rc=%s)\n' "$wm_rc" >&2
+fi
 
 # 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.
 init_repo r29
@@ -1858,6 +1963,50 @@ put_file r42 pkg/verify/other.blood 'fn other() -> u32 { 2 }'
 commit_all r42 edit-other
 check_select r42 "unrelated pkg/verify file does not select conc_models_tests.blood" HEAD~1 HEAD 0 <<'EOF'
 pkg/verify/verify_tests.blood
+EOF
+
+# 42b. Editing each scalpel subject selects scalpel_tests.blood without suppressing sibling tests;
+# the guide arm keeps its targets; unrelated compiler/drive files do not select scalpel_tests.blood.
+init_repo r44
+put_file r44 compiler/drive/scalpel_tests.blood 'test "s" {}'
+put_file r44 compiler/drive/lint/cache_tests.blood 'test "c" {}'
+put_file r44 compiler/drive/lint/lint_tests.blood 'test "l" {}'
+put_file r44 compiler/drive/cli_tests.blood 'test "cli" {}'
+put_file r44 compiler/drive/other_tests.blood 'test "o" {}'
+put_file r44 compiler/drive/scalpel_cli.blood 'fn scalpel_cli() -> u32 { 1 }'
+put_file r44 compiler/drive/terminal.blood 'fn terminal() -> u32 { 1 }'
+put_file r44 compiler/drive/test_run/receipt.blood 'fn receipt() -> u32 { 1 }'
+put_file r44 compiler/drive/test_run/exec/core.blood 'fn core() -> u32 { 1 }'
+put_file r44 compiler/drive/packages/cli/authority.blood 'fn authority() -> u32 { 1 }'
+put_file r44 compiler/drive/qv2/evidence.blood 'fn evidence() -> u32 { 1 }'
+put_file r44 compiler/drive/cli_guide.blood 'fn cli_guide() -> u32 { 1 }'
+put_file r44 compiler/drive/lint/cache.blood 'fn cache() -> u32 { 1 }'
+put_file r44 compiler/drive/other.blood 'fn other() -> u32 { 1 }'
+commit_all r44 base
+for r44_subject in compiler/drive/scalpel_cli.blood compiler/drive/terminal.blood compiler/drive/test_run/receipt.blood compiler/drive/test_run/exec/core.blood compiler/drive/packages/cli/authority.blood compiler/drive/qv2/evidence.blood; do
+  put_file r44 "$r44_subject" 'fn changed() -> u32 { 2 }'
+  commit_all r44 "edit $r44_subject"
+  check_select r44 "$r44_subject selects scalpel_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/scalpel_tests.blood
+EOF
+done
+put_file r44 compiler/drive/lint/cache.blood 'fn cache() -> u32 { 2 }'
+commit_all r44 edit-cache
+check_select r44 "lint/cache.blood selects cache_tests, lint_tests and scalpel_tests with expanded=0" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/lint/cache_tests.blood
+compiler/drive/lint/lint_tests.blood
+compiler/drive/scalpel_tests.blood
+EOF
+put_file r44 compiler/drive/other.blood 'fn other() -> u32 { 2 }'
+commit_all r44 edit-other
+check_select r44 "unrelated compiler/drive file does not select scalpel_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/other_tests.blood
+EOF
+put_file r44 compiler/drive/cli_guide.blood 'fn cli_guide() -> u32 { 2 }'
+commit_all r44 edit-cli-guide
+check_select r44 "cli_guide.blood selects cli_tests and scalpel_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/cli_tests.blood
+compiler/drive/scalpel_tests.blood
 EOF
 
 # 43. Live selector path guard: every non-exclusion `case` source pattern and `pick` target

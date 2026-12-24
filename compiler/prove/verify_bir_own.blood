@@ -383,40 +383,182 @@ priv fn own_places(f: compiler.BirFunction, caps: VbCapMap) -> OwnPlaces {
 
 // --- Type classification tables (cached once per module in `OwnMemo`) ---
 
-priv fn own_type_children(m: compiler.BirModule, memo: compiler.AbiMemo, t: u32, follow_ref: bool, mut out: Vec<u32>) -> bool {
-    if t.to_u64() >= m.types.len() { return true }
-    match m.types[t.to_u64()] {
-        compiler.BirTypeNode.Array { elem, .. } | compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.RuntimeCell { elem, .. } => { out.push(elem); false }
-        compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem } | compiler.BirTypeNode.Mut { elem } => { if follow_ref { out.push(elem) }; false }
-        compiler.BirTypeNode.Tuple { items } => { for it in items { out.push(it) }; false }
-        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(memo, def) { Option.Some { value: si } => { for fd in m.structs[si.to_u64()].fields { out.push(fd.ty) }; false }, Option.None => true }
-        compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(memo, def) { Option.Some { value: ei } => { for v in m.enums[ei.to_u64()].variants { for fd in v.fields { out.push(fd.ty) } }; false }, Option.None => true }
-        compiler.BirTypeNode.Closure | compiler.BirTypeNode.Fn => true
-        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar | compiler.BirTypeNode.Str | compiler.BirTypeNode.Simd => false
+/// Which child edges a type-closure or child-enumeration pass follows.
+@derive(Copy)
+priv enum OwnTypeEdges { ByValue, FollowRef }
+
+/// Single classification of a BIR type node under [[OwnTypeEdges]]: drives child enumeration,
+/// inheritability, and callable/unresolved root detection from one exhaustive match.
+@derive(Copy)
+priv enum OwnTypeShape {
+    Leaf,
+    Opaque,
+    Single(u32),
+    Tuple(u64),
+    Struct(u64),
+    Enum(u64),
+}
+
+@inline
+priv fn OwnTypeShape.can_inherit(shape: OwnTypeShape) -> bool {
+    !(shape is .Leaf | .Opaque)
+}
+
+@inline
+priv fn own_type_shape(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, idx: u64) -> OwnTypeShape {
+    if idx >= m.types.len() { return .Opaque }
+    match m.types[idx] {
+        .Array { elem, .. } | .Buf(elem) | .RuntimeCell { elem, .. } => .Single(elem)
+        .Slice(elem) | .View(elem) | .Mut(elem) => if edges is .FollowRef { .Single(elem) } else { .Leaf }
+        .Tuple(_) => .Tuple(idx)
+        .Struct(def) => match compiler.memo_struct_row(memo, def) { .Some(si) => .Struct(si.to_u64()), .None => .Opaque }
+        .Enum(def) => match compiler.memo_enum_row(memo, def) { .Some(ei) => .Enum(ei.to_u64()), .None => .Opaque }
+        .Closure { .. } | .Fn { .. } => .Opaque
+        .Unit | .Bool | .Scalar(_) | .Str | .Simd { .. } => .Leaf
     }
+}
+
+priv fn own_type_push_shape(m: compiler.BirModule, shape: OwnTypeShape, mut out: Vec<u32>) {
+    match shape {
+        .Leaf | .Opaque => ()
+        .Single(elem) => out.push(elem)
+        .Tuple(idx) => if m.types[idx] is .Tuple(items) { for it in items { out.push(it) } }
+        .Struct(row) => for fd in m.structs[row].fields { out.push(fd.ty) }
+        .Enum(row) => for v in m.enums[row].variants { for fd in v.fields { out.push(fd.ty) } }
+    }
+}
+
+priv fn own_type_children(m: compiler.BirModule, memo: compiler.AbiMemo, t: u32, follow_ref: bool, mut out: Vec<u32>) -> bool {
+    let edges: OwnTypeEdges = if follow_ref { .FollowRef } else { .ByValue }
+    let shape = own_type_shape(m, memo, edges, t.to_u64())
+    own_type_push_shape(m, shape, mut out)
+    shape is .Opaque
 }
 
 priv fn own_borrow_root(t: compiler.BirTypeNode) -> bool {
     t is compiler.BirTypeNode.View || t is compiler.BirTypeNode.Mut || t is compiler.BirTypeNode.Slice || t is compiler.BirTypeNode.Closure
 }
 
-priv fn own_borrow_types_close(m: compiler.BirModule, memo: compiler.AbiMemo, mut tb: Vec<bool>, include_roots: bool) {
-    let nt = m.types.len(); let kids: Vec<u32> = []
-    for _pass: u64 in 0..nt + 1 {
-        let ch = false
-        for i: u64 in 0..nt {
-            if tb[i] { continue }
-            let hit = match m.types[i] {
-                .Array | .Buf | .RuntimeCell | .Tuple | .Struct | .Enum => {
-                    kids.clear(); let _ = own_type_children(m, memo, i.to_u32(), false, mut kids)
-                    for k in kids { if k.to_u64() < nt && tb[k.to_u64()] { break true } } else { false }
-                }
-                .Unit | .Bool | .Scalar | .Str | .Fn | .Simd => false
-                _ => include_roots
+priv struct OwnTypeRevCsr { priv off: Vec<u64>, priv rev: Vec<u32> }
+
+@inline
+priv fn own_type_has_fwd(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, kids: [u32], i: u64) -> bool {
+    let nt = m.types.len()
+    for c in kids {
+        let cu = c.to_u64()
+        if cu > i && cu < nt && own_type_shape(m, memo, edges, cu).can_inherit() { return true }
+    }
+    false
+}
+
+/// Builds a child-to-parent CSR over every inheritable type `i` with `is_open(i)`, restoring
+/// `off` in place after scattering so no cursor copy is allocated.
+priv fn own_type_build_rev_csr(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, mut kids: Vec<u32>, is_open: u64 -> bool) -> OwnTypeRevCsr {
+    let nt = m.types.len()
+    let off = Vec.filled(nt + 1, 0u64)
+    let child: Vec<u32> = []
+    let parent: Vec<u32> = []
+    for i in 0..nt {
+        if !is_open(i) { continue }
+        let shape = own_type_shape(m, memo, edges, i)
+        if !shape.can_inherit() { continue }
+        let pi = i.to_u32()
+        kids.clear()
+        own_type_push_shape(m, shape, mut kids)
+        for c in kids {
+            let cu = c.to_u64()
+            if cu < nt && c != pi && own_type_shape(m, memo, edges, cu).can_inherit() {
+                off[cu] += 1
+                child.push(c)
+                parent.push(pi)
             }
-            if hit { tb[i] = true; ch = true }
         }
-        if !ch { break }
+    }
+    let total: u64 = 0
+    for i in 0..nt {
+        let deg = off[i]
+        off[i] = total
+        total += deg
+    }
+    off[nt] = total
+    let rev = Vec.filled(total, 0u32)
+    for ei in 0..child.len() {
+        let cu = child[ei].to_u64()
+        let pos = off[cu]
+        off[cu] = pos + 1
+        rev[pos] = parent[ei]
+    }
+    for back in 1..=nt {
+        off[nt + 1 - back] = off[nt - back]
+    }
+    off[0] = 0
+    OwnTypeRevCsr { off, rev }
+}
+
+/// Reads an owned bitwise copy of a `Copy` item, ending the generic `Vec<T>` index borrow.
+@inline
+priv fn own_type_copy<T: Copy>(x: T) -> T { x }
+
+/// Closes `vals` upward over `edges` up to saturation value `max_val` in `O(nt + V + k * E)` time
+/// (assuming `O(1)` nominal row lookup), where `V` counts scanned enum variants (including
+/// fieldless ones) and `k` is the maximum number of strictly ascending steps to `max_val` (`k = 1`
+/// for `bool`, `k = 2` for `0..=2` linear tags, so `O(nt + V + E)` at every caller). Finishes in
+/// the single forward pass without allocating a worklist or reverse graph whenever no open earlier
+/// entry referenced a higher-indexed inheritable child before a later entry rose.
+priv fn own_type_close<T: Copy + Storable + Ord>(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, max_val: T, mut vals: Vec<T>) {
+    let nt = m.types.len()
+    let kids: Vec<u32> = []
+    let work: Vec<u32> = []
+    let had_fwd = false
+    for i in 0..nt {
+        let cur = own_type_copy(vals[i])
+        if !(cur < max_val) { continue }
+        let shape = own_type_shape(m, memo, edges, i)
+        let top = cur
+        let child_fwd = false
+        match shape {
+            .Leaf | .Opaque => continue
+            .Single(c) => {
+                let cu = c.to_u64()
+                if cu < nt && top < vals[cu] { top = own_type_copy(vals[cu]) }
+                if top < max_val && !had_fwd && cu > i && cu < nt {
+                    child_fwd = own_type_shape(m, memo, edges, cu).can_inherit()
+                }
+            }
+            .Tuple(_) | .Struct(_) | .Enum(_) => {
+                kids.clear()
+                own_type_push_shape(m, shape, mut kids)
+                for c in kids {
+                    let cu = c.to_u64()
+                    if cu < nt && top < vals[cu] {
+                        top = own_type_copy(vals[cu])
+                        if !(top < max_val) { break }
+                    }
+                }
+                if top < max_val && !had_fwd {
+                    child_fwd = own_type_has_fwd(m, memo, edges, kids.view_of(), i)
+                }
+            }
+        }
+        if cur < top {
+            vals[i] = top
+            if had_fwd { work.push(i.to_u32()) }
+        }
+        if child_fwd { had_fwd = true }
+    }
+    if work.is_empty() { return }
+    let csr = own_type_build_rev_csr(m, memo, edges, mut kids) { i => vals[i] < max_val }
+    while work.try_pop() is .Some(cur) {
+        let cu = cur.to_u64()
+        let v = own_type_copy(vals[cu])
+        for ei in csr.off[cu]..csr.off[cu + 1] {
+            let p = csr.rev[ei]
+            let pu = p.to_u64()
+            if own_type_copy(vals[pu]) < v {
+                vals[pu] = v
+                work.push(p)
+            }
+        }
     }
 }
 
@@ -425,7 +567,7 @@ pub fn own_borrow_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<bo
     let has_any = for i: u64 in 0..nt { if own_borrow_root(m.types[i]) { break true } } else { false }
     if !has_any { return [] }
     let tb = [own_borrow_root(m.types[i]) for i: u64 in 0..nt]
-    own_borrow_types_close(m, memo, mut tb, true)
+    own_type_close(m, memo, .ByValue, true, mut tb)
     tb
 }
 
@@ -471,7 +613,10 @@ pub fn own_borrow_types_extend(m: compiler.BirModule, memo: compiler.AbiMemo, ba
     if nt == 0 || roots.len() == 0 { return base.clone() }
     let tb = if base.len() == nt { base.clone() } else { Vec.filled(nt, false) }
     if !own_seed_rt_handles(m, memo, base, roots, mut tb) { return base.clone() }
-    own_borrow_types_close(m, memo, mut tb, true)
+    for i in 0..nt {
+        if !tb[i] && own_borrow_root(m.types[i]) { tb[i] = true }
+    }
+    own_type_close(m, memo, .ByValue, true, mut tb)
     tb
 }
 
@@ -484,7 +629,7 @@ pub fn own_rt_handle_types(m: compiler.BirModule, memo: compiler.AbiMemo, base: 
     if nt == 0 || roots.len() == 0 { return [] }
     let hh = Vec.filled(nt, false)
     if !own_seed_rt_handles(m, memo, base, roots, mut hh) { return [] }
-    own_borrow_types_close(m, memo, mut hh, false)
+    own_type_close(m, memo, .ByValue, true, mut hh)
     hh
 }
 
@@ -563,18 +708,7 @@ pub fn own_linear_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<u8
         if k != 0u8 { if !any { lin = Vec.filled(nt, 0u8); any = true }; lin[i] = k }
     }
     if !any { return [] }
-    let kids: Vec<u32> = []
-    for _pass: u64 in 0..nt + 1 {
-        let ch = false
-        for i: u64 in 0..nt {
-            if lin[i] == 2u8 { continue }
-            kids.clear(); let _ = own_type_children(m, memo, i.to_u32(), false, mut kids)
-            let top = lin[i]
-            for c in kids { if c.to_u64() < nt && lin[c.to_u64()] > top { top = lin[c.to_u64()] } }
-            if top != lin[i] { lin[i] = top; ch = true }
-        }
-        if !ch { break }
-    }
+    own_type_close(m, memo, .ByValue, 2u8, mut lin)
     lin
 }
 
@@ -634,18 +768,13 @@ priv fn own_linear_shell(m: compiler.BirModule, mut memo: compiler.AbiMemo, lin:
 }
 
 pub fn own_callable_carrier_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<bool> {
-    let nt = m.types.len(); let k: Vec<u32> = []
-    let hold = [{ k.clear(); own_type_children(m, memo, i.to_u32(), true, mut k) } for i: u64 in 0..nt]
-    for _pass: u64 in 0..nt + 1 {
-        let ch = false
-        for i: u64 in 0..nt {
-            if !hold[i] {
-                k.clear(); let _ = own_type_children(m, memo, i.to_u32(), true, mut k)
-                if (for x in k { if x.to_u64() < nt && hold[x.to_u64()] { break true } } else { false }) { hold[i] = true; ch = true }
-            }
-        }
-        if !ch { break }
+    let nt = m.types.len()
+    let hold = Vec.filled(nt, false)
+    let any = false
+    for i in 0..nt {
+        if own_type_shape(m, memo, .FollowRef, i) is .Opaque { hold[i] = true; any = true }
     }
+    if any { own_type_close(m, memo, .FollowRef, true, mut hold) }
     hold
 }
 
@@ -6360,73 +6489,11 @@ priv fn own_cd_any_reg_in(regs: Vec<u32>, alias_r: Vec<u32>) -> bool {
     false
 }
 
-/// Exhaustive check for whether `op` touches any slot root in `alias_s` (no wildcard on `BirOp`).
+/// Whether `op` touches any bare slot or place root in `alias_s` (exhaustive over `BirOp`).
 priv fn own_cd_inst_alias_place(op: compiler.BirOp, alias_s: Vec<u32>) -> bool {
     if alias_s.len() == 0u64 { return false }
-    match op {
-        compiler.BirOp.StorePlace { place, .. } | compiler.BirOp.LoadPlace { place, .. }
-        | compiler.BirOp.LendPlace { place, .. } | compiler.BirOp.AtomicAddr { place, .. }
-        | compiler.BirOp.ReadRecTag { place, .. } | compiler.BirOp.CheckBounds { place, .. }
-        | compiler.BirOp.RtSliceFromParts { place, .. } | compiler.BirOp.RtBindBorrow { place, .. } | compiler.BirOp.BufStrView { place, .. }
-        | compiler.BirOp.SliceLen { place, .. } | compiler.BirOp.BufSlice { place, .. }
-        | compiler.BirOp.BufDropFrom { place, .. } | compiler.BirOp.StrPush { place, .. }
-        | compiler.BirOp.StoreLe { place, .. } | compiler.BirOp.VolatileZero { place }
-        | compiler.BirOp.BufSet { place, .. } | compiler.BirOp.BufPush { place, .. } | compiler.BirOp.BufPushWithinCap { place, .. }
-        | compiler.BirOp.BufPop { place, .. } | compiler.BirOp.BufTruncate { place, .. }
-        | compiler.BirOp.BufCopyBytes { place, .. } | compiler.BirOp.BufGrowU8 { place, .. } => alias_s.contains(place.root)
-        compiler.BirOp.TakeSlot { slot, .. } | compiler.BirOp.DropSlot { slot } => alias_s.contains(slot)
-        compiler.BirOp.TakeRec { owner, .. } => alias_s.contains(owner)
-        compiler.BirOp.SwapPlaces { a, b } => alias_s.contains(a.root) || alias_s.contains(b.root)
-        compiler.BirOp.BufLen { source, .. } | compiler.BirOp.BufGet { source, .. } => match source {
-            compiler.BirBufRead.Place { place } => alias_s.contains(place.root)
-            compiler.BirBufRead.Const { .. } => false
-        }
-        compiler.BirOp.AtomicLoad { target, .. } | compiler.BirOp.AtomicStore { target, .. }
-        | compiler.BirOp.AtomicRmw { target, .. } | compiler.BirOp.AtomicCmpXchg { target, .. } => match target {
-            compiler.AtomTarget.Place { place } => alias_s.contains(place.root)
-            compiler.AtomTarget.Addr { .. } => false
-        }
-        compiler.BirOp.LaneOp { place, .. } => match place {
-            Option.Some { value: p } => alias_s.contains(p.root)
-            Option.None => false
-        }
-        compiler.BirOp.CryptoSha256Blocks { state, .. } | compiler.BirOp.CryptoSha512Blocks { state, .. } | compiler.BirOp.CryptoSha1Blocks { state, .. } => alias_s.contains(state.root)
-        compiler.BirOp.CryptoAesCtrXor { dst, .. } => alias_s.contains(dst.root)
-        compiler.BirOp.CryptoGhashBlocks { tag, .. } => alias_s.contains(tag.root)
-        compiler.BirOp.Call { args, .. } | compiler.BirOp.CallFn { args, .. }
-        | compiler.BirOp.CCall { args, .. } | compiler.BirOp.MakeStackFn { captures: args, .. } => {
-            for a in args { if a is compiler.BirCallArg.ByPlace { place, .. } && alias_s.contains(place.root) { return true } }
-            false
-        }
-        compiler.BirOp.Const | compiler.BirOp.LoadConstDef | compiler.BirOp.QuoteDef
-        | compiler.BirOp.Copy | compiler.BirOp.Unary | compiler.BirOp.Binary
-        | compiler.BirOp.Cast | compiler.BirOp.MathUnary | compiler.BirOp.CarryArith | compiler.BirOp.BlackBox
-        | compiler.BirOp.LaneBinary | compiler.BirOp.LaneSplat | compiler.BirOp.LaneGet
-        | compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd
-        | compiler.BirOp.UnwindBegin | compiler.BirOp.InterruptTake | compiler.BirOp.UnwindEnd | compiler.BirOp.TraceFail
-        | compiler.BirOp.MonotonicNs | compiler.BirOp.WallNs | compiler.BirOp.PerfCounter
-        | compiler.BirOp.TestCheck | compiler.BirOp.TargetLinux | compiler.BirOp.TargetOs
-        | compiler.BirOp.TypeSize | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.CpuHas
-        | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee | compiler.BirOp.SiteHere
-        | compiler.BirOp.HostIo | compiler.BirOp.MakeStruct | compiler.BirOp.MakeTuple
-        | compiler.BirOp.MakeArrayRepeat | compiler.BirOp.ExtractField | compiler.BirOp.ConstructRec
-        | compiler.BirOp.MakeEnum | compiler.BirOp.ExtractEnumTag | compiler.BirOp.ExtractEnumField
-        | compiler.BirOp.StrConst | compiler.BirOp.StrLen | compiler.BirOp.StrSlice
-        | compiler.BirOp.StrEq | compiler.BirOp.StrByte | compiler.BirOp.StrConcat
-        | compiler.BirOp.StrFromChar | compiler.BirOp.StrFromUtf8Unchecked | compiler.BirOp.LoadLe
-        | compiler.BirOp.SliceSub | compiler.BirOp.BufNew | compiler.BirOp.BufFilled
-        | compiler.BirOp.ArenaSave | compiler.BirOp.ArenaRestore | compiler.BirOp.ArenaAllocSlice
-        | compiler.BirOp.ArenaEmptySlice | compiler.BirOp.MakeFn
-        | compiler.BirOp.RtLoadU8 | compiler.BirOp.RtLoadU64 | compiler.BirOp.RtStoreU8
-        | compiler.BirOp.RtStoreU64 | compiler.BirOp.RtMemcpy | compiler.BirOp.RtMemmove
-        | compiler.BirOp.RtMemcmp | compiler.BirOp.RtAlloc | compiler.BirOp.RtFree
-        | compiler.BirOp.RtFreeGuarded | compiler.BirOp.RtAtomicLoadU64
-        | compiler.BirOp.RtAtomicStoreU64 | compiler.BirOp.RtAtomicAddI64
-        | compiler.BirOp.RtStateGet | compiler.BirOp.RtStateSet | compiler.BirOp.RtTrap
-        | compiler.BirOp.RtStrParts | compiler.BirOp.RtStrFromParts | compiler.BirOp.RtJobParts
-        | compiler.BirOp.RtBufFromParts | compiler.BirOp.AtomicFence | compiler.BirOp.CellLoad
-        | compiler.BirOp.CellStore | compiler.BirOp.Park | compiler.BirOp.BufIntoStr => false
-    }
+    compiler.any_op_bare_slot(op) { s => alias_s.contains(s) }
+        || compiler.any_op_place(op) { p, _ => alias_s.contains(p.root) }
 }
 
 priv fn own_cd_fn_defs(g: compiler.BirFunction) -> (buf<u32>, buf<u32>, buf<bool>) {

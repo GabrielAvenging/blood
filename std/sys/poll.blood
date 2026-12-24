@@ -184,7 +184,8 @@ pub struct std.sys.EpollShape {
 
 /// How a Linux [[std.sys.Poller]] waits on non-zero finite timeouts: nanosecond `epoll_pwait2`
 /// (Linux >= 5.11), latching to `epoll_wait` (whole-millisecond ceiling) once if the kernel or
-/// seccomp reports `ENOSYS` or `EPERM`.
+/// seccomp reports `ENOSYS` or `EPERM`. Android before API 35 starts at `WaitMs`, because its app
+/// filter kills the process instead of reporting an error.
 @derive(std.Eq, Copy)
 pub enum std.sys.LinuxWaitMode {
     Pwait2,
@@ -219,7 +220,8 @@ pub struct std.sys.Poller {
     priv test_tag: std.Option<u64> = std.Option.None,
     /// Heap-pinned refcounted wake state (`0` until a Waker or a scoped blocking wait needs it).
     priv wake_cell: u64 = 0u64,
-    /// Linux wait syscall choice (`Pwait2` latched to `WaitMs` on `ENOSYS` / `EPERM`).
+    /// Linux wait syscall choice (`Pwait2` latched to `WaitMs` on `ENOSYS` / `EPERM`, or `WaitMs`
+    /// from the start on Android before API 35).
     priv wait_mode: std.sys.LinuxWaitMode = std.sys.LinuxWaitMode.Pwait2,
     /// Windows `WSAPoll` native pollfd array and parallel metadata (pre-allocated/mutated only on
     /// `register`/`modify`/`deregister`/`waker`, zero allocations on warm `wait`; empty on POSIX/mock).
@@ -268,9 +270,10 @@ pub const std.sys.POLL_BATCH: u64 = 64;
 
 /// Offsets in a heap-pinned 64-byte, 8-aligned wake cell (one cache line):
 /// - `0`: `refs: u64` — atomic strong refcount (1 held by `Poller` + 1 per live `Waker`).
-/// - `8`: `state: u64` — bit 0 `WAKE_PENDING`, bit 1 `WAKE_CLOSED`, bits 2..63 in-flight syscalls.
+/// - `8`: `state: u64` — bit 0 `WAKE_STATE_PENDING`, bit 1 `WAKE_STATE_CLOSED`,
+///   bit 2 `WAKE_STATE_RETRY`, bits 3..63 in-flight syscalls.
 /// - `16`: `token: u64` — immutable `Token.raw` reported in `PollEvent`.
-/// - `24`: `signals: u64` — atomic count of uncoalesced `0 -> 1` wake transitions.
+/// - `24`: `signals: u64` — atomic count of uncoalesced wake attempts, including retries after a failed kernel signal.
 /// - `32`: `fd: u32` — Linux `eventfd`, Darwin `kqueue`, or `WAKE_NO_FD` for mock/Windows.
 /// - `36`: `kind: u32` — `WAKE_KIND_MOCK` / `WAKE_KIND_EVENTFD` / `WAKE_KIND_KQUEUE` / `WAKE_KIND_WINSOCK`.
 /// - `40`: `close_wait: u32` — futex word (`park_u32` / `wake_all_u32`) for close barrier.
@@ -297,8 +300,11 @@ priv const WAKE_FLAG_INTERNAL: u32 = 2u32;
 
 priv const WAKE_STATE_PENDING: u64 = 1u64;
 priv const WAKE_STATE_CLOSED: u64 = 2u64;
-priv const WAKE_INFLIGHT_ONE: u64 = 4u64;
-priv const WAKE_INFLIGHT_MASK: u64 = 18446744073709551612u64;
+/// A failed trigger must allow another sender to retry. Preserve delivery if a drain
+/// raced the syscall and the pending bit now belongs to a newer, successful wake.
+priv const WAKE_STATE_RETRY: u64 = 4
+priv const WAKE_INFLIGHT_ONE: u64 = 8
+priv const WAKE_INFLIGHT_MASK: u64 = 0xFFFF_FFFF_FFFF_FFF8
 priv const WAKE_MAX_REFS: u64 = 4611686018427387904u64;
 
 priv const WAKE_NO_FD: u32 = 4294967295u32;
@@ -383,18 +389,21 @@ priv fn wake_owns_fd(cell: u64, fd: i32) -> bool {
     cell != 0u64 && wake_cell_kind(cell) == WAKE_KIND_EVENTFD && wake_cell_fd(cell) == fd
 }
 
-/// Clears `WAKE_STATE_PENDING` with `SeqCst` ordering (the poller half of the Dekker fence paired
+/// Clears a pending or retryable wake with `SeqCst` ordering (the poller half of the Dekker fence paired
 /// with [[std.sys.Waker.wake]]'s `SeqCst` fence so a concurrent publish + coalesced `wake` is
-/// always visible after `wait` returns). Answers whether `PENDING` was set.
-priv fn wake_clear_pending(cell: u64) -> bool {
-    let st_addr: u64 = cell + WAKE_OFF_STATE;
+/// always visible after `wait` returns). Answers whether there was a wake to deliver.
+priv fn wake_clear_pending(cell: u64) -> bool { wake_replace_pending(cell, 0) }
+
+priv fn wake_replace_pending(cell: u64, replacement: u64) -> bool {
+    let st_addr = cell + WAKE_OFF_STATE
+    let mask = WAKE_STATE_PENDING | WAKE_STATE_RETRY
     loop {
         let cur: u64 = std.rt.atomic_load_at<u64>(st_addr, std.sync.Ordering.Acquire);
-        if (cur & WAKE_STATE_PENDING) == 0u64 {
+        if (cur & mask) == 0 {
             std.sync.fence(std.sync.Ordering.SeqCst);
             break false
         }
-        let next: u64 = cur & (~WAKE_STATE_PENDING);
+        let next = (cur & ~mask) | replacement
         let (_, ok) = std.rt.atomic_cas_at<u64>(st_addr, cur, next, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire);
         if ok { break true }
     }
@@ -416,7 +425,7 @@ priv fn wake_cell_internal(cell: u64) -> bool {
     (std.rt.atomic_load_at<u32>(cell + WAKE_OFF_FLAGS, std.sync.Ordering.Acquire) & WAKE_FLAG_INTERNAL) != 0u32
 }
 
-/// After a wait drained the wake channel: clears `WAKE_STATE_PENDING` and `WAKE_FLAG_CANCEL` and
+/// After a wait drained the wake channel: clears the wake and cancellation flags and
 /// answers whether a [[std.sys.Waker]] event reaches the caller: only when a wake was pending, so a
 /// signal that carried only a scope cancellation, or one whose pending wake an earlier wait already
 /// cleared and reported, is drained silently; an internal-only channel never reports.
@@ -560,9 +569,7 @@ pub fn std.sys.Poller.waker(mut p: std.sys.Poller, token: std.sys.Token) -> std.
         fail std.sys.io(std.sys.IoKind.Invalid, "closed poller")
     };
     if p.wake_cell != 0u64 {
-        if wake_cell_internal(p.wake_cell) {
-            wake_adopt(mut p, token)
-        } else if wake_cell_token(p.wake_cell) != token.raw {
+        if !wake_bind(mut p, token) {
             fail std.sys.io(std.sys.IoKind.Exists, "waker already attached with another token")
         };
         waker_make(wake_cell_inc(p.wake_cell))
@@ -609,15 +616,15 @@ priv fn wake_attach(mut p: std.sys.Poller, token: std.sys.Token) -> u64 fails { 
     cell
 }
 
-/// Hands an internal-only wake channel to the first [[std.sys.Poller.waker]] call: the cell (and
-/// Windows' wake slot) take `token`, which every backend reports its wakes under (Linux and Darwin
-/// read it from the cell, Windows from the slot), and `WAKE_FLAG_INTERNAL` clears, so its wakes are
-/// reported from now on.
-priv fn wake_adopt(mut p: std.sys.Poller, token: std.sys.Token) {
-    let cell: u64 = p.wake_cell;
+/// Bind an internal wake channel to its first visible token. Later users must
+/// agree on that token. Windows reads it from the slot, other backends from the cell.
+priv fn wake_bind(mut p: std.sys.Poller, token: std.sys.Token) -> bool {
+    let cell = p.wake_cell
+    if !wake_cell_internal(cell) { return wake_cell_token(cell) == token.raw }
     if wake_cell_kind(cell) == WAKE_KIND_WINSOCK { win_poll_retoken_wake_slot(mut p, token) };
     std.rt.atomic_store_at<u64>(cell + WAKE_OFF_TOKEN, token.raw, std.sync.Ordering.Release);
-    let _ = wake_flags_take(cell, WAKE_FLAG_INTERNAL);
+    let _ = wake_flags_take(cell, WAKE_FLAG_INTERNAL)
+    true
 }
 
 /// Wakes a thread blocked in `Poll.wait` on `w`'s queue. Thread-safe (`Shareable`), zero-alloc,
@@ -626,7 +633,62 @@ priv fn wake_adopt(mut p: std.sys.Poller, token: std.sys.Token) {
 /// `TRAP_DEADLOCK` if called while holding any tracked mutex.
 pub fn std.sys.Waker.wake(w: std.sys.Waker) {
     std.rt.lockdep_forbid_waker_under_lock(std.rt.LOCKDEP_WAKER_WAKE, 0u64);
-    let cell: u64 = waker_ptr(w);
+    wake_signal(waker_ptr(w))
+}
+
+/// Native poll requests share the synchronous `pool_block_hint` bridge used by
+/// deterministic task cancellation. The low two bits of the aligned address tell
+/// the runtime which operation to perform. Untagged requests are cancellations.
+/// Keeping the host calls behind this boundary preserves VM fiber execution for
+/// channel users and for waits on simulated queues.
+priv const POLL_FIRE: u64 = 1
+priv const POLL_ATTACH: u64 = 2
+priv const POLL_OP_MASK: u64 = 3
+
+priv fn poll_request(addr: u64, op: u64) {
+    wake_check_live((addr & POLL_OP_MASK) == 0)
+    std.rt.task_tls_write(std.rt.TLS_POLL_CANCEL_WAKE, addr | op)
+    std.rt.pool_block_hint()
+}
+
+priv fn std.rt.poll_wake_dispatch(request: u64) {
+    let addr = request & ~POLL_OP_MASK
+    let op = request & POLL_OP_MASK
+    if op == POLL_FIRE {
+        wake_signal(addr)
+    } else if op == POLL_ATTACH {
+        let p = std.rt.cell_load_at<std.sys.Poller>(addr)
+        let _ = poll_cancel_cell(mut p)
+        std.rt.cell_store_at<std.sys.Poller>(addr, move p)
+    } else {
+        wake_check_live(op == 0)
+        std.rt.poll_cancel_wake(addr)
+    }
+}
+
+/// Bind the slot's wake token until close. Only first use needs to move the
+/// queue through the native bridge. Retain a reference for the round: a Poll
+/// provider can close or replace the queue while a sender still holds a pin.
+priv fn std.sync.wait_poll_cell(mut p: std.sys.Poller) -> u64 {
+    if p.wake_cell == 0 {
+        let align = std.mem.align_of<std.sys.Poller>()
+        let addr = std.rt.cell_alloc_aligned(std.mem.size_of<std.sys.Poller>(), align)
+        wake_check_live(addr != 0)
+        std.rt.cell_store_at<std.sys.Poller>(addr, move p)
+        poll_request(addr, POLL_ATTACH)
+        p = std.rt.cell_load_at<std.sys.Poller>(addr)
+        std.rt.cell_free_aligned(addr, align)
+    }
+    if p.wake_cell != 0 && wake_bind(mut p, std.sys.WAKE_TOKEN) { wake_cell_inc(p.wake_cell) } else { 0 }
+}
+
+priv fn std.sync.wait_poll_release(cell: u64) { wake_cell_dec(cell) }
+
+/// A pinned sender may hold unrelated user locks. It has already released the
+/// source lock, and the internal signal takes no tracked mutex.
+priv fn std.sync.wait_poll_wake(cell: u64) { poll_request(cell, POLL_FIRE) }
+
+priv fn wake_signal(cell: u64) {
     let kind: u32 = wake_cell_kind(cell);
     let need_syscall: bool = kind != WAKE_KIND_MOCK;
     let st_addr: u64 = cell + WAKE_OFF_STATE;
@@ -638,32 +700,29 @@ pub fn std.sys.Waker.wake(w: std.sys.Waker) {
         if (cur & (WAKE_STATE_CLOSED | WAKE_STATE_PENDING)) != 0u64 {
             break false
         };
-        let next: u64 = (cur | WAKE_STATE_PENDING) + (if need_syscall { WAKE_INFLIGHT_ONE } else { 0u64 });
+        let next = ((cur & ~WAKE_STATE_RETRY) | WAKE_STATE_PENDING) + (if need_syscall { WAKE_INFLIGHT_ONE } else { 0 })
         let (_, ok) = std.rt.atomic_cas_at<u64>(st_addr, cur, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire);
         if ok { break true };
     };
     if !won { return () };
     let _ = std.rt.atomic_fetch_add_at<u64>(cell + WAKE_OFF_SIGNALS, 1u64, std.sync.Ordering.Relaxed);
     if !need_syscall { return () };
-    wake_trigger(cell, kind);
-    wake_end_inflight(cell);
+    if !wake_trigger(cell, kind) { let _ = wake_replace_pending(cell, WAKE_STATE_RETRY) }
+    wake_end_inflight(cell)
 }
 
 /// The kernel half of a wake: one `eventfd` write, `EVFILT_USER` trigger or loopback byte.
-priv fn wake_trigger(cell: u64, kind: u32) {
-    if kind == WAKE_KIND_EVENTFD {
-        if std.os.linux() {
-            linux_trigger_eventfd(wake_cell_fd(cell));
-        }
-    } else if kind == WAKE_KIND_KQUEUE {
-        if std.os.target() is .MacOs {
-            darwin_trigger_wake(wake_cell_fd(cell), std.sys.Token { raw: wake_cell_token(cell) });
-        }
-    } else if kind == WAKE_KIND_WINSOCK {
-        if std.os.target() is .Windows {
-            win_waker_trigger(wake_cell_win_write_sock(cell));
-        }
-    };
+priv fn wake_trigger(cell: u64, kind: u32) -> bool {
+    if kind == WAKE_KIND_EVENTFD && std.os.linux() {
+        return linux_trigger_eventfd(wake_cell_fd(cell))
+    }
+    if kind == WAKE_KIND_KQUEUE && std.os.target() is .MacOs {
+        return darwin_trigger_wake(wake_cell_fd(cell), std.sys.Token { raw: wake_cell_token(cell) })
+    }
+    if kind == WAKE_KIND_WINSOCK && std.os.target() is .Windows {
+        return win_waker_trigger(wake_cell_win_write_sock(cell), .Some(wake_cell_win_read_sock(cell)))
+    }
+    false
 }
 
 /// Ends a [[std.sys.Poll.Live]] wait whose task scope was cancelled: `std.tasks` calls it from a
@@ -683,7 +742,7 @@ pub fn std.rt.poll_cancel_wake(cell: u64) {
         if ok { break true };
     };
     if !live { return () };
-    wake_trigger(cell, kind);
+    let _ = wake_trigger(cell, kind)
     wake_end_inflight(cell);
 }
 
@@ -712,8 +771,8 @@ pub fn std.sys.Waker.is_closed(w: std.sys.Waker) -> bool {
     (std.rt.atomic_load_at<u64>(waker_ptr(w) + WAKE_OFF_STATE, std.sync.Ordering.Acquire) & WAKE_STATE_CLOSED) != 0u64
 }
 
-/// How many uncoalesced `0 -> 1` wake transitions `w`'s wake channel has issued (equal to the
-/// number of kernel wake syscalls on a system queue).
+/// How many uncoalesced wake attempts `w`'s channel has issued, including retries
+/// after a failed kernel signal.
 pub fn std.sys.Waker.signal_count(w: std.sys.Waker) -> u64 {
     std.rt.atomic_load_at<u64>(waker_ptr(w) + WAKE_OFF_SIGNALS, std.sync.Ordering.Relaxed)
 }

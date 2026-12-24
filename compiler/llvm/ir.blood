@@ -228,10 +228,11 @@ pub struct ShardConfig { target: str }
 pub enum DeclKind { RuntimeFn, UserFn, SymbolAddr, ExternalGlobal }
 /// What a record is to the shard: a definition replaces the declarations of its key, debug-unit
 /// lists (keyed by compile-unit node) merge, `ModuleFlags` is first-wins (only the first
-/// module-flag row is kept; every unit emits the same flags), and every other record must agree
+/// module-flag row is kept; every unit emits the same flags), `Used` / `CompilerUsed` coalesce
+/// into trailing `@llvm.used` / `@llvm.compiler.used` arrays, and every other record must agree
 /// with its key's earlier copy.
 @derive(Copy)
-pub enum RowKind { Define, Declare { kind: DeclKind }, Named, DebugUnits, ModuleFlags, Used }
+pub enum RowKind { Define, Declare { kind: DeclKind }, Named, DebugUnits, ModuleFlags, Used, CompilerUsed }
 /// A record's typed definition: a Blood function, a shared glue body, or neither (`Text`).
 pub enum RowDef { Text, Fn { def: IrFnDef }, Glue { def: IrGlueDef } }
 /// One record of a unit's IR, its kind, key and `local`ity stated by the writer that wrote it, so
@@ -244,7 +245,7 @@ pub enum RowDef { Text, Fn { def: IrFnDef }, Glue { def: IrGlueDef } }
 pub struct EmitRow { kind: RowKind, key: str, text: str, def: RowDef = RowDef.Text, local: bool = false }
 /// A typed definition in `fns` or `glue` carries its own loop fact. `declares` are the keys whose
 /// row only declares, and `decl_kinds` states the owner each such row's writer wrote.
-pub struct ShardAssembly { rows: Map<str, str> = Map.new(), definitions: Set<str> = Set.new(), debug_units: Vec<str> = [], debug_flag: Option<str> = Option.None, fns: Map<str, IrFnDef> = Map.new(), glue: Map<str, IrGlueDef> = Map.new(), declares: Set<str> = Set.new(), decl_kinds: Map<str, DeclKind> = Map.new(), used_syms: Vec<str> = [] }
+pub struct ShardAssembly { rows: Map<str, str> = Map.new(), definitions: Set<str> = Set.new(), debug_units: Vec<str> = [], debug_flag: Option<str> = Option.None, fns: Map<str, IrFnDef> = Map.new(), glue: Map<str, IrGlueDef> = Map.new(), declares: Set<str> = Set.new(), decl_kinds: Map<str, DeclKind> = Map.new(), used_syms: Vec<str> = [], compiler_used_syms: Vec<str> = [] }
 
 /// A record's text ending in exactly one newline, however its writer closed it.
 priv fn row_line(move text: str) -> str {
@@ -345,6 +346,13 @@ pub fn used_row(sym: str) -> EmitRow {
     EmitRow { kind: RowKind.Used, key: sym.clone(), text: "@llvm.used = appending global [1 x ptr] [ptr $sym], section \"llvm.metadata\"\n" }
 }
 
+/// Marks `sym` (`@name`) for inclusion in `@llvm.compiler.used` so LLVM passes (such as
+/// `GlobalMerge` and `GlobalDCE`) keep the symbol as a distinct global without emitting a
+/// linker-level `N_NO_DEAD_STRIP` directive.
+pub fn compiler_used_row(sym: str) -> EmitRow {
+    EmitRow { kind: RowKind.CompilerUsed, key: sym.clone(), text: "@llvm.compiler.used = appending global [1 x ptr] [ptr $sym], section \"llvm.metadata\"\n" }
+}
+
 /// `rows` as one standalone module writes them, in order.
 priv fn ir_fn_size_est(d: IrFnDef) -> u64 {
     64u64 + d.ret.len() + d.sym.len() + d.params.len() + d.attrs.len() + d.dbg.len() + d.allocas.len() * 44u64 + d.body.len()
@@ -354,15 +362,21 @@ priv fn ir_glue_size_est(d: IrGlueDef) -> u64 {
     64u64 + d.ret.len() + d.sym.len() + d.attrs.len() + d.params.len() * 24u64 + d.body.len()
 }
 
-/// Appends one combined `@llvm.used` appending global for `order` (already sorted by `at`), deduplicated.
-priv fn push_used_global(mut out: str, order: [u64], at: |u64| -> view str from { at }) {
+priv fn is_used_row(kind: RowKind) -> bool {
+    kind is RowKind.Used || kind is RowKind.CompilerUsed
+}
+
+/// Appends one combined `global_name` (`@llvm.used` or `@llvm.compiler.used`) appending global
+/// for `order` (already sorted by `at`), deduplicated.
+priv fn push_used_global(mut out: str, global_name: str, order: [u64], at: |u64| -> view str from { at }) {
     let n = order.len()
     if n == 0 { return }
     let count: u64 = 0u64
     for i in 0..n {
         if i == 0 || at(order[i]) != at(order[i - 1]) { count = count + 1u64 }
     }
-    out.push("@llvm.used = appending global [")
+    out.push(global_name)
+    out.push(" = appending global [")
     out.push_u64(count)
     out.push(" x ptr] [")
     let wrote: u64 = 0u64
@@ -378,27 +392,42 @@ priv fn push_used_global(mut out: str, order: [u64], at: |u64| -> view str from 
     out.push("], section \"llvm.metadata\"\n")
 }
 
+priv fn push_sorted_used_list(mut out: str, global_name: str, syms: Vec<str>) {
+    if syms.len() == 0 { return }
+    let order: Vec<u64> = Vec.with_capacity(syms.len())
+    for i in 0..syms.len() { order.push(i) }
+    if order.len() > 1 { order.sort_unstable_by(|a: u64, b: u64| -> Ordering { syms[a].cmp(syms[b]) }) }
+    push_used_global(mut out, global_name, order, |i: u64| -> view str { syms[i] })
+}
+
 priv fn push_rows_text_from(mut out: str, rows: Vec<EmitRow>, start: u64) {
     let used: Vec<u64> = []
+    let compiler_used: Vec<u64> = []
     for i in start..rows.len() {
-        if rows[i].kind is RowKind.Used {
-            used.push(i)
-        } else {
-            push_emit_row(mut out, rows[i])
+        match rows[i].kind {
+            RowKind.Used => used.push(i)
+            RowKind.CompilerUsed => compiler_used.push(i)
+            _ => push_emit_row(mut out, rows[i])
         }
     }
     if used.len() > 0 {
         if used.len() > 1 { used.sort_unstable_by(|a: u64, b: u64| -> Ordering { rows[a].key.cmp(rows[b].key) }) }
-        push_used_global(mut out, used, |i: u64| -> view str { rows[i].key })
+        push_used_global(mut out, "@llvm.used", used, |i: u64| -> view str { rows[i].key })
+    }
+    if compiler_used.len() > 0 {
+        if compiler_used.len() > 1 { compiler_used.sort_unstable_by(|a: u64, b: u64| -> Ordering { rows[a].key.cmp(rows[b].key) }) }
+        push_used_global(mut out, "@llvm.compiler.used", compiler_used, |i: u64| -> view str { rows[i].key })
     }
 }
 
-/// Appends `rows` in order, coalescing `RowKind.Used` records into one trailing `@llvm.used`.
+/// Appends `rows` in order, coalescing `RowKind.Used` and `RowKind.CompilerUsed` records into
+/// single trailing `@llvm.used` and `@llvm.compiler.used` globals.
 pub fn push_rows_text(mut out: str, rows: Vec<EmitRow>) {
     push_rows_text_from(mut out, rows, 0u64)
 }
 
-/// `rows` as one standalone module writes them, coalescing `RowKind.Used` records into one trailing `@llvm.used`.
+/// `rows` as one standalone module writes them, coalescing `RowKind.Used` and
+/// `RowKind.CompilerUsed` records into single trailing `@llvm.used` and `@llvm.compiler.used` globals.
 pub fn rows_text(rows: Vec<EmitRow>) -> str {
     let cap: u64 = 0u64
     for i in 0..rows.len() {
@@ -409,7 +438,7 @@ pub fn rows_text(rows: Vec<EmitRow>) -> str {
         }
     }
     let out: str = ""
-    if rows.len() > 0 && !(rows[0].kind is RowKind.Used) && rows[0].def is RowDef.Text && rows[0].text.len() > 0 {
+    if rows.len() > 0 && !is_used_row(rows[0].kind) && rows[0].def is RowDef.Text && rows[0].text.len() > 0 {
         out = str_cap_seed(cap, rows[0].text)
         push_rows_text_from(mut out, rows, 1u64)
     } else {
@@ -591,8 +620,9 @@ pub fn shard_add_row(mut assembly: ShardAssembly, row: EmitRow) fails { BodyGap 
             if !same { fail BodyGap { reason: "conflicting shard record: ${row.key}" } }
         }
         RowKind.Named => { let _ = shard_keep_fresh(mut assembly, row.key, row.text)?; () }
-        // Duplicates are fine: `shard_finish` sorts `used_syms` and `push_used_global` skips repeats.
+        // Duplicates are fine: `shard_finish` sorts both lists and `push_used_global` skips repeats.
         RowKind.Used => assembly.used_syms.push(row.key.clone())
+        RowKind.CompilerUsed => assembly.compiler_used_syms.push(row.key.clone())
     }
 }
 
@@ -651,12 +681,8 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
             out.push(rvals[idx])
         }
     }
-    if assembly.used_syms.len() > 0 {
-        let used_order: Vec<u64> = Vec.with_capacity(assembly.used_syms.len())
-        for i in 0..assembly.used_syms.len() { used_order.push(i) }
-        if used_order.len() > 1 { used_order.sort_unstable_by(|a: u64, b: u64| -> Ordering { assembly.used_syms[a].cmp(assembly.used_syms[b]) }) }
-        push_used_global(mut out, used_order, |i: u64| -> view str { assembly.used_syms[i] })
-    }
+    push_sorted_used_list(mut out, "@llvm.used", assembly.used_syms)
+    push_sorted_used_list(mut out, "@llvm.compiler.used", assembly.compiler_used_syms)
     if assembly.debug_units.len() > 0 {
         out.push("!llvm.dbg.cu = !{")
         for i in 0..assembly.debug_units.len() {
@@ -801,6 +827,55 @@ priv fn push_ir_icmp(mut out: str, fe: FnEmitter, dst: str, pred: IcmpPred, ty: 
     out.push(lhs)
     out.push(", ")
     out.push(rhs)
+    push_inst_end(mut out, fe)
+}
+
+/// A Blood i64 index needs a fresh SSA name for narrowing on 32-bit targets.
+/// Runtime glue can also supply an index it already narrowed alongside the base.
+@derive(Copy)
+priv enum GepIndex {
+    Wide { value: view str, tmp: view str }
+    PointerWidth(view str)
+}
+
+/// Leading GEP opcode and flags for unsigned dynamic offsets: plain `getelementptr ` on
+/// `PtrWidth.B32` (omitting `inbounds`, whose signed `i32` reading poisons `>= 2 GiB`
+/// offsets, and LLVM 19's `nuw`, which Clang 16–18 reject) and `getelementptr inbounds `
+/// on `PtrWidth.B64`.
+@inline
+priv fn unsigned_gep_op(pw: PtrWidth) -> str {
+    if pw is .B32 { "getelementptr " } else { "getelementptr inbounds " }
+}
+
+/// Advance within an allocation by a non-wrapping unsigned element offset. Check
+/// bounds in i64 before calling: narrowing first would let an index of 2^32 pass
+/// as zero. On `PtrWidth.B32`, emit plain `getelementptr` because `inbounds` reads
+/// `i32` offsets >= 2 GiB as negative (poison) and `nuw` requires LLVM 19+ (rejected
+/// by Clang 16–18). `PtrWidth.B64` keeps the i64 `inbounds` GEP.
+@inline
+priv fn push_ir_unsigned_gep(mut out: str, fe: FnEmitter, dst: str, ty: str, base: str, index: GepIndex) {
+    let is_b32 = fe.ptr_width is .B32
+    let idx: view str = match index {
+        .PointerWidth(value) => value
+        .Wide { value, tmp } => if is_b32 {
+            out.push("  ")
+            out.push(tmp)
+            out.push(" = trunc i64 ")
+            out.push(value)
+            out.push(" to i32")
+            push_inst_end(mut out, fe)
+            tmp
+        } else { value }
+    }
+    out.push("  ")
+    out.push(dst)
+    out.push(" = ")
+    out.push(unsigned_gep_op(fe.ptr_width))
+    out.push(ty)
+    out.push(", ptr ")
+    out.push(base)
+    out.push(if is_b32 { ", i32 " } else { ", i64 " })
+    out.push(idx)
     push_inst_end(mut out, fe)
 }
 

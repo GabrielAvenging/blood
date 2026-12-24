@@ -45,7 +45,7 @@ Common diagnostics and CLI refusals:
 | `duplicate_definition` | one name declared twice in a scope | rename or delete one |
 | `second_class_closure` | `a closure is second-class: pass the literal directly as a call argument` | pass the literal at the call; drop the local or field that kept it |
 | `unsupported:closure` | `unsupported closure: a closure is second-class: ...` (also hit by closure calls inline inside `fork { ... }`) | pass a closure literal directly at a call site, or move closure calls (such as `Shared.with` / `Shared.with_mutex`) inside `fork { ... }` into a named `fn` |
-| `syntax_error` | ``trailing brace closure cannot be written unparenthesized in a condition`` (or ``in a `for` header``) | parenthesize the callback or call in `if`, `while`, and `for` headers: `if f({ x => ... }) { ... }` or `if (f { x => ... }) { ... }`; for a zero-arg trailing brace closure write `retry() { ... }` or `retry { => ... }` so `{ ... }` is not parsed as a struct literal or block |
+| `syntax_error` | ``trailing brace closure cannot be written unparenthesized in a condition`` (or ``in a `for` header``, ``in a `match` header``) | parenthesize the callback or call in `if`, `while`, `for`, and `match` headers: `if f({ x => ... }) { ... }` or `if (f { x => ... }) { ... }`; for a zero-arg trailing brace closure write `retry() { ... }` or `retry { => ... }` so `{ ... }` is not parsed as a struct literal or block |
 | `infinite_loop_without_type` | an `infinite loop without type` refusal | give the `loop` a `break` or a `return` path |
 | `moved_read_param` | `[access] rejected ... at file.blood:<line>:<col>` with a real span | a read parameter cannot be stored, returned, or passed as an owned value: `move` the parameter or copy the value, and see `references/language.md` |
 | `region_escape_return` | a `[T]` slice or `buf` view outlived its `provide { std.mem.Arena } { .. }` | build the value inside the block, or return an owned copy |
@@ -55,7 +55,7 @@ delimiter reported once at its opener). A checker refusal can still report multi
 source locations and optional fixes. A binding whose
 initializer failed keeps its declared type, and `[lower] unsupported construct: callee_facts` means a callee was refused — fix the root fault first, not its echoes. On `std.sys.Stat`,
 `st.len` is a `u64` struct field (read it without parentheses), unlike `.len()` on `str`, `Vec`,
-`Map`, and slices. Default-layer auto-wiring on `needs { ... }` applies only to a non-private, non-generic, parameterless top-level `main` (or `<ns>.main` with an ASCII-lowercase final namespace segment, never `Type.main` or `@export`/`@c_fn`) permitted by the root package manifest when present (without a manifest, the ceiling is all host capabilities except `Unsafe`). It covers only non-zero-op services (excluding zero-op non-foreign services such as `std.mem.Arena`) whose default layer is non-generic, stateless, parameterless, infallible, has no self type or `defer`/`errdefer` cleanups, and stays within the ceiling (never `Unsafe`). `test` blocks (and needs-free local-`ffi` `@export`/`@c_fn` roots) wire host layers directly with `provide { ... }`; non-`main` functions (such as `wc_main`) are not capability roots, so as helpers they must declare matching `needs { ... }` alongside any host-layer `provide { ... }`, and to build an executable using non-`extern` host services (such as `std.sys.Fs`), call them from an authorized `main` (unwired binary entries may list only `extern service`s in `needs`).
+`Map`, and slices. Default-layer auto-wiring on `needs { ... }` applies only to a non-private, non-generic, parameterless top-level `main` (or `<ns>.main` with an ASCII-lowercase final namespace segment, never `Type.main` or `@export`/`@c_fn`) permitted by the root package manifest when present (without a manifest, the ceiling is all host capabilities except `Unsafe`). It covers only non-zero-op services (excluding zero-op non-foreign services such as `std.mem.Arena`) whose default layer is non-generic, stateless, parameterless, infallible, has no self type or `defer`/`errdefer` cleanups, and stays within the ceiling (never `Unsafe`). `test` blocks (and needs-free local-`ffi` `@export`/`@c_fn` roots) wire host layers directly with `provide { ... }`; non-`main` functions are not capability roots, so as helpers they must declare matching `needs { ... }` alongside any host-layer `provide { ... }`, and to build an executable using non-`extern` host services (such as `std.sys.Fs`), call them from an authorized `main` (unwired binary entries may list only `extern service`s in `needs`).
 
 ## Runtime traps
 
@@ -195,8 +195,8 @@ Other ownership and clone traps:
 - **Slicing large `const` arrays:** eligible read-only slices (and index reads) of baked `const`
   fixed arrays with no interior mutability, module `const` trap, mutation, whole move/read, or
   lending slot/ownership annotation read directly from `.rodata` via a GEP with no `alloca` or
-  stack copy (`staged_const_slot_use` in `compiler/codegen/module.blood`, `staged_consts` in `compiler/llvm/body/places.blood`, and the
-  `staged_consts` and read-only/writable const-array slice tests in
+  stack copy (`staged_const_slot_use` in `compiler/codegen/module.blood`, `plan_staged_consts` in `compiler/llvm/body/places.blood`, and the
+  `plan_staged_consts` and read-only/writable const-array slice tests in
   `compiler/llvm/llvm_const_index_tests.blood` in the Blood compiler repo,
   verified on 4 KiB arrays and nested slices). A stack copy is still kept for writable slices,
   unbaked arrays, or trap cases (and mutated, interior-mutable, moved, or lending slots).

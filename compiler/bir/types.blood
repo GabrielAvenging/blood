@@ -46,6 +46,10 @@ pub enum BirTypeNode {
 @derive(Eq, Hash, bind.Pack, Copy)
 pub struct BirFnParam { ty: u32, convention: ParamConvention }
 
+/// Maximum items in a sequence materialized as individual VM values. Fixed byte
+/// arrays use this representation too, so native constants must respect the same cap.
+pub const MAX_SEQUENCE_ITEMS: u64 = 1_048_576
+
 @derive(bind.Pack)
 pub enum BirConstNode {
     Unit, Bool { value: bool }, Scalar { scalar: BirScalar, bits: u64 },
@@ -90,7 +94,7 @@ pub struct BirVariantDef { name: str, fields: Vec<BirField>, field_ranges: Vec<O
 pub struct BirEnumDef { def: u32, variants: Vec<BirVariantDef>, group: Vec<u32>, repr: BirRepr = BirRepr.Default, align: u32 = 0, linear: bool = false, copy: bool = false }
 
 @derive(bind.Pack)
-pub struct BirSlot { id: u32, name: str, ty: u32, kind: BirSlotKind, ownership: BirSlotOwn = BirSlotOwn.Ordinary, guarded: bool = false }
+pub struct BirSlot { id: u32, name: str, ty: u32, kind: BirSlotKind, pres_local: Option<u32> = .None, ownership: BirSlotOwn = BirSlotOwn.Ordinary, guarded: bool = false }
 @derive(bind.Pack)
 pub struct BirParam { name: str, slot: u32, ty: u32, convention: ParamConvention }
 
@@ -167,131 +171,272 @@ pub enum StdBoxPrimitive {
     Take { box_ty: u32, elem_ty: u32 },
 }
 
-priv fn box_place_touches_slot(f: BirFunction, types: Vec<BirTypeNode>, place: BirPlace, box_elem_of_def: |u32| -> Option<u32>) -> bool {
+@derive(Copy)
+priv enum BoxSlotTouch { None, SelfField, SelfElem, OtherBoxSlot }
+
+@derive(Copy)
+priv enum BoxSigKind { New, Set, ViewOfMut, Take, ViewOf, View, IsEmpty, Get, IsEmptyOrGet }
+
+@derive(Copy)
+priv struct BoxSig {
+    priv kind: BoxSigKind,
+    priv box_ty: u32,
+    priv box_def: u32,
+    priv elem_ty: u32,
+}
+
+priv const BOX_OP_LEN: u8 = 1
+priv const BOX_OP_READ: u8 = 2
+priv const BOX_OP_SLICE_RO: u8 = 4
+priv const BOX_OP_SLICE_MUT: u8 = 8
+priv const BOX_OP_POP: u8 = 16
+priv const BOX_OP_PUSH: u8 = 32
+priv const BOX_OP_SET: u8 = 64
+priv const BOX_OP_OTHER_LEN_SLICE: u8 = 128
+
+priv fn box_ty_struct(types: Vec<BirTypeNode>, ty: u32, box_elem_of_def: u32 -> Option<u32>) -> Option<(u32, u32)> {
+    let tu = ty.to_u64()
+    if tu >= types.len() { return .None }
+    let .Struct { def } = types[tu] else { return .None }
+    let .Some(elem) = box_elem_of_def(def) else { return .None }
+    .Some((def, elem))
+}
+
+priv fn box_place_touch(f: BirFunction, types: Vec<BirTypeNode>, place: BirPlace, self_slot: Option<u32>, box_elem_of_def: u32 -> Option<u32>) -> BoxSlotTouch {
+    let n = place.projections.len()
+    if n == 0 { return .None }
     let su = place.root.to_u64()
-    if su >= f.slots.len() || place.projections.len() == 0u64 { return false }
-    if !(place.projections[0] is BirProj.Field { field_idx: 0u64, .. }) { return false }
-    let sty = f.slots[su].ty.to_u64()
-    if sty >= types.len() { return false }
-    match types[sty] {
-        BirTypeNode.Struct { def } => box_elem_of_def(def) is Option.Some
-        _ => false
+    if su >= f.slots.len() { return .OtherBoxSlot }
+    if self_slot is .Some(ps) && place.root == ps && place.projections[0] is .Field { field_idx: 0, .. } {
+        if n == 1 { return .SelfField }
+        if place.projections[1] is .Index { .. } && (n == 2 || (n == 3 && place.projections[2] is .Deref { mutable: false, .. })) {
+            return .SelfElem
+        }
+        return .OtherBoxSlot
+    }
+    let cur_ty = f.slots[su].ty
+    for proj in place.projections {
+        if proj is .Field { field_idx: 0, .. } {
+            if cur_ty.to_u64() >= types.len() || box_ty_struct(types, cur_ty, box_elem_of_def) is .Some(_) {
+                return .OtherBoxSlot
+            }
+        }
+        cur_ty = proj_ty(proj)
+    }
+    .None
+}
+
+priv fn box_buf_read_touch(f: BirFunction, types: Vec<BirTypeNode>, source: BirBufRead, self_slot: Option<u32>, box_elem_of_def: u32 -> Option<u32>) -> BoxSlotTouch {
+    match source {
+        .Place { place } => box_place_touch(f, types, place, self_slot, box_elem_of_def)
+        .Const { .. } => .None
     }
 }
 
-priv fn box_buf_read_touches_slot(f: BirFunction, types: Vec<BirTypeNode>, source: BirBufRead, box_elem_of_def: |u32| -> Option<u32>) -> bool {
-    match source {
-        BirBufRead.Place { place } => box_place_touches_slot(f, types, place, box_elem_of_def)
-        BirBufRead.Const { .. } => false
+priv fn box_record_field_touch(ops: u8, touch: BoxSlotTouch, on_self: u8, on_none: u8) -> Option<u8> {
+    match touch {
+        .None => .Some(ops | on_none)
+        .SelfField => .Some(ops | on_self)
+        .SelfElem | .OtherBoxSlot => .None
     }
+}
+
+priv fn box_any_reg_read(f: BirFunction, regs: Vec<u32>) -> bool {
+    let reads: Vec<u32> = Vec.new()
+    for blk in f.blocks {
+        for inst in blk.insts {
+            reads.truncate(0)
+            op_push_reads(inst.op, mut reads)
+            BirIds.push_reads(inst.ownership, mut reads)
+            for r in reads {
+                if regs.contains(r) { return true }
+            }
+        }
+        reads.truncate(0)
+        BirIds.push_reads(blk.term, mut reads)
+        for r in reads {
+            if regs.contains(r) { return true }
+        }
+    }
+    false
 }
 
 priv fn same_ty_idx_or_node(types: Vec<BirTypeNode>, a: u32, b: u32) -> bool {
     let nt = types.len()
     if a.to_u64() >= nt || b.to_u64() >= nt { return false }
     if a == b { return true }
-    let m = BirModule { types: types.clone(), ..empty_module() }
-    same_bir_ty(m, a, b)
+    same_bir_ty_slow(types, a, b)
+}
+
+priv fn box_ret_is_slice(types: Vec<BirTypeNode>, ret_node: BirTypeNode, elem_ty: u32) -> bool {
+    if ret_node is .Slice { elem } { return same_ty_idx_or_node(types, elem, elem_ty) }
+    false
+}
+
+priv fn box_match_sig(f: BirFunction, types: Vec<BirTypeNode>, box_elem_of_def: u32 -> Option<u32>) -> Option<BoxSig> {
+    let np = f.params.len()
+    if np == 0 || np > 2 || f.return_type.to_u64() >= types.len() { return .None }
+    let ret_node = types[f.return_type.to_u64()]
+    if np == 2 {
+        if !(f.params[0].convention is .Inout) || !(f.params[1].convention is .Move) { return .None }
+        if !(ret_node is .Unit) { return .None }
+        let .Some((box_def, elem_ty)) = box_ty_struct(types, f.params[0].ty, box_elem_of_def) else { return .None }
+        if !same_ty_idx_or_node(types, f.params[1].ty, elem_ty) { return .None }
+        return .Some(BoxSig { kind: .Set, box_ty: f.params[0].ty, box_def, elem_ty })
+    }
+    match f.params[0].convention {
+        .Move => {
+            let .Some((box_def, elem_ty)) = box_ty_struct(types, f.return_type, box_elem_of_def) else { return .None }
+            if !same_ty_idx_or_node(types, f.params[0].ty, elem_ty) { return .None }
+            .Some(BoxSig { kind: .New, box_ty: f.return_type, box_def, elem_ty })
+        }
+        .Inout => {
+            let .Some((box_def, elem_ty)) = box_ty_struct(types, f.params[0].ty, box_elem_of_def) else { return .None }
+            let kind: BoxSigKind = if box_ret_is_slice(types, ret_node, elem_ty) {
+                .ViewOfMut
+            } else if same_ty_idx_or_node(types, f.return_type, elem_ty) {
+                .Take
+            } else {
+                return .None
+            }
+            .Some(BoxSig { kind, box_ty: f.params[0].ty, box_def, elem_ty })
+        }
+        .Read => {
+            let .Some((box_def, elem_ty)) = box_ty_struct(types, f.params[0].ty, box_elem_of_def) else { return .None }
+            let kind: BoxSigKind = if box_ret_is_slice(types, ret_node, elem_ty) {
+                .ViewOf
+            } else if ret_node is .View { elem } && same_ty_idx_or_node(types, elem, elem_ty) {
+                .View
+            } else {
+                let is_bool = ret_node is .Bool
+                let is_elem = same_ty_idx_or_node(types, f.return_type, elem_ty)
+                if is_bool && is_elem { .IsEmptyOrGet } else if is_bool { .IsEmpty } else if is_elem { .Get } else { return .None }
+            }
+            .Some(BoxSig { kind, box_ty: f.params[0].ty, box_def, elem_ty })
+        }
+    }
 }
 
 /// Structurally classifies `f` as one of the 8 `std.Box<T>` primitives in `std/mem/box.blood`
-/// using `box_elem_of_def` (which returns `Some(T)` iff `def` is an `is_std_box_struct` row).
-/// Independent of display labels, so `--strip-blame` and generic monomorphizations classify identically.
+/// using `box_elem_of_def` (`Some(T)` iff `def` is an `is_std_box_struct` row). Independent of
+/// display labels, so `--strip-blame` and generic monomorphizations classify identically.
+///
+/// Expects solved, verified BIR (enforced by all production callers): `LoadPlace` checks match
+/// `OwnershipOp` by `dst` equality only, relying on `vb_ownership_agrees` for `access`-place
+/// parity and to restrict `TakeSlot` to unprojected slots. Gates on parameter conventions and
+/// return type, anchors `params[0].slot` (distinguishing bare `.slot` from `.slot[i]` with an
+/// optional trailing `Deref { mutable: false }`), ignores unread bare-`.slot` `OwnershipOp.Read`
+/// `LoadPlace`s, requires exact per-primitive `.slot` op masks (rejecting unrelated
+/// `BufLen`/`BufSlice` on non-`New` bodies, `BufGet { take: true }`, `BufSet { taken: true }`,
+/// `LendPlace` on bare `.slot`, `RtBindBorrow` on any `.slot`, unanchored/OOB `ExtractField`, and
+/// any other `.slot` projection on a `Box`-typed base, including nested projections and projected
+/// `DropSlot` ownership rows). Canonical `PackageTrust.Std` authentication is left separate.
 pub fn classify_std_box_primitive_with(f: BirFunction, types: Vec<BirTypeNode>, box_elem_of_def: |u32| -> Option<u32>) -> Option<StdBoxPrimitive> {
-    if f.fails is Option.Some || f.export_name is Option.Some { return Option.None }
-    let np = f.params.len()
-    if np == 0u64 || np > 2u64 || f.return_type.to_u64() >= types.len() { return Option.None }
-    let makes_box_def: Option<u32> = Option.None
-    let touches_slot = false
-    let has_buf_len = false
-    let has_buf_pop = false
-    let has_buf_slice_ro = false
-    let has_buf_slice_mut = false
+    if f.fails is .Some(_) || f.export_name is .Some(_) { return .None }
+    let BoxSig { kind, box_ty, box_def, elem_ty } = box_match_sig(f, types, box_elem_of_def) ?? return .None
+    let self_slot: Option<u32> = if kind is .New {
+        .None
+    } else {
+        let ps = f.params[0].slot
+        let psu = ps.to_u64()
+        if psu >= f.slots.len() { return .None }
+        let .Some((sd, _)) = box_ty_struct(types, f.slots[psu].ty, box_elem_of_def) else { return .None }
+        if sd != box_def { return .None }
+        .Some(ps)
+    }
+    let ops: u8 = 0
+    let makes_box = false
+    let reserve_regs: Vec<u32> = Vec.new()
     for bi in 0..f.blocks.len() {
         for ii in 0..f.blocks[bi].insts.len() {
-            match f.blocks[bi].insts[ii].op {
-                BirOp.MakeStruct { struct_hash, .. } => if box_elem_of_def(struct_hash) is Option.Some {
-                    makes_box_def = Option.Some(struct_hash)
-                }
-                BirOp.ExtractField { base_ty, field_idx: 0u64, .. } => {
-                    let btu = base_ty.to_u64()
-                    if btu < types.len() && types[btu] is BirTypeNode.Struct { def } && box_elem_of_def(def) is Option.Some {
-                        touches_slot = true
+            let inst = f.blocks[bi].insts[ii]
+            match inst.op {
+                .MakeStruct { struct_hash, .. } => {
+                    if box_elem_of_def(struct_hash) is .Some(_) {
+                        if !(kind is .New) || struct_hash != box_def || makes_box { return .None }
+                        makes_box = true
                     }
                 }
-                BirOp.BufLen { source, .. } => {
-                    has_buf_len = true
-                    if box_buf_read_touches_slot(f, types, source, box_elem_of_def) { touches_slot = true }
+                .ExtractField { base_ty, .. } => {
+                    if base_ty.to_u64() >= types.len() || box_ty_struct(types, base_ty, box_elem_of_def) is .Some(_) { return .None }
                 }
-                BirOp.BufGet { source, .. } => {
-                    if box_buf_read_touches_slot(f, types, source, box_elem_of_def) { touches_slot = true }
+                .BufLen { source, .. } => {
+                    ops = box_record_field_touch(ops, box_buf_read_touch(f, types, source, self_slot, box_elem_of_def), BOX_OP_LEN, BOX_OP_OTHER_LEN_SLICE) ?? return .None
                 }
-                BirOp.BufSlice { place, writable, .. } => {
-                    if writable { has_buf_slice_mut = true } else { has_buf_slice_ro = true }
-                    if box_place_touches_slot(f, types, place, box_elem_of_def) { touches_slot = true }
+                .BufGet { source, take: false, .. } => {
+                    ops = box_record_field_touch(ops, box_buf_read_touch(f, types, source, self_slot, box_elem_of_def), BOX_OP_READ, 0) ?? return .None
                 }
-                BirOp.BufPop { place, .. } => {
-                    has_buf_pop = true
-                    if box_place_touches_slot(f, types, place, box_elem_of_def) { touches_slot = true }
+                .LoadPlace { dst, place } => match box_place_touch(f, types, place, self_slot, box_elem_of_def) {
+                    .None => ()
+                    .SelfField => {
+                        // `v_operands` emits a discarded reservation `Op.Read` on `b.slot` before `buf_*`
+                        // intrinsics when the argument is not a direct trailing or deferred `mut` place.
+                        if !(inst.ownership is .Some(.Read { dst: od, .. }) && od == dst) { return .None }
+                        reserve_regs.push(dst)
+                    }
+                    .SelfElem => {
+                        let ok = match inst.ownership {
+                            .Some(.Read { dst: od, .. }) => od == dst
+                            .Some(.Copy { dst: od, .. }) => od == dst
+                            _ => false
+                        }
+                        if !ok { return .None }
+                        ops = ops | BOX_OP_READ
+                    }
+                    .OtherBoxSlot => return .None
                 }
-                BirOp.BufPush { place, .. } | BirOp.BufPushWithinCap { place, .. }
-                | BirOp.BufSet { place, .. } | BirOp.BufStrView { place, .. }
-                | BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. }
-                | BirOp.LendPlace { place, .. } | BirOp.RtBindBorrow { place, .. } => {
-                    if box_place_touches_slot(f, types, place, box_elem_of_def) { touches_slot = true }
+                .LendPlace { place, .. } => match box_place_touch(f, types, place, self_slot, box_elem_of_def) {
+                    .None => ()
+                    .SelfElem => { ops = ops | BOX_OP_READ }
+                    .SelfField | .OtherBoxSlot => return .None
                 }
-                _ => ()
+                .BufSlice { place, writable, .. } => {
+                    let bit = if writable { BOX_OP_SLICE_MUT } else { BOX_OP_SLICE_RO }
+                    ops = box_record_field_touch(ops, box_place_touch(f, types, place, self_slot, box_elem_of_def), bit, BOX_OP_OTHER_LEN_SLICE) ?? return .None
+                }
+                .BufPop { place, .. } => {
+                    ops = box_record_field_touch(ops, box_place_touch(f, types, place, self_slot, box_elem_of_def), BOX_OP_POP, 0) ?? return .None
+                }
+                .BufPush { place, .. } => {
+                    ops = box_record_field_touch(ops, box_place_touch(f, types, place, self_slot, box_elem_of_def), BOX_OP_PUSH, 0) ?? return .None
+                }
+                .BufSet { place, taken: false, .. } => {
+                    ops = box_record_field_touch(ops, box_place_touch(f, types, place, self_slot, box_elem_of_def), BOX_OP_SET, 0) ?? return .None
+                }
+                .DropSlot { .. } => match inst.ownership {
+                    .Some(.Drop { access, .. }) => {
+                        let at = match access {
+                            .Root { at } => at
+                            .Through { at, .. } => at
+                        }
+                        if !(box_place_touch(f, types, at, self_slot, box_elem_of_def) is .None) { return .None }
+                    }
+                    .None => ()
+                    .Some(_) => return .None
+                }
+                _ => {
+                    if any_op_place(inst.op, { place, _ => !(box_place_touch(f, types, place, self_slot, box_elem_of_def) is .None) }) {
+                        return .None
+                    }
+                }
             }
         }
     }
-    if np == 2u64 {
-        if !(f.params[0].convention is ParamConvention.Inout) || !touches_slot { return Option.None }
-        if !(types[f.return_type.to_u64()] is BirTypeNode.Unit) { return Option.None }
-        let p0u = f.params[0].ty.to_u64()
-        if p0u >= types.len() { return Option.None }
-        let BirTypeNode.Struct { def } = types[p0u] else { return Option.None }
-        let Option.Some(elem_ty) = box_elem_of_def(def) else { return Option.None }
-        if !same_ty_idx_or_node(types, f.params[1].ty, elem_ty) { return Option.None }
-        return Option.Some(StdBoxPrimitive.Set { box_ty: f.params[0].ty, elem_ty })
+    let prim: Option<StdBoxPrimitive> = match kind {
+        .New => if makes_box { .Some(.New { box_ty, elem_ty }) } else { .None }
+        .Set => if ops == (BOX_OP_PUSH | BOX_OP_SET) { .Some(.Set { box_ty, elem_ty }) } else { .None }
+        .ViewOfMut => if ops == BOX_OP_SLICE_MUT || ops == (BOX_OP_LEN | BOX_OP_SLICE_MUT) { .Some(.ViewOfMut { box_ty, elem_ty }) } else { .None }
+        .Take => if ops == BOX_OP_POP { .Some(.Take { box_ty, elem_ty }) } else { .None }
+        .ViewOf => if ops == BOX_OP_SLICE_RO || ops == (BOX_OP_LEN | BOX_OP_SLICE_RO) { .Some(.ViewOf { box_ty, elem_ty }) } else { .None }
+        .View => if ops == BOX_OP_READ { .Some(.View { box_ty, elem_ty }) } else { .None }
+        .IsEmpty => if ops == BOX_OP_LEN { .Some(.IsEmpty { box_ty, elem_ty }) } else { .None }
+        .Get => if ops == BOX_OP_READ { .Some(.Get { box_ty, elem_ty }) } else { .None }
+        .IsEmptyOrGet => if ops == BOX_OP_LEN { .Some(.IsEmpty { box_ty, elem_ty }) } else if ops == BOX_OP_READ { .Some(.Get { box_ty, elem_ty }) } else { .None }
     }
-    if makes_box_def is Option.Some(bdef) {
-        if types[f.return_type.to_u64()] is BirTypeNode.Struct { def: rdef } && rdef == bdef {
-            if box_elem_of_def(bdef) is Option.Some(elem_ty) && same_ty_idx_or_node(types, f.params[0].ty, elem_ty) {
-                return Option.Some(StdBoxPrimitive.New { box_ty: f.return_type, elem_ty })
-            }
-        }
+    if prim is .Some(_) && reserve_regs.len() > 0 && box_any_reg_read(f, reserve_regs) {
+        return .None
     }
-    if !touches_slot { return Option.None }
-    let p0u = f.params[0].ty.to_u64()
-    if p0u >= types.len() { return Option.None }
-    let BirTypeNode.Struct { def } = types[p0u] else { return Option.None }
-    let Option.Some(elem_ty) = box_elem_of_def(def) else { return Option.None }
-    let box_ty = f.params[0].ty
-    let ret_node = types[f.return_type.to_u64()]
-    if f.params[0].convention is ParamConvention.Inout {
-        if has_buf_slice_mut && ret_node is BirTypeNode.Slice { elem } && same_ty_idx_or_node(types, elem, elem_ty) {
-            return Option.Some(StdBoxPrimitive.ViewOfMut { box_ty, elem_ty })
-        }
-        if has_buf_pop && same_ty_idx_or_node(types, f.return_type, elem_ty) {
-            return Option.Some(StdBoxPrimitive.Take { box_ty, elem_ty })
-        }
-        return Option.None
-    }
-    if f.params[0].convention is ParamConvention.Read {
-        if has_buf_slice_ro && ret_node is BirTypeNode.Slice { elem } && same_ty_idx_or_node(types, elem, elem_ty) {
-            return Option.Some(StdBoxPrimitive.ViewOf { box_ty, elem_ty })
-        }
-        if ret_node is BirTypeNode.View { elem } && same_ty_idx_or_node(types, elem, elem_ty) {
-            return Option.Some(StdBoxPrimitive.View { box_ty, elem_ty })
-        }
-        if has_buf_len && !has_buf_slice_ro && ret_node is BirTypeNode.Bool {
-            return Option.Some(StdBoxPrimitive.IsEmpty { box_ty, elem_ty })
-        }
-        if !has_buf_len && !has_buf_slice_ro && same_ty_idx_or_node(types, f.return_type, elem_ty) {
-            return Option.Some(StdBoxPrimitive.Get { box_ty, elem_ty })
-        }
-    }
-    Option.None
+    prim
 }
 
 /// Classifies `f` as a `StdBoxPrimitive` against `m.structs` and `m.types`.
@@ -708,7 +853,7 @@ priv fn ownership_slots_within_cap(slots: u64, blocks: u64, limit: u64) -> bool 
 /// slot-state entries across all blocks at `max_total_slots` (defaulting to `MAX_WIRE_BYTES`,
 /// matching the dense v29 per-frame ceiling) before allocating block entries.
 priv fn unpack_fn_ownership(bytes: [u8], mut r: bind.Reader, max_total_slots: u64) -> FnOwnership fails { std.Malformed } {
-    bind.enter_record(mut r, 16u64)?
+    bind.enter_record(mut r, FN_OWNERSHIP_COST)?
     defer bind.leave(mut r)
     let regs: Vec<RcFlags> = bind.Pack.unpack(bytes, mut r)?
     let slots: Vec<RcFlags> = bind.Pack.unpack(bytes, mut r)?
@@ -1117,14 +1262,14 @@ priv fn bir_ty_pair_key(a: u32, b: u32) -> u64 {
 /// Peel matching unary wrappers without allocating; returns `Branch` only for distinct `Tuple`,
 /// `Fn`, or `Closure` pairs that need child expansion.
 @overflow(wrap)
-priv fn same_bir_peel(m: BirModule, a: u32, b: u32) -> SamePeel {
-    let nt = m.types.len()
+priv fn same_bir_peel(types: Vec<BirTypeNode>, a: u32, b: u32) -> SamePeel {
+    let nt = types.len()
     let ca = a; let cb = b; let depth: u64 = 0
     while depth <= nt {
         let na = ca.to_u64(); let nb = cb.to_u64()
         if na >= nt || nb >= nt { return SamePeel.Done { ok: false } }
         if ca == cb { return SamePeel.Done { ok: true } }
-        match (m.types[na], m.types[nb]) {
+        match (types[na], types[nb]) {
             (BirTypeNode.Unit, BirTypeNode.Unit) | (BirTypeNode.Bool, BirTypeNode.Bool) | (BirTypeNode.Str, BirTypeNode.Str) => return SamePeel.Done { ok: true }
             (BirTypeNode.Scalar { scalar: x }, BirTypeNode.Scalar { scalar: y }) => return SamePeel.Done { ok: std.Eq.eq(x, y) }
             (BirTypeNode.Simd { lane: x, width: w }, BirTypeNode.Simd { lane: y, width: v }) => return SamePeel.Done { ok: std.Eq.eq(x, y) && w == v }
@@ -1154,8 +1299,8 @@ priv fn same_bir_peel(m: BirModule, a: u32, b: u32) -> SamePeel {
 }
 
 @inline
-priv fn same_bir_enqueue_pair(m: BirModule, a: u32, b: u32, mut work: Vec<SameStep>) -> bool {
-    match same_bir_peel(m, a, b) {
+priv fn same_bir_enqueue_pair(types: Vec<BirTypeNode>, a: u32, b: u32, mut work: Vec<SameStep>) -> bool {
+    match same_bir_peel(types, a, b) {
         SamePeel.Done { ok } => ok
         SamePeel.Branch { a: ba, b: bb } => {
             work.push(SameStep.Check { a: ba, b: bb })
@@ -1165,34 +1310,34 @@ priv fn same_bir_enqueue_pair(m: BirModule, a: u32, b: u32, mut work: Vec<SameSt
 }
 
 @overflow(wrap)
-priv fn same_bir_enqueue_params(m: BirModule, a: Vec<BirFnParam>, b: Vec<BirFnParam>, mut work: Vec<SameStep>) -> bool {
+priv fn same_bir_enqueue_params(types: Vec<BirTypeNode>, a: Vec<BirFnParam>, b: Vec<BirFnParam>, mut work: Vec<SameStep>) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        if !std.Eq.eq(a[i].convention, b[i].convention) || !same_bir_enqueue_pair(m, a[i].ty, b[i].ty, mut work) { return false }
+        if !std.Eq.eq(a[i].convention, b[i].convention) || !same_bir_enqueue_pair(types, a[i].ty, b[i].ty, mut work) { return false }
     }
     true
 }
 
 @overflow(wrap)
-priv fn same_bir_enqueue_branch(m: BirModule, a: u32, b: u32, mut work: Vec<SameStep>) -> bool {
-    match (m.types[a.to_u64()], m.types[b.to_u64()]) {
+priv fn same_bir_enqueue_branch(types: Vec<BirTypeNode>, a: u32, b: u32, mut work: Vec<SameStep>) -> bool {
+    match (types[a.to_u64()], types[b.to_u64()]) {
         (BirTypeNode.Tuple { items: xs }, BirTypeNode.Tuple { items: ys }) => {
             if xs.len() != ys.len() { return false }
             for i in 0..xs.len() {
-                if !same_bir_enqueue_pair(m, xs[i], ys[i], mut work) { return false }
+                if !same_bir_enqueue_pair(types, xs[i], ys[i], mut work) { return false }
             }
             true
         }
         (BirTypeNode.Fn { params: xs, ret: x }, BirTypeNode.Fn { params: ys, ret: y }) =>
-            same_bir_enqueue_params(m, xs, ys, mut work) && same_bir_enqueue_pair(m, x, y, mut work)
+            same_bir_enqueue_params(types, xs, ys, mut work) && same_bir_enqueue_pair(types, x, y, mut work)
         (BirTypeNode.Closure { params: xs, ret: x, forwards_fails: fx }, BirTypeNode.Closure { params: ys, ret: y, forwards_fails: fy }) =>
-            fx == fy && same_bir_enqueue_params(m, xs, ys, mut work) && same_bir_enqueue_pair(m, x, y, mut work)
+            fx == fy && same_bir_enqueue_params(types, xs, ys, mut work) && same_bir_enqueue_pair(types, x, y, mut work)
         _ => false
     }
 }
 
 @overflow(wrap)
-priv fn same_bir_drain(m: BirModule, mut work: Vec<SameStep>) -> bool {
+priv fn same_bir_drain(types: Vec<BirTypeNode>, mut work: Vec<SameStep>) -> bool {
     if work.len() == 0 { return true }
     // `false` marks an active pair on the current DFS branch (cycle); `true` marks proven equal.
     let memo: Map<u64, bool> = Map.new()
@@ -1207,7 +1352,7 @@ priv fn same_bir_drain(m: BirModule, mut work: Vec<SameStep>) -> bool {
                 } else {
                     memo.insert(key, false)
                     work.push(SameStep.Mark { key })
-                    if !same_bir_enqueue_branch(m, a, b, mut work) { return false }
+                    if !same_bir_enqueue_branch(types, a, b, mut work) { return false }
                 }
             }
         }
@@ -1215,12 +1360,12 @@ priv fn same_bir_drain(m: BirModule, mut work: Vec<SameStep>) -> bool {
     true
 }
 
-priv fn same_bir_ty_slow(m: BirModule, a: u32, b: u32) -> bool {
-    match same_bir_peel(m, a, b) {
+priv fn same_bir_ty_slow(types: Vec<BirTypeNode>, a: u32, b: u32) -> bool {
+    match same_bir_peel(types, a, b) {
         SamePeel.Done { ok } => ok
         SamePeel.Branch { a: ba, b: bb } => {
             let work: Vec<SameStep> = []
-            same_bir_enqueue_branch(m, ba, bb, mut work) && same_bir_drain(m, mut work)
+            same_bir_enqueue_branch(types, ba, bb, mut work) && same_bir_drain(types, mut work)
         }
     }
 }
@@ -1236,9 +1381,9 @@ pub fn read_callable_pair(m: BirModule, actual: u32, want: u32) -> bool {
         (BirTypeNode.Closure { params: xs, ret: x, forwards_fails: false }, BirTypeNode.Fn { params: ys, ret: y })
         | (BirTypeNode.Fn { params: xs, ret: x }, BirTypeNode.Closure { params: ys, ret: y, forwards_fails: false }) => {
             let work: Vec<SameStep> = []
-            same_bir_enqueue_params(m, xs, ys, mut work)
-                && same_bir_enqueue_pair(m, x, y, mut work)
-                && same_bir_drain(m, mut work)
+            same_bir_enqueue_params(m.types, xs, ys, mut work)
+                && same_bir_enqueue_pair(m.types, x, y, mut work)
+                && same_bir_drain(m.types, mut work)
         }
         _ => false
     }
@@ -1250,7 +1395,7 @@ pub fn same_bir_ty(m: BirModule, a: u32, b: u32) -> bool {
     let nt = m.types.len()
     if a.to_u64() >= nt || b.to_u64() >= nt { return false }
     if a == b { return true }
-    same_bir_ty_slow(m, a, b)
+    same_bir_ty_slow(m.types, a, b)
 }
 
 @overflow(wrap)
@@ -1315,5 +1460,33 @@ pub fn bir_cast_ok(kind: BirCastKind, a: BirScalar, b: BirScalar) -> bool {
         BirCastKind.FloatToIntSatUnsigned => is_float(a) && is_int(b) && !is_signed_int(b)
         BirCastKind.FloatExtend => is_float(a) && is_float(b) && aw < bw
         BirCastKind.FloatTrunc => is_float(a) && is_float(b) && aw > bw
+    }
+}
+
+/// Whether `op` accepts an operand of type `node` (excluding scalar-count lane rotates on `Simd`).
+/// Shared between the CFG-to-BIR emitter and the BIR verifier; matches `BirTypeNode` and
+/// `BirBinOp` exhaustively so adding a variant forces a review.
+pub fn bir_binary_accepts(op: BirBinOp, node: BirTypeNode) -> bool {
+    match node {
+        .Bool | .Unit => op is .Eq | .Ne
+        .Scalar(scalar) => match op {
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => true
+            .FloatAdd | .FloatSub | .FloatMul | .FloatDiv | .FloatRem => is_float(scalar)
+            .IntMulHigh => is_int(scalar) && !is_signed_int(scalar)
+            .Clmul => scalar is .U64
+            .IntAddChecked | .IntSubChecked | .IntMulChecked
+            | .IntDivChecked | .IntRemChecked | .IntAddWrap
+            | .IntSubWrap | .IntMulWrap | .IntAddNoWrap
+            | .IntSubNoWrap | .IntMulNoWrap | .IntDivNonZero
+            | .IntRemNonZero | .BitAnd | .BitOr | .BitXor
+            | .ShlChecked | .ShrChecked | .ShlInRange
+            | .ShrInRange | .ShlWrap | .ShrWrap
+            | .RotateLeft | .RotateRight => is_int(scalar)
+        }
+        .Struct(_) | .Enum(_) | .Tuple(_)
+        | .Array { .. } | .Slice(_) | .Str
+        | .Buf(_) | .Fn { .. } | .Closure { .. }
+        | .Simd { .. } | .View(_) | .Mut(_)
+        | .RuntimeCell { .. } => false
     }
 }

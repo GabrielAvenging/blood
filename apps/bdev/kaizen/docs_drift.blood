@@ -15,7 +15,8 @@ priv struct DdScan {
     priv is_blood: bool,
 }
 
-/// Maximum cumulative include bytes and `<!-- include: ... -->` directives per guide card.
+/// Maximum cumulative include bytes and `<!-- include: ... -->` directives per guide card,
+/// shared by docs-drift and `gen-guide` include readers.
 priv const DD_MAX_INCLUDE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 priv const DD_MAX_INCLUDES_PER_CARD: u64 = 1_024u64
 
@@ -178,30 +179,33 @@ priv fn dd_include_target(line: str) -> Option<str> {
     .Some(inner[i..j].clone())
 }
 
-/// Reads an include target under `root`, or `.None` when the path is invalid, escapes `root`,
-/// crosses a symlink, is not a regular file, exceeds `max_bytes`, is unreadable, or is not valid
-/// UTF-8. Rejects empty, `..`, trailing `/.`, and `.`-only targets lexically. Fails closed while walking
-/// `target`'s segments under `root` (never inspecting `root` or its ancestors): every
-/// intermediate segment must pass non-following `stat_os` as a directory and the final segment
-/// as a regular file, returning `.None` on any `IoError` (including intermediate metadata
-/// errors, symlinks, and non-directories). The final read uses
-/// `std.sys.Fs.read_regular_bounded_nofollow` (bounded at `max_bytes`,
-/// `OpenHow.ReadNonBlockNoFollow` + `fstat`), closing the final-component TOCTOU/FIFO-swap
-/// window; intermediate directories retain the usual `stat_os`-to-open window because
-/// `std.sys.Fs` has no `openat`. An empty regular file returns `.Some("")` (matching `awk`'s
-/// `getline == 0`).
-priv fn dd_read_include(root: str, target: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+priv enum DdIncludeError {
+    InvalidPath,
+    Symlink { path: str },
+    NotRegular,
+    TooLarge { size: u64, bytes_read: u64 },
+    Io { kind: std.sys.IoKind },
+    NotUtf8 { bytes_read: u64 },
+}
+
+/// Reads a regular UTF-8 include file at `root/target` bounded by `max_bytes`, rejecting
+/// traversal, invalid path segments, symlinks (at any walked component via `stat_os` and at
+/// open via `read_regular_bounded_nofollow`), non-regular files, and oversized payloads.
+/// Walks only segments under `root` (never `root` or its ancestors); intermediate directories
+/// retain the usual `stat_os`-to-open window because `std.sys.Fs` has no `openat`. An empty
+/// regular file returns `.Ok("")`.
+priv fn dd_read_include_checked(root: str, target: str, max_bytes: u64) -> Result<str, DdIncludeError> needs { std.sys.Fs } {
     if target.len() == 0u64 || !guide_valid_include_rel(target) || dd_has_nul(target)
         || dg_has_replacement(target) || target.ends_with("/.")
     {
-        return .None
+        return .Err(.InvalidPath)
     }
     for seg in target.split("/") {
-        if seg.len() == 0u64 || seg == ".." { return .None }
+        if seg.len() == 0u64 || seg == ".." { return .Err(.InvalidPath) }
     }
     let segs: Vec<str> = guide_split_segments(target)
     let n: u64 = segs.len()
-    if n == 0u64 { return .None }
+    if n == 0u64 { return .Err(.InvalidPath) }
     let cur: str = root.clone()
     let i: u64 = 0u64
     for seg in segs {
@@ -210,26 +214,54 @@ priv fn dd_read_include(root: str, target: str, max_bytes: u64) -> Option<str> n
         let st: std.sys.Stat = try {
             std.sys.Fs.stat_os(std.path.OsPath.from_str(cur))?
         } catch {
-            std.sys.IoError { .. } => return .None,
+            std.sys.IoError { kind, .. } => return .Err(.Io { kind }),
+        }
+        if st.kind == std.sys.FileKind.Symlink {
+            return .Err(.Symlink { path: move cur })
         }
         i += 1u64
         if i < n {
-            if st.kind != std.sys.FileKind.Dir { return .None }
+            if st.kind != std.sys.FileKind.Dir { return .Err(.Io { kind: std.sys.IoKind.NotDir }) }
         } else {
-            if st.kind != std.sys.FileKind.File { return .None }
+            if st.kind != std.sys.FileKind.File { return .Err(.NotRegular) }
+            if st.len > max_bytes { return .Err(.TooLarge { size: st.len, bytes_read: 0u64 }) }
         }
     }
     let bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(cur, max_bytes)?
     } catch {
-        std.sys.IoError { .. } => return .None,
+        std.sys.IoError { kind, .. } => return .Err(.Io { kind }),
     }
-    if bytes.len() > max_bytes { return .None }
+    if bytes.len() > max_bytes { return .Err(.TooLarge { size: bytes.len(), bytes_read: bytes.len() }) }
     // An empty regular file is a valid include (awk's `getline == 0`).
     try {
-        .Some(std.text.from_utf8_slice(bytes.view_of())?)
+        .Ok(std.text.from_utf8_slice(bytes.view_of())?)
     } catch {
-        std.Malformed { .. } => .None,
+        std.Malformed { .. } => .Err(.NotUtf8 { bytes_read: bytes.len() }),
+    }
+}
+
+/// Reads an include target under `root`, or `.None` when `dd_read_include_checked` rejects it.
+priv fn dd_read_include(root: str, target: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    match dd_read_include_checked(root, target, max_bytes) {
+        .Ok(text) => .Some(move text),
+        .Err(_) => .None,
+    }
+}
+
+/// Like `dd_read_include`, also deducting bytes already read on `NotUtf8` or post-read `TooLarge`
+/// failures from `remaining` (successful reads are deducted by the caller).
+priv fn dd_read_include_budgeted(root: str, target: str, mut remaining: u64) -> Option<str> needs { std.sys.Fs } {
+    match dd_read_include_checked(root, target, remaining) {
+        .Ok(text) => .Some(move text),
+        .Err(err) => {
+            match err {
+                .NotUtf8 { bytes_read } => remaining = remaining.saturating_sub(bytes_read),
+                .TooLarge { bytes_read, .. } => remaining = remaining.saturating_sub(bytes_read),
+                .InvalidPath | .Symlink { .. } | .NotRegular | .Io { .. } => (),
+            }
+            .None
+        },
     }
 }
 
@@ -553,7 +585,7 @@ priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_i
                     dd_check_retired(esc_page, line, fnr, mut fails)
                     let included: Option<str> = if include_count < max_includes_per_card {
                         include_count += 1u64
-                        dd_read_include(root, target, include_remaining)
+                        dd_read_include_budgeted(root, target, mut include_remaining)
                     } else {
                         .None
                     }

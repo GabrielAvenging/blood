@@ -445,17 +445,17 @@ fn k2_reach_cache_mode(frozen: bool, move reach_dir: str, verify: blood.drive_co
 /// Whether `pin` is an unaccepted cold-staged head (`k2-staged-checkout` written by
 /// `load --stage-only` or a cold incremental `blood test`) with no matching
 /// `BranchGreen` seal. Missing, unreadable, non-regular, corrupt, or mismatched
-/// markers return `false` so callers fail closed to treating `pin` as an accepted prior.
+/// markers return `false` without probing `HEAD`, so callers fail closed to treating
+/// `pin` as an accepted prior.
 priv fn k2_head_is_staged_only(db: str, pin: blood.query.CacheStamp) -> bool needs { std.sys.Fs } {
     if db == "" || pin.fence.generation.value == 0 { return false }
-    let cache_dir = k2_cache_dir(db)
-    if qv2_read_matching_seal(cache_dir, pin) is .Some(_) { return false }
     let raw = staged_checkout_file(db).read() ?? return false
     let .Some((stamp, _)) = (try blood.store_v2.open_envelope<(blood_core.ContentDigest, blood_core.ContentDigest)>(STAGED_CHECKOUT_TAG, raw.view_of())).ok() else { return false }
     if stamp != blood.query.CacheStamp.digest(pin) { return false }
-    // Re-check `BranchGreen` once so a concurrent acceptance that wrote the seal
-    // right before clearing `k2-staged-checkout` is observed as accepted.
-    qv2_read_matching_seal(cache_dir, pin) is .None
+    // Check `BranchGreen` after reading `k2-staged-checkout` so a concurrent acceptance that
+    // wrote the seal right before clearing the marker is observed as accepted, without
+    // duplicating the `HEAD` probe when no matching seal exists.
+    qv2_read_matching_seal(k2_cache_dir(db), pin) is .None
 }
 
 /// Whether every subcache `k2_execute` can open under `cache_dir` already carries a sealed
@@ -567,15 +567,17 @@ fn k2_test_checkout_with_replays(mut disk: blood.drive_core.Disk, inv: CliInvoca
     } else { .None }
     let target = blood.drive_core.host_target_triple()
     let stage_target = blood.query.CloseTarget { triple: target.clone(), dev_image: false }
-    let K2PreparedCheckout { program, decls: raw_decls, sites, sources: admitted, checkout_digests, staged_genesis, was_cold, .. } = qv2_admit_and_stage_checkout(mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase, move stage_target)?
+    let base = k2_checkout_root_base(disk, root, cwd)
+    let args = [k2_target_arg(raw, k2_checkout_key(disk, root, base, cwd, raw)) for raw in req.targets]
+    let K2PreparedCheckout { projection, program, decls: raw_decls, sites, sources: admitted, checkout_digests, staged_genesis, was_cold, .. } = qv2_admit_and_stage_checkout(mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase, move stage_target, args.view_of())?
     if staged_genesis is .Some(_) { q.staged_genesis = move staged_genesis }
-    let sealed_files = k2_sealed_checkout_map(admitted_seal, program)
+    let sealed_files: Option<Map<str, blood_core.ContentDigest>> = if projection is .Complete {
+        k2_sealed_checkout_map(admitted_seal, program)
+    } else { .None }
     let captured_files: Option<Map<str, blood_core.ContentDigest>> = if req.update {
         k2_sealed_checkout_map(.Some(checkout_digests), program)
     } else { .None }
     let decls = k2_prepared_decls(mut owner, q.cache_dir, move raw_decls, sites)
-    let base = k2_checkout_root_base(disk, root, cwd)
-    let args = [k2_target_arg(raw, k2_checkout_key(disk, root, base, cwd, raw)) for raw in req.targets]
     // The direct closure must be part of the target *before* the runtime roots extend it:
     // the close and stage_unit read one target value, and the second assignment below used
     // to drop this bit. A VM-only test is still resolved per case and keeps the VM.
@@ -598,7 +600,11 @@ fn k2_test_checkout_with_replays(mut disk: blood.drive_core.Disk, inv: CliInvoca
     let cache_mode = k2_reach_cache_mode(inv.frozen, move reach_dir, blood.drive_core.VerifyMode.from_env())
     let run_workers = q.workers
     let run_mode = q.mode
-    let selection = k2_select_cached(mut owner, move prior, decls, q, req, args, dir, move cache_mode, move cold_std_proofs, unaccepted_reach)?
+    let selection = if projection is .Projected(_) {
+        k2_select(mut owner, move prior, decls, q, req, args, dir, unaccepted_reach, projection)?
+    } else {
+        k2_select_cached(mut owner, move prior, decls, q, req, args, dir, move cache_mode, move cold_std_proofs, unaccepted_reach)?
+    }
     if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
         let info = match selection.reach {
             .Direct => "graphs=0 replay=0"
@@ -656,6 +662,14 @@ priv fn k2_finalize_and_record_receipt(mut receipt: K2Receipt, disk: blood.drive
     test_run_log_maybe_record(db, frozen, listing, failed_only, filter, receipt)
 }
 
+priv fn k2_render_and_replay_warnings(receipt: K2Receipt, fmt: blood.diag.RenderFormat, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
+    build_product_replay_warnings(receipt.warnings.view_of())
+    let render = blood.drive_core.start_span(mut prof, .Render)
+    let rendered = k2_render(receipt, fmt)
+    let _ = blood.drive_core.finish_span(mut prof, render)
+    rendered
+}
+
 pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
     if inv.cmd is .Test { req: TestRequest { last: true, .. } } {
         return exec_test_last(inv.db, inv.format)
@@ -666,7 +680,6 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
     }
     let failed_only = base_req.failed
     let run_req = base_req.clone()
-    let run_inv = inv.clone()
     let failed_replays = Map.new<str, K2FailedReplay>()
     if failed_only {
         match resolve_test_failed_targets(inv.db, inv.format) {
@@ -676,10 +689,11 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
                     failed_replays = k2_decode_failed_replays(targets, replays)
                 }
                 run_req = TestRequest { targets: [], exact_targets: targets, failed: false, ..base_req.clone() }
-                run_inv = CliInvocation { cmd: Command.Test { req: run_req.clone() }, ..inv.clone() }
             }
         }
     }
+    // Admission needs the exact targets from --failed to disable path-based retries.
+    let run_inv = CliInvocation { cmd: .Test { req: run_req.clone() }, ..inv.clone() }
     let receipt = try {
         let (lib, root) = qv2_library(mut disk, run_inv, identity.image, mut prof)?
         provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
@@ -699,15 +713,12 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
         }
     } catch {
         blood.drive_core.BackingRefused { dir, .. } => k2_rejected(inv, "standard library backing refused at $dir")
-        blood.drive_core.IoFailed { path, code } => k2_rejected(inv, "$path: I/O error $code")
+        blood.drive_core.IoFailed { path, code } => k2_rejected(inv, blood.drive_core.io_code_text(path, code))
         HostRefusal { text, .. } => k2_rejected(inv, text)
     }
     if base_req.slowest > 0u64 && receipt.replayed && receipt.slowest is .None {
         receipt.slowest = .Some([])
     }
     k2_finalize_and_record_receipt(mut receipt, disk, inv.db, inv.frozen, base_req.list, failed_only, k2_request_filter_label(base_req))
-    let render = blood.drive_core.start_span(mut prof, .Render)
-    let rendered = k2_render(receipt, inv.format)
-    let _ = blood.drive_core.finish_span(mut prof, render)
-    rendered
+    k2_render_and_replay_warnings(receipt, inv.format, mut prof)
 }

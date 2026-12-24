@@ -80,11 +80,15 @@ blood load --stage-only .
 | `--opt` | Set the optimization level |
 | `--lto`, `--pgo` | Tune a release build |
 | `--asan`, `--tsan`, `--ubsan` | One sanitizer at a time. `--ubsan` covers only C and Objective-C sources; Blood checks its own arithmetic and bounds |
-| `--symbols` | Keep symbols and line tables. On a Mac, programs and dynamic libraries for Apple systems also get `OUT.dSYM` if `dsymutil` works |
+| `--symbols` | Keep symbols. ELF and Mach-O builds include source lines, arguments, locals and struct fields where available. ELF builds get a build ID. On a Mac, programs and dynamic libraries for Apple systems also get `OUT.dSYM` if `dsymutil` works |
 | `--emit cdylib`, `--emit staticlib` | A library for C. `--emit-header PATH` writes its header, `--rt-prefix NAME` renames the runtime's own exports |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
 | `--target TRIPLE` | Build for another platform ([supported targets](targets.md)) |
+
+On Linux and macOS, a program that runs with ASan skips the runtime's cache of freed blocks, so a read of a
+freed block is reported. You don't need `BLOOD_RT_NOCACHE=1`, and `BLOOD_RT_NOCACHE=0` doesn't turn the
+cache back on. `blood test --tsan` sets the switch for you; set it yourself to run a `--tsan` build.
 
 Static libraries build for Linux (GNU and musl) and for Apple arm64: macOS 15, iOS 17, Mac Catalyst 17,
 tvOS 17, visionOS 1 and watchOS 26 (10 in the simulator), or newer.

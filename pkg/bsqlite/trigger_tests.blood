@@ -24,12 +24,18 @@ test "trigger grammar refuses unsafe bodies and delays column binding to matchin
         for sql in ["CREATE TRIGGER z AFTER INSERT ON t BEGIN INSERT INTO a VALUES(1);",
                     "CREATE TRIGGER z AFTER INSERT ON t BEGIN INSERT INTO a VALUES(1); COMMIT; END",
                     "CREATE TRIGGER z AFTER INSERT ON t BEGIN SELECT ?; END",
+                    "CREATE TRIGGER z AFTER INSERT ON t BEGIN SELECT CASE WHEN (SELECT ?) THEN RAISE(IGNORE) END; END",
                     "CREATE TRIGGER z AFTER INSERT ON t BEGIN INSERT INTO main.a VALUES(1); END",
                     "CREATE TRIGGER z AFTER INSERT ON t BEGIN INSERT INTO a VALUES(1) RETURNING x; END",
                     "CREATE TRIGGER z AFTER INSERT ON t BEGIN INSERT INTO a DEFAULT VALUES; END",
                     "CREATE TRIGGER z BEFORE INSERT ON t BEGIN WITH x AS (SELECT 1) INSERT INTO a SELECT * FROM x; END",
                     "CREATE TRIGGER z INSTEAD OF INSERT ON t BEGIN SELECT 2; END"] {
             assert (try write_test_script(sql)) is .Err
+        }
+        for body in ["SELECT CASE WHEN 1 THEN RAISE(IGNORE) END FROM a",
+                     "SELECT RAISE(IGNORE) FROM (SELECT x FROM a)",
+                     "SELECT RAISE(IGNORE) FROM a WHERE x IN (SELECT x FROM t)"] {
+            assert (try write_test_script("CREATE TRIGGER z AFTER INSERT ON t BEGIN $body; END")) is .Err(.Unsupported)
         }
         assert write_test_script("SELECT count(*) FROM a; SELECT count(*) FROM sqlite_schema WHERE type='trigger'")? == "0\n0\n"
         let db = Database.open_writer("/db", "")?
@@ -101,6 +107,166 @@ test "conditional RAISE evaluates only the selected CASE arm after WHERE" {
         assert failed is .Err(.IntegerOverflow)
         assert connection_int(mut db, "SELECT count(*) FROM t")? == 3
         assert connection_int(mut db, "SELECT count(*) FROM a")? == 2
+    }
+}
+
+test "RAISE checks correlated subqueries for each row after reopening the database" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE seats(id INTEGER PRIMARY KEY, room INTEGER);
+            CREATE TRIGGER capacity BEFORE INSERT ON seats BEGIN
+                SELECT CASE WHEN (SELECT count(*) FROM seats WHERE room = NEW.room) >= 2
+                    THEN RAISE(ABORT, 'room is full') END;
+            END")?
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("INSERT INTO seats(room) VALUES(1),(2)")?
+        assert (try db.exec("INSERT INTO seats(room) VALUES(1),(1)")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT count(*) FROM seats")? == 2
+        let _ = db.exec("INSERT INTO seats(room) VALUES(2),(1)")?
+        assert (try db.exec("INSERT INTO seats(room) VALUES(2)")) is .Err(.Constraint)
+    }
+}
+
+test "open_rw enforces a CASE RAISE trigger stored by SQLite" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !b8_has_stock() { return }
+        let tmp = std.r#test.TempDir.with_prefix("trigger-raise")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/seats.db"
+        let _ = b8_stock(path, "CREATE TABLE seats(room); INSERT INTO seats VALUES(1),(2);
+            CREATE TABLE locked(room); INSERT INTO locked VALUES(1);
+            CREATE TRIGGER protect BEFORE DELETE ON seats BEGIN
+                SELECT CASE WHEN OLD.room IN (SELECT room FROM locked)
+                    THEN RAISE(ABORT, 'locked') END;
+            END")?
+        let db = Database.open_rw(path)?
+        defer Database.close(move db)
+        let _ = db.exec("DELETE FROM seats WHERE room=2")?
+        assert (try db.exec("DELETE FROM seats WHERE room=1")) is .Err(.Constraint)
+        let _ = db.exec("DELETE FROM locked; DELETE FROM seats")?
+        assert connection_int(mut db, "SELECT count(*) FROM seats")? == 0
+    }
+}
+
+test "RAISE FROM uses only the first matching row and respects trigger registers" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE seats(room);
+            CREATE TRIGGER taken BEFORE INSERT ON seats BEGIN
+                SELECT RAISE(ABORT, 'room is taken') FROM seats WHERE room = NEW.room;
+            END")?
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("INSERT INTO seats VALUES(1),(2)")?
+        assert (try db.exec("INSERT INTO seats VALUES(2)")) is .Err(.Constraint)
+        let _ = db.exec("CREATE TRIGGER keep BEFORE DELETE ON seats BEGIN
+            SELECT RAISE(IGNORE) FROM seats AS s WHERE s.room = OLD.room + 1;
+            END; DELETE FROM seats WHERE room=1")?
+        assert connection_int(mut db, "SELECT count(*) FROM seats")? == 2
+        let _ = db.exec("DELETE FROM seats WHERE room=2")?
+        assert connection_int(mut db, "SELECT count(*) FROM seats")? == 1
+        // The second message would overflow if the read ran past the first match.
+        let _ = db.exec("CREATE TABLE hits(x); INSERT INTO hits VALUES(1),(-9223372036854775808);
+            CREATE TRIGGER stop BEFORE UPDATE ON seats BEGIN
+                SELECT RAISE(ABORT, abs(h.x)) FROM hits AS h;
+            END")?
+        assert (try db.exec("UPDATE seats SET room=3")) is .Err(.Constraint)
+    }
+}
+
+test "RAISE FROM resolves explicit local columns before trigger columns and implicit rowids last" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(x,y);
+            CREATE TABLE u(x); INSERT INTO u VALUES(3);
+            CREATE TRIGGER stop BEFORE INSERT ON t BEGIN
+                SELECT RAISE(ABORT, 'blocked') FROM u AS new
+                    WHERE new.rowid=7 AND new.x=3 AND new.y=8;
+            END; INSERT INTO t(rowid,x,y) VALUES(6,5,8)")?
+        assert (try db.exec("INSERT INTO t(rowid,x,y) VALUES(7,5,8)")) is .Err(.Constraint)
+        let _ = db.exec("CREATE TABLE v(rowid); INSERT INTO v VALUES(9);
+            CREATE TRIGGER keep BEFORE DELETE ON t BEGIN
+                SELECT RAISE(IGNORE) FROM v AS old WHERE old.rowid=9 AND old.oid=6;
+            END; DELETE FROM t")?
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 1
+        let _ = db.exec("CREATE TABLE tw(k PRIMARY KEY) WITHOUT ROWID;
+            CREATE TRIGGER ambiguous BEFORE INSERT ON tw BEGIN
+                SELECT RAISE(IGNORE) FROM u AS new WHERE new.rowid=1;
+            END")?
+        assert (try db.exec("INSERT INTO tw VALUES(1)")) is .Err(.Ambiguous)
+    }
+}
+
+test "RAISE FROM treats OLD on INSERT and NEW on DELETE as local aliases" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(x); CREATE TABLE u(x); INSERT INTO u VALUES(3);
+            CREATE TRIGGER skip BEFORE INSERT ON t BEGIN
+                SELECT RAISE(IGNORE) FROM u AS old WHERE old.x=NEW.x;
+            END;
+            CREATE TRIGGER keep BEFORE DELETE ON t BEGIN
+                SELECT RAISE(IGNORE) FROM u AS new, u AS old WHERE new.rowid=1 AND old.rowid=2;
+            END;
+            INSERT INTO t VALUES(1),(2),(3)")?
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 2
+        let _ = db.exec("DELETE FROM t")?
+        assert connection_int(mut db, "SELECT x FROM t")? == 2
+    }
+}
+
+test "RAISE skips the upper BETWEEN subquery when the lower bound is false or NULL" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(x);
+            CREATE TRIGGER check_x BEFORE INSERT ON t BEGIN
+                SELECT CASE WHEN NEW.x BETWEEN 1 AND (SELECT abs(-9223372036854775808))
+                    THEN RAISE(IGNORE) END;
+            END; INSERT INTO t VALUES(0),(NULL)")?
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 2
+        assert (try db.exec("INSERT INTO t VALUES(1)")) is .Err(.IntegerOverflow)
+    }
+}
+
+test "RAISE reports a nested CASE subquery overflow only when its arm is selected" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(x);
+            CREATE TRIGGER check_x BEFORE INSERT ON t BEGIN
+                SELECT CASE WHEN CASE WHEN NEW.x=1 THEN 0 ELSE (SELECT abs(-9223372036854775808)) END
+                    THEN RAISE(IGNORE) END;
+            END; INSERT INTO t VALUES(1)")?
+        assert (try db.exec("INSERT INTO t VALUES(2)")) is .Err(.IntegerOverflow)
+        assert connection_int(mut db, "SELECT x FROM t")? == 1
+    }
+}
+
+test "trigger DELETE preserves the error from a failing BETWEEN bound" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a); CREATE TABLE u(x); INSERT INTO u VALUES(2);
+            CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+                DELETE FROM u WHERE x BETWEEN 1 AND (SELECT abs(-9223372036854775808));
+            END")?
+        assert (try db.exec("INSERT INTO t VALUES(1)")) is .Err(.IntegerOverflow)
+    }
+}
+
+test "RAISE checks WHERE before CASE and evaluates only the selected subquery" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(x);
+            CREATE TRIGGER check_x BEFORE INSERT ON t BEGIN
+                SELECT CASE WHEN (SELECT abs(NEW.x)) = 1 THEN RAISE(IGNORE)
+                    ELSE (SELECT abs(-9223372036854775808)) END
+                    WHERE EXISTS (SELECT 1 WHERE NEW.x > 0);
+            END; INSERT INTO t VALUES(-9223372036854775808),(1)")?
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 1
+        assert (try db.exec("INSERT INTO t VALUES(2)")) is .Err(.IntegerOverflow)
     }
 }
 

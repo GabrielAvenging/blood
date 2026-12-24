@@ -102,7 +102,7 @@ explicitly. Check `--version` on both first, especially when a shell alias wraps
 ```sh
 blood check apps/bjq
 blood lint apps/bjq
-BLOOD_VERIFY=1 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test apps/bjq
+blood test apps/bjq
 blood build bjq.main -o /tmp/bjq
 /tmp/bjq --version
 "$JQ" --version

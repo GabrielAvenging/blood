@@ -231,9 +231,11 @@ priv shareable extern service WinPerfSys {
     priv fn get_process_memory_info(proc: u64, mut pmc: WinProcessMemoryCounters, cb: u32) -> i32 = "K32GetProcessMemoryInfo";
 }
 
-/// Private libc seam for self-profiling syscalls present on both Linux and macOS.
+/// Private libc seam for MT-safe self-profiling syscalls present on both Linux and macOS.
+/// `shareable`: every bound C call writes only caller-owned buffers/descriptors or reads
+/// immutable process state and thread-local `errno`, with no shared static buffers.
 @target(os: "linux", os: "macos")
-priv extern service PerfSys {
+priv shareable extern service PerfSys {
     priv fn perf_event_open(
         nr: i64,
         ...mut attr: PerfEventAttr,
@@ -250,22 +252,30 @@ priv extern service PerfSys {
     priv fn read_proc_status(fd: i32, mut buf: ProcStatusBuf, len: u64) -> i64 fails { std.os.Errno } = "read";
     priv fn close_fd(fd: i32) -> i32 = "close";
     priv fn getrusage(who: i32, mut out: CRusage) -> i32 = "getrusage";
-    priv fn wait4(pid: i32, mut status: std.sys.SpawnStatus, options: i32, mut out: CRusage) -> i32 fails { std.os.Errno } = "wait4";
     priv fn getloadavg(mut out: CLoadAvg, nelem: i32) -> i32 = "getloadavg";
     priv fn getpagesize() -> i32 = "getpagesize";
     priv fn dlsym(handle: u64, name: str) -> u64 = "dlsym";
     priv fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";
     priv fn munmap(addr: u64, bytes: u64) -> i32 = "munmap";
     priv fn poll(mut fds: PerfPollFd, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 = "poll";
+    @indirect priv fn call_proc_pid_rusage(fp: u64, pid: i32, flavor: i32, mut out: CRusageInfoV4) -> i32;
+}
+
+/// Private libc seam for child process spawning (`PerfSampler.sample_exec`) and raw child
+/// reaping (`wait4_rusage`). Intentionally NOT `shareable`: the post-`fork` child marshals
+/// `Vec<str>`/`str` for `execv` through the allocator (not async-signal-safe from a worker pool),
+/// and `wait4(-1, ...)` can reap another worker's child process.
+@target(os: "linux", os: "macos")
+priv extern service PerfExecSys {
     priv fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
     priv fn fork() -> i32 = "fork";
     priv fn execv(path: str, argv: Vec<str>) -> i32 = "execv";
     priv fn dup2(oldfd: i32, newfd: i32) -> i32 = "dup2";
     priv fn read_byte(fd: i32, mut out: PerfByte, len: u64) -> i64 fails { std.os.Errno } = "read";
     priv fn write_byte(fd: i32, mut src: PerfByte, len: u64) -> i64 fails { std.os.Errno } = "write";
+    priv fn wait4(pid: i32, mut status: std.sys.SpawnStatus, options: i32, mut out: CRusage) -> i32 fails { std.os.Errno } = "wait4";
     priv fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
     priv fn exit_raw(status: i32) = "_exit";
-    @indirect priv fn call_proc_pid_rusage(fp: u64, pid: i32, flavor: i32, mut out: CRusageInfoV4) -> i32;
 }
 
 @overflow(trap)
@@ -591,9 +601,9 @@ pub fn std.perf.wait4_rusage(pid: i32) -> (std.sys.Exit, std.perf.RusageDelta) n
     }
     let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
     let ru: CRusage = CRusage { words: [0i64; 18] }
-    provide { PerfSys } {
+    provide { PerfExecSys } {
         loop {
-            let done: bool = try { let _ = PerfSys.wait4(pid, mut st, 0i32, mut ru)?; true } catch { std.os.Errno { code } => if code == std.os.EINTR { false } else { fail std.os.Errno { code } } }
+            let done: bool = try { let _ = PerfExecSys.wait4(pid, mut st, 0i32, mut ru)?; true } catch { std.os.Errno { code } => if code == std.os.EINTR { false } else { fail std.os.Errno { code } } }
             if done { break () }; continue()
         }
     }
@@ -1694,10 +1704,10 @@ priv enum ReapProbe {
 /// answers `Reaped`.
 priv fn perf_reap(pid: i32, mut st: std.sys.SpawnStatus, flags: i32) -> ReapProbe {
     if !std.os.linux() { return ReapProbe.Broken }
-    return provide { PerfSys } {
+    return provide { PerfExecSys } {
         loop {
             let got: Option<ReapProbe> = try {
-                Option<ReapProbe>.Some(if PerfSys.waitpid(pid, mut st, flags)? == pid { ReapProbe.Reaped } else { ReapProbe.Running })
+                Option<ReapProbe>.Some(if PerfExecSys.waitpid(pid, mut st, flags)? == pid { ReapProbe.Reaped } else { ReapProbe.Running })
             } catch {
                 std.os.Errno { code } => if code == std.os.EINTR { Option<ReapProbe>.None } else { Option<ReapProbe>.Some(ReapProbe.Broken) },
             }
@@ -1756,26 +1766,26 @@ priv fn perf_sampler_exec(bin: str, args: Vec<str>, freq_hz: u64, ring_pages: u6
     let argv: Vec<str> = Vec.with_capacity(args.len() + 1u64)
     argv.push(bin.clone()); for a in args { argv.push(a.clone()); }
     let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
-    let pipe_ok: bool = provide { PerfSys } { try { let _ = PerfSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false } }
+    let pipe_ok: bool = provide { PerfExecSys } { try { let _ = PerfExecSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false } }
     if !pipe_ok { return .None }
-    let pid: i32 = provide { PerfSys } { PerfSys.fork() }
+    let pid: i32 = provide { PerfExecSys } { PerfExecSys.fork() }
     if pid < 0i32 { perf_close_raw(fds.read); perf_close_raw(fds.write); return .None }
     if pid == 0i32 {
-        provide { PerfSys } {
+        provide { PerfSys, PerfExecSys } {
             let _ = PerfSys.close_fd(fds.write); let go: PerfByte = PerfByte { value: 0u8 }
-            loop { let ok: bool = try { let _ = PerfSys.read_byte(fds.read, mut go, 1u64)?; true } catch { std.os.Errno { code } => code != std.os.EINTR }; if ok { break () }; continue() }
+            loop { let ok: bool = try { let _ = PerfExecSys.read_byte(fds.read, mut go, 1u64)?; true } catch { std.os.Errno { code } => code != std.os.EINTR }; if ok { break () }; continue() }
             let _ = PerfSys.close_fd(fds.read)
             let dn: i32 = try { PerfSys.open_path("/dev/null", std.os.O_RDWR, 0u32)? } catch { std.os.Errno { .. } => -1i32 }
-            if dn >= 0i32 { let _ = PerfSys.dup2(dn, 0i32); let _ = PerfSys.dup2(dn, 1i32); let _ = PerfSys.dup2(dn, 2i32); if dn > 2i32 { let _ = PerfSys.close_fd(dn); } }
-            let _ = PerfSys.execv(bin, argv); PerfSys.exit_raw(127i32)
+            if dn >= 0i32 { let _ = PerfExecSys.dup2(dn, 0i32); let _ = PerfExecSys.dup2(dn, 1i32); let _ = PerfExecSys.dup2(dn, 2i32); if dn > 2i32 { let _ = PerfSys.close_fd(dn); } }
+            let _ = PerfExecSys.execv(bin, argv); PerfExecSys.exit_raw(127i32)
         }
         return .None
     }
     perf_close_raw(fds.read)
     let sampler_opt: Option<std.perf.PerfSampler> = perf_sampler_open(pid, freq_hz, ring_pages)
-    provide { PerfSys } {
+    provide { PerfSys, PerfExecSys } {
         let go: PerfByte = PerfByte { value: 1u8 }
-        let _ = try { let _ = PerfSys.write_byte(fds.write, mut go, 1u64)?; true } catch { std.os.Errno { .. } => false }
+        let _ = try { let _ = PerfExecSys.write_byte(fds.write, mut go, 1u64)?; true } catch { std.os.Errno { .. } => false }
         let _ = PerfSys.close_fd(fds.write); ()
     }
     let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }

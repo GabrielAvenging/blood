@@ -8,14 +8,13 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 ```
 
 - `test "name" { ... }` in `*_tests.blood` (batch `"tests"`) allows `provide { ... }` and `?`.
-- `(seed: u64)` runs seeds 0..7 by default. Add `mut t: std.Tape` for VM shrinking.
-  For native, use `let t = std.tape.fresh(seed)` and replay by seed only.
-  Both engines can allocate strings.
+- `(seed: u64)` runs seeds 0..7. Add `mut t: std.Tape` for VM shrinking; native
+  uses `std.tape.fresh(seed)` and replays by seed. Both engines allocate strings.
 - `assert <bool>` uses `RecordAsserts` in tests and `needs { std.test.Asserts }` helpers;
   elsewhere it traps. `a == b` can show both values.
 - Helpers: `std.test.assert_eq(label, got, want)`, `fail_msg(label)`.
-- `dbg(expr)` returns the value and prints to stderr (except on WebAssembly).
-  Use `std.Log` in shared packages (`dbg_in_external`).
+- `dbg(expr)` returns the value and prints to stderr (no-op on Wasm; stripped in
+  `--release` with `dbg_in_release`). Use `std.Log` in deps (`dbg_in_external`).
 
 ## Test layers
 

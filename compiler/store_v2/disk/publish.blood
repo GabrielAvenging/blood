@@ -30,23 +30,51 @@ pub fn read_range(file: std.os.Fd, at: u64, n: u64) -> Vec<u8> needs { std.sys.F
     data.into_vec()
 }
 
+/// How [[open_regular_stat]] handles a failed open whose `lstat` entry is not a regular file.
+enum NonRegularOpen { Preserve, Normalize }
+
+priv fn open_with_mode(path: str, how: std.sys.OpenHow, mode: Option<u32>) -> std.os.Fd from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    match mode {
+        .Some(m) => std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, m)?
+        .None => std.sys.Fs.open(path, how)?
+    }
+}
+
+/// Open `path` with a no-follow `OpenHow` and verify via `stat_fd` that the
+/// opened descriptor is a regular file. Returns `None` when the target is not a
+/// regular file (including a failed open when `on_open_err` is `Normalize`);
+/// `NotFound` and all other `IoError`s propagate unchanged.
+priv fn open_regular_stat(path: str, how: std.sys.OpenHow, mode: Option<u32>, on_open_err: NonRegularOpen) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = try {
+        open_with_mode(path, how, mode)?
+    } catch {
+        e => {
+            if on_open_err is .Normalize && ((try std.sys.Fs.lstat(path)).ok() is .Some(st)) && !(st.kind is .File) {
+                return Option<(std.os.Fd, std.sys.Stat)>.None
+            }
+            fail e
+        }
+    }
+    let st_opt: Option<std.sys.Stat> = {
+        errdefer std.sys.close_quiet(move fd)
+        let st = try { std.sys.Fs.stat_fd(fd)? } catch { err => fail err.with_path(path) }
+        if st.kind is .File { Option<std.sys.Stat>.Some(st) } else { Option<std.sys.Stat>.None }
+    }
+    let .Some(st) = st_opt else {
+        std.sys.close_quiet(move fd)
+        return Option<(std.os.Fd, std.sys.Stat)>.None
+    }
+    Option<(std.os.Fd, std.sys.Stat)>.Some((move fd, st))
+}
+
 /// Open `path` with a no-follow `OpenHow` and verify via `stat_fd` that the
 /// opened descriptor is a regular file. A refused open on a non-regular entry
 /// (symlink, directory, etc.) maps to `DiskFault.Corrupt`; `NotFound` and
 /// other `IoError`s propagate unchanged so `read_part` preserves `Superseded`.
-/// (Unlike [[lock_owner]], which reports `IoError.Invalid` per its lock contract.)
+/// (Unlike [[lock_regular_file]], which reports `IoError.Invalid` per its lock contract.)
 priv fn open_regular(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let fd = try {
-        std.sys.Fs.open(path, how)?
-    } catch {
-        e => {
-            if ((try std.sys.Fs.lstat(path)).ok() is .Some(st)) && !(st.kind is .File) { fail DiskFault.Corrupt }
-            fail e
-        }
-    }
-    errdefer std.sys.close_quiet(move fd)
-    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail DiskFault.Corrupt }
-    fd
+    let .Some((fd, _)) = open_regular_stat(path, how, .None, .Normalize)? else { fail DiskFault.Corrupt }
+    move fd
 }
 
 fn open_regular_read(path: str) -> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
@@ -73,17 +101,22 @@ fn sync_directory(dir: str, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process 
 fn write_segment(path: str, start: u64, raw: [u8], mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     let fd = open_regular_rw_create(path)?
     defer std.sys.close_quiet(move fd)
-    let size = std.sys.Fs.size(fd)?
-    if size < start { fail DiskFault.Corrupt }
-    if size != start {
-        std.sys.Fs.truncate(fd, start)?
+    try {
+        let size = std.sys.Fs.size(fd)?
+        if size < start { fail DiskFault.Corrupt }
+        if size != start {
+            std.sys.Fs.truncate(fd, start)?
+            cuts.edge()?
+        }
+        // `ReadWriteCreateNoFollow` has no `O_APPEND`: write at `start` explicitly.
+        let _ = std.sys.Fs.write_at(fd, start, raw)?
         cuts.edge()?
+        std.sys.Fs.sync(fd, cuts.mode)?
+        cuts.edge()?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail std.sys.io(kind, ep).with_path(path)
+        _ => ?
     }
-    // `ReadWriteCreateNoFollow` has no `O_APPEND`: write at `start` explicitly.
-    let _ = std.sys.Fs.write_at(fd, start, raw)?
-    cuts.edge()?
-    std.sys.Fs.sync(fd, cuts.mode)?
-    cuts.edge()?
 }
 
 /// HEAD is the only commit point. It moves by [[replace_durable]]: an exclusive
@@ -124,27 +157,16 @@ pub struct PublishTicket { prior: Anchor, after: blood_core.PublishFence, finger
 @derive(Copy)
 priv enum OwnerLock { Shared, Exclusive }
 
-/// Open and lock `$dir/owner`. Always verifies via `stat_fd` on the opened descriptor that
-/// `$dir/owner` is a regular file before taking the `flock`; when `outer` is present (a caller
-/// already holds an outer lock), also requires a known `FileId` distinct from `outer`, preventing
-/// hard-link self-deadlock.
-priv fn lock_owner(dir: str, access: OwnerLock, outer: Option<std.sys.FileId>) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let how: std.sys.OpenHow = match access {
-        .Shared => std.sys.OpenHow.ReadNonBlockNoFollow
-        .Exclusive => std.sys.OpenHow.ReadWriteCreateNoFollow
+/// Open `path` without following symlinks, confirm it is a regular file (mapping
+/// non-regular handles, and non-regular open errors under `NonRegularOpen.Normalize`,
+/// to `IoKind.Invalid`), require a known `FileId` distinct from `outer` when present
+/// (preventing hard-link self-deadlock), and take `flock`.
+fn lock_regular_file(path: str, how: std.sys.OpenHow, mode: Option<u32>, flock: std.os.FlockMode, outer: Option<std.sys.FileId>, on_open_err: NonRegularOpen) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some((fd, st)) = open_regular_stat(path.clone(), how, mode, on_open_err)? else {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
     }
-    let mode: std.os.FlockMode = match access {
-        .Shared => std.os.FlockMode.Shared
-        .Exclusive => std.os.FlockMode.Exclusive
-    }
-    let path = "$dir/owner"
-    let fd = std.sys.Fs.open(path.clone(), how)?
     {
         errdefer std.sys.close_quiet(move fd)
-        let st = std.sys.Fs.stat_fd(fd)?
-        if !(st.kind is std.sys.FileKind.File) {
-            fail std.sys.io(std.sys.IoKind.Invalid, path)
-        }
         if outer is .Some(held) {
             let .Some(got) = st.file_id() else {
                 fail std.sys.io(std.sys.IoKind.Invalid, path)
@@ -153,9 +175,21 @@ priv fn lock_owner(dir: str, access: OwnerLock, outer: Option<std.sys.FileId>) -
                 fail std.sys.io(std.sys.IoKind.Invalid, path)
             }
         }
-        std.sys.Fs.lock(fd, mode)?
+        try { std.sys.Fs.lock(fd, flock)? } catch { err => fail err.with_path(path) }
     }
     move fd
+}
+
+/// Open and lock `$dir/owner`. Always verifies via `stat_fd` on the opened descriptor that
+/// `$dir/owner` is a regular file before taking the `flock`; preserves open-time
+/// errors such as `ELOOP` on symlinks, and when `outer` is present requires a
+/// known `FileId` distinct from `outer`.
+priv fn lock_owner(dir: str, access: OwnerLock, outer: Option<std.sys.FileId>) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (how, mode) = match access {
+        .Shared => (std.sys.OpenHow.ReadNonBlockNoFollow, std.os.FlockMode.Shared)
+        .Exclusive => (std.sys.OpenHow.ReadWriteCreateNoFollow, std.os.FlockMode.Exclusive)
+    }
+    lock_regular_file("$dir/owner", how, .None, mode, outer, .Preserve)?
 }
 
 /// Whether `label` is a non-empty `[a-z0-9-]` tag of at most [[OWNER_LABEL_MAX]] bytes.

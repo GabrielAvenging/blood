@@ -5,7 +5,7 @@
 ///
 /// On non-Linux hosts, under non-native [[std.sys.Net]] layers (virtual/simulated/mocked
 /// descriptors), or whenever `io_uring_setup` is blocked (e.g. default Docker seccomp `EPERM`,
-/// older kernels `ENOSYS`, or `PBUF_RING` unsupported `EINVAL`), [[std.sys.Uring.open]] returns
+/// older kernels `ENOSYS`, or `PBUF_RING` unsupported), [[std.sys.Uring.open]] returns
 /// `Option.None` so callers fall back cleanly to [[std.sys.Poll]].
 ///
 /// [[std.sys.Uring]] is linear: callers must consume it with [[std.sys.Uring.close]], which
@@ -482,6 +482,7 @@ pub linear struct std.sys.Uring {
     priv ts_scratch: u64 = 0,
     priv ts_scratch_sz: u64 = 0,
     priv pbuf_registered: bool = false,
+    priv pbuf_resv: u64 = 0u64,
     priv defer_taskrun: bool = false,
     priv has_submitted: bool = false,
     priv accept_uds: std.Vec<u64> = std.Vec.new<u64>(),
@@ -543,6 +544,46 @@ priv fn uring_unmap_if(addr: u64, sz: u64) {
 /// seccomp/kernel version.
 pub fn std.sys.Uring.open(listener: std.sys.NativeSocketFd) -> std.Option<std.sys.Uring> needs { std.sys.Net } {
     uring_open_with_entries(listener, URING_SQ_ENTRIES)
+}
+
+/// Writes the 40-byte `struct io_uring_buf_reg`: `ring_addr`, `ring_entries`, `bgid`, `flags` and
+/// 24 reserved bytes. Only the last reserved word is settable, as newer kernels use the first.
+priv fn uring_write_pbuf_reg(reg: u64, ring_addr: u64, entries: u32, resv: u64) {
+    uring_zero_page(reg, 64u64);
+    uring_store_u64(reg, 0u64, ring_addr);
+    uring_store_u32(reg, 8u64, entries);
+    uring_store_u16(reg, 12u64, URING_BGID);
+    uring_store_u64(reg, 32u64, resv);
+}
+
+/// Runs a buffer-ring `io_uring_register` opcode and returns its errno, or 0.
+priv fn uring_reg_pbuf(fd: i32, opcode: u32, reg: u64) -> i32 {
+    if !std.os.linux() { return std.os.EINVAL }
+    provide { UringSys } {
+        try {
+            let _ = UringSys.reg(URING_SYS_REGISTER, fd.to_u32(), opcode, reg, 1u32)?;
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    }
+}
+
+/// Registers `ring_addr` as buffer group 0 through `register`, which returns an errno or 0.
+/// Returns the reserved value the kernel accepted, which unregistering must repeat, or
+/// `Option.None` if it refused.
+///
+/// Ubuntu's 6.8 kernels from 6.8.0-135 invert the reserved-field check (Launchpad bug 2162843):
+/// they reject the valid all-zero form with `EINVAL`, accept a nonzero one, and otherwise ignore
+/// the value. Correct kernels take the first attempt, or refuse both.
+priv fn uring_register_pbuf(reg: u64, ring_addr: u64, register: u64 -> i32) -> std.Option<u64> {
+    uring_write_pbuf_reg(reg, ring_addr, URING_PBUF_COUNT, 0u64);
+    let err: i32 = register(reg);
+    if err == 0i32 { return std.Option.Some { value: 0u64 } }
+    if err != std.os.EINVAL { return std.Option.None }
+    uring_write_pbuf_reg(reg, ring_addr, URING_PBUF_COUNT, 1u64);
+    if register(reg) != 0i32 { return std.Option.None }
+    std.Option.Some { value: 1u64 }
 }
 
 priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: u32) -> std.Option<std.sys.Uring> needs { std.sys.Net } {
@@ -674,22 +715,12 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
 
     // Register provided buffer ring (bgid = 0, 128 x 16 KiB).
     let reg: u64 = scratch + 256u64;
-    uring_zero_page(reg, 64u64);
-    uring_store_u64(reg, 0u64, pbuf_ring);
-    uring_store_u32(reg, 8u64, URING_PBUF_COUNT);
-    uring_store_u16(reg, 12u64, URING_BGID);
-    uring_store_u16(reg, 14u64, 0u16);
-    let reg_ok: bool = provide { UringSys } {
-        try {
-            let _ = UringSys.reg(URING_SYS_REGISTER, fd.to_u32(), URING_REG_PBUF_RING, reg, 1u32)?;
-            true
-        } catch {
-            std.os.Errno { .. } => false,
-        }
-    };
-    if !reg_ok {
-        std.sys.Uring.close(move u);
-        return std.Option.None
+    match uring_register_pbuf(reg, pbuf_ring, { r => uring_reg_pbuf(fd, URING_REG_PBUF_RING, r) }) {
+        .Some { value: resv } => { u.pbuf_resv = resv },
+        .None => {
+            std.sys.Uring.close(move u);
+            return std.Option.None
+        },
     }
     u.pbuf_registered = true;
     for i: u32 in 0u32..URING_PBUF_COUNT {
@@ -1108,11 +1139,8 @@ priv fn std.sys.Uring.finish_destroy(move u: std.sys.Uring) {
         let _ = ring.drain_cq_overflow(mut cancel_inflight);
         if ring.pbuf_registered && ring.scratch_page != 0u64 && ring.scratch_page != std.rt.MAP_FAILED {
             let reg: u64 = ring.scratch_page + 256u64;
-            uring_zero_page(reg, 64u64);
-            uring_store_u16(reg, 12u64, URING_BGID);
-            let unreg_ok: bool = provide { UringSys } {
-                try { let _ = UringSys.reg(URING_SYS_REGISTER, ring.fd.to_u32(), URING_UNREG_PBUF_RING, reg, 1u32)?; true } catch { std.os.Errno { .. } => false }
-            };
+            uring_write_pbuf_reg(reg, 0u64, 0u32, ring.pbuf_resv);
+            let unreg_ok: bool = uring_reg_pbuf(ring.fd, URING_UNREG_PBUF_RING, reg) == 0i32;
             if !unreg_ok { pbuf_safe = false }
             ring.pbuf_registered = false;
         }

@@ -1,0 +1,460 @@
+/// BIR scalar-register demotion for stackless continuation lowering.
+///
+/// Blood's LLVM backend stores aggregate, `Simd`, and owning-handle registers in entry-block
+/// `%areg_<r>` allocas (`uses_reg_cell`), while `Bool`, `Scalar`, and ABI-scalar (fieldless or
+/// scalar-niche) `Enum` registers stay plain LLVM SSA values. When a function is split across
+/// suspend points, a plain SSA value defined before a suspend point (or returned by one) does not
+/// dominate uses reached through `cont_resume_<id>`.
+///
+/// [[cont_demote_regs]] performs classic `demoteRegToStack` strictly for non-zero-sized,
+/// non-cell (not [[uses_reg_cell]]) registers that are either:
+/// - live across at least one suspend site (from [[frame_layout_run]]), or
+/// - defined by a suspend site and read at least once later in the function.
+///
+/// Each demoted register receives one fresh `BirSlotKind.Temp` `BirSlot`, gets a `StorePlace`
+/// right after its definition, and gets a fresh `LoadPlace` (annotated with
+/// `OwnershipOp.Copy` when `f.counted` is present, matching solved-BIR validation) before every
+/// instruction or terminator that reads it. Zero-sized `Unit` suspend results are omitted here;
+/// the LLVM splitter (C3c) rematerializes canonical `i8 0` on resumed paths instead of referencing
+/// a non-dominating SSA `Unit` value. When `f.counted` is present, `FnOwnership` is updated with
+/// exact forward `SlotState` entries (`Uninit` / `Init` / `Maybe`) so the result remains
+/// `counted_bounds_ok` and passes [[frame_layout_run]] with zero non-cell `FrameItemKind.Reg`
+/// entries left behind.
+///
+/// `frame_size` and `frame_align` remain strictly callee-private and outside `CalleeAbi`.
+namespace compiler
+
+/// Output of [[cont_demote_regs]].
+pub struct ContDemoteResult {
+    pub function: BirFunction,
+    /// Input `sites` with `inst_idx` shifted to account for inserted `LoadPlace`/`StorePlace` ops
+    /// (in the same sorted 1-based order as `layout.sites`).
+    pub sites: Vec<SuspendCallSite>,
+    /// For each entry in `sites`, the demoted `BirSlot.id` storing that site's scalar `dst`
+    /// (when the site defines a non-cell non-ZST register that is read later), or `None`.
+    /// When `Some(slot)`, `sites[k].inst_idx + 1` is the matching `StorePlace { slot, src: dst }`.
+    pub site_dst_slots: Vec<Option<u32>>,
+    /// Number of scalar registers demoted into fresh `BirSlot`s (`0` means `function` is unchanged).
+    pub demoted_count: u64,
+    /// Validation diagnostics propagated from [[frame_layout_run]] or demotion preconditions.
+    pub issues: Vec<FrameIssue>,
+    pub has_errors: bool,
+}
+
+priv fn cont_ty_is_nonzero(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    match type_layout(m, mut memo, ty) {
+        Option.Some(tl) => tl.size > 0u64,
+        Option.None => true,
+    }
+}
+
+priv fn cont_ty_is_demotable_scalar(m: BirModule, mut memo: AbiMemo, ty: u32, ty_borrow: [bool], ty_linear: [bool]) -> bool {
+    if uses_reg_cell(m, mut memo, ty) { return false }
+    let idx: u64 = ty.to_u64()
+    if idx >= m.types.len() { return false }
+    let scalar_kind: bool = match m.types[idx] {
+        BirTypeNode.Bool | BirTypeNode.Scalar => true,
+        BirTypeNode.Enum => !ty_borrow[idx] && !ty_linear[idx] && !fl_type_needs_drop(m, mut memo, ty),
+        _ => false,
+    }
+    if !scalar_kind { return false }
+    match type_layout(m, mut memo, ty) {
+        Option.Some(tl) => tl.size > 0u64,
+        Option.None => false,
+    }
+}
+
+priv fn cont_make_reload_inst(origin: Option<u32>, fresh: u32, slot: u32, has_counted: bool) -> BirInst {
+    let place = BirPlace { root: slot, projections: [] }
+    let own: Option<OwnershipOp> = if has_counted {
+        Option.Some(OwnershipOp.Copy { dst: fresh, access: BirMem.Root { at: place.clone() } })
+    } else {
+        Option.None
+    }
+    BirInst {
+        ownership: move own,
+        origin,
+        op: BirOp.LoadPlace { dst: fresh, place: move place },
+        body_start: 0u64,
+        body_len: 0u64,
+    }
+}
+
+priv fn cont_identity_vec(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(i.to_u32()) }
+    out
+}
+
+priv fn cont_filter_not_demoted(xs: Vec<u32>, reg_to_slot: [u64]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for r in xs {
+        let ru: u64 = r.to_u64()
+        if ru >= reg_to_slot.len() || reg_to_slot[ru] == std.u64.MAX { out.push(r) }
+    }
+    out
+}
+
+priv fn cont_empty_inst_own() -> InstOwnership {
+    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+}
+
+priv fn cont_store_inst_own(slot: u32) -> InstOwnership {
+    InstOwnership {
+        dead_uses: [],
+        single_use_dead: [],
+        unused_def: Option.None,
+        changes: [SlotChange { slot, state: SlotState.Init }],
+    }
+}
+
+priv fn cont_push_unique_u32(mut xs: Vec<u32>, v: u32) {
+    if !has_index(xs, v) { xs.push(v) }
+}
+
+priv fn cont_err_result(f: BirFunction, move issues: Vec<FrameIssue>) -> ContDemoteResult {
+    ContDemoteResult {
+        function: f.clone(),
+        sites: [],
+        site_dst_slots: [],
+        demoted_count: 0u64,
+        has_errors: issues.len() > 0u64,
+        issues: move issues,
+    }
+}
+
+/// Demotes every non-cell, non-ZST scalar register in `f` that is live across or returned by
+/// `raw_sites` into a dedicated `BirSlotKind.Temp` slot, returning the rewritten function,
+/// shifted site coordinates, and per-site scalar `dst` slots.
+///
+/// Fails closed (returning `has_errors: true`) if `frame_layout_run` rejects `f` or `raw_sites`.
+priv fn cont_demote_regs(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    raw_sites: [SuspendCallSite],
+    cfg: FrameLayoutConfig,
+) -> ContDemoteResult {
+    let lay = frame_layout_run(m, mut memo, f, raw_sites, cfg)
+    if lay.has_errors {
+        return cont_err_result(f, lay.issues.clone())
+    }
+    let n_sites: u64 = lay.sites.len()
+    let sorted_sites: Vec<SuspendCallSite> = Vec.with_capacity(n_sites)
+    for si in 0u64..n_sites { sorted_sites.push(lay.sites[si].site) }
+    if n_sites == 0u64 {
+        return ContDemoteResult {
+            function: f.clone(),
+            sites: move sorted_sites,
+            site_dst_slots: [],
+            demoted_count: 0u64,
+            issues: [],
+            has_errors: false,
+        }
+    }
+
+    let nb: u64 = f.blocks.len()
+    let nr_orig: u64 = f.reg_types.len()
+    let ns_orig: u64 = f.slots.len()
+    let id_to_idx: Map<u32, u64> = Map.with_capacity(nb)
+    for bi in 0u64..nb { id_to_idx.insert(f.blocks[bi].id, bi) }
+
+    // Map each (bi, ii) to its 0-based index in `sorted_sites` (or u64::MAX).
+    let site_key_to_idx: Map<u64, u64> = Map.with_capacity(n_sites)
+    for si in 0u64..n_sites {
+        let sc = sorted_sites[si]
+        if id_to_idx.lookup(sc.block_id) is Option.Some(bi) {
+            site_key_to_idx.insert((bi << 32u64) | sc.inst_idx.to_u64(), si)
+        }
+    }
+
+    // Collect which registers are read at least once (insts or terminators).
+    let reg_read_ever: Vec<bool> = Vec.filled(nr_orig, false)
+    for bi in 0u64..nb {
+        let blk = f.blocks[bi]
+        for ii in 0u64..blk.insts.len() {
+            let lo = local_operands(blk.insts[ii].op)
+            for r in lo.reads { reg_read_ever[r.to_u64()] = true }
+        }
+        if term_read(blk.term) is .Some(r) {
+            reg_read_ever[r.to_u64()] = true
+        }
+    }
+
+    // Mark scalar registers to demote: live across any suspend site, OR defined by a suspend site
+    // and read later. Fail closed on any non-ZST, non-cell register that cannot safely be demoted
+    // (such as a borrowed Slice/View/Mut or an owning/linear scalar-niche enum returned by a site).
+    let (ty_borrow, ty_linear) = fl_compute_type_tables(m, memo)
+    let need_demote: Vec<bool> = Vec.filled(nr_orig, false)
+    for fld in lay.fields {
+        if fld.kind is FrameItemKind.Reg { id } {
+            let ru: u64 = id.to_u64()
+            if ru < nr_orig && !uses_reg_cell(m, mut memo, f.reg_types[ru]) && cont_ty_is_nonzero(m, mut memo, f.reg_types[ru]) {
+                if !cont_ty_is_demotable_scalar(m, mut memo, f.reg_types[ru], ty_borrow.view_of(), ty_linear.view_of()) {
+                    return cont_err_result(f, [FrameIssue { kind: FrameIssueKind.BorrowedRegAcrossSuspend, site: sorted_sites[0u64], item: FrameItemKind.Reg { id }, detail: f.reg_types[ru].to_u64() }])
+                }
+                need_demote[ru] = true
+            }
+        }
+    }
+    let site_dst_reg: Vec<Option<u32>> = Vec.filled(n_sites, Option.None)
+    for si in 0u64..n_sites {
+        let sc = sorted_sites[si]
+        let Option.Some(bi) = id_to_idx.lookup(sc.block_id) else { continue }
+        let lo = local_operands(f.blocks[bi].insts[sc.inst_idx.to_u64()].op)
+        if lo.defs.len() > 1u64 {
+            return cont_err_result(f, [FrameIssue { kind: FrameIssueKind.MalformedFunction, site: sc, item: FrameItemKind.None, detail: lo.defs.len() }])
+        }
+        if lo.defs.len() == 1u64 {
+            let r: u32 = lo.defs[0u64]
+            let ru: u64 = r.to_u64()
+            let rty: u32 = f.reg_types[ru]
+            if reg_read_ever[ru] && !uses_reg_cell(m, mut memo, rty) && cont_ty_is_nonzero(m, mut memo, rty) {
+                if !cont_ty_is_demotable_scalar(m, mut memo, rty, ty_borrow.view_of(), ty_linear.view_of()) {
+                    return cont_err_result(f, [FrameIssue { kind: FrameIssueKind.CallBoundaryBorrow, site: sc, item: FrameItemKind.Reg { id: r }, detail: rty.to_u64() }])
+                }
+                need_demote[ru] = true
+                site_dst_reg[si] = Option.Some(r)
+            }
+        }
+    }
+
+    let reg_to_slot: Vec<u64> = Vec.filled(nr_orig, std.u64.MAX)
+    let demoted_count: u64 = 0u64
+    let new_slots: Vec<BirSlot> = f.slots.clone()
+    for ri in 0u64..nr_orig {
+        if !need_demote[ri] { continue }
+        let sid_u64: u64 = ns_orig + demoted_count
+        if sid_u64 > std.u32.MAX.to_u64() {
+            return cont_err_result(f, [FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: sorted_sites[0u64], item: FrameItemKind.Reg { id: ri.to_u32() }, detail: sid_u64 }])
+        }
+        let sid: u32 = sid_u64.to_u32()
+        reg_to_slot[ri] = sid_u64
+        new_slots.push(BirSlot { id: sid, name: "__cont_r$ri", ty: f.reg_types[ri], kind: BirSlotKind.Temp })
+        demoted_count += 1u64
+    }
+
+    let site_dst_slots: Vec<Option<u32>> = Vec.filled(n_sites, Option.None)
+    for si in 0u64..n_sites {
+        if site_dst_reg[si] is Option.Some(r) {
+            let sl: u64 = reg_to_slot[r.to_u64()]
+            if sl != std.u64.MAX { site_dst_slots[si] = Option.Some(sl.to_u32()) }
+        }
+    }
+
+    if demoted_count == 0u64 {
+        return ContDemoteResult {
+            function: f.clone(),
+            sites: move sorted_sites,
+            site_dst_slots: move site_dst_slots,
+            demoted_count: 0u64,
+            issues: [],
+            has_errors: false,
+        }
+    }
+
+    let new_reg_types: Vec<u32> = f.reg_types.clone()
+    let has_counted: bool = f.counted is Option.Some
+    let new_own_blocks: Vec<BlockOwnership> = if has_counted { Vec.with_capacity(nb) } else { [] }
+    let new_blocks: Vec<BirBlock> = Vec.with_capacity(nb)
+    let remapped_sites: Vec<SuspendCallSite> = sorted_sites.clone()
+
+    let id_map = BirIdMap {
+        regs: cont_identity_vec(nr_orig),
+        slots: cont_identity_vec(ns_orig + demoted_count),
+        types: cont_identity_vec(m.types.len()),
+        defs: cont_identity_vec(m.refs.len()),
+    }
+    let patched: Vec<u32> = Vec.new()
+
+    for bi in 0u64..nb {
+        let blk = f.blocks[bi]
+        let out_insts: Vec<BirInst> = Vec.with_capacity(blk.insts.len())
+        let out_io: Vec<InstOwnership> = if has_counted { Vec.with_capacity(blk.insts.len()) } else { [] }
+
+        for ii in 0u64..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let lo = local_operands(inst.op)
+            patched.clear()
+            for r in lo.reads {
+                let ru: u64 = r.to_u64()
+                if ru < nr_orig && reg_to_slot[ru] != std.u64.MAX && id_map.regs[ru] == r {
+                    let fresh_u64: u64 = new_reg_types.len()
+                    if fresh_u64 > std.u32.MAX.to_u64() {
+                        return cont_err_result(f, [FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: ii.to_u32() }, item: FrameItemKind.Reg { id: r }, detail: fresh_u64 }])
+                    }
+                    let fresh: u32 = fresh_u64.to_u32()
+                    new_reg_types.push(f.reg_types[ru])
+                    let sl: u32 = reg_to_slot[ru].to_u32()
+                    out_insts.push(cont_make_reload_inst(inst.origin, fresh, sl, has_counted))
+                    if has_counted { out_io.push(cont_empty_inst_own()) }
+                    id_map.regs[ru] = fresh
+                    cont_push_unique_u32(mut patched, r)
+                }
+            }
+
+            let new_ii: u64 = out_insts.len()
+            let key: u64 = (bi << 32u64) | ii
+            if site_key_to_idx.lookup(key) is Option.Some(si) {
+                remapped_sites[si] = SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: new_ii.to_u32() }
+            }
+
+            let mapped_op: BirOp = if patched.len() > 0u64 { map_ids(inst.op, id_map) } else { inst.op.clone() }
+            let mapped_own: Option<OwnershipOp> = if patched.len() > 0u64 { BirIds.map_ids(inst.ownership, id_map) } else { inst.ownership.clone() }
+            for pr in patched { id_map.regs[pr.to_u64()] = pr }
+
+            out_insts.push(BirInst {
+                ownership: move mapped_own,
+                origin: inst.origin,
+                op: move mapped_op,
+                body_start: inst.body_start,
+                body_len: inst.body_len,
+            })
+            if f.counted is Option.Some(own) {
+                let io = own.blocks[bi].insts[ii]
+                out_io.push(InstOwnership {
+                    dead_uses: cont_filter_not_demoted(io.dead_uses, reg_to_slot.view_of()),
+                    single_use_dead: cont_filter_not_demoted(io.single_use_dead, reg_to_slot.view_of()),
+                    unused_def: match io.unused_def {
+                        Option.Some(u) => if u.to_u64() < nr_orig && reg_to_slot[u.to_u64()] != std.u64.MAX { Option.None } else { Option.Some(u) },
+                        Option.None => Option.None,
+                    },
+                    changes: io.changes.clone(),
+                })
+            }
+
+            // Store any demoted register defined by this instruction right after it.
+            for d in lo.defs {
+                let du: u64 = d.to_u64()
+                if du < nr_orig && reg_to_slot[du] != std.u64.MAX {
+                    let sl: u32 = reg_to_slot[du].to_u32()
+                    out_insts.push(BirInst {
+                        origin: inst.origin,
+                        op: BirOp.StorePlace { place: BirPlace { root: sl, projections: [] }, src: d },
+                        body_start: 0u64,
+                        body_len: 0u64,
+                    })
+                    if has_counted { out_io.push(cont_store_inst_own(sl)) }
+                }
+            }
+        }
+
+        // Remap terminator read register if it was demoted.
+        let out_term: BirTerminator = match term_read(blk.term) {
+            Option.Some(r) => {
+                let ru: u64 = r.to_u64()
+                if ru < nr_orig && reg_to_slot[ru] != std.u64.MAX {
+                    let fresh_u64: u64 = new_reg_types.len()
+                    if fresh_u64 > std.u32.MAX.to_u64() {
+                        return cont_err_result(f, [FrameIssue { kind: FrameIssueKind.FrameTooLarge, site: SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: blk.insts.len().to_u32() }, item: FrameItemKind.Reg { id: r }, detail: fresh_u64 }])
+                    }
+                    let fresh: u32 = fresh_u64.to_u32()
+                    new_reg_types.push(f.reg_types[ru])
+                    let sl: u32 = reg_to_slot[ru].to_u32()
+                    out_insts.push(cont_make_reload_inst(Option.None, fresh, sl, has_counted))
+                    if has_counted { out_io.push(cont_empty_inst_own()) }
+                    id_map.regs[ru] = fresh
+                    let mt: BirTerminator = BirIds.map_ids(blk.term, id_map)
+                    id_map.regs[ru] = r
+                    mt
+                } else {
+                    blk.term.clone()
+                }
+            },
+            Option.None => blk.term.clone(),
+        }
+
+        new_blocks.push(BirBlock {
+            id: blk.id,
+            label: blk.label.clone(),
+            insts: move out_insts,
+            term: move out_term,
+            loop_origin: blk.loop_origin,
+        })
+        if f.counted is Option.Some(own) {
+            let entry: Vec<SlotState> = own.blocks[bi].entry.clone()
+            for _ in 0u64..demoted_count { entry.push(SlotState.Uninit) }
+            new_own_blocks.push(BlockOwnership {
+                dead_on_entry: cont_filter_not_demoted(own.blocks[bi].dead_on_entry, reg_to_slot.view_of()),
+                entry: move entry,
+                insts: move out_io,
+            })
+        }
+    }
+
+    // Compute exact forward SlotState (Uninit/Init/Maybe) for the newly added demoted slots.
+    let new_counted: Option<FnOwnership> = match f.counted {
+        Option.Some(own) => {
+            let st_in: Vec<u8> = Vec.filled(nb * demoted_count, 255u8)
+            let seen_b: Vec<bool> = Vec.filled(nb, false)
+            if nb > 0u64 {
+                for di in 0u64..demoted_count { st_in[di] = 0u8 }
+                seen_b[0u64] = true
+            }
+            let cur: Vec<u8> = Vec.filled(demoted_count, 0u8)
+            let raw_s: Vec<u32> = Vec.new()
+            let chg: bool = nb > 0u64
+            while chg {
+                chg = false
+                for bi in 0u64..nb {
+                    if !seen_b[bi] { continue }
+                    for di in 0u64..demoted_count { cur[di] = st_in[bi * demoted_count + di] }
+                    for inst in new_blocks[bi].insts {
+                        if inst.op is BirOp.StorePlace { place, .. } {
+                            let su: u64 = place.root.to_u64()
+                            if su >= ns_orig { cur[su - ns_orig] = 1u8 }
+                        }
+                    }
+                    raw_s.clear()
+                    term_push_succs(new_blocks[bi].term, mut raw_s)
+                    for tid in raw_s {
+                        if id_to_idx.lookup(tid) is Option.Some(ti) {
+                            if !seen_b[ti] { seen_b[ti] = true; chg = true }
+                            for di in 0u64..demoted_count {
+                                let nv: u8 = fl_state_join(st_in[ti * demoted_count + di], cur[di])
+                                if nv != st_in[ti * demoted_count + di] { st_in[ti * demoted_count + di] = nv; chg = true }
+                            }
+                        }
+                    }
+                }
+            }
+            for bi in 0u64..nb {
+                for di in 0u64..demoted_count {
+                    let code: u8 = st_in[bi * demoted_count + di]
+                    new_own_blocks[bi].entry[ns_orig + di] = if code == 1u8 {
+                        SlotState.Init
+                    } else if code == 2u8 {
+                        SlotState.Maybe
+                    } else {
+                        SlotState.Uninit
+                    }
+                }
+            }
+            let new_regs_own: Vec<RcFlags> = own.regs.clone()
+            while new_regs_own.len() < new_reg_types.len() {
+                new_regs_own.push(RcFlags { borrowed: false, needs_zero: false })
+            }
+            let new_slots_own: Vec<RcFlags> = own.slots.clone()
+            for _ in 0u64..demoted_count {
+                new_slots_own.push(RcFlags { borrowed: false, needs_zero: false })
+            }
+            Option.Some(FnOwnership { regs: move new_regs_own, slots: move new_slots_own, blocks: move new_own_blocks })
+        },
+        Option.None => Option.None,
+    }
+
+    let out_fn = f.clone()
+    out_fn.slots = move new_slots
+    out_fn.reg_types = move new_reg_types
+    out_fn.blocks = move new_blocks
+    out_fn.counted = move new_counted
+
+    ContDemoteResult {
+        function: move out_fn,
+        sites: move remapped_sites,
+        site_dst_slots: move site_dst_slots,
+        demoted_count,
+        issues: [],
+        has_errors: false,
+    }
+}

@@ -17,7 +17,8 @@ priv const BAKE_MAX_DEPTH: u32 = 64u32
 /// Cumulative visit cap for a single [[bake]] or [[bake_in]] walk, matching the numeric cap of
 /// `blood.link`'s `MAX_CONST_BAKED_REVISIT_STEPS` and `blood.comptime`'s `WIRE_MAX_NODES`. Every
 /// `bake_in_depth` entry counts as 1 step, and fast-path `buf<u8>` / `Simd` walks charge their item
-/// count so shared DAGs and wide inline fan-out stay bounded in time.
+/// count so shared DAGs and wide inline fan-out stay bounded in time. A flat byte array at
+/// the start of the root blob is bounded by `MAX_SEQUENCE_ITEMS` and needs no child visits.
 priv const BAKE_MAX_STEPS: u64 = 1_048_576u64
 
 /// Cumulative blob-byte cap for a single [[bake]] or [[bake_in]] call (root blob plus all newly
@@ -411,6 +412,12 @@ priv fn bake_in_depth(m: BirModule, mut b: ConstGlobals, mut strings: StaticStri
         BirTypeNode.Array { elem, len } => match node {
             BirConstNode.Array { items } => if items.len() == len.to_u64() {
                 let .Some(sa) = type_layout(m, mut memo, elem) else { return Option<u32>.None }
+                // A top-level byte array fills one already budgeted blob. No child can
+                // recurse or fan out, so validate and write the bytes in a single pass.
+                if depth == 0 && at == 0 && items.len() != 0 && m.types[elem.to_u64()] is .Scalar { scalar: .U8 } {
+                    if items.len() > MAX_SEQUENCE_ITEMS || !fill_bytes(m, items, mut blob.bytes) { return .None }
+                    return .Some(1)
+                }
                 let is_zst = sa.size == 0u64 || items.len() == 0u64
                 if is_zst && !blob_fits(blob, at, 0u64) { return Option<u32>.None }
                 let .Some(h) = pack_items(m, mut b, mut strings, mut memo, mut st, mut blob, at, items, elem, sa.size, depth) else { return Option<u32>.None }
@@ -581,9 +588,29 @@ priv fn pack_tuple_ids(m: BirModule, mut b: ConstGlobals, mut strings: StaticStr
     Option<u32>.Some(max_h)
 }
 
+/// Bake handles in their ordinary Blood representation, then narrow each word
+/// just as a runtime field store does. A string relocation occupies its low half.
+priv fn bake_c_words(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, at: u64, value: u32, ty: u32, depth: u32, count: u64) -> Option<u32> {
+    let size = checked_mul(count, 8) ?? return .None
+    if !blob_fits(blob, at, size / 2) || !bake_take_bytes(mut st, size) { return .None }
+    let wide = zero_blob_at(size, memo.ptr)
+    let height = bake_offset(m, mut b, mut strings, mut memo, mut st, mut wide, 0, 0, value, ty, depth) ?? return .None
+    for i in 0..count {
+        for j in 0..4u64 {
+            if wide.bytes.get(i * 8 + 4 + j) != 0 { return .None }
+            blob.bytes.set(at + i * 4 + j, wide.bytes.get(i * 8 + j))
+        }
+    }
+    for (off, sym) in wide.ptrs {
+        if off % 8 != 0 || off >= size { return .None }
+        blob.ptrs.push((at + off / 2, sym.clone()))
+    }
+    .Some(height)
+}
+
 /// Packs `fields` of types `tys` into `blob` at `base` in ascending memory order (following
 /// `plan.order` when reordered) so `ConstBlob.ptrs` stays strictly sorted by offset.
-priv fn pack_plan_fields(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, base: u64, table: ConstPlanTable, pidx: u64, fields: Vec<BirConstField>, tys: Vec<BirField>, depth: u32) -> Option<u32> {
+priv fn pack_plan_fields(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, base: u64, table: ConstPlanTable, repr: BirRepr, pidx: u64, fields: Vec<BirConstField>, tys: Vec<BirField>, depth: u32) -> Option<u32> {
     let .Some(n_offs) = const_plan_len(memo, table, pidx) else { return Option<u32>.None }
     if fields.len() != tys.len() || fields.len() != n_offs { return Option<u32>.None }
     let reordered = const_plan_reordered(memo, table, pidx)
@@ -591,7 +618,12 @@ priv fn pack_plan_fields(m: BirModule, mut b: ConstGlobals, mut strings: StaticS
     for pos in 0..fields.len() {
         let i = if reordered { const_plan_order(memo, table, pidx, pos) } else { pos }
         let off = const_plan_offset(memo, table, pidx, i)
-        let .Some(ch) = bake_offset(m, mut b, mut strings, mut memo, mut st, mut blob, base, off, fields[i].value, tys[i].ty, depth) else { return Option<u32>.None }
+        let ch = if table is ConstPlanTable.Struct && compact_c_words(m, memo, repr, tys[i].ty) is .Some(count) {
+            let at = checked_add(base, off) ?? return .None
+            bake_c_words(m, mut b, mut strings, mut memo, mut st, mut blob, at, fields[i].value, tys[i].ty, depth, count)
+        } else {
+            bake_offset(m, mut b, mut strings, mut memo, mut st, mut blob, base, off, fields[i].value, tys[i].ty, depth)
+        } ?? return .None
         let nh = ch + 1u32
         if nh > max_h { max_h = nh }
     }
@@ -618,6 +650,8 @@ priv fn pack_struct(m: BirModule, mut b: ConstGlobals, mut strings: StaticString
             blob_put_le(mut blob, at, 17u64, size)
             return Option<u32>.Some(0u32)
         }
+        if bake_emit_cached_cell(st.cells, mut blob, at, key, depth) is Option.Some(hit) { return hit }
+        if !blob_fits(blob, at, ptr_bytes(blob.ptr)) { return Option<u32>.None }
         let .Some(esa) = type_layout(m, mut memo, elem_ty) else { return Option<u32>.None }
         let cell_sz: u64 = if esa.size < 16u64 { 16u64 } else { esa.size }
         let cell_al: u64 = if esa.align < 16u64 { 16u64 } else { esa.align }
@@ -626,14 +660,15 @@ priv fn pack_struct(m: BirModule, mut b: ConstGlobals, mut strings: StaticString
         let .Some(h) = pack_items(m, mut b, mut strings, mut memo, mut st, mut block, 0u64, items, elem_ty, esa.size, depth) else { return Option<u32>.None }
         let cell: str = baker_fresh(mut b, "cell")
         b.rows.push((cell.clone(), ConstSide.Cell { blob: block, align: cell_al }))
+        st.cells.insert(key, CellEntry { sym: cell.clone(), height: h, vidx: 0u64, payload_off: 0u64, tag_size: 0u8, has_tag: false })
         blob.ptrs.push((at, cell))
-        return Option<u32>.Some(h + 1u32)
+        return Option<u32>.Some(h)
     }
     let ptrs0 = blob.ptrs.len()
     let rows0 = b.rows.len()
     let strs0 = strings.texts.len()
     blob_zero(mut blob, at, size)
-    let .Some(h) = pack_plan_fields(m, mut b, mut strings, mut memo, mut st, mut blob, at, ConstPlanTable.Struct, pidx, fields, s.fields, depth) else { return Option<u32>.None }
+    let .Some(h) = pack_plan_fields(m, mut b, mut strings, mut memo, mut st, mut blob, at, ConstPlanTable.Struct, s.repr, pidx, fields, s.fields, depth) else { return Option<u32>.None }
     bake_cache_zst(mut st, key, h, size == 0u64, blob, b, strings, ptrs0, rows0, strs0)
 }
 
@@ -674,7 +709,7 @@ priv fn pack_enum(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings,
     let is_zst = layout.total.size == 0u64 && layout.tag_size == 0u64
     if fields.len() == 0 { return bake_cache_zst(mut st, key, 0u32, is_zst, blob, b, strings, ptrs0, rows0, strs0) }
     let .Some(pidx) = ensure_variant_plan(m, mut memo, def, vi) else { return Option<u32>.None }
-    let .Some(h) = pack_plan_fields(m, mut b, mut strings, mut memo, mut st, mut blob, pdst, ConstPlanTable.Variant, pidx, fields, v.fields, depth) else { return Option<u32>.None }
+    let .Some(h) = pack_plan_fields(m, mut b, mut strings, mut memo, mut st, mut blob, pdst, ConstPlanTable.Variant, e.repr, pidx, fields, v.fields, depth) else { return Option<u32>.None }
     bake_cache_zst(mut st, key, h, is_zst, blob, b, strings, ptrs0, rows0, strs0)
 }
 
@@ -817,7 +852,7 @@ priv fn pack_buf_items(m: BirModule, mut b: ConstGlobals, mut strings: StaticStr
     Option<(str, u32)>.Some((hdr_global(mut b, "buf", items.len(), if sa.align > BUF_DATA_ALIGN { sa.align } else { BUF_DATA_ALIGN }, move blob), h))
 }
 
-/// A `buf<u8>` const's bytes, or `false` when a value is not the `u8` its type promises.
+/// A byte array or buffer's bytes, or `false` when a value is not the `u8` its type promises.
 pub fn fill_bytes(m: BirModule, items: Vec<u32>, mut raw: buf<u8>) -> bool {
     if items.len() > raw.len() { return false }
     for i in 0..items.len() {

@@ -12,7 +12,7 @@ The small single-file starters live with the Blood skill, where
 |---|---|
 | [`hello.blood`](../skills/blood/examples/hello.blood) | A `main` that writes to stdout and passes on an I/O error with `?`, and a `test` |
 | [`cli/main.blood`](../skills/blood/examples/cli/main.blood) | `@derive(cli.Command)` argv parsing, flags with defaults, usage reporting, and an exit code from `try`/`catch` |
-| [`io.blood`](../skills/blood/examples/io.blood) | Reading stdin with `std.sys.Fs` and counting words in a `Map` |
+| [`io.blood`](../skills/blood/examples/io.blood) | Reading stdin with `std.sys.Stdio`, counting words in a `Map`, and serving TCP with `std.sys.Net` |
 | [`top3.blood`](../skills/blood/examples/top3.blood) | Parsing `name,score` lines, summing in a `Map`, sorting, and typed failures |
 | [`tour.blood`](../skills/blood/examples/tour.blood) | Derives (generic ones too), structs, generics, failures, `Vec` and `Option` |
 

@@ -1,9 +1,9 @@
 /// The filesystem's public contract: `std.sys.Fs` (whole-file reads, atomic writes, whole-file
 /// copies, listings, metadata and path mutations), its types, and the machine layer `std.sys.SystemFs` that
 /// answers it over `std.os.Libc` and `std.sys.FsSys`. The raw calls behind both live in
-/// `std/sys/fs_os.blood`, the `struct stat` and directory record layouts in
-/// `std/sys/fs_stat.blood`, and replacing, creating and removing paths in
-/// `std/sys/fs_tree.blood`. Every call retries `EINTR`, and every `Fd` a call opens is
+/// `std/sys/fs/os.blood`, the `struct stat` and directory record layouts in
+/// `std/sys/fs/stat.blood`, and replacing, creating and removing paths in
+/// `std/sys/fs/tree.blood`. Every call retries `EINTR`, and every `Fd` a call opens is
 /// closed on its failure paths, so a failed call leaks no descriptor. `std.os.replace_file` is
 /// the one durable way std replaces a file.
 namespace std;
@@ -126,6 +126,17 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     /// have grown.
     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError };
     fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed };
+    /// Replaces `path` with `bytes`. Under [[std.sys.SystemFs]], delegates to
+    /// [[std.os.save_atomic]]: writes a sibling temporary file, flushes file data to stable
+    /// storage (`fsync` or its platform equivalent), atomically renames it over `path`, and syncs
+    /// the parent directory. On POSIX, replacing an existing regular file preserves its `0777`
+    /// mode bits; creating a new file uses mode `0600` masked by `umask`.
+    ///
+    /// [[std.sys.Fs.write_atomic]] also uses a sibling temporary file and atomic rename, but omits
+    /// `fsync`, so use it for fast atomic replacement when power-loss durability is not required.
+    /// [[std.sys.Fs.open]] (or [[std.sys.Fs.open_mode_os]]) with [[std.sys.Fs.write_all]] streams
+    /// directly without temporary files or `fsync`. Use [[std.sys.Fs.write_durable]] for explicit
+    /// [[std.os.SyncMode]] control.
     fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError };
     /// What `dir` holds, without `.`, `..` or names that aren't UTF-8. [[std.sys.SystemFs]] sorts it
     /// by name.
@@ -149,7 +160,9 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     /// Resolves `path` against the working directory, expanding symbolic links and folding `.`
     /// and `..`. Missing trailing components stay folded after their resolved prefix; an empty
     /// path or a missing component before `..` fails `NotFound`, a non-directory parent
-    /// (including before `..`) fails `NotDir`, and a symlink cycle fails `ELOOP`.
+    /// (including before `..`) fails `NotDir`, and a symlink cycle fails `ELOOP`. If the path
+    /// or a link in its final component ends in a separator or a `.` component, resolving
+    /// an existing non-directory fails `NotDir`.
     fn resolve(path: str) -> str fails { std.sys.IoError };
     /// Whether anything stands at `path` (`lstat`, so a dangling symlink counts). A missing
     /// entry, or a parent that is no directory, answers `false`; any other failure fails.
@@ -605,6 +618,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, path);
+        let need_dir = resolve_needs_dir_in(flavor, path)
         loop {
             match std.path.resolve_next(mut w) {
                 std.Option.None {} => break std.path.resolve_finish(w),
@@ -624,20 +638,18 @@ pub layer std.sys.SystemFs: std.sys.Fs {
                         },
                     };
                     match step {
-                        LinkStep.Link { target: link } => std.path.resolve_link(mut w, link, path)?,
-                        LinkStep.NonUtf8 => fail std.sys.io(std.sys.IoKind.Invalid, path),
-                        LinkStep.Plain => if resolve_next_is_parent(w) {
-                            let st: std.sys.CStat = std.sys.zero_stat();
-                            let lcode: i32 = provide { std.os.Libc } { std.os.lstat_code(cand, mut st) };
-                            if lcode != 0 {
-                                fail io_of(lcode, path)
-                            };
-                            if !(mode_kind(std.sys.stat_mode(st)) is std.sys.FileKind.Dir) {
-                                fail std.sys.io(std.sys.IoKind.NotDir, path)
-                            };
+                        .Link(link) => resolve_follow_link(mut w, link, path, mut need_dir)?,
+                        .NonUtf8 => fail std.sys.io(.Invalid, path),
+                        .Plain => if resolve_next_is_parent(w) || (need_dir && w.queue.is_empty()) {
+                            let st = try { provide { std.os.Libc } { std.os.lstat(cand)? } } catch {
+                                std.os.Errno { code } => fail io_of(code, path),
+                            }
+                            if !(mode_kind(std.sys.stat_mode(st)) is .Dir) {
+                                fail std.sys.io(.NotDir, path)
+                            }
                         },
-                        LinkStep.Missing => if resolve_next_is_parent(w) {
-                            fail std.sys.io(std.sys.IoKind.NotFound, path)
+                        .Missing => if resolve_next_is_parent(w) {
+                            fail std.sys.io(.NotFound, path)
                         },
                     };
                     continue
@@ -1353,6 +1365,7 @@ priv fn fs_write_staged_os(
 /// Atomically replaces lossless `OsPath` `path` with `bytes` purely through [[std.sys.Fs]]:
 /// creates an exclusive sibling temp file (`OpenHow.CreateNew`, mode `0644`) seeded via
 /// [[std.sys.Fs.temp_seed]], writes `bytes`, closes it, and renames it over `path`.
+/// Provides rename atomicity without calling `fsync`.
 pub fn std.sys.Fs.write_atomic_os(path: std.path.OsPath, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     fs_write_staged_os(path, bytes, std.Option.None)?
 }
@@ -1366,8 +1379,9 @@ pub fn std.sys.Fs.write_atomic_os(path: std.path.OsPath, bytes: [u8]) needs { st
 /// `path` intact.
 ///
 /// Provides rename atomicity without calling `fsync`; use [[std.sys.Fs.write]] or
-/// [[std.os.save_atomic]] when power-loss durability (`Synced`) or mode `0600` with existing
-/// permission preservation is required.
+/// [[std.os.save_atomic]] (`std.os.Durability.Synced`) when power-loss durability or mode `0600`
+/// with existing permission preservation is required, or [[std.sys.Fs.write_durable]] for explicit
+/// [[std.os.SyncMode]] control.
 pub fn std.sys.Fs.write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     fs_write_staged_os(std.path.OsPath.from_str(path), bytes, std.Option.None)?
 }
@@ -1746,6 +1760,31 @@ priv fn fs_copy_host(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs
         fail std.sys.io(std.sys.IoKind.Exists, to)
     };
     total
+}
+
+/// Directory suffixes disappear when `ResolveWalk` splits a path into components.
+priv fn resolve_needs_dir_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    let n = path.len()
+    if n == 0 { return false }
+    let end = if path.byte(n - 1) == '.' { n - 1 } else { n }
+    if end == 0 { return false }
+    let sep = path.byte(end - 1)
+    if flavor is .Windows && sep == '/' {
+        return !std.path.win_kind_seps_literal(std.path.parse_win_prefix(path).kind)
+    }
+    std.path.is_sep_in(flavor, sep)
+}
+
+priv fn resolve_follow_link(
+    mut w: std.path.ResolveWalk,
+    target: str,
+    path: str,
+    mut need_dir: bool,
+) fails { std.sys.IoError } {
+    if w.queue.is_empty() && resolve_needs_dir_in(w.flavor, target) {
+        need_dir = true
+    }
+    std.path.resolve_link(mut w, target, path)?
 }
 
 /// Whether the next unconsumed component of `w` is `..`.

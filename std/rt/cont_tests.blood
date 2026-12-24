@@ -1,0 +1,361 @@
+/// Unit and concurrency tests for `std/rt/cont.blood`.
+namespace std.rt;
+
+test "cont: header layout, embedded round alignment, and exact arm bounds" {
+    assert CONT_HDR_BYTES == 64u64
+    assert CONT_FRAME_ALIGN == 32u64
+    assert std.mem.size_of<ContReadyQueue>() == 64u64
+    assert std.mem.align_of<ContReadyQueue>() == 64u64
+    assert TLS_CONT_STATE == 288u64 && TLS_CONT_END == 336u64
+    assert TLS_CONT_END > TLS_BOX_DEPTH_16 && TLS_CONT_END + 8u64 <= TLS_BYTES
+    assert CONT_STATE_RUNNING == 0u64
+    assert CONT_STATE_RESUMING == 1u64
+    assert CONT_STATE_INTERRUPTED == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert CONT_STATE_PARKING == 0xFFFF_FFFF_FFFF_FFFEu64
+    assert CONT_STATE_PREEMPT == 0xFFFF_FFFF_FFFF_FFFDu64
+
+    let init = ContFrameInit { root_code: 0x1000u64, root_env: 0x2000u64, mask_depth: 2u64, home_worker: 3u16, arm_count: 2u16 }
+    let hdr: u64 = cont_frame_alloc(init, 128u64, true)
+    assert hdr != 0u64 && (hdr & 31u64) == 0u64
+    let r: u64 = cont_frame_round(hdr)
+    assert r == hdr + 64u64
+    assert wait_round_backend(r) == WAIT_BACKEND_CONT
+    assert wait_round_target(r) == hdr
+    assert cont_frame_home_worker(hdr) == 3u16
+    assert cont_frame_arm_count(hdr) == 2u32
+    assert cont_frame_payload_bytes(hdr) == 128u64
+    assert cont_frame_payload_offset(2u32) == 64u64 + 32u64 + 64u64
+    assert cont_frame_payload_ptr(hdr) == hdr + 160u64
+    assert wait_arm_round(cont_frame_arm_at(hdr, 0u32)) == r
+    assert wait_arm_round(cont_frame_arm_at(hdr, 1u32)) == r
+    assert rt_load_u64(hdr, cont_frame_payload_offset(2u32)) == 0u64
+
+    wait_round_retire(r)
+    assert cont_frame_reset(hdr, WAIT_DEADLINE_NONE) == 2u64
+    assert wait_round_gen(r) == 2u64
+    assert wait_round_target(r) == hdr
+    assert wait_arm_gen(cont_frame_arm_at(hdr, 1u32)) == 2u64
+    wait_round_retire(r)
+    assert cont_frame_can_free(hdr)
+    cont_frame_free(hdr)
+}
+
+test "cont: scratch inline reserve, heap spill preserving alignment, and materialize" {
+    let inline_buf: u64 = cell_alloc_aligned(128u64, 16u64)
+    assert inline_buf != 0u64
+    defer cell_free_aligned(inline_buf, 16u64)
+    let s: ContScratch = cont_scratch_init(inline_buf, 128u64)
+    let p1: u64 = cont_scratch_reserve(mut s, 8u64, 8u64)
+    assert !cont_scratch_is_heap(s) && (p1 & 7u64) == 0u64
+    atomic_store_at<u64>(p1, 0x1122_3344_5566_7788u64, std.sync.Ordering.Relaxed)
+
+    // Force spill past 128 B inline capacity while requesting 16-byte alignment.
+    let p2: u64 = cont_scratch_reserve(mut s, 256u64, 16u64)
+    assert cont_scratch_is_heap(s) && (p2 & 15u64) == 0u64
+    atomic_store_at<u64>(p2, 0xAABB_CCDD_EEFF_0011u64, std.sync.Ordering.Relaxed)
+    let used: u64 = cont_scratch_used(s)
+    assert used >= 264u64
+
+    let hdr: u64 = cont_scratch_materialize(mut s, ContFrameInit { arm_count: 1u16, home_worker: 5u16 })
+    assert !cont_scratch_is_heap(s) && cont_scratch_used(s) == 0u64
+    assert cont_frame_payload_bytes(hdr) == used
+    let pay: u64 = cont_frame_payload_ptr(hdr)
+    let lead_pad: u64 = rt_load_u64(hdr, CONT_PAYLOAD_OFF) - cont_frame_payload_offset(1u32)
+    assert lead_pad < CONT_SCRATCH_MAX_ALIGN && (pay & 15u64) == 0u64
+    assert atomic_load_at<u64>(pay, std.sync.Ordering.Relaxed) == 0xAABB_CCDD_EEFF_0011u64
+    assert atomic_load_at<u64>(pay + used - 8u64, std.sync.Ordering.Relaxed) == 0x1122_3344_5566_7788u64
+    wait_round_retire(cont_frame_round(hdr))
+    cont_frame_free(hdr)
+    cont_scratch_drop(move s)
+}
+
+test "cont: ready queue single-CAS broadcast transfers ResumeToken pins until pop_all" {
+    let line_a: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+    assert line_a != 0u64
+    defer cell_free_aligned(line_a, 8u64)
+    wait_line_init(line_a)
+
+    let q: ContReadyQueue = ContReadyQueue.new()
+    assert q.is_empty()
+    let frames: Vec<u64> = Vec.new()
+    for i in 0u64..16u64 {
+        let hdr: u64 = cont_frame_alloc(ContFrameInit { root_env: i, arm_count: 1u16 }, 0u64)
+        frames.push(hdr)
+        wait_line_push_back(line_a, cont_frame_arm_at(hdr, 0u32))
+        assert cont_frame_begin_park(hdr)
+        assert cont_frame_commit_park(hdr)
+    }
+
+    let detached: u64 = wait_line_take_all_pinned(line_a, false)
+    assert wait_line_is_empty(line_a)
+    let (fired, resumed): (u64, u64) = q.fire_detached(detached)
+    assert fired == 16u64 && resumed == 16u64
+    assert !q.is_empty()
+    // While sitting in the queue, every frame keeps firing_ref == 1 and cannot be freed.
+    for hdr in frames {
+        assert wait_ctl_refs(wait_round_ctl(cont_frame_round(hdr))) == 1u64
+        assert !cont_frame_can_free(hdr)
+    }
+
+    let drain: ContReadyDrain = q.pop_all()
+    assert q.is_empty()
+    let count: u64 = 0u64
+    let sum: u64 = 0u64
+    loop {
+        let hdr: u64 = cont_drain_next(mut drain)
+        if hdr == 0u64 { break }
+        assert wait_ctl_refs(wait_round_ctl(cont_frame_round(hdr))) == 0u64
+        assert wait_ctl_state(wait_round_ctl(cont_frame_round(hdr))) == WAIT_STATE_RUNNING
+        sum += rt_load_u64(hdr, CONT_ROOT_ENV)
+        count += 1u64
+        wait_round_retire(cont_frame_round(hdr))
+        assert cont_frame_can_free(hdr)
+        cont_frame_free(hdr)
+    }
+    cont_drain_finish(move drain)
+    assert count == 16u64 && sum == 120u64
+}
+
+test "cont: raced commit_park requeues via push_direct without losing wake" {
+    let q: ContReadyQueue = ContReadyQueue.new()
+    let hdr: u64 = cont_frame_alloc(ContFrameInit { arm_count: 1u16 }, 0u64)
+    let arm: u64 = cont_frame_arm_at(hdr, 0u32)
+    assert cont_frame_begin_park(hdr)
+    let .Some(pin) = wait_arm_try_wake(arm) else { assert false; return }
+    match move wait_notify_resume(move pin) {
+        .Some(tok) => { resume_token_consume(move tok); assert false },
+        .None => (),
+    }
+    assert !cont_frame_commit_park(hdr)
+    q.push_direct(hdr)
+    let drain: ContReadyDrain = q.pop_all()
+    assert cont_drain_next(mut drain) == hdr
+    assert cont_drain_next(mut drain) == 0u64
+    cont_drain_finish(move drain)
+    wait_round_retire(cont_frame_round(hdr))
+    cont_frame_free(hdr)
+}
+
+@timeout(ms: 15000)
+test "cont: concurrent multi-producer push_resume and batch drain resumes every frame once" {
+    if std.rt.fibers_active() { return }
+    provide { std.tasks.PoolTasks } {
+        let _ = std.rt.pool_width()
+        let n: u64 = 256u64
+        let q: ContReadyQueue = ContReadyQueue.new()
+        let q_a: u64 = cont_ready_queue_addr(q)
+        let frames: Vec<u64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let hdr: u64 = cont_frame_alloc(ContFrameInit { root_env: i + 1u64, arm_count: 1u16 }, 0u64)
+            frames.push(hdr)
+            assert cont_frame_begin_park(hdr)
+            assert cont_frame_commit_park(hdr)
+        }
+        let seen_a: u64 = cell_alloc_aligned(16u64, 8u64)
+        assert seen_a != 0u64
+        defer cell_free_aligned(seen_a, 8u64)
+        atomic_store_at<u64>(seen_a, 0u64, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(seen_a + 8u64, 0u64, std.sync.Ordering.Relaxed)
+
+        let frames_ptr: u64 = cell_alloc_aligned(n * 8u64, 8u64)
+        assert frames_ptr != 0u64
+        defer cell_free_aligned(frames_ptr, 8u64)
+        for i in 0u64..n { atomic_store_at<u64>(frames_ptr + i * 8u64, frames[i], std.sync.Ordering.Relaxed) }
+
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            // 4 producers, 2 waking each frame concurrently (only 1 wins PARKED -> READY!).
+            for p in 0u64..4u64 {
+                let start: u64 = (p & 1u64) * 128u64
+                tasks.push_linear(fork {
+                    let b: ContResumeBatch = cont_batch_new()
+                    for j in start..(start + 128u64) {
+                        let hdr: u64 = atomic_load_at<u64>(frames_ptr + j * 8u64, std.sync.Ordering.Acquire)
+                        match move wait_arm_try_wake(cont_frame_arm_at(hdr, 0u32)) {
+                            .Some(pin) => match move wait_notify_resume(move pin) {
+                                .Some(tok) => cont_batch_push(mut b, move tok),
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                    }
+                    let _ = cont_ready_splice_batch_at(q_a, move b)
+                })
+            }
+            // 2 concurrent consumers draining and retiring resumed frames.
+            for _ in 0u64..2u64 {
+                tasks.push_linear(fork {
+                    while atomic_load_at<u64>(seen_a, std.sync.Ordering.Acquire) < n {
+                        let d: ContReadyDrain = cont_ready_pop_all_at(q_a)
+                        let got_any: bool = false
+                        loop {
+                            let hdr: u64 = cont_drain_next(mut d)
+                            if hdr == 0u64 { break }
+                            got_any = true
+                            let v: u64 = rt_load_u64(hdr, CONT_ROOT_ENV)
+                            let _ = atomic_fetch_add_at<u64>(seen_a + 8u64, v, std.sync.Ordering.Relaxed)
+                            let _ = atomic_fetch_add_at<u64>(seen_a, 1u64, std.sync.Ordering.AcqRel)
+                            wait_round_retire(cont_frame_round(hdr))
+                        }
+                        cont_drain_finish(move d)
+                        if !got_any { pool_yield_now() }
+                    }
+                })
+            }
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks, |move t| std.tasks.Task.join_ok(move t))
+        }
+        assert atomic_load_at<u64>(seen_a, std.sync.Ordering.Acquire) == n
+        assert atomic_load_at<u64>(seen_a + 8u64, std.sync.Ordering.Acquire) == (n * (n + 1u64)) / 2u64
+        for i in 0u64..n { cont_frame_free(frames[i]) }
+    }
+}
+
+test "cont: yield + push_direct, singleton push_resume, empty/mixed detached chain, and close" {
+    let q: ContReadyQueue = ContReadyQueue.new()
+    // Empty detached chain splices nothing.
+    let (ef, er): (u64, u64) = q.fire_detached(0u64)
+    assert ef == 0u64 && er == 0u64 && q.is_empty()
+    let eb: ContResumeBatch = cont_batch_new()
+    assert cont_batch_len(eb) == 0u64
+    cont_batch_drop_empty(move eb)
+
+    // Initial yield + push_direct (spawn / preemption path).
+    let h1: u64 = cont_frame_alloc(ContFrameInit { root_env: 77u64, arm_count: 1u16 }, 0u64)
+    cont_frame_yield(h1)
+    q.push_direct(h1)
+    // Singleton push_resume on a committed parked frame.
+    let h2: u64 = cont_frame_alloc(ContFrameInit { root_env: 88u64, arm_count: 1u16 }, 0u64)
+    assert cont_frame_begin_park(h2) && cont_frame_commit_park(h2)
+    // A sleeping CONT_SCHED_PARKED frame cannot be marked running directly without a ResumeToken.
+    assert !cont_frame_mark_running(h2)
+    let .Some(pin) = wait_arm_try_wake(cont_frame_arm_at(h2, 0u32)) else { assert false; return }
+    let .Some(tok) = wait_notify_resume(move pin) else { assert false; return }
+    q.push_resume(move tok)
+    let d: ContReadyDrain = q.pop_all()
+    let a: u64 = cont_drain_next(mut d)
+    let b: u64 = cont_drain_next(mut d)
+    assert cont_drain_next(mut d) == 0u64
+    cont_drain_finish(move d)
+    assert (a == h1 && b == h2) || (a == h2 && b == h1)
+    wait_round_retire(cont_frame_round(h1))
+    wait_round_retire(cont_frame_round(h2))
+    cont_frame_free(h1)
+    cont_frame_free(h2)
+
+    // Mixed native + cont detached chain: native wakes bell, cont enqueues onto q.
+    let line_a: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+    assert line_a != 0u64
+    defer cell_free_aligned(line_a, 8u64)
+    wait_line_init(line_a)
+    let nr: u64 = wait_round_alloc(1u32, WAIT_BACKEND_NATIVE, 0u64, WAIT_DEADLINE_NONE)
+    let hc: u64 = cont_frame_alloc(ContFrameInit { arm_count: 1u16 }, 0u64)
+    wait_line_push_back(line_a, wait_round_arm_at(nr, 0u32))
+    wait_line_push_back(line_a, cont_frame_arm_at(hc, 0u32))
+    assert cont_frame_begin_park(hc) && cont_frame_commit_park(hc)
+    let (mf, mr): (u64, u64) = q.fire_detached(wait_line_take_all_pinned(line_a, false))
+    assert mf == 2u64 && mr == 1u64
+    assert wait_round_park_native(nr) == WaitParkStatus.Woken
+    let md: ContReadyDrain = q.pop_all()
+    assert cont_drain_next(mut md) == hc && cont_drain_next(mut md) == 0u64
+    cont_drain_finish(move md)
+    wait_round_retire(nr)
+    wait_round_free(nr)
+    wait_round_retire(cont_frame_round(hc))
+    cont_frame_free(hc)
+    ContReadyQueue.close(move q)
+
+    // Repeated growth with mixed alignment producing nonzero leading padding.
+    let ib: u64 = cell_alloc_aligned(32u64, 16u64)
+    assert ib != 0u64
+    defer cell_free_aligned(ib, 16u64)
+    let s: ContScratch = cont_scratch_init(ib, 32u64)
+    let p_a: u64 = cont_scratch_reserve(mut s, 16u64, 16u64)
+    rt_store_u64(p_a, 0u64, 0x5555u64)
+    let _ = cont_scratch_reserve(mut s, 5000u64, 8u64)
+    let p_b: u64 = cont_scratch_reserve(mut s, 3u64, 1u64)
+    rt_store_u8(p_b, 0u64, 0xABu8)
+    assert (cont_scratch_used(s) & 15u64) != 0u64
+    let hm: u64 = cont_scratch_materialize(mut s, ContFrameInit { arm_count: 1u16 })
+    let used_m: u64 = cont_frame_payload_bytes(hm)
+    let pay: u64 = cont_frame_payload_ptr(hm)
+    let lead_m: u64 = rt_load_u64(hm, CONT_PAYLOAD_OFF) - cont_frame_payload_offset(1u32)
+    assert lead_m < CONT_SCRATCH_MAX_ALIGN && ((lead_m + used_m) & 15u64) == 0u64
+    assert rt_load_u8(pay, 0u64) == 0xABu8
+    assert rt_load_u64(pay, used_m - 16u64) == 0x5555u64
+    wait_round_retire(cont_frame_round(hm))
+    cont_frame_free(hm)
+    cont_scratch_drop(move s)
+}
+
+test "cont: cont_scratch_reserve_c writes state_id/inner_pad across mixed alignments and heap spill" {
+    if std.perf.steps() != 0u64 { return () }
+    let inline_buf: u64 = cell_alloc_aligned(128u64, 16u64)
+    assert inline_buf != 0u64
+    defer cell_free_aligned(inline_buf, 16u64)
+    let s = cont_scratch_init(inline_buf, 128u64)
+    let s_ptr: u64 = cont_scratch_addr(s)
+
+    // Push innermost -> outermost with mixed alignments (8 -> 16 -> 2 -> 16), forcing a heap spill on frame 4.
+    let f1: u64 = cont_scratch_reserve_frame(mut s, 16u64, 8u64, 1u64)
+    assert (f1 & 7u64) == 0u64
+    rt_store_u64(f1, 8u64, 0x1111_0001u64)
+
+    let f2: u64 = cont_scratch_reserve_c(s_ptr, 16u64, 16u64, 2u64)
+    assert (f2 & 15u64) == 0u64
+    rt_store_u64(f2, 8u64, 0x2222_0002u64)
+
+    let f3: u64 = cont_scratch_reserve_frame(mut s, 4u64, 2u64, 3u64)
+    assert (f3 & 1u64) == 0u64
+
+    let f4: u64 = cont_scratch_reserve_c(s_ptr, 256u64, 16u64, 4u64)
+    assert cont_scratch_is_heap(s) && (f4 & 15u64) == 0u64
+    rt_store_u64(f4, 8u64, 0x4444_0004u64)
+
+    // Force a second heap-to-heap rollover (8192 B > 4096 B) via the C-ABI entrypoint.
+    let f5: u64 = cont_scratch_reserve_c(s_ptr, 8192u64, 16u64, 5u64)
+    assert cont_scratch_is_heap(s) && (f5 & 15u64) == 0u64
+    rt_store_u64(f5, 8u64, 0x5555_0005u64)
+
+    let used: u64 = cont_scratch_used(s)
+    let hdr: u64 = cont_scratch_materialize(mut s, ContFrameInit { arm_count: 1u16 })
+    assert cont_frame_payload_bytes(hdr) == used
+
+    // Walk materialized payload outermost -> innermost using the exact LLVM resume step (size + zext(inner_pad)).
+    let cur: u64 = cont_frame_payload_ptr(hdr)
+    let end: u64 = cur + used
+
+    assert (cur & 15u64) == 0u64 && cell_load_at<u16>(cur) == 5u16 && rt_load_u64(cur, 8u64) == 0x5555_0005u64
+    cur = cur + 8192u64 + cell_load_at<u16>(cur + 2u64).to_u64()
+
+    assert (cur & 15u64) == 0u64 && cell_load_at<u16>(cur) == 4u16 && rt_load_u64(cur, 8u64) == 0x4444_0004u64
+    cur = cur + 256u64 + cell_load_at<u16>(cur + 2u64).to_u64()
+
+    assert (cur & 1u64) == 0u64 && cell_load_at<u16>(cur) == 3u16
+    cur = cur + 4u64 + cell_load_at<u16>(cur + 2u64).to_u64()
+
+    assert (cur & 15u64) == 0u64 && cell_load_at<u16>(cur) == 2u16 && rt_load_u64(cur, 8u64) == 0x2222_0002u64
+    cur = cur + 16u64 + cell_load_at<u16>(cur + 2u64).to_u64()
+
+    assert (cur & 7u64) == 0u64 && cell_load_at<u16>(cur) == 1u16 && rt_load_u64(cur, 8u64) == 0x1111_0001u64
+    cur = cur + 16u64 + cell_load_at<u16>(cur + 2u64).to_u64()
+    assert cur == end
+
+    // Also verify a non-16-byte-aligned outermost frame (align 4 after align 16) preserves leading alignment pad.
+    let g1: u64 = cont_scratch_reserve_frame(mut s, 16u64, 16u64, 10u64)
+    rt_store_u64(g1, 8u64, 0xAAAAu64)
+    let g2: u64 = cont_scratch_reserve_frame(mut s, 4u64, 4u64, 11u64)
+    assert (g2 & 3u64) == 0u64
+    let u2: u64 = cont_scratch_used(s)
+    let h2: u64 = cont_scratch_materialize(mut s, ContFrameInit { arm_count: 1u16 })
+    let c2: u64 = cont_frame_payload_ptr(h2)
+    assert (c2 & 3u64) == 0u64 && cell_load_at<u16>(c2) == 11u16
+    let c2_next: u64 = c2 + 4u64 + cell_load_at<u16>(c2 + 2u64).to_u64()
+    assert (c2_next & 15u64) == 0u64 && cell_load_at<u16>(c2_next) == 10u16 && rt_load_u64(c2_next, 8u64) == 0xAAAAu64
+    assert c2_next + 16u64 + cell_load_at<u16>(c2_next + 2u64).to_u64() == c2 + u2
+
+    wait_round_retire(cont_frame_round(hdr))
+    cont_frame_free(hdr)
+    wait_round_retire(cont_frame_round(h2))
+    cont_frame_free(h2)
+    cont_scratch_drop(move s)
+}

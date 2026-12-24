@@ -2575,3 +2575,336 @@ test "nested InTx savepoints, ReadOnly sealing, and poisoned exit rollback work 
         assert sql.scalar<i64>("SELECT count(*) FROM nt", [])? == 3i64
     }
 }
+
+priv fn tx_savepoint_rowid_changes_helper() -> (i64, i64, i64, i64) needs { sql.Db, Sqlite } fails { sql.Error } {
+    let sp_ok = sql.savepoint() {
+        let _ = sql.exec("INSERT INTO items(name) VALUES (?)", [sql.text("sp-keep")])?
+        (Sqlite.last_insert_rowid()?, Sqlite.changes()?)
+    }?
+    assert err_of(try {
+        sql.savepoint() {
+            let _ = sql.exec("INSERT INTO items(name) VALUES (?)", [sql.text("sp-drop")])?
+            assert Sqlite.last_insert_rowid()? == sp_ok.0 + 1i64
+            assert Sqlite.changes()? == 1i64
+            fail sql.Error.Usage
+        }?
+    }) == .Some(sql.Error.Usage)
+    let _ = sql.exec("INSERT INTO items(name) VALUES (?)", [sql.text("after-sp-rb")])?
+    (sp_ok.0, sp_ok.1, Sqlite.last_insert_rowid()?, Sqlite.changes()?)
+}
+
+priv fn tx_insert_repro_1785() -> (i64, i64) needs { sql.Db, Sqlite } fails { sql.Error } {
+    sql.tx() { mut tx =>
+        let _ = sql.Db.run(
+            .In(tx.id()),
+            .Exec,
+            "INSERT INTO items(name) VALUES (?1)",
+            [sql.text("repro-a")],
+            1u64,
+        )?
+        (Sqlite.last_insert_rowid()?, Sqlite.changes()?)
+    }?
+}
+
+priv fn concurrent_peer_meta_probe() -> (Option<sql.Error>, Option<sql.Error>) needs { Sqlite, std.tasks.Tasks } {
+    let out: (Option<sql.Error>, Option<sql.Error>) = (.Some(sql.Error.Internal), .Some(sql.Error.Internal))
+    scope {
+        let t = fork {
+            let e1 = err_of(try Sqlite.last_insert_rowid())
+            let e2 = err_of(try Sqlite.changes())
+            (e1, e2)
+        }
+        if std.tasks.Task.join(move t) is .Ok(errs) {
+            out = errs
+        }
+    }
+    out
+}
+
+priv fn run_concurrent_meta_wait_after_commit() -> (i64, i64) needs { sql.Db, Sqlite, std.tasks.Tasks } fails { sql.Error } {
+    let started = std.sync.Latch.new(1u64)
+    let finished = std.sync.Atomic.new<u8>(0u8)
+    let res: Result<(i64, i64), sql.Error> = .Err(sql.Error.Internal)
+    scope {
+        let tid = sql.Db.begin(.Immediate)?
+        let committed = false
+        defer {
+            if !committed { let _ = (try sql.Db.rollback(tid)).ok() }
+        }
+        let _ = db_tx_exec(tid, "INSERT INTO items(name) VALUES ('tx-parent'), ('tx-child')", [])?
+        assert Sqlite.last_insert_rowid()? == 2i64
+        assert Sqlite.changes()? == 2i64
+
+        let waiter = fork {
+            started.count_down()
+            let rid = Sqlite.last_insert_rowid()?
+            let ch = Sqlite.changes()?
+            std.sync.Atomic.store(finished, 1u8, std.sync.Ordering.Release)
+            (rid, ch)
+        }
+
+        started.wait()
+        let _ = try std.tasks.sleep(std.time.millis(20i64))
+        let blocked_before_commit = std.sync.Atomic.load(finished, std.sync.Ordering.Acquire) == 0u8
+        let commit_res = try sql.Db.commit(tid)
+        if commit_res is .Ok(_) { committed = true }
+        res = std.tasks.Task.join(move waiter)
+        assert blocked_before_commit
+        if commit_res is .Err(e) { fail e }
+    }
+    let pair = match res {
+        .Ok(pair) => pair,
+        .Err(e) => fail e,
+    }
+    assert std.sync.Atomic.load(finished, std.sync.Ordering.Acquire) == 1u8
+    pair
+}
+
+test "Sqlite.last_insert_rowid and changes work inside sql.tx, savepoints, and after commit/rollback" {
+    provide { std.sys.Clock.Fixed, MemoryWith(busy_ms: 80u64) } {
+        sql.exec_script(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE children(id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES items(id), label TEXT NOT NULL)",
+        )?
+
+        // Exact #1785 repro: Db.run(.In(tx.id())) followed by Sqlite.last_insert_rowid() and changes().
+        let (repro_id, repro_ch) = tx_insert_repro_1785()?
+        assert repro_id == 1i64 && repro_ch == 1i64
+        assert Sqlite.last_insert_rowid()? == 1i64
+        assert Sqlite.changes()? == 1i64
+
+        let (parent_id, multi_id, multi_ch, upd_ch, del_ch, post_del_id) = sql.tx_write() { mut tx =>
+            let _ = tx.exec(sql"INSERT INTO items(name) VALUES ('parent')")?
+            let pid = Sqlite.last_insert_rowid()?
+            assert Sqlite.changes()? == 1i64
+
+            let _ = tx.exec(
+                sql"INSERT INTO children(item_id, label) VALUES (${pid}, 'c1'), (${pid}, 'c2'), (${pid}, 'c3')",
+            )?
+            let mid = Sqlite.last_insert_rowid()?
+            let mch = Sqlite.changes()?
+
+            let _ = tx.exec(sql"UPDATE children SET label = 'updated' WHERE item_id = ${pid} AND id <= 2")?
+            let uch = Sqlite.changes()?
+            assert Sqlite.last_insert_rowid()? == mid
+
+            let _ = tx.exec(sql"DELETE FROM children WHERE id = 3")?
+            let dch = Sqlite.changes()?
+            let pdid = Sqlite.last_insert_rowid()?
+
+            (pid, mid, mch, uch, dch, pdid)
+        }?
+        assert parent_id == 2i64
+        assert multi_id == 3i64 && multi_ch == 3i64
+        assert upd_ch == 2i64
+        assert del_ch == 1i64 && post_del_id == 3i64
+
+        // Outside sql.tx after COMMIT, writer metadata still matches the committed transaction.
+        assert Sqlite.last_insert_rowid()? == 3i64
+        assert Sqlite.changes()? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM children WHERE item_id = 2", [])? == 2i64
+
+        // Inside nested sql.InTx + sql.savepoint (both committed and rolled-back savepoints).
+        let (sp_id, sp_ch, after_id, after_ch) = sql.tx() { mut tx =>
+            let tx_id: u64 = tx.id()
+            provide { sql.InTx(tx_id) } {
+                tx_savepoint_rowid_changes_helper()?
+            }
+        }?
+        assert sp_id == 3i64 && sp_ch == 1i64
+        assert after_id == 4i64 && after_ch == 1i64
+        assert Sqlite.last_insert_rowid()? == 4i64 && Sqlite.changes()? == 1i64
+
+        // Rolled-back sql.tx still lets owner read inside tx and restores clean writer access after rollback.
+        let rb_err = err_of(try {
+            sql.tx() { mut tx =>
+                let _ = tx.exec(sql"INSERT INTO items(name) VALUES ('rolled-back')")?
+                assert Sqlite.last_insert_rowid()? == 5i64
+                assert Sqlite.changes()? == 1i64
+                fail sql.Error.Usage
+            }?
+        })
+        assert rb_err == .Some(sql.Error.Usage)
+        let _ = sql.exec("INSERT INTO items(name) VALUES ('post-rb-1'), ('post-rb-2')", [])?
+        assert Sqlite.last_insert_rowid()? == 6i64
+        assert Sqlite.changes()? == 2i64
+
+        // Mid-tx explicit ROLLBACK retires the tx and clears active_owner so follow-up calls succeed.
+        let tid = sql.Db.begin(.Immediate)?
+        let _ = db_tx_exec(tid, "INSERT INTO items(name) VALUES ('manual-rb')", [])?
+        assert Sqlite.last_insert_rowid()? == 7i64
+        assert Sqlite.changes()? == 1i64
+        let _ = db_tx_exec(tid, "ROLLBACK", [])?
+        assert err_of(try sql.Db.commit(tid)) == .Some(sql.Error.Transaction)
+        let _ = sql.exec("INSERT INTO items(name) VALUES ('after-manual-rb')", [])?
+        assert Sqlite.last_insert_rowid()? == 7i64
+        assert Sqlite.changes()? == 1i64
+    }
+
+    // Memory (default layer) and file-backed Open(readers: 2) also route in-tx rowid/changes cleanly.
+    provide { std.sys.Clock.Fixed, Memory } {
+        sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let (id, ch) = tx_insert_repro_1785()?
+        assert id == 1i64 && ch == 1i64
+    }
+
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = make_wal_test_dir("tx-meta")?
+        defer remove_wal_test_dir(dir)
+        let db_path = std.path.join(dir, "tx_meta.db")
+        provide { Open(db_path, readers: 2u64, busy_ms: 100u64) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let (id, ch) = tx_insert_repro_1785()?
+            assert id == 1i64 && ch == 1i64
+            assert Sqlite.last_insert_rowid()? == 1i64 && Sqlite.changes()? == 1i64
+        }
+    }
+}
+
+test "Sqlite.last_insert_rowid and changes enforce poison, close, and concurrent-tx safety" {
+    // 1. Poisoned active tx fails Transaction without dropping the active slot; poisoned pool fails Transaction.
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let mp = pool_open_memory(80u64)?
+        defer pool_close(move mp)
+        pool_exec_script(mp, "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)")?
+
+        let tid = pool_begin(mp, .Immediate)?
+        assert pool_changes_at(mp, .In(tid), .Exec, "INSERT INTO items(name) VALUES('a')", [], 0u64)? == 1i64
+        assert pool_last_insert_rowid(mp)? == 1i64
+        assert pool_changes(mp)? == 1i64
+
+        match move lock_active(mp)? {
+            .Some(tx) => {
+                let ActiveTx { id, conn, .. } = move tx
+                latch_poisoned_tx(mp, id, move conn)
+            }
+            .None => {
+                put_active(mp.active, .None)
+                assert false
+            }
+        }
+        let want_poisoned = Option<ActiveSlotSnap>.Some(ActiveSlotSnap { id: tid, poisoned: true })
+        assert err_of(try pool_last_insert_rowid(mp)) == .Some(sql.Error.Transaction)
+        assert peek_active_slot(mp)? == want_poisoned
+        assert err_of(try pool_changes(mp)) == .Some(sql.Error.Transaction)
+        assert peek_active_slot(mp)? == want_poisoned
+
+        // Rollback tears down the poisoned memory writer, poisoning the memory pool.
+        pool_rollback(mp, tid)?
+        assert peek_active_slot(mp)? is .None
+        assert err_of(try pool_last_insert_rowid(mp)) == .Some(sql.Error.Transaction)
+        assert err_of(try pool_changes(mp)) == .Some(sql.Error.Transaction)
+
+        // Closed writer channel (idle) and closed active channel (in-tx) fail Connection cleanly.
+        let cp = pool_open_memory(80u64)?
+        defer pool_close(move cp)
+        let w = acquire_writer(cp)?
+        std.sync.Channel.close<Conn>(cp.writer)
+        conn_close(move w)
+        assert err_of(try pool_last_insert_rowid(cp)) == .Some(sql.Error.Connection)
+        assert err_of(try pool_changes(cp)) == .Some(sql.Error.Connection)
+
+        let ap = pool_open_memory(80u64)?
+        defer pool_close(move ap)
+        let _atid = pool_begin(ap, .Immediate)?
+        let taken = lock_active(ap)?
+        std.sync.Channel.close<Option<ActiveTx>>(ap.active)
+        close_opt_tx(move taken)
+        assert err_of(try pool_last_insert_rowid(ap)) == .Some(sql.Error.Connection)
+        assert err_of(try pool_changes(ap)) == .Some(sql.Error.Connection)
+    }
+
+    // 2. Concurrent task contention: non-owner gets Busy while owner holds tx, and succeeds once owner commits.
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { MemoryWith(busy_ms: 80u64) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let (other_rid_err, other_ch_err) = sql.tx_write() { mut tx =>
+                let _ = tx.exec(sql"INSERT INTO items(name) VALUES ('owner-row')")?
+                assert Sqlite.last_insert_rowid()? == 1i64
+                assert Sqlite.changes()? == 1i64
+                let errs = concurrent_peer_meta_probe()
+                assert Sqlite.last_insert_rowid()? == 1i64
+                assert Sqlite.changes()? == 1i64
+                errs
+            }?
+            assert other_rid_err == .Some(sql.Error.Busy)
+            assert other_ch_err == .Some(sql.Error.Busy)
+        }
+
+        provide { MemoryWith(busy_ms: 2_000u64) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let (waited_rid, waited_ch) = run_concurrent_meta_wait_after_commit()?
+            assert waited_rid == 2i64
+            assert waited_ch == 2i64
+        }
+    }
+}
+
+test "full disk through sql.sqlite maps to Error.Internal, not Error.Connection" {
+    provide { std.sys.Clock.Fixed } {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/small")?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 200_000 })
+                provide { Open("/small/app.db", .{}) } {
+                    let got = err_of(try sql.exec_script("CREATE TABLE t(body TEXT); INSERT INTO t VALUES (hex(zeroblob(300000)))"))
+                    assert got == .Some(.Internal)
+                }
+            }
+        }
+    }
+}
+
+test "sql.migrate executes SQLite CREATE TRIGGER blocks end-to-end including nested CASE END" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        // Exact #1835 multi-statement trigger followed by another statement in the same migration.
+        let mig_1835: Vec<sql.Migration> = [
+            sql.Migration {
+                version: 1i64,
+                name: "styles_and_trigger",
+                up: "CREATE TABLE styles (id INTEGER PRIMARY KEY, title TEXT, tags TEXT, brand_name TEXT);\nCREATE TABLE styles_fts (style_id INTEGER, title TEXT, tags TEXT, brand_name TEXT);\nCREATE TRIGGER IF NOT EXISTS trg_styles_fts_update\nAFTER UPDATE OF title, tags, brand_name ON styles BEGIN\n    DELETE FROM styles_fts WHERE style_id = OLD.id;\n    INSERT INTO styles_fts(style_id, title, tags, brand_name)\n    VALUES (NEW.id, NEW.title, NEW.tags, NEW.brand_name);\nEND;\nINSERT INTO styles(id, title, tags, brand_name) VALUES (1, 'old', 't1', 'b1');\nINSERT INTO styles_fts(style_id, title, tags, brand_name) VALUES (1, 'old', 't1', 'b1');\n",
+            },
+        ]
+        provide { MemoryWith(migrations: mig_1835) } {
+            let _ = sql.exec("UPDATE styles SET title = 'new', tags = 't2' WHERE id = 1", [])?
+            assert sql.scalar<i64>("SELECT count(*) FROM styles_fts", [])? == 1i64
+            assert sql.scalar<str>("SELECT title FROM styles_fts WHERE style_id = 1", [])? == "new"
+            assert sql.scalar<str>("SELECT tags FROM styles_fts WHERE style_id = 1", [])? == "t2"
+        }
+
+        // Two-statement trigger with SELECT CASE ... END; first, nested CASE ... END;,
+        // WHEN (CASE ... END), and trailing-dot numeric literals in WHEN clauses.
+        let mig_case: Vec<sql.Migration> = [
+            sql.Migration {
+                version: 1i64,
+                name: "case_triggers",
+                up: "CREATE TABLE t (x INTEGER, y INTEGER);\nCREATE TABLE log (tag TEXT, val INTEGER);\nCREATE TRIGGER tr_case AFTER INSERT ON t BEGIN\n    SELECT CASE WHEN NEW.x = 1 THEN 1 ELSE 0 END;\n    INSERT INTO log(tag, val) VALUES ('basic', NEW.x);\nEND;\nCREATE TRIGGER tr_nested AFTER INSERT ON t\nWHEN (CASE WHEN NEW.x > 0 THEN 1 ELSE 0 END) = 1\nBEGIN\n    INSERT INTO log(tag, val) VALUES (\n        'nested',\n        CASE WHEN NEW.x = 1 THEN (CASE WHEN NEW.y = 2 THEN 10 ELSE 20 END) ELSE 30 END\n    );\n    INSERT INTO log(tag, val) VALUES ('after', NEW.y);\nEND;\nCREATE TRIGGER tr_dot1 AFTER INSERT ON t WHEN 1. BEGIN\n    INSERT INTO log(tag, val) VALUES ('dot1', NEW.x);\n    INSERT INTO log(tag, val) VALUES ('dot1b', NEW.y);\nEND;\nCREATE TRIGGER tr_dot_case AFTER INSERT ON t WHEN CASE WHEN NEW.x = 1 THEN 1. ELSE 0. END BEGIN\n    INSERT INTO log(tag, val) VALUES ('dot_case', NEW.x);\n    INSERT INTO log(tag, val) VALUES ('dot_case_b', NEW.y);\nEND;\n",
+            },
+        ]
+        provide { MemoryWith(migrations: mig_case) } {
+            let _ = sql.exec("INSERT INTO t(x, y) VALUES (1, 2)", [])?
+            let _ = sql.exec("INSERT INTO t(x, y) VALUES (0, 5)", [])?
+            assert sql.scalar<i64>("SELECT count(*) FROM log WHERE tag = 'basic'", [])? == 2i64
+            assert sql.scalar<i64>("SELECT val FROM log WHERE tag = 'nested'", [])? == 10i64
+            assert sql.scalar<i64>("SELECT val FROM log WHERE tag = 'after'", [])? == 2i64
+            assert sql.scalar<i64>("SELECT count(*) FROM log WHERE tag = 'dot1'", [])? == 2i64
+            assert sql.scalar<i64>("SELECT count(*) FROM log WHERE tag = 'dot1b'", [])? == 2i64
+            assert sql.scalar<i64>("SELECT val FROM log WHERE tag = 'dot_case'", [])? == 1i64
+            assert sql.scalar<i64>("SELECT val FROM log WHERE tag = 'dot_case_b'", [])? == 2i64
+            assert sql.scalar<i64>("SELECT count(*) FROM log", [])? == 10i64
+        }
+
+        // Unterminated trigger fails SQLite execution and rolls back the migration atomically.
+        let bad_unterm: Vec<sql.Migration> = [
+            sql.Migration {
+                version: 1i64,
+                name: "unterminated_trigger",
+                up: "CREATE TABLE t (x INTEGER);\nCREATE TRIGGER broken AFTER INSERT ON t BEGIN INSERT INTO t VALUES (1);",
+            },
+        ]
+        provide { Memory } {
+            assert (try sql.migrate(bad_unterm.view_of())) is .Err(_)
+            assert err_of(try sql.scalar<i64>("SELECT count(*) FROM t", [])) == .Some(sql.Error.NotFound)
+            assert sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])? == 0i64
+        }
+    }
+}

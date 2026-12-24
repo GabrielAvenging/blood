@@ -695,27 +695,48 @@ function Test-BloodStdStoreSlotIntact {
 function Select-BloodReleaseTag {
     <#
     .SYNOPSIS
-        Extracts the first non-draft release tag_name from a GitHub releases API response
+        Extracts the first non-draft, non-prerelease tag_name from a GitHub releases API response
         safely under Set-StrictMode -Version Latest without throwing PropertyNotFoundException
-        on empty arrays, $null, or objects lacking draft/tag_name properties.
+        on empty arrays, $null, or objects lacking draft/prerelease/tag_name/assets properties.
+        When -WindowsArch is set, also requires a matching blood-<ver>-windows-<arch>.zip asset.
     #>
     param(
         [AllowNull()]
-        $Releases
+        $Releases,
+        [string]$WindowsArch = ""
     )
 
     if ($null -eq $Releases) { return $null }
     $items = @($Releases)
+    $checkZip = -not [string]::IsNullOrWhiteSpace($WindowsArch)
     foreach ($item in $items) {
         if ($null -eq $item) { continue }
         $draftProp = $item.PSObject.Properties['draft']
         if ($null -ne $draftProp -and [bool]$draftProp.Value) { continue }
+        $preProp = $item.PSObject.Properties['prerelease']
+        if ($null -ne $preProp -and [bool]$preProp.Value) { continue }
         $tagProp = $item.PSObject.Properties['tag_name']
         if ($null -eq $tagProp) { continue }
         $tagVal = [string]$tagProp.Value
-        if (-not [string]::IsNullOrWhiteSpace($tagVal)) {
-            return $tagVal.Trim()
+        if ([string]::IsNullOrWhiteSpace($tagVal)) { continue }
+        $tag = $tagVal.Trim()
+        if ($checkZip) {
+            $ver = $tag.TrimStart('v')
+            $wantZip = "blood-$ver-windows-$WindowsArch.zip"
+            $assetsProp = $item.PSObject.Properties['assets']
+            if ($null -eq $assetsProp -or $null -eq $assetsProp.Value) { continue }
+            $hasZip = $false
+            foreach ($asset in @($assetsProp.Value)) {
+                if ($null -eq $asset) { continue }
+                $nameProp = $asset.PSObject.Properties['name']
+                if ($null -ne $nameProp -and ([string]$nameProp.Value).Equals($wantZip, [System.StringComparison]::Ordinal)) {
+                    $hasZip = $true
+                    break
+                }
+            }
+            if (-not $hasZip) { continue }
         }
+        return $tag
     }
     return $null
 }
@@ -850,14 +871,21 @@ function Update-BloodUserPathRegistry {
     }
 
     # Update current session PATH immediately (deduplicated) when modifying real Environment.
+    $processPathChanged = $false
     if ($subKey.Equals("Environment", [System.StringComparison]::OrdinalIgnoreCase)) {
         $procRes = Add-BloodUserPathEntry -RawPath $env:Path -EntryToAdd $ExpandedBinDir -ExpandedEntry $ExpandedBinDir
         if ($procRes.Changed) {
             $env:Path = $procRes.NewValue
+            $processPathChanged = $true
         }
     }
 
-    return $res
+    return [pscustomobject]@{
+        Changed        = $res.Changed
+        NewValue       = $res.NewValue
+        Added          = $res.Added
+        ProcessChanged = $processPathChanged
+    }
 }
 
 function Enable-BloodTls12 {
@@ -1001,7 +1029,12 @@ function Resolve-BloodReleaseDownloadUrls {
             while ($true) {
                 try {
                     $release = Invoke-RestMethod -Uri $requestUrl -Headers $headers -UseBasicParsing
-                    $resolvedTag = Select-BloodReleaseTag -Releases $release
+                    $resolvedTag = Select-BloodReleaseTag -Releases $release -WindowsArch $canonArch
+                    if ([string]::IsNullOrWhiteSpace($resolvedTag) -and -not $usingFallback) {
+                        $requestUrl = "https://api.github.com/repos/$Repo/releases?per_page=100"
+                        $usingFallback = $true
+                        continue
+                    }
                     break
                 } catch {
                     $statusCode = Get-BloodHttpStatusCode -ErrorRecord $_
@@ -1011,7 +1044,7 @@ function Resolve-BloodReleaseDownloadUrls {
                         continue
                     }
                     if (-not $usingFallback -and ($statusCode -eq 404 -or ($statusCode -eq 0 -and $_.Exception.Message -match '\b404\b'))) {
-                        $requestUrl = "https://api.github.com/repos/$Repo/releases?per_page=20"
+                        $requestUrl = "https://api.github.com/repos/$Repo/releases?per_page=100"
                         $usingFallback = $true
                         continue
                     }
@@ -1022,7 +1055,7 @@ function Resolve-BloodReleaseDownloadUrls {
             $ProgressPreference = $prevProgress
         }
         if ([string]::IsNullOrWhiteSpace($resolvedTag)) {
-            throw "Could not resolve latest release tag from $apiUrl (or non-draft fallback releases)."
+            throw "Could not resolve latest release tag with a windows-$canonArch ZIP from $apiUrl (or non-draft, non-prerelease fallback releases)."
         }
         $resolvedVer = $resolvedTag.TrimStart('v')
     } else {
@@ -2083,6 +2116,14 @@ function Invoke-BloodInstall {
                 Write-Host "Added '$pathToken' to user PATH (REG_EXPAND_SZ) and broadcast WM_SETTINGCHANGE."
             } else {
                 Write-Host "User PATH already contains Blood bin directory ($pathToken)."
+            }
+            if ($pathRes.ProcessChanged) {
+                Write-Host "Updated this session's PATH (`$env:Path) with '$liveBinDir'."
+            }
+            if ($pathRes.Changed -or $pathRes.ProcessChanged) {
+                $escapedBin = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($liveBinDir)
+                Write-Host "If you ran install.ps1 in a separate process (e.g. via -File), open a new terminal or run:"
+                Write-Host "  `$env:Path = '$escapedBin;' + `$env:Path"
             }
         } else {
             Write-Host "Skipped user PATH update (-NoPathUpdate)."

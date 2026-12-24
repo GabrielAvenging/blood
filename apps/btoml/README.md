@@ -46,9 +46,18 @@ printf 'enabled = true\n' | btoml --tagged
   endings (`\n` vs `\r\n`), and inline `# comments` stay byte-for-byte identical. Repeatable
   `--set`, `--set-str`, and `--del` flags execute in exact command-line order, and every result
   is re-validated against the TOML spec before writing.
-- **`-i` / `--in-place`** performs a durable, atomic, permission-preserving replacement (sibling
-  temp file, `fsync`, atomic rename) with zero temp leftovers on failure and never touches the
-  file on parse, conflict, or missing-key errors.
+- **`-i` / `--in-place`** validates the opened regular file descriptor before reading, follows
+  UTF-8 symbolic links to their target regular file (revalidating link kind, resolved path, parent
+  directory, and file identity before publication), and performs a durable, atomic replacement
+  preserving ordinary `0777` permission bits on POSIX (sibling temp file beside the resolved target,
+  `fsync`, atomic rename) with zero temp leftovers on failure and never touches a file or symlink on
+  parse, conflict, missing-key, or no-op runs (multi-file `fmt -i` processes files in order and
+  stops at the first error; files already rewritten stay updated). Final-component symbolic link
+  operands with non-UTF-8 paths or resolution-chain targets fail closed without modifying files. By
+  contrast, **`-o` / `--output`** writes directly to special device targets (including symlinks to
+  them) and otherwise replaces the destination path via `Fs.write_os` (preserving an existing
+  regular file's ordinary `0777` POSIX bits, and requesting POSIX mode `0600` subject to umask when
+  creating a new file or replacing a symlink entry directly rather than following it).
 - **`btoml fmt`** normalizes spacing, headers, indentation, blank lines, and trailing newlines
   while preserving every comment and exact scalar value. `--check` exits `0` when already
   formatted and `1` when changes are needed without modifying files.
@@ -57,7 +66,9 @@ printf 'enabled = true\n' | btoml --tagged
 ## Exit codes
 
 Exit **0** on success or a closed output pipe, **1** for a missing key (`--get`, `--del` without
-`--if-exists`) or `fmt --check` mismatch, **2** for malformed input, type conflicts, bad
-arguments, or I/O failure. Errors go to stderr.
+`--if-exists`), `fmt --check` mismatch, or invalid TOML in `--tagged` decoder mode (matching the
+`toml-test` decoder contract; `--tagged --get` keeps missing keys (**1**) distinct from malformed
+input (**2**), while `--tagged --check` keeps `--check`'s exit **2**), **2** for other malformed
+input, type conflicts, bad arguments, or I/O failure. Errors go to stderr.
 In `config.toml:2:7: expected a value (byte 18)`, line and column are one-based;
 the byte offset is zero-based and includes the original line endings.

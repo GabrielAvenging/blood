@@ -38,7 +38,7 @@ public). It sits alongside complementary checks:
   to target the instruction subset supported by BINSEC's x86-64 decoder.
 - **CPUID latches:** `blood-binsec` verifies every `__blood_cpuid_*` symbol is 1 byte (and fails
   closed if `__blood_sha256_dispatch`, `__blood_has_aesni`/`__blood_try_aes_ctr`, or
-  `__blood_has_pclmul`/`__blood_try_ghash` is present without its matching latch) and latches them
+  `__blood_has_pclmul`/`__blood_try_ghash`/`__blood_try_ghash_pows` is present without its matching latch) and latches them
   to `1` (software path), verifying the pure-Blood/scalar compressors without executing `cpuid`,
   SHA-NI, AES-NI, or PCLMULQDQ opcodes.
 - **Exported entry points:** built with `blood build --release --symbols --export-rt`, keeping

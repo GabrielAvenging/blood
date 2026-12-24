@@ -172,6 +172,16 @@ priv fn pkg_override_fault(canonical_url: str, fetch_url: str, why: str, overrid
     PkgFault { why: why.clone() }
 }
 
+/// Unwrap an untrusted Git/mirror `Result`, mapping `PkgFault` through `pkg_override_fault`
+/// so official-source overrides never leak raw stderr, credentials, hostnames, or local paths.
+/// Keep trusted validation and mismatch faults outside `outcome`.
+priv fn pkg_git_redacted<T>(canonical_url: str, fetch_url: str, override_why: str, move outcome: Result<T, PkgFault>) -> T fails { PkgFault } {
+    match move outcome {
+        .Ok(value) => value
+        .Err(PkgFault { why }) => fail pkg_override_fault(canonical_url, fetch_url, why, override_why)
+    }
+}
+
 /// Ensure `d.url`'s persistent bare mirror exists and resolve `d`'s commit once per
 /// `(url, spec, exact_ref, file access)` (or share an existing entry matching an explicit 40-char
 /// SHA), returning the index into `pass.held`.
@@ -186,18 +196,12 @@ priv fn pkg_checkout_index(mut pass: PkgCheckouts, cache: str, d: blood.drive_co
     }
     let fetch_url = pkg_fetch_url(d.url)
     let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
-    let mirror = try {
-        pkg_git_ensure_mirror(cache, fetch_url, pass.offline, local)?
-    } catch {
-        PkgFault { why } => {
-            let override_why = if pass.offline {
-                "Git mirror unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
-            } else {
-                "failed to fetch ${PKG_OFFICIAL_OVERRIDE_LABEL}"
-            }
-            fail pkg_override_fault(d.url, fetch_url, why, override_why)
-        }
+    let mirror_why = if pass.offline {
+        "Git mirror unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    } else {
+        "failed to fetch ${PKG_OFFICIAL_OVERRIDE_LABEL}"
     }
+    let mirror = pkg_git_redacted(d.url, fetch_url, mirror_why, try pkg_git_ensure_mirror(cache, fetch_url, pass.offline, local))?
     if exact_ref {
         let is_sym = try {
             let _ = pkg_cache_git(["--git-dir", mirror.clone(), "symbolic-ref", "--quiet", "--", rev_spec.clone()], PkgGitProto.None)?
@@ -209,18 +213,12 @@ priv fn pkg_checkout_index(mut pass: PkgCheckouts, cache: str, d: blood.drive_co
             fail PkgFault { why: "Git ref must not be a symbolic ref: ${d.ref}" }
         }
     }
-    let commit = try {
-        pkg_git_resolve_rev(cache, fetch_url, rev_spec, pass.offline, local)?
-    } catch {
-        PkgFault { why } => {
-            let override_why = if pass.offline {
-                "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
-            } else {
-                "failed to resolve Git revision '${rev_spec}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
-            }
-            fail pkg_override_fault(d.url, fetch_url, why, override_why)
-        }
+    let rev_why = if pass.offline {
+        "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    } else {
+        "failed to resolve Git revision '${rev_spec}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
     }
+    let commit = pkg_git_redacted(d.url, fetch_url, rev_why, try pkg_git_resolve_rev(cache, fetch_url, rev_spec, pass.offline, local))?
     if !blood.drive_core.pkg_commit_sha_ok(commit) {
         fail PkgFault { why: "invalid Git commit SHA for ${d.name}: $commit" }
     }
@@ -281,24 +279,116 @@ priv fn pkg_official_tag_check(cache: str, d: blood.drive_core.LockedDep, offlin
     } else {
         "failed to resolve '${d.ref}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
     }
-    if !offline && cache != "" {
-        let lookup: PkgGitMirrorLookup = try {
-            pkg_git_lookup_mirror_shared(cache, fetch_url, PkgGitMirrorQuery.Ref(d.ref.clone()))?
-        } catch {
-            PkgFault { why } => fail pkg_override_fault(d.url, fetch_url, why, override_why)
+    let tagged = pkg_git_redacted(d.url, fetch_url, override_why, try {
+        if !offline && cache != ""
+            && pkg_git_lookup_mirror_shared(cache, fetch_url, PkgGitMirrorQuery.Ref(d.ref.clone()))? is .Hit(sha)
+            && sha == d.rev {
+            d.rev.clone()
+        } else {
+            pkg_git_resolve_rev(cache, fetch_url, d.ref, offline, local)?
         }
-        if lookup is .Hit(sha) && sha == d.rev {
-            pkg_official_tag_receipt_backfill(cache, d.name, d.url, d.ref, d.rev)?
-            return
-        }
-    }
-    let tagged = try { pkg_git_resolve_rev(cache, fetch_url, d.ref, offline, local)? } catch {
-        PkgFault { why } => fail pkg_override_fault(d.url, fetch_url, why, override_why)
-    }
+    })?
     if tagged != d.rev {
         fail PkgFault { why: "package.lock says '${d.name}' is from ${d.ref[10u64..d.ref.len()]}, but its commit ${d.rev[0..12]} is not that release (${tagged[0..12]}); run blood pkg lock" }
     }
     pkg_official_tag_receipt_backfill(cache, d.name, d.url, d.ref, d.rev)?
+}
+
+priv fn pkg_cache_legacy_nested(why: str) -> bool {
+    why.starts_with("nested package directory in staged package: ")
+}
+
+priv fn pkg_cache_restage_fault(dest: str, code: i32) -> PkgFault {
+    PkgFault { why: "cannot restage legacy nested package cache '$dest' (errno $code); remove it and run blood pkg fetch again" }
+}
+
+priv fn pkg_cache_conflict_fault(path: str) -> PkgFault {
+    PkgFault { why: "package cache tree does not match its expected source pin; conflicting tree preserved at $path" }
+}
+
+/// Source-mode verification includes only entries that belong to the original package pin.
+priv fn pkg_cache_source_pin_matches(path: str, hash: str) -> bool needs { std.os.Libc } {
+    let got = try { pkg_tree_at(path)? } catch { PkgFault { .. } => return false }
+    "blake3:${got.hex()}" == hash
+}
+
+priv struct PkgCachePrevious { dir: str, tree: str }
+
+/// Publish after the old tree has moved to `previous`. Any failure that leaves the old tree in
+/// its backup preserves that backup and names it in the error.
+priv fn pkg_cache_publish_previous(staged: str, dest: str, previous: PkgCachePrevious, mut preserve_previous: bool) needs { std.os.Libc } fails { PkgFault } {
+    // Displacement has already happened: preservation is the default until an outcome proves
+    // that the backup was restored or its replacement was published and verified.
+    preserve_previous = true
+    let publish_code = try { std.os.rename(staged, dest)?; 0 } catch {
+        std.os.Errno { code } => code
+    }
+    if publish_code == 0 { return }
+    let occupied = std.os.exists(dest) catch {
+        std.os.Errno { code } => fail PkgFault { why: "cannot restage legacy nested package cache '$dest' (publish errno $publish_code, probe errno $code); previous cache tree preserved at ${previous.tree}" }
+    }
+    if !occupied {
+        let rollback_code = try { std.os.rename(previous.tree, dest)?; 0 } catch {
+            std.os.Errno { code } => code
+        }
+        if rollback_code == 0 {
+            preserve_previous = false
+            fail pkg_cache_restage_fault(dest, publish_code)
+        }
+        preserve_previous = true
+        fail PkgFault { why: "cannot restage legacy nested package cache '$dest' (publish errno $publish_code, rollback errno $rollback_code); previous cache tree preserved at ${previous.tree}" }
+    }
+    preserve_previous = true
+    fail PkgFault { why: "cannot restage legacy nested package cache '$dest' (publish errno $publish_code); previous cache tree preserved at ${previous.tree}" }
+}
+
+/// Replace a legacy nested cache entry only after its staged, pinned replacement is complete.
+/// Revalidate the displaced source-mode tree before deleting it, and preserve every conflict.
+priv fn pkg_cache_restage_nested(cache: str, staged: str, hash: str, mut cleanup_staged: bool) needs { std.os.Libc } fails { PkgFault } {
+    let dest = "$cache/${hash[7..hash.len()]}"
+    if !pkg_cache_source_pin_matches(dest, hash) { fail pkg_cache_conflict_fault(dest) }
+    pkg_seal_dir_mode(staged)?
+    if !(std.os.target() is .Windows | .Wasm) {
+        try { std.os.exchange(staged, dest)? } catch {
+            std.os.Errno { code } => fail pkg_cache_restage_fault(dest, code)
+        }
+        if !pkg_cache_source_pin_matches(staged, hash) {
+            cleanup_staged = false
+            fail pkg_cache_conflict_fault(staged)
+        }
+        pkg_git_remove_tree(staged)
+        return
+    }
+
+    // Windows has no directory exchange. Keep the previous entry until the staged rename
+    // succeeds, and restore it if publication fails without a competing entry taking its place.
+    let previous_dir = try { std.os.temp_dir(cache, "legacy")? } catch {
+        std.os.Errno { code } => fail pkg_cache_restage_fault(dest, code)
+    }
+    let previous = PkgCachePrevious { dir: previous_dir.clone(), tree: "$previous_dir/tree" }
+    let preserve_previous = false
+    defer { if !preserve_previous { pkg_git_remove_tree(previous.dir) } }
+    try { std.os.rename(dest, previous.tree)? } catch {
+        std.os.Errno { code } => fail pkg_cache_restage_fault(dest, code)
+    }
+    preserve_previous = true
+    pkg_cache_publish_previous(staged, dest, previous, mut preserve_previous)?
+    if !pkg_cache_source_pin_matches(previous.tree, hash) {
+        fail pkg_cache_conflict_fault(previous.tree)
+    }
+    preserve_previous = false
+}
+
+/// Reuse a valid cache entry, or replace only the legacy nested-directory shape from a complete
+/// staged export. Every other cache verification failure remains a refusal.
+priv fn pkg_cache_accept_or_restage(cache: str, staged: str, hash: str, mut cleanup_staged: bool) needs { std.os.Libc } fails { PkgFault } {
+    match (try pkg_cached(cache, hash)) {
+        Result.Ok(path) => { let _ = pkg_seal(path)? }
+        Result.Err(PkgFault { why }) => {
+            if !pkg_cache_legacy_nested(why) { fail PkgFault { why } }
+            pkg_cache_restage_nested(cache, staged, hash, mut cleanup_staged)?
+        }
+    }
 }
 
 /// `pkg_fetch_in` with `require_commit` and optional `parent_name` for transitive diagnostics:
@@ -337,8 +427,13 @@ priv fn pkg_fetch_in_with(cache: str, dep: blood.drive_core.LockedDep, is_direct
             let (path, receipt) = pkg_fetch_git_receipt(cache, d)
             let git_hit = pkg_receipt_matches(path, receipt) && pkg_commit_receipt_matches(cache, d, d.commit)
             if git_hit {
-                let _ = pkg_cached(cache, d.hash)?
-                return d
+                match (try pkg_cached(cache, d.hash)) {
+                    Result.Ok(_path) => { return d }
+                    Result.Err(PkgFault { why }) => {
+                        if !pkg_cache_legacy_nested(why) { fail PkgFault { why } }
+                        // A legacy nested entry is rebuilt from a fresh export below.
+                    }
+                }
             }
         }
         std.sys.Fs.make_dir_all(cache)?
@@ -346,20 +441,22 @@ priv fn pkg_fetch_in_with(cache: str, dep: blood.drive_core.LockedDep, is_direct
         defer { pkg_git_remove_tree(tree) }
         let (mirror, commit) = pkg_checkout(mut pass, cache, d, allow_file)?
         let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
-        try {
-            pkg_git_export_tree_with(mirror, commit, export_path, tree, pass.offline, local)?
-        } catch {
-            PkgFault { why } => {
-                if pkg_export_subpath_fault(export_path, why) is Option.Some(fault) {
-                    fail fault
-                }
-                fail pkg_override_fault(d.url, pkg_fetch_url(d.url), why, "failed to export '${d.name}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}")
-            }
+        let exported = try pkg_git_export_tree_with(mirror, commit, export_path, tree, pass.offline, local)
+        if exported is .Err(PkgFault { why }) {
+            if pkg_export_subpath_fault(export_path, why) is Option.Some(fault) { fail fault }
         }
+        pkg_git_redacted(d.url, pkg_fetch_url(d.url), "failed to export '${d.name}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}", move exported)?
         if export_path != "" && !std.sys.Fs.exists("$tree/package.blood")? {
             fail PkgFault { why: "package subdirectory has no package.blood: ${export_path}" }
         }
-        let hash = "blake3:${pkg_tree_at(tree)?.hex()}"
+        // Stage the pinned tree without nested package directories. The same pass hashes the
+        // source tree and seals the files the cache will publish.
+        let staged = std.os.temp_dir(cache, "stage")?
+        let cleanup_staged = true
+        defer { if cleanup_staged { let _ = try std.os.remove_all(staged) } }
+        let scans: u64 = 0u64
+        let (tree_pin, _): (blood.Hash, bool) = pkg_tree_scan_into(tree, Option<str>.Some(staged.clone()), mut scans)?
+        let hash = "blake3:${tree_pin.hex()}"
         if d.hash != "" && d.hash != hash { fail PkgFault { why: "package hash mismatch before parse: ${d.name}" } }
         d.hash = hash.clone()
         if d.commit != "" && d.commit != commit { fail PkgFault { why: "package commit mismatch before parse: ${d.name}" } }
@@ -367,21 +464,16 @@ priv fn pkg_fetch_in_with(cache: str, dep: blood.drive_core.LockedDep, is_direct
         if d.ref != "" { d.rev = commit.clone() }
         let dest = "$cache/${hash[7..hash.len]}"
         if std.sys.Fs.exists(dest)? {
-            let _ = pkg_cached(cache, hash)?
-            pkg_seal(dest)?
+            pkg_cache_accept_or_restage(cache, staged, hash, mut cleanup_staged)?
         } else {
-            // Seal before renaming (`0755` directories, read-only files) so `dest` appears already
-            // sealed in one rename; no concurrent reader sees a writable tree or `0700` staging
-            // dir, while cleanup can still remove the directory without `chmod -R u+w`.
-            pkg_seal(tree)?
+            // Widen the staged root before renaming so `dest` appears already sealed; its
+            // subdirectories and files were sealed by the staging walk.
+            pkg_seal_dir_mode(staged)?
             // A sibling fetch of the same pin may have placed `dest` between the probe and here:
             // losing that race is a cache hit once `dest` verifies, never a build failure.
             // A rename that failed with no `dest` beside it lost no race, so its own error is the answer.
-            let moved: bool = try { std.sys.Fs.rename(tree, dest)?; true } catch { err => if std.sys.Fs.exists(dest)? { false } else { fail err } }
-            if !moved {
-                let _ = pkg_cached(cache, hash)?
-                pkg_seal(dest)?
-            }
+            let moved: bool = try { std.sys.Fs.rename(staged, dest)?; true } catch { err => if std.sys.Fs.exists(dest)? { false } else { fail err } }
+            if !moved { pkg_cache_accept_or_restage(cache, staged, hash, mut cleanup_staged)? }
         }
         // Write the receipt atomically after verifying both the tree and any competing cache entry.
         let (path, receipt) = pkg_fetch_git_receipt(cache, d)

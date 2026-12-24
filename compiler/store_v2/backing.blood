@@ -480,6 +480,73 @@ priv fn read_backing_pack(dir: str) -> Option<(Vec<u8>, Map<blood_core.ContentDi
     .Some(read_backing_pack_fd(move fd, .Some(before))?)
 }
 
+/// Outcome of an indexed lookup probe against `$dir/backing`.
+enum BackingProbe { Missing, Admitted, Fallback }
+
+priv fn backing_bounded_lookup(idx: BackingIndex, h: blood_core.ContentDigest) -> Option<(u64, u64)> {
+    let (at, len) = idx.lookup(h) ?? return .None
+    let end = pack_frame_end(idx.backing_len) ?? return .None
+    if pack_payload_in_bounds(end, at, len) { .Some((at, len)) } else { .None }
+}
+
+priv fn ensure_backing_fd(dir: str, mut bfd: Option<std.os.Fd>) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    match bfd {
+        .None => {
+            let .Some((fd, st)) = open_backing_if_present("$dir/backing")? else { return .None }
+            let prev = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.Some(move fd))
+            close_backing_fd(move prev)
+            .Some(st)
+        }
+        .Some(raw_fd) => .Some(std.sys.Fs.stat_fd(raw_fd)?)
+    }
+}
+
+priv fn admit_from_backing_index(bfd: Option<std.os.Fd>, idx: BackingIndex, h: blood_core.ContentDigest, mut dst: Forest) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some((payload_at, payload_len)) = backing_bounded_lookup(idx, h) else { return false }
+    let .Some(raw_fd) = bfd else { return false }
+    let payload: Vec<u8> = try {
+        read_backing_frame(raw_fd, payload_at, payload_len)?
+    } catch {
+        // Frame length/range mismatch (stale or forged index): retry via verified full scan.
+        DiskFault.Corrupt => return false
+        err => fail err
+    }
+    // Digest mismatch (e.g., swapped `(at, len)` locators in `backing.idx`):
+    // `Forest.admit` leaves `objects` untouched on mismatch; retry via verified full scan.
+    (try dst.admit(h, move payload)).is_ok()
+}
+
+/// Try to admit `h` from `$dir/backing` via a bounded `backing.idx` lookup into `dst`.
+/// Consults `cached` read-only when `local` is empty and caches any newly loaded index
+/// in `local` so isolated callers can reuse a session's index without mutating it.
+/// Callers must skip this helper when `backing_index_disabled` is set.
+fn probe_backing_indexed_into(dir: str, cached: Option<BackingIndex>, mut local: Option<BackingIndex>, mut bfd: Option<std.os.Fd>, h: blood_core.ContentDigest, mut dst: Forest) -> BackingProbe needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(st) = ensure_backing_fd(dir, mut bfd)? else { return .Missing }
+    if local is .Some(idx) {
+        if !same_stat_stamp(st, idx.stamp) { return .Fallback }
+        return if admit_from_backing_index(bfd, idx, h, mut dst)? { .Admitted } else { .Fallback }
+    }
+    if cached is .Some(existing) && same_stat_stamp(st, existing.stamp) {
+        return if admit_from_backing_index(bfd, existing, h, mut dst)? { .Admitted } else { .Fallback }
+    }
+    let meta = match bfd {
+        .Some(raw_fd) => read_backing_meta(raw_fd, st.len)?
+        .None => fail DiskFault.Corrupt
+    }
+    let .Some(loaded) = try_load_backing_index(dir, meta, st.len, st)? else { return .Fallback }
+    local = .Some(move loaded)
+    if local is .Some(idx) && admit_from_backing_index(bfd, idx, h, mut dst)? { .Admitted } else { .Fallback }
+}
+
+/// Consume `bfd` (when open) or open `$dir/backing` and perform a full verified scan.
+fn read_backing_pack_into(dir: str, mut bfd: Option<std.os.Fd>) -> Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let pinned = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.None)
+    match pinned {
+        .Some(fd) => .Some(read_backing_pack_fd(move fd, .None)?)
+        .None => read_backing_pack(dir)?
+    }
+}
+
 /// Only an accepted revision past genesis owns `$dir/backing`: every pin is
 /// made by the first publish, which advances the generation. At generation zero
 /// a pack on disk is a crashed first publish's leftover that the next `install`
@@ -495,16 +562,12 @@ priv fn read_backing_pack(dir: str) -> Option<(Vec<u8>, Map<blood_core.ContentDi
 priv fn Session.fallback_backing_full(mut s: Session, mut bfd: Option<std.os.Fd>) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     s.backing_index = .None
     s.backing_index_disabled = true
-    let pinned = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.None)
     if s.anchor.fence.generation.value == 0 || s.store.pages.mounted() {
+        let pinned = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.None)
         close_backing_fd(move pinned)
         return
     }
-    let loaded: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = match pinned {
-        .Some(fd) => .Some(read_backing_pack_fd(move fd, .None)?)
-        .None => read_backing_pack(s.dir)?
-    }
-    let .Some((bytes, index)) = loaded else { return }
+    let .Some((bytes, index)) = read_backing_pack_into(s.dir, mut bfd)? else { return }
     if backing_index_from_ranges(bytes.view_of(), index) is .Some(idx_bytes) {
         try_write_backing_index(s.dir, idx_bytes.view_of())
     }
@@ -514,7 +577,7 @@ priv fn Session.fallback_backing_full(mut s: Session, mut bfd: Option<std.os.Fd>
 
 /// Admit a single demanded object `h` from `$dir/backing` when possible using the
 /// derived sorted `$dir/backing.idx`, reusing the caller-scoped descriptor `bfd`.
-/// Verifies the frame's length prefix and `blob_id` (via `Store.admit`) before admitting.
+/// Verifies the frame's length prefix and `blob_id` (via `Forest.admit`) before admitting.
 /// Falls back to a full verified scan (disabling indexed lookup for this session and
 /// rewriting `backing.idx` on a best-effort basis when writable) when `backing.idx`
 /// is absent, stale, corrupt, misses `h`, or points to a mismatched frame or digest.
@@ -524,81 +587,12 @@ fn Session.load_backing_page(mut s: Session, mut bfd: Option<std.os.Fd>, h: bloo
         s.fallback_backing_full(mut bfd)?
         return
     }
-    let path = "${s.dir}/backing"
-    let opened_stamp: Option<std.sys.Stat> = match bfd {
-        .None => {
-            let .Some((fd, st)) = open_backing_if_present(path)? else { return }
-            let prev = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.Some(move fd))
-            close_backing_fd(move prev)
-            .Some(st)
-        }
-        .Some(raw_fd) => if s.backing_index is .Some(_) { .Some(std.sys.Fs.stat_fd(raw_fd)?) } else { .None }
-    }
-    let stale_stamp = match (opened_stamp, s.backing_index) {
-        (.Some(st), .Some(idx)) => !same_stat_stamp(st, idx.stamp)
-        _ => false
-    }
-    if stale_stamp {
-        s.fallback_backing_full(mut bfd)?
-        return
-    }
-    if s.backing_index is .None {
-        let (fd_st, meta) = match bfd {
-            .Some(raw_fd) => {
-                let st = opened_stamp ?? std.sys.Fs.stat_fd(raw_fd)?
-                let meta = read_backing_meta(raw_fd, st.len)?
-                (st, meta)
-            }
-            .None => fail DiskFault.Corrupt
-        }
-        let loaded = try_load_backing_index(s.dir, meta, fd_st.len, fd_st)?
-        if loaded is .Some(idx) {
-            s.backing_index = .Some(move idx)
-        } else {
-            s.fallback_backing_full(mut bfd)?
-            return
-        }
-    }
-    let hit: Option<(u64, u64)> = match s.backing_index {
-        .Some(idx) => {
-            if idx.lookup(h) is .Some((at, len)) &&
-                pack_frame_end(idx.backing_len) is .Some(end) &&
-                pack_payload_in_bounds(end, at, len) {
-                .Some((at, len))
-            } else {
-                .None
-            }
-        }
-        .None => .None
-    }
-    let .Some((payload_at, payload_len)) = hit else {
-        // Guard against a forged self-consistent index omitting a real entry in `backing`.
-        s.fallback_backing_full(mut bfd)?
-        return
-    }
-    let payload_opt: Option<Vec<u8>> = match bfd {
-        .Some(raw_fd) => try {
-            Option<Vec<u8>>.Some(read_backing_frame(raw_fd, payload_at, payload_len)?)
-        } catch {
-            DiskFault.Corrupt => Option<Vec<u8>>.None
-            err => fail err
-        }
-        .None => Option<Vec<u8>>.None
-    }
-    let .Some(payload) = payload_opt else {
-        // Frame length/range mismatch (stale or forged index): retry via verified full scan.
-        s.fallback_backing_full(mut bfd)?
-        return
-    }
     let was_resident = s.store.pages.has(h)
-    let admitted = (try s.store.admit(h, move payload)).is_ok()
-    if !admitted {
-        // Digest mismatch (e.g., swapped `(at, len)` locators in `backing.idx`):
-        // `Forest.admit` leaves `objects` untouched on mismatch; retry via verified full scan.
-        s.fallback_backing_full(mut bfd)?
-        return
-    }
-    if !was_resident {
-        s.backing_admitted.push(h)
+    match probe_backing_indexed_into(s.dir, .None, mut s.backing_index, mut bfd, h, mut s.store.pages)? {
+        .Missing => return
+        .Admitted => {
+            if !was_resident { s.backing_admitted.push(h) }
+        }
+        .Fallback => s.fallback_backing_full(mut bfd)?
     }
 }

@@ -9,6 +9,16 @@ namespace blood;
 pub const ASSERT_MAX_STR_BYTES: u64 = 200
 /// Bytes of matching prefix kept before a `!=` mismatch so the differing tail is visible.
 priv const ASSERT_DIFF_LEAD_BYTES: u64 = 40
+/// Framed prefix and closing sentinel emitted by `std.test.fail_msg_tag` /
+/// `std.test.assert_msg_tag` in `std/asserts.blood` so both the BIR VM and native runner print
+/// the message directly instead of a truncated `"..." != ""` comparison.
+pub const FAIL_MSG_PREFIX: str = "\x1eBLOOD_FAIL_MSG_V1\x1f"
+pub const FAIL_MSG_SUFFIX: str = "\x1e"
+/// Generous UTF-8-safe emitted byte cap for framed `fail_msg` / `assert_msg` payloads (tracks
+/// emitted bytes including 4-byte `\xHH` escapes so control-heavy or multi-MB inputs cannot
+/// blow up diagnostic/JSON buffers while keeping 2 KiB / 4 KiB / 8 KiB messages complete).
+pub const FAIL_MSG_MAX_OUT_BYTES: u64 = 16_384u64
+priv const FAIL_MSG_HEX_DIGITS: str = "0123456789abcdef"
 
 /// Quote `s` for a failure message: RFC 8259 escapes plus ASCII DEL (`0x7f`) as `\u007f`.
 /// Ordinary UTF-8 (`é`, `€`, `🚀`) stays readable when `s` has no C1 control
@@ -79,11 +89,123 @@ priv fn line_col_at(s: str, byte_at: u64) -> (u64, u64) {
     (line, col)
 }
 
+priv fn fail_msg_utf8_step(b: u8, avail: u64) -> u64 {
+    let w: u64 = if b < 0x80u8 { 1u64 }
+        else if b < 0xe0u8 { 2u64 }
+        else if b < 0xf0u8 { 3u64 }
+        else { 4u64 }
+    if w > avail { avail } else { w }
+}
+
+/// Format `msg[start..end]` as a `std.test.fail_msg` / `assert_msg` payload without `!= ""`.
+/// Escapes terminal-unsafe controls (C0 except `\t` and `\n`, DEL `0x7f`, and C1
+/// `U+0080..=U+009F`) as `\xHH` while preserving printable ASCII, quotes, backslashes, tabs,
+/// newlines, and printable UTF-8 verbatim. Enforces `FAIL_MSG_MAX_OUT_BYTES` on the emitted
+/// byte count (stopping cleanly at a UTF-8 scalar boundary) so multi-MB or control-heavy
+/// payloads cannot blow up diagnostic/JSON buffers.
+priv fn format_fail_msg_range(msg: str, start: u64, end: u64) -> str {
+    if start >= end || end > msg.len { return "" }
+    let raw_len: u64 = end - start
+    if raw_len <= FAIL_MSG_MAX_OUT_BYTES {
+        let needs_escape: bool = for i: u64 in start..end {
+            let b = msg.byte(i)
+            if (b < 32u8 && b != 9u8 && b != 10u8) || b == 0x7fu8 {
+                break true
+            }
+            if b == 0xc2u8 && i + 1u64 < end {
+                let b2 = msg.byte(i + 1u64)
+                if b2 >= 0x80u8 && b2 <= 0x9fu8 {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !needs_escape { return msg[start..end].clone() }
+    }
+    let cap: u64 = if raw_len + 16u64 < FAIL_MSG_MAX_OUT_BYTES + 64u64 {
+        raw_len + 16u64
+    } else {
+        FAIL_MSG_MAX_OUT_BYTES + 64u64
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let i: u64 = start
+    let emitted: u64 = 0u64
+    let truncated: bool = false
+    while i < end {
+        let b = msg.byte(i)
+        if b == 0xc2u8 && i + 1u64 < end {
+            let b2 = msg.byte(i + 1u64)
+            if b2 >= 0x80u8 && b2 <= 0x9fu8 {
+                if emitted + 4u64 > FAIL_MSG_MAX_OUT_BYTES {
+                    truncated = true
+                    break
+                }
+                out.push_byte(92u8)
+                out.push_byte(120u8)
+                out.push_byte(FAIL_MSG_HEX_DIGITS.byte((b2 >> 4u8).to_u64()))
+                out.push_byte(FAIL_MSG_HEX_DIGITS.byte((b2 & 15u8).to_u64()))
+                emitted = emitted + 4u64
+                i = i + 2u64
+                continue
+            }
+        }
+        if (b < 32u8 && b != 9u8 && b != 10u8) || b == 0x7fu8 {
+            if emitted + 4u64 > FAIL_MSG_MAX_OUT_BYTES {
+                truncated = true
+                break
+            }
+            out.push_byte(92u8)
+            out.push_byte(120u8)
+            out.push_byte(FAIL_MSG_HEX_DIGITS.byte((b >> 4u8).to_u64()))
+            out.push_byte(FAIL_MSG_HEX_DIGITS.byte((b & 15u8).to_u64()))
+            emitted = emitted + 4u64
+            i = i + 1u64
+        } else if b < 0x80u8 {
+            if emitted + 1u64 > FAIL_MSG_MAX_OUT_BYTES {
+                truncated = true
+                break
+            }
+            out.push_byte(b)
+            emitted = emitted + 1u64
+            i = i + 1u64
+        } else {
+            let step = fail_msg_utf8_step(b, end - i)
+            if emitted + step > FAIL_MSG_MAX_OUT_BYTES {
+                truncated = true
+                break
+            }
+            for k: u64 in 0u64..step {
+                out.push_byte(msg.byte(i + k))
+            }
+            emitted = emitted + step
+            i = i + step
+        }
+    }
+    let prefix = out.to_str() ?? ""
+    if truncated { "${prefix}… (truncated, ${raw_len} bytes total)" } else { prefix }
+}
+
+/// Sanitize and bound a raw failure message to `FAIL_MSG_MAX_OUT_BYTES` emitted bytes (UTF-8-safe),
+/// escaping C0 (except `\t`/`\n`), DEL, and C1 terminal controls as `\xHH`.
+pub fn format_fail_msg(msg: str) -> str {
+    format_fail_msg_range(msg, 0u64, msg.len)
+}
+
 /// Format a failed string comparison. Short operands keep the plain quote-diff form; a long
 /// `!=` mismatch prints the same bounded window around the first differing scalar from both
 /// strings, followed by its exact byte/line/column, so two long strings differing at the tail
 /// never print the same prefix. `op` is the relation that held instead (`!=` or `==`).
+/// Framed `std.test.fail_msg` / `assert_msg` payloads (`FAIL_MSG_PREFIX`..`FAIL_MSG_SUFFIX`)
+/// against `""` are printed directly (bounded by `FAIL_MSG_MAX_OUT_BYTES`) without `!= ""`.
 pub fn format_assert_str_cmp(lhs: str, rhs: str, op: str) -> str {
+    if op == "!=" && rhs.len == 0u64
+        && lhs.len >= FAIL_MSG_PREFIX.len + FAIL_MSG_SUFFIX.len
+        && lhs.starts_with(FAIL_MSG_PREFIX)
+        && lhs.ends_with(FAIL_MSG_SUFFIX)
+    {
+        return format_fail_msg_range(lhs, FAIL_MSG_PREFIX.len, lhs.len - FAIL_MSG_SUFFIX.len)
+    }
     if lhs.len <= ASSERT_MAX_STR_BYTES && rhs.len <= ASSERT_MAX_STR_BYTES {
         return "${quote_assert_str(lhs)} $op ${quote_assert_str(rhs)}"
     }

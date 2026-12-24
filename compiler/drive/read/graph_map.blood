@@ -306,12 +306,63 @@ priv fn k2_scan(read: K2Read, rows: Vec<u64>, hide_std: bool, want_sig: bool, wa
     scan.skipped = read.skipped
     scan
 }
+
+priv fn k2_pattern_matches_display(pat: str, display: str) -> bool {
+    if q_glob_ci(pat, display) { return true }
+    pat.contains(".") && !pat.contains("*") && !pat.ends_with(".") && q_prefix_dot_ci(pat, display)
+}
+
+@derive(Copy, Eq)
+priv enum K2PatternScope { All, NonTest, PublicNonTest }
+
+priv fn k2_is_test_decl(read: K2Read, d: K2Def) -> bool {
+    if d.tag == "test" { return true }
+    if read.decl_at.get_cloned(d.name) is .Some(at) && at < read.decls.len() {
+        return read.decls[at].is_test
+    }
+    false
+}
+
+priv fn k2_def_in_pattern_scope(read: K2Read, d: K2Def, paths: Vec<str>, file_filters: Vec<K2NormFileFilter>, scope: K2PatternScope) -> bool {
+    if paths.len() > 0 && !q_path_matches(d.path, paths) { return false }
+    if file_filters.len() > 0 && !k2_file_filter_matches(d.path, file_filters) { return false }
+    match scope {
+        .All => true
+        .NonTest => !k2_is_test_decl(read, d)
+        .PublicNonTest => !d.private && !k2_is_test_row(read, d)
+    }
+}
+
+/// Resolve raw-identifier segments in a single pattern once per query within the active file/path/
+/// visibility scope, preferring an exact verbatim match (e.g. quoted `test "r#foo"`) before
+/// falling back to `normalize_raw_ident_path`.
+priv fn k2_resolve_pattern(read: K2Read, pat: str, paths: Vec<str>, file_filters: Vec<K2NormFileFilter>, scope: K2PatternScope) -> str {
+    if pat.starts_with("#") || !pat.contains("r#") { return pat.clone() }
+    let norm = normalize_raw_ident_path(pat)
+    if norm == pat { return pat.clone() }
+    for d in read.defs {
+        if !k2_def_in_pattern_scope(read, d, paths, file_filters, scope) { continue }
+        if k2_pattern_matches_display(pat, d.display) { return pat.clone() }
+    }
+    for d in read.defs {
+        if !k2_def_in_pattern_scope(read, d, paths, file_filters, scope) { continue }
+        if k2_pattern_matches_display(norm, d.display) { return norm }
+    }
+    // Neither spelling matched inside the active filter; normalize if the canonical spelling exists
+    // elsewhere in the index (and the raw spelling does not) so private/out-of-scope misses report
+    // the same verdict as the plain spelling rather than a spurious unknown-namespace error.
+    let any_verbatim = for d in read.defs { if k2_pattern_matches_display(pat, d.display) { break true } } else { false }
+    if !any_verbatim && (for d in read.defs { if k2_pattern_matches_display(norm, d.display) { break true } } else { false }) {
+        return norm
+    }
+    pat.clone()
+}
+
 fn k2_matches_patterns(patterns: Vec<str>, d: K2Def) -> bool {
     for pat in patterns {
         if pat.starts_with("#") {
             if blood.Hash.hex(d.stem).starts_with(std.text.lower(pat[1..pat.len()])) { return true }
-        } else if q_glob_ci(pat, d.display) { return true }
-        else if pat.contains(".") && !pat.contains("*") && !pat.ends_with(".") && q_prefix_dot_ci(pat, d.display) { return true }
+        } else if k2_pattern_matches_display(pat, d.display) { return true }
     }
     false
 }
@@ -526,6 +577,15 @@ fn k2_scope_paths(defs: Vec<K2Def>, paths: Vec<str>) -> K2MapScope {
             for d in defs { if d.display == p || d.display.starts_with("$p.") { let _ = files.insert(d.path.clone()) } }
         }
         if files.len() == 0 {
+            let norm = normalize_raw_ident_path(p)
+            if norm != p {
+                for d in defs { if d.name.pkg == norm { let _ = files.insert(d.path.clone()) } }
+                if files.len() == 0 {
+                    for d in defs { if d.display == norm || d.display.starts_with("$norm.") { let _ = files.insert(d.path.clone()) } }
+                }
+            }
+        }
+        if files.len() == 0 {
             scope.paths.push(p.clone())
             scope.missing.push(p.clone())
             continue
@@ -600,18 +660,35 @@ enum K2Scoped {
     Refused { miss: blood.diag.Rendered }
 }
 
-fn k2_scope_read(read: K2Read, paths: Vec<str>, patterns: Vec<str>, fmt: blood.diag.RenderFormat) -> K2Scoped needs { std.sys.Fs } {
+priv fn k2_scope_read(read: K2Read, paths: Vec<str>, patterns: Vec<str>, files: Vec<str>, pat_scope: K2PatternScope, fmt: blood.diag.RenderFormat) -> K2Scoped needs { std.sys.Fs } {
     let had_paths = paths.len() > 0
     let had_patterns = patterns.len() > 0
-    let scope = k2_scope_paths(read.defs, paths)
+    // Preserve an existing bare `r#...` directory on disk (even when empty of indexed rows)
+    // before `k2_scope_paths` can fall back to a normalized package or namespace of another name.
+    let kept_existing_dirs: Vec<str> = []
+    let scope_in: Vec<str> = []
+    for p in paths {
+        if k2_scope_is_bare(p) && p.contains("r#") {
+            let at = if read.root == "" { p.clone() } else { "${read.root}/$p" }
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at))).ok() is .Some(st) && st.kind is .Dir {
+                kept_existing_dirs.push(p.clone())
+                continue
+            }
+        }
+        scope_in.push(p.clone())
+    }
+    let scope = k2_scope_paths(read.defs, scope_in)
+    for d in move kept_existing_dirs { scope.paths.push(move d) }
     let unknown = k2_scope_unknown(read.root, scope)
     let kept_paths: Vec<str> = if unknown.len() == 0 { scope.paths } else { [p.clone() for p in scope.paths if !unknown.contains(p)] }
+    let file_filters = k2_prepare_file_filters(files, read.root)
     let kept_patterns: Vec<str> = Vec.with_capacity<str>(patterns.len())
     for p in patterns {
-        if k2_pattern_is_dotted(p) && !k2_dotted_pattern_matches(read.defs, p) {
+        let resolved = k2_resolve_pattern(read, p, kept_paths, file_filters, pat_scope)
+        if k2_pattern_is_dotted(p) && !k2_dotted_pattern_matches(read.defs, resolved) {
             unknown.push(p.clone())
         } else {
-            kept_patterns.push(p.clone())
+            kept_patterns.push(resolved)
         }
     }
     if unknown.len() == 0 { return K2Scoped.Paths { paths: kept_paths, patterns: kept_patterns, unknown } }
@@ -786,7 +863,8 @@ fn k2_exec_query(mut read: K2Read, cmd: QueryCmd, fmt: blood.diag.RenderFormat) 
 priv fn k2_exec_query_raw(mut read: K2Read, cmd: QueryCmd, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
     match cmd {
         QueryCmd.Map { req } => {
-            let (paths, patterns, unknown) = match k2_scope_read(read, req.paths, req.patterns, fmt) {
+            let pat_scope: K2PatternScope = if k2_map_sig_only(req) { .PublicNonTest } else { .NonTest }
+            let (paths, patterns, unknown) = match k2_scope_read(read, req.paths, req.patterns, req.files, pat_scope, fmt) {
                 K2Scoped.Paths { paths, patterns, unknown } => (paths, patterns, unknown)
                 K2Scoped.Refused { miss } => return miss
             }
@@ -801,7 +879,8 @@ priv fn k2_exec_query_raw(mut read: K2Read, cmd: QueryCmd, fmt: blood.diag.Rende
             match report {
                 Option.Some(value) => {
                     let rendered = if k2_map_sig_only(scoped) && value.sigs.len() == 0 && scoped.patterns.len() > 0 {
-                        render_map_no_match(scoped.patterns, fmt)
+                        let kept_raw: Vec<str> = [p.clone() for p in req.patterns if !unknown.contains(p)]
+                        render_map_no_match(kept_raw, fmt)
                     } else {
                         render_map(value, fmt)
                     }
@@ -811,7 +890,8 @@ priv fn k2_exec_query_raw(mut read: K2Read, cmd: QueryCmd, fmt: blood.diag.Rende
             }
         }
         QueryCmd.Defs { patterns, paths, files, kind, format, all, docs } => {
-            let (scoped, scoped_patterns, unknown) = match k2_scope_read(read, paths, patterns, fmt) {
+            let pat_scope: K2PatternScope = if kind != "" && kind != "test" { .NonTest } else { .All }
+            let (scoped, scoped_patterns, unknown) = match k2_scope_read(read, paths, patterns, files, pat_scope, fmt) {
                 K2Scoped.Paths { paths, patterns, unknown } => (paths, patterns, unknown)
                 K2Scoped.Refused { miss } => return miss
             }

@@ -44,7 +44,7 @@ tiles. Every phase must see completed tiles.
   and phase from scheduled arrival to client receipt. `-` means no samples. With 64 or fewer
   responses p99 is the maximum.
 - `age_shed` and `full` split refusals by age and capacity. Admission waits for the queue
-  lock (`with_try` blocks on contention), so `busy`, the refusals left over, stays zero.
+  lock (`with` blocks on contention), so `busy`, the refusals left over, stays zero.
   `peak_queued` and `peak_oldest_ns` are maxima sampled after each offer, including the
   age probe before service resumes. `max_wait_ns` is the longest wait from enqueue to
   handler start.

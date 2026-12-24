@@ -72,6 +72,9 @@ pub struct ClosedBundle {
     test_cones: Vec<TestConeSpec> = []
     /// Per-test case plans derived from each closed test unit's report-ABI signature.
     test_case_plans: Vec<TestCasePlanRow> = []
+    /// `@export`/`@c_fn` unit ids rooted directly for native C callers (`LinkInputs.native_roots`),
+    /// seeded as live roots by target-dead pruning (`emit_target_dead_units`).
+    pub native_roots: Vec<blood.link.UnitId> = []
     /// Every definition the close read, with the digests a later patch compares.
     tracked: Vec<TrackedDef> = []
     /// The `Key.Inst` head this close stamped at: the view, the stages and the specialization
@@ -110,6 +113,11 @@ priv const RUNNER_NATIVE_TASK_SYMS: [compiler.SymbolHash; 6] = [
 priv const RUNNER_PARK_TIMEOUT_SYM: compiler.SymbolHash =
     compiler.symbol_hash(compiler.public_symbol("std.rt.park_u32_timeout"))
 
+/// `std.sync.mutex_lock_slow_inner` guards its `std.rt.park_u32_timeout` call behind
+/// `std.rt.pool_host_wait_slice_ns() != 0` (always `0` under the BIR VM).
+priv const RUNNER_MUTEX_LOCK_SLOW_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.sync.mutex_lock_slow_inner"))
+
 /// pool_scope_link keeps the host unwinder linked with a dead call. A deterministic
 /// job reaches it only at nonzero export depth, which the VM never enters. Visiting
 /// that host-only edge would silently turn fiber tests into inline native runs.
@@ -122,7 +130,7 @@ const RUNNER_SCOPE_UNLINK_SYM: compiler.SymbolHash =
     compiler.symbol_hash(compiler.public_symbol("std.rt.scope_unlink_linked"))
 
 /// One short `std.rt` label treated as a trusted in-process boundary by
-/// `is_rt_process_boundary`, with whether `fiber_case` may skip it as VM-safe.
+/// `is_rt_process_boundary`, with whether `vm_case_flags` may skip it as VM-safe.
 priv struct RtProcessBoundary {
     priv label: str
     priv vm_safe: bool
@@ -179,6 +187,24 @@ priv fn is_rt_vm_safe_process_boundary(sym: compiler.SymbolHash) -> bool {
     false
 }
 
+/// Trusted `std.rt` helpers whose own bodies execute safely in the BIR VM despite using raw
+/// runtime ops (`eval_rt_state_get`/`set` heap accounting slots or cross-unit `rt_alloc` /
+/// `root_at` bases) that the conservative intra-procedural `unit_has_vm_host_op` scan rejects.
+/// Kept outside `RT_PROCESS_BOUNDARIES` (leaving `is_rt_process_boundary` unchanged), and their
+/// callees remain traversed by both `vm_case_flags` and `root_reaches_vm_host_op`.
+priv const AUDITED_VM_HOST_OP_SYMS: [compiler.SymbolHash; 3] = [
+    compiler.symbol_hash(compiler.public_symbol("std.rt.cell_alloc_aligned")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.cell_free_aligned")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.pool_host_wait_slice_ns")),
+]
+
+fn is_audited_vm_host_op_helper(sym: compiler.SymbolHash) -> bool {
+    for s in AUDITED_VM_HOST_OP_SYMS {
+        if s == sym { return true }
+    }
+    false
+}
+
 priv fn runner_sym_in_6(syms: [compiler.SymbolHash; 6], h: compiler.SymbolHash) -> bool {
     for i in 0..6 {
         if syms[i] == h { return true }
@@ -189,37 +215,95 @@ priv fn runner_sym_in_6(syms: [compiler.SymbolHash; 6], h: compiler.SymbolHash) 
 /// Facts needed by the VM dispatch rule, independent of a closed module.
 pub struct FiberNode { id: blood.link.UnitId, ccall: bool, callees: Vec<blood.Hash> }
 
+/// VM-execution eligibility facts gathered by walking a test root's reachable non-runtime calls.
+@derive(Eq, Copy)
+pub struct VmCaseFlags {
+    uses_fibers: bool = false
+    vm_safe: bool = false
+}
+
 pub fn fiber_hook(id: blood.link.UnitId) -> bool {
     let .Symbol { sym } = id else { return false }
     for s in RUNNER_FIBER_SYMS { if s == sym { break true } } else { false }
 }
 
-/// Follow only program edges. A guarded host path does not make a VM
-/// case native; an actual host call or a native scheduler anywhere does.
-pub fn fiber_case(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtime: Set<blood.Hash>) -> bool {
+/// Runtime boundaries skipped for `fiber_case` traversal parity (guarded in fiber/task callers)
+/// that are NOT unconditionally VM-safe when called directly by a non-fiber taped test.
+fn is_fiber_only_boundary(sym: compiler.SymbolHash) -> bool {
+    sym == RUNNER_PARK_TIMEOUT_SYM || sym == RUNNER_SCOPE_LINK_SYM || sym == RUNNER_SCOPE_UNLINK_SYM
+}
+
+/// Runtime symbols where `vm_case_flags` stops walking without rejecting VM eligibility.
+fn is_vm_safe_boundary(sym: compiler.SymbolHash) -> bool {
+    is_rt_vm_safe_process_boundary(sym)
+}
+
+/// Whether `parent -> child` is the guarded `std.rt.park_u32_timeout` call inside
+/// `std.sync.mutex_lock_slow_inner`, which only runs when `std.rt.pool_host_wait_slice_ns()`
+/// returns non-zero (always `0` under the BIR VM, where `ROOT_POOL_PAGE` stays `0`). Skipping
+/// only this edge (without marking `child` visited) rejects any unguarded call to
+/// `park_u32_timeout` in the same graph regardless of traversal order.
+fn is_guarded_park_timeout_edge(parent: blood.link.UnitId, child: blood.Hash, nodes: Map<blood.Hash, FiberNode>) -> bool {
+    let .Symbol { sym: psym } = parent else { return false }
+    if psym != RUNNER_MUTEX_LOCK_SLOW_SYM { return false }
+    match nodes.get_view(child) {
+        .Some(cn) => cn.id is .Symbol { sym: csym } && csym == RUNNER_PARK_TIMEOUT_SYM
+        .None => false
+    }
+}
+
+/// Follow only program edges to record fiber use and VM safety. Callers must populate `nodes`
+/// with every reachable non-runtime unit.
+///
+/// `runtime` holds implicit/bound runtime roots whose bodies are skipped (not recursed into).
+/// `host_runtime` holds host-only runtime roots (such as `std.rt.monotonic_ns`, `std.rt.wall_ns`,
+/// `std.rt.arg_at`, and `std.rt.print_*`): reaching one (as `root` or as an edge `child`, whether
+/// or not it is in `runtime`) clears `vm_safe` while leaving `uses_fibers` unchanged, so guarded
+/// fiber tests (such as `std.sync.wait_any`) keep `uses_fibers: true` while non-fiber taped tests
+/// refuse host calls at selection time instead of failing with a VM gap. Fiber-only boundaries
+/// (`std.rt.park_u32_timeout` outside the guarded `mutex_lock_slow_inner` edge,
+/// `std.rt.pool_scope_link`, and `std.rt.scope_unlink_linked`) are still skipped for `fiber_case`
+/// traversal parity but clear `vm_safe` when reached.
+///
+/// An absent `root` fails closed with `VmCaseFlags {}`; a dangling non-runtime `child` absent from
+/// `nodes` clears `vm_safe` while leaving `uses_fibers` parity with `fiber_case`.
+pub fn vm_case_flags(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtime: Set<blood.Hash>, host_runtime: Set<blood.Hash>) -> VmCaseFlags {
+    let _ = nodes.get_view(root) ?? return VmCaseFlags {}
     let seen = Set.new<blood.Hash>()
     let work: Vec<blood.Hash> = [root]
     let fibers = false
+    let saw_host = host_runtime.contains(root)
     loop {
         let hash = work.pop() ?? break
         if !seen.insert(hash) { continue }
-        let node = nodes.get_view(hash) ?? continue
+        let .Some(node) = nodes.get_view(hash) else { saw_host = true; continue }
         if node.id is .Symbol { sym } {
             // Only skip the VM-safe runtime boundaries here: `rt_alloc`/`rt_free` are intercepted
             // in `vm_fibers`, `pool_block_hint` returns when idle, `lockdep_dispatch` and
             // `det_sched_dispatch` are pure no-ops under the BIR VM (`std.perf.steps() != 0`). `enter_blocking` and
             // `exit_blocking` also return immediately under the BIR VM (`std.perf.steps() != 0`,
-            // and never map `ROOT_POOL_PAGE`). String allocators need an ABI check
-            // in prepare_unit; this symbol-only walk still follows their callees.
-            if sym == RUNNER_PARK_TIMEOUT_SYM || sym == RUNNER_SCOPE_LINK_SYM || sym == RUNNER_SCOPE_UNLINK_SYM ||
-                is_rt_vm_safe_process_boundary(sym) { continue }
-            if runner_sym_in_6(RUNNER_NATIVE_TASK_SYMS, sym) { return false }
+            // and never map `ROOT_POOL_PAGE`). `str_with_capacity` and `str_reserve` stay
+            // conservatively `vm_safe: false` in `RT_PROCESS_BOUNDARIES` (string allocators need an
+            // ABI check in `prepare_unit`, so this symbol-only walk still follows their callees).
+            // Fiber-only boundaries still stop traversal for `fiber_case` parity but clear `vm_safe`
+            // when reached.
+            if is_vm_safe_boundary(sym) { continue }
+            if is_fiber_only_boundary(sym) { saw_host = true; continue }
+            if runner_sym_in_6(RUNNER_NATIVE_TASK_SYMS, sym) { return VmCaseFlags {} }
             if fiber_hook(node.id) { fibers = true }
         }
-        if node.ccall { return false }
-        for child in node.callees { if !runtime.contains(child) { work.push(child) } }
+        if node.ccall { return VmCaseFlags {} }
+        for child in node.callees {
+            if host_runtime.contains(child) { saw_host = true }
+            if !runtime.contains(child) && !is_guarded_park_timeout_edge(node.id, child, nodes) { work.push(child) }
+        }
     }
-    fibers
+    VmCaseFlags { uses_fibers: fibers, vm_safe: !saw_host }
+}
+
+/// Whether a test root reaches a fiber hook on its non-runtime call graph.
+pub fn fiber_case(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtime: Set<blood.Hash>) -> bool {
+    vm_case_flags(root, nodes, runtime, Set.new<blood.Hash>()).uses_fibers
 }
 
 pub const FN_SHARD_COUNT: u32 = 128u32

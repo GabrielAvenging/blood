@@ -195,6 +195,14 @@ priv fn Client.record_closed(mut c: Client, is_application: bool, code: u64, rea
     }
 }
 
+priv fn Client.emit_closed_once(mut c: Client, is_application: bool, code: u64) {
+    let (emit_app, emit_code) = match c.conn_closed {
+        .Some((a, cd, _)) => (a, cd),
+        .None => (is_application, code),
+    }
+    state_emit_closed_once(mut c.state, emit_app, emit_code)
+}
+
 priv fn Client.ensure_open(c: Client) needs { quic.Native } fails { Error } {
     if c.is_closed() {
         fail c.closed_error()
@@ -269,12 +277,14 @@ priv fn Client.write_stream_bytes(
     let raw = stream_id.raw()
     if state_has_pending_tx(c.state, raw) {
         state_queue_stream_tx(mut c.state, raw, data, fin)
+        if fin { state_note_stream_tx_fin(mut c.state, raw) }
         let _ = c.flush_one_pending(stream_id)
         return
     }
     if data.len() == 0u64 {
         if fin {
             let _ = c.qcli.stream_write(stream_id, b"", true) catch { e => fail map_quic_err(e) }
+            state_note_stream_tx_fin(mut c.state, raw)
         }
         return
     }
@@ -282,6 +292,7 @@ priv fn Client.write_stream_bytes(
     if n < data.len() {
         state_queue_stream_tx(mut c.state, raw, data[n..data.len()], fin)
     }
+    if fin { state_note_stream_tx_fin(mut c.state, raw) }
 }
 
 priv fn Client.flush_one_pending(mut c: Client, stream_id: quic.StreamId) -> bool needs { quic.Native } {
@@ -333,10 +344,8 @@ priv fn Client.apply_actions(mut c: Client) -> bool needs { quic.Native, std.sys
             }
             .CloseConn { error_code, reason } => {
                 c.qcli.send_close(error_code, reason)
-                if c.conn_closed is .None {
-                    c.conn_closed = .Some((true, error_code, reason.clone()))
-                }
-                c.state.events.push(.Closed { is_application: true, code: error_code })
+                c.record_closed(true, error_code, reason)
+                c.emit_closed_once(true, error_code)
             }
         }
     }
@@ -402,7 +411,7 @@ priv fn Client.pump_events(mut c: Client) -> bool needs { quic.Native, std.sys.N
                         .None => c.conn_closed = .Some((is_application, code, "QUIC connection closed")),
                     }
                 }
-                c.state.events.push(.Closed { is_application, code })
+                c.emit_closed_once(is_application, code)
             }
             _ => ()
         }
@@ -522,6 +531,15 @@ pub fn Client.recycle_buf(mut c: Client, move buf: std.bytes.Bytes) {
     c.state.recycle_buf(move buf)
 }
 
+priv fn Client.abort_unsent_stream(mut c: Client, sid: quic.StreamId) needs { quic.Native, std.sys.Net, std.sys.Clock } {
+    if state_abort_unsent_stream(mut c.state, sid, c.is_closed()) {
+        let _ = c.flush_control_streams()
+        let _ = c.apply_actions()
+    } else if c.state.is_protocol_closed() {
+        let _ = c.apply_actions()
+    }
+}
+
 /// Opens a request stream and queues `HEADERS` (with optional `end_stream`).
 ///
 /// If the newly opened stream exceeds the peer's `GOAWAY` ID, cancellation (`RESET_STREAM`/`STOP_SENDING`)
@@ -539,11 +557,7 @@ pub fn Client.send_headers(
     match c.state.peer_goaway_id() {
         .Some(gid) => {
             if sid.raw() >= gid {
-                c.state.cancel_stream(sid, ERR_REQUEST_CANCELLED)
-                if !c.is_closed() {
-                    let _ = c.flush_control_streams()
-                }
-                let _ = c.apply_actions()
+                c.abort_unsent_stream(sid)
                 fail Error.GoAway { id: gid }
             }
         }
@@ -560,9 +574,7 @@ pub fn Client.send_headers(
     } catch { e => .Err(e) }
     c.state.frame_scratch = move fbuf
     if res is .Err(e) {
-        if c.state.is_protocol_closed() {
-            let _ = c.apply_actions()
-        }
+        c.abort_unsent_stream(sid)
         fail e
     }
     c.active_streams.insert(sid.raw(), 1u8)
@@ -647,11 +659,7 @@ pub fn Client.send_request_bytes(
     match c.state.peer_goaway_id() {
         .Some(gid) => {
             if sid.raw() >= gid {
-                c.state.cancel_stream(sid, ERR_REQUEST_CANCELLED)
-                if !c.is_closed() {
-                    let _ = c.flush_control_streams()
-                }
-                let _ = c.apply_actions()
+                c.abort_unsent_stream(sid)
                 fail Error.GoAway { id: gid }
             }
         }
@@ -666,25 +674,30 @@ pub fn Client.send_request_bytes(
     } catch { e => .Err(e) }
     if enc_res is .Err(e) {
         c.state.frame_scratch = move fbuf
-        if c.state.is_protocol_closed() {
-            let _ = c.apply_actions()
-        }
+        c.abort_unsent_stream(sid)
         fail e
     }
-    if body.len() > 0u64 && body.len() <= COALESCE_BODY_MAX {
-        let _ = encode_data_frame(body, mut fbuf)?
-        let _ = c.flush_control_streams()
-        c.write_stream_bytes(sid, fbuf.view_of(), true)?
-    } else if body.len() == 0u64 {
-        let _ = c.flush_control_streams()
-        c.write_stream_bytes(sid, fbuf.view_of(), true)?
-    } else {
-        let _ = encode_frame_header(FRAME_DATA, body.len(), mut fbuf)?
-        let _ = c.flush_control_streams()
-        c.write_stream_bytes(sid, fbuf.view_of(), false)?
-        c.write_stream_bytes(sid, body, true)?
-    }
+    let send_res: Result<(), Error> = try {
+        if body.len() > 0u64 && body.len() <= COALESCE_BODY_MAX {
+            let _ = encode_data_frame(body, mut fbuf)?
+            let _ = c.flush_control_streams()
+            c.write_stream_bytes(sid, fbuf.view_of(), true)?
+        } else if body.len() == 0u64 {
+            let _ = c.flush_control_streams()
+            c.write_stream_bytes(sid, fbuf.view_of(), true)?
+        } else {
+            let _ = encode_frame_header(FRAME_DATA, body.len(), mut fbuf)?
+            let _ = c.flush_control_streams()
+            c.write_stream_bytes(sid, fbuf.view_of(), false)?
+            c.write_stream_bytes(sid, body, true)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
     c.state.frame_scratch = move fbuf
+    if send_res is .Err(e) {
+        c.abort_unsent_stream(sid)
+        fail e
+    }
     c.active_streams.insert(sid.raw(), 1u8)
     sid
 }
@@ -717,11 +730,7 @@ pub fn Client.send_request(
     match c.state.peer_goaway_id() {
         .Some(gid) => {
             if sid.raw() >= gid {
-                c.state.cancel_stream(sid, ERR_REQUEST_CANCELLED)
-                if !c.is_closed() {
-                    let _ = c.flush_control_streams()
-                }
-                let _ = c.apply_actions()
+                c.abort_unsent_stream(sid)
                 fail Error.GoAway { id: gid }
             }
         }
@@ -737,19 +746,25 @@ pub fn Client.send_request(
     } catch { e => .Err(e) }
     if enc_res is .Err(e) {
         c.state.frame_scratch = move fbuf
-        if c.state.is_protocol_closed() {
-            let _ = c.apply_actions()
-        }
+        c.abort_unsent_stream(sid)
         fail e
     }
-    if body_v.len() > 0u64 {
-        let _ = encode_frame_header(FRAME_DATA, body_v.len(), mut fbuf)?
-        let _ = c.flush_control_streams()
-        c.write_stream_bytes(sid, fbuf.view_of(), false)?
-        c.write_stream_bytes(sid, body_v, false)?
-    } else {
-        let _ = c.flush_control_streams()
-        c.write_stream_bytes(sid, fbuf.view_of(), false)?
+    let body_res: Result<(), Error> = try {
+        if body_v.len() > 0u64 {
+            let _ = encode_frame_header(FRAME_DATA, body_v.len(), mut fbuf)?
+            let _ = c.flush_control_streams()
+            c.write_stream_bytes(sid, fbuf.view_of(), false)?
+            c.write_stream_bytes(sid, body_v, false)?
+        } else {
+            let _ = c.flush_control_streams()
+            c.write_stream_bytes(sid, fbuf.view_of(), false)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if body_res is .Err(e) {
+        c.state.frame_scratch = move fbuf
+        c.abort_unsent_stream(sid)
+        fail e
     }
     let tr_res: Result<(), Error> = try {
         fbuf.clear()
@@ -758,14 +773,19 @@ pub fn Client.send_request(
     } catch { e => .Err(e) }
     if tr_res is .Err(e) {
         c.state.frame_scratch = move fbuf
-        if c.state.is_protocol_closed() {
-            let _ = c.apply_actions()
-        }
+        c.abort_unsent_stream(sid)
         fail e
     }
     let _ = c.flush_control_streams()
-    c.write_stream_bytes(sid, fbuf.view_of(), true)?
+    let end_res: Result<(), Error> = try {
+        c.write_stream_bytes(sid, fbuf.view_of(), true)?
+        .Ok(())
+    } catch { e => .Err(e) }
     c.state.frame_scratch = move fbuf
+    if end_res is .Err(e) {
+        c.abort_unsent_stream(sid)
+        fail e
+    }
     c.active_streams.insert(sid.raw(), 1u8)
     sid
 }
@@ -915,6 +935,57 @@ priv fn Client.fold_response_events(mut c: Client) -> bool {
     canceled
 }
 
+priv fn client_recv_wait_ms(now_ns: u64, deadline_ns: u64) -> Option<u64> {
+    if now_ns >= deadline_ns { return .None }
+    let rem_ms = (deadline_ns - now_ns) / 1_000_000u64
+    .Some(if rem_ms > 20u64 { 20u64 } else if rem_ms == 0u64 { 1u64 } else { rem_ms })
+}
+
+priv fn client_take_ready_outcome(
+    mut completed: std.SecureMap<u64, Response>,
+    mut oversized_streams: std.SecureMap<u64, u8>,
+    mut reset_streams: std.SecureMap<u64, u64>,
+    mut active_streams: std.SecureMap<u64, u8>,
+    raw: u64,
+) -> Option<Result<Response, Error>> {
+    if completed.remove(raw) is .Some(resp) {
+        let _ = active_streams.remove(raw)
+        return .Some(.Ok(move resp))
+    }
+    if oversized_streams.remove(raw) is .Some(_) {
+        let _ = active_streams.remove(raw)
+        let _ = reset_streams.remove(raw)
+        return .Some(.Err(.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "response body exceeds max_body_size" }))
+    }
+    if reset_streams.remove(raw) is .Some(code) {
+        let _ = active_streams.remove(raw)
+        return .Some(.Err(.StreamReset { stream_id: raw, code }))
+    }
+    .None
+}
+
+priv fn Client.take_stream_outcome(
+    mut c: Client,
+    raw: u64,
+) -> Option<Result<Response, Error>> needs { quic.Native, std.sys.Net, std.sys.Clock } {
+    if client_take_ready_outcome(
+        mut c.completed,
+        mut c.oversized_streams,
+        mut c.reset_streams,
+        mut c.active_streams,
+        raw,
+    ) is .Some(outcome) {
+        return .Some(move outcome)
+    }
+    if c.is_closed() {
+        if c.state.is_protocol_closed() {
+            let _ = c.apply_actions()
+        }
+        return .Some(.Err(c.closed_error()))
+    }
+    .None
+}
+
 /// Drives the client until the complete `Response` for `stream_id` arrives (or `timeout_ms` elapses).
 ///
 /// Safe to call with multiplexed / pipelined requests in any order.
@@ -924,7 +995,7 @@ pub fn Client.recv_response(
     timeout_ms: u64,
 ) -> Response needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let raw = stream_id.raw()
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
     loop {
         let _ = c.fold_response_events()
         let ctrl_queued = if !c.is_closed() { c.flush_control_streams() } else { false }
@@ -939,34 +1010,29 @@ pub fn Client.recv_response(
                 .Err(e) => { flush_err = .Some(map_quic_err(e)) }
             }
         }
-        if c.completed.remove(raw) is .Some(resp) {
-            let _ = c.active_streams.remove(raw)
-            return resp
-        }
-        if c.oversized_streams.remove(raw) is .Some(_) {
-            let _ = c.active_streams.remove(raw)
-            let _ = c.reset_streams.remove(raw)
-            fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "response body exceeds max_body_size" }
-        }
-        if c.reset_streams.remove(raw) is .Some(code) {
-            let _ = c.active_streams.remove(raw)
-            fail Error.StreamReset { stream_id: raw, code }
-        }
-        if c.is_closed() {
-            if c.state.is_protocol_closed() {
-                let _ = c.apply_actions()
-            }
-            fail c.closed_error()
+        match c.take_stream_outcome(raw) {
+            .Some(.Ok(resp)) => return move resp
+            .Some(.Err(e)) => fail e
+            .None => ()
         }
         if flush_err is .Some(e) { fail e }
-        let now = std.sys.Clock.now()
-        if now >= deadline { fail Error.Timeout }
-        let rem_ms = (deadline - now) / 1_000_000u64
-        let wait_ms = if rem_ms > 20u64 { 20u64 } else if rem_ms == 0u64 { 1u64 } else { rem_ms }
+        let .Some(wait_ms) = client_recv_wait_ms(std.sys.Clock.now(), deadline) else { fail .Timeout }
         match (try c.drive_once(wait_ms)) {
             .Ok(()) => ()
             .Err(.Closed { is_application, code, reason }) => c.record_closed(is_application, code, reason)
-            .Err(e) => fail e
+            .Err(e) => {
+                if c.fold_response_events() {
+                    if !c.is_closed() {
+                        let _ = c.flush_control_streams()
+                    }
+                    let _ = c.apply_actions()
+                }
+                match c.take_stream_outcome(raw) {
+                    .Some(.Ok(resp)) => return move resp
+                    .Some(.Err(term)) => fail term
+                    .None => fail e
+                }
+            }
         }
     }
 }
@@ -1057,6 +1123,9 @@ pub fn Client.send_datagram(
     c.ensure_open_draining()?
     if !c.state.datagrams_enabled() {
         fail Error.InvalidState { detail: "HTTP/3 datagrams not negotiated by both peers" }
+    }
+    if !state_can_send_datagram(c.state, stream_id) {
+        fail Error.InvalidState { detail: "HTTP/3 datagrams require an active send-open Extended CONNECT stream" }
     }
     c.state.frame_scratch.clear()
     let fbuf = std.mem.take(mut c.state.frame_scratch)
@@ -1152,6 +1221,9 @@ pub fn Server.next_event(mut s: Server) -> Option<ServerEvent> {
     if s.event_head >= s.events.len() {
         s.events.clear()
         s.event_head = 0u64
+    } else if s.event_head >= 64u64 && s.event_head * 2u64 >= s.events.len() {
+        s.events.drop_front(s.event_head)
+        s.event_head = 0u64
     }
     .Some(ev)
 }
@@ -1188,12 +1260,14 @@ priv fn write_stream_qsrv(
     let raw = stream_id.raw()
     if state_has_pending_tx(st, raw) {
         state_queue_stream_tx(mut st, raw, data, fin)
+        if fin { state_note_stream_tx_fin(mut st, raw) }
         flush_one_pending_qsrv(mut qsrv, conn_id, mut st, stream_id)
         return
     }
     if data.len() == 0u64 {
         if fin {
             qsrv.stream_finish(conn_id, stream_id) catch { e => fail map_quic_err(e) }
+            state_note_stream_tx_fin(mut st, raw)
         }
         return
     }
@@ -1201,6 +1275,7 @@ priv fn write_stream_qsrv(
     if n < data.len() {
         state_queue_stream_tx(mut st, raw, data[n..data.len()], fin)
     }
+    if fin { state_note_stream_tx_fin(mut st, raw) }
 }
 
 priv fn flush_one_pending_qsrv(
@@ -1546,7 +1621,7 @@ pub fn Server.send_headers(
     headers: Vec<Header>,
     end_stream: bool,
 ) needs { quic.Native } fails { Error } {
-    let _ = validate_response_headers(headers)?
+    let meta = validate_response_headers(headers)?
     let .Some(st) = s.conns.remove(conn_id) else {
         fail Error.InvalidState { detail: "unknown HTTP/3 server connection ($conn_id)" }
     }
@@ -1564,6 +1639,7 @@ pub fn Server.send_headers(
         st.encode_headers_into(stream_id, headers, mut fbuf)?
         flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
         write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), end_stream)?
+        state_note_response_status(mut st, stream_id.raw(), meta.status)
         .Ok(())
     } catch { e => .Err(e) }
     st.frame_scratch = move fbuf
@@ -1664,17 +1740,16 @@ pub fn Server.send_response_bytes(
     let fbuf = std.mem.take(mut st.frame_scratch)
     let res: Result<(), Error> = try {
         state_encode_response_headers(mut st, stream_id, status, headers, mut fbuf)?
-        if body.len() > 0u64 && body.len() <= COALESCE_BODY_MAX {
+        let single_write = body.len() <= COALESCE_BODY_MAX
+        if body.len() > 0u64 && single_write {
             let _ = encode_data_frame(body, mut fbuf)?
-            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
-            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), true)?
-        } else if body.len() == 0u64 {
-            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
-            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), true)?
-        } else {
+        } else if body.len() > 0u64 {
             let _ = encode_frame_header(FRAME_DATA, body.len(), mut fbuf)?
-            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
-            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), false)?
+        }
+        flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+        write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), single_write)?
+        state_note_response_status(mut st, stream_id.raw(), status)
+        if !single_write {
             write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, body, true)?
         }
         .Ok(())
@@ -1715,12 +1790,12 @@ pub fn Server.send_response(
         state_encode_response_headers(mut st, stream_id, resp.status, resp.headers, mut fbuf)?
         if body_v.len() > 0u64 {
             let _ = encode_frame_header(FRAME_DATA, body_v.len(), mut fbuf)?
-            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
-            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), false)?
+        }
+        flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+        write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), false)?
+        state_note_response_status(mut st, stream_id.raw(), resp.status)
+        if body_v.len() > 0u64 {
             write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, body_v, false)?
-        } else {
-            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
-            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), false)?
         }
         fbuf.clear()
         st.encode_headers_into(stream_id, resp.trailers, mut fbuf)?
@@ -1805,6 +1880,10 @@ pub fn Server.send_datagram(
     if !st.datagrams_enabled() {
         s.finish_conn_state(conn_id, move st)
         fail Error.InvalidState { detail: "HTTP/3 datagrams not negotiated by both peers" }
+    }
+    if !state_can_send_datagram(st, stream_id) {
+        s.finish_conn_state(conn_id, move st)
+        fail Error.InvalidState { detail: "HTTP/3 datagrams require an active send-open Extended CONNECT stream" }
     }
     st.frame_scratch.clear()
     let fbuf = std.mem.take(mut st.frame_scratch)

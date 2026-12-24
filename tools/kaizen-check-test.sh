@@ -127,8 +127,8 @@ expect_ok_grep "60 files warns and passes --strict" "pkg/foo (60)" --strict
 new_repo
 add_files "$repo" "pkg/foo" 40 "item"
 mkdir -p "$repo/pkg/foo/tests" "$repo/pkg/foo/std_tests" "$repo/pkg/foo/examples" "$repo/pkg/foo/refusals"
+: > "$repo/workspace.blood"
 : > "$repo/pkg/foo/package.blood"
-: > "$repo/pkg/foo/workspace.blood"
 : > "$repo/pkg/foo/tests.blood"
 : > "$repo/pkg/foo/dup_a_tests.blood"
 : > "$repo/pkg/foo/dup_b_tests.blood"
@@ -2585,7 +2585,7 @@ pub struct BirEnumDef {
 }
 BLOOD
     cat > "$_r/compiler/llvm/llvm_unit_input.blood" <<'BLOOD'
-pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false }
+pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false, switch_arm_inline: bool = false }
 pub struct UnitConstRef {
     def: u32, const_sym: UnitSym, ty: u32, static_text: Option<str> = Option<str>.None,
     baked_bufs: Vec<UnitBakedBuf> = [],
@@ -2600,8 +2600,8 @@ BLOOD
 new_repo
 write_el_base_pins "$repo"
 git -C "$repo" add compiler
-expect_ok_grep "Check #15 passes on pinned 8 structs (54 fields) with comments/strings/attrs/decoys" \
-    "ok   base-src.v1 remap struct pins (8 struct(s), 54 field(s) in declaration order)" --strict
+expect_ok_grep "Check #15 passes on pinned 8 structs (55 fields) with comments/strings/attrs/decoys" \
+    "ok   base-src.v1 remap struct pins (8 struct(s), 55 field(s) in declaration order)" --strict
 
 # Single target file without base.blood is checked independently.
 new_repo
@@ -2807,13 +2807,20 @@ expect_fail_grep "Check #16 scans shipped std/sub/foo_bench.blood" \
 
 new_repo
 mkdir -p "$repo/std/tests" "$repo/std/sub/tests"
-for p in std/a_tests.blood std/a_test.blood std/a_spec.blood std/tests.blood std/tests/a.blood std/sub/tests/a.blood std/package.blood std/workspace.blood; do
+for p in std/a_tests.blood std/a_test.blood std/a_spec.blood std/tests.blood std/tests/a.blood std/sub/tests/a.blood std/package.blood std/sub/package.blood; do
     printf 'namespace std;\ntest "excluded" {}\n' > "$repo/$p"
 done
 printf 'namespace std;\npub fn ok() -> u64 { 1 }\n' > "$repo/std/keep.blood"
 git -C "$repo" add std
 expect_ok_grep "Check #16 excludes is_test_file_path and manifest_data_file paths" \
     "ok   no inline test declarations in shipped std/ (1 file(s))" --strict
+
+new_repo
+mkdir -p "$repo/std"
+printf 'namespace std;\ntest "ws inline" {}\n' > "$repo/std/workspace.blood"
+git -C "$repo" add std
+expect_fail_grep "Check #16 scans shipped std/workspace.blood" \
+    "std/workspace.blood:2: inline test declaration in shipped std/ (move to *_tests.blood)" --strict
 
 new_repo
 mkdir -p "$repo/std/sys/poll"

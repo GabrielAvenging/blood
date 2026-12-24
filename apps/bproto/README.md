@@ -23,14 +23,13 @@ verifies a generated tree byte for byte against the schemas and manifest.
 - `--descriptor-set FILE` reads a binary `FileDescriptorSet` instead of `.proto` operands and
   cannot be combined with `<files...>`.
 - `--prune` on `generate` allows replacing a manifest-owned schema set: stale generated
-  outputs listed in the old `bproto.manifest` are deleted only when they still carry the generated
-  header matching the manifest's recorded source SHA-256 and match byte-exact regeneration from
-  the old schema. Verification fails closed: every old manifest source and loaded import must be
-  present, unchanged, and tracked by the manifest, the old schema must rebuild, and every orphan
-  must be produced by that rebuild; any missing, modified, or untracked source/import, rebuild
-  failure, or unverifiable orphan refuses the whole prune with an error and deletes nothing.
-  Hand-edited files are refused, case-only aliases of the same existing file on case-insensitive
-  filesystems are never treated as orphans, and untracked files are never deleted.
+  outputs must have a generated header matching the source SHA-256 in the old `bproto.manifest`.
+  For source inputs, each stale file must match a rebuild of the old schema. Every source and
+  import in that rebuild must be present, unchanged, and tracked. When both runs use descriptor
+  sets, pruning checks each output's SHA-256 from the old manifest and the output path derived
+  from the schema name. The old descriptor set can be replaced.
+  For an older descriptor manifest without output hashes, regenerate with the original set
+  once before pruning. Hand edits or unverifiable files stop the whole prune before writes.
 - `export` emits canonical, sorted `.proto` text for the requested operands (or all files in a
   `--descriptor-set`) under `--out`; `--edition` selects `proto3` or `2024` syntax.
   `--descriptor-out FILE` also writes a deterministic binary `FileDescriptorSet`, and
@@ -60,10 +59,8 @@ existing directory or absent, never a file. `generate` refuses a malformed manif
 whose source/output row set differs from the generated set without `--prune`, stale generated
 files, output/input collisions (including descriptor inputs and prefix collisions between output
 paths), and untracked files whose bytes differ. `--prune` deletes verified manifest-owned orphans
-only after the new outputs and manifest are written, and fails closed (refusing the prune and
-deleting nothing) if old sources or imports are missing, modified, untracked, or the old schema
-cannot be rebuilt; it also refuses hand-edited, unverifiable, or untracked files and never treats
-a case-only alias of the same existing file on a case-insensitive filesystem as an orphan.
+only after the new outputs and manifest are written. Untracked files and case-only aliases of
+the same existing file on a case-insensitive filesystem are never pruned.
 Identical untracked files are accepted only before a manifest exists. `export` refuses unsafe
 descriptor paths and equal, nested, or aliased collisions between `--descriptor-out`, the output
 directory, inputs, outputs, and the manifest.

@@ -955,10 +955,20 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
     if (base) {
         // Registered and made: nothing more to choose.
     } else if (face == FACE_MONO) {
-        // The system's fixed-pitch UI face (SF Mono): CTFontCreateWithName never answers NULL for
-        // a name it lacks, it substitutes a proportional face, so a name lookup is no fallback.
+        // monospacedSystemFontOfSize:weight: resolves to SF Mono (.AppleSystemUIFontMonospaced-Regular).
+        // CoreText's fixed-pitch UI font resolves to Menlo on macOS, so use it only as a fallback.
+        // CTFontCreateWithName never answers NULL for a name it lacks: it substitutes another face.
         system_face = true;
-        base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
+        @autoreleasepool {
+#if TARGET_OS_IOS
+            UIFont *mono = [UIFont monospacedSystemFontOfSize:pt weight:UIFontWeightRegular];
+            if (mono) base = (__bridge_retained CTFontRef)mono;
+#else
+            NSFont *mono = [NSFont monospacedSystemFontOfSize:pt weight:NSFontWeightRegular];
+            if (mono) base = (__bridge_retained CTFontRef)mono;
+#endif
+        }
+        if (!base) base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
         if (!base) base = CTFontCreateWithName(CFSTR("Menlo-Regular"), pt, NULL);
     } else if (face == FACE_LIGHT) {
         system_face = true;
@@ -1234,7 +1244,8 @@ static uint16_t txb_size_milli(float size_pt) {
 }
 
 // CoreText ascent, descent (positive), leading and cap height in points of slot `face` at
-// exactly `size_pt`, from the same CTFont TextRun drawing uses. No Objective-C objects.
+// exactly `size_pt`, from the same CTFont TextRun drawing uses (unbound FACE_MONO drains its own
+// autorelease pool on a cache miss).
 bool ui_metal_font_metrics(UiMetal *m, float size_pt, uint32_t face, float out[4]) {
     if (!m || !out) return false;
     uint16_t sm = txb_size_milli(size_pt);
@@ -2232,6 +2243,19 @@ bool ui_metal_test_cached_frame_probe(UiMetal *m, double *out_trunc_w) {
     return ok;
 }
 uint32_t ui_metal_test_size_milli(float size_pt) { return (uint32_t)txb_size_milli(size_pt); }
+
+bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap) {
+    if (!m || !out || out_cap == 0u) return false;
+    uint16_t sm = txb_size_milli(size_pt);
+    if (sm == 0u) return false;
+    CTFontRef font = copy_font(m, sm, FACE_MONO);
+    if (!font) return false;
+    CFStringRef name = CTFontCopyPostScriptName(font);
+    bool ok = name && CFStringGetCString(name, out, (CFIndex)out_cap, kCFStringEncodingUTF8);
+    if (name) CFRelease(name);
+    CFRelease(font);
+    return ok;
+}
 
 // Vertical bounds centres (points relative to baseline) of the shaped colon and digit zero of
 // `0:` in FACE_TABULAR_MONO at `size_pt`, for the rolling-timer alignment smoke assert.
@@ -4695,9 +4719,15 @@ static id<MTLLibrary> source_library(id<MTLDevice> dev, const char *msl_src, siz
     }
     NSError *err = nil;
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    // Older SDKs do not declare mathMode or MTLMathModeSafe, even when the deployment target
+    // and running OS support them.
+#if (TARGET_OS_IOS && defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) \
+    || (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000)
     if (@available(macOS 15.0, iOS 18.0, *)) {
         opts.mathMode = MTLMathModeSafe;
-    } else {
+    } else
+#endif
+    {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         opts.fastMathEnabled = NO;

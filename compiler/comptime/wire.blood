@@ -28,6 +28,247 @@ priv const WIRE_NODE_COST: u64 = 256u64
 priv const WIRE_FIELD_COST: u64 = 64u64
 priv const WIRE_ITEM_COST: u64 = 8u64
 
+/// Static lower bound on the two native result-bridge budgets: `decode` mirrors
+/// `decode_wire_graph` (`WIRE_ITEM_COST` on sequences plus `wire_str_cap_for` on field/variant
+/// names, which dominates `read_native_value`), and `bwalk` mirrors `wire_graph_to_val`
+/// (`WIRE_FIELD_COST` per aggregate child without name strings).
+@derive(Copy)
+priv struct WireCost { priv decode: u64, priv bwalk: u64 }
+
+@derive(Copy)
+priv struct WireMemo { priv cost: WireCost, priv height: u64 }
+
+@derive(Copy)
+priv enum WireBound { Exact(WireMemo), Partial(WireCost) }
+
+/// Reusable type-budget cache for one `compiler.BirModule`: memoizes exact per-type static wire
+/// costs (with subtree height) and lazily indexes `structs` / `enums` by `def` so multi-const
+/// batches and wide aggregate graphs avoid repeated linear scans.
+pub struct WireBudgetCache {
+    priv memo: Map<u32, WireMemo> = Map.new(),
+    priv struct_rows: Option<Map<u32, u64>> = .None,
+    priv enum_rows: Option<Map<u32, u64>> = .None,
+}
+
+pub fn WireBudgetCache.new() -> WireBudgetCache {
+    WireBudgetCache {}
+}
+
+priv fn wire_cost_leaf() -> WireCost {
+    WireCost { decode: WIRE_NODE_COST, bwalk: WIRE_NODE_COST }
+}
+
+priv fn wire_cost_over() -> WireCost {
+    WireCost { decode: WIRE_MAX_BYTES + 1, bwalk: WIRE_MAX_BYTES + 1 }
+}
+
+priv fn WireCost.exceeds(c: WireCost) -> bool {
+    c.decode > WIRE_MAX_BYTES || c.bwalk > WIRE_MAX_BYTES
+}
+
+priv fn WireBound.cost(b: WireBound) -> WireCost {
+    match b {
+        .Exact(m) => m.cost,
+        .Partial(c) => c,
+    }
+}
+
+priv fn wire_name_cap(n: u64) -> u64 {
+    if n == 0 { 0 } else { wire_str_cap_for(n) }
+}
+
+priv fn wire_step_charge(mut steps: u64) -> bool {
+    if steps >= WIRE_MAX_TYPES { return false }
+    steps += 1
+    true
+}
+
+priv fn wire_budget_struct_row(m: compiler.BirModule, mut cache: WireBudgetCache, def: u32) -> Option<u64> {
+    ct_find_table_cx(m, mut cache.struct_rows, .Struct, def)
+}
+
+priv fn wire_budget_enum_row(m: compiler.BirModule, mut cache: WireBudgetCache, def: u32) -> Option<u64> {
+    ct_find_table_cx(m, mut cache.enum_rows, .Enum, def)
+}
+
+/// Static lower bound on wire-bridge bytes for `ty`: takes the maximum across enum variants,
+/// charges every traversed entry (including memo hits) and every field/variant edge against
+/// `WIRE_MAX_TYPES`, and fails closed when depth or step budgets are exceeded. `.Exact` means the
+/// static type-shape cost is cycle- and truncation-free (runtime values of dynamic `Str` or `Buf`
+/// leaves may still carry extra bytes beyond their empty-value floors).
+priv fn wire_type_min_bytes(
+    m: compiler.BirModule,
+    ty: u32,
+    depth: u64,
+    mut cache: WireBudgetCache,
+    mut visiting: Set<u32>,
+    mut steps: u64,
+) -> WireBound {
+    if !wire_step_charge(mut steps) { return .Partial(wire_cost_over()) }
+    if depth > WIRE_MAX_DEPTH { return .Partial(wire_cost_over()) }
+    let ty_u = ty.to_u64()
+    if ty_u >= m.types.len() { return .Exact(WireMemo { cost: wire_cost_leaf(), height: 0 }) }
+    if cache.memo.get_cloned(ty) is .Some(hit) {
+        if depth + hit.height > WIRE_MAX_DEPTH { return .Partial(wire_cost_over()) }
+        return .Exact(hit)
+    }
+    if !visiting.insert(ty) { return .Partial(wire_cost_leaf()) }
+    defer { let _ = visiting.remove(ty) }
+    let partial = false
+    let height: u64 = 0
+    let cost: WireCost = match m.types[ty_u] {
+        .Array { elem, len } => {
+            if len == 0 {
+                wire_cost_leaf()
+            } else {
+                let sub = wire_type_min_bytes(m, elem, depth + 1, mut cache, mut visiting, mut steps)
+                match sub {
+                    .Exact(hm) => { height = hm.height + 1 }
+                    .Partial(_) => { partial = true }
+                }
+                let sc = sub.cost()
+                let per_dec = std.u64.saturating_add(WIRE_ITEM_COST, sc.decode)
+                let per_bw = std.u64.saturating_add(WIRE_FIELD_COST, sc.bwalk)
+                WireCost {
+                    decode: std.u64.saturating_add(WIRE_NODE_COST, std.u64.saturating_mul(len.to_u64(), per_dec)),
+                    bwalk: std.u64.saturating_add(WIRE_NODE_COST, std.u64.saturating_mul(len.to_u64(), per_bw)),
+                }
+            }
+        }
+        .Simd { width, .. } => {
+            if depth >= WIRE_MAX_DEPTH { return .Partial(wire_cost_over()) }
+            height = 1
+            let w = width.to_u64()
+            WireCost {
+                decode: std.u64.saturating_add(WIRE_NODE_COST, std.u64.saturating_mul(w, WIRE_ITEM_COST + WIRE_NODE_COST)),
+                bwalk: std.u64.saturating_add(WIRE_NODE_COST, std.u64.saturating_mul(w, WIRE_FIELD_COST + WIRE_NODE_COST)),
+            }
+        }
+        .Tuple { items } => {
+            let total = wire_cost_leaf()
+            for it in items {
+                if !wire_step_charge(mut steps) { return .Partial(wire_cost_over()) }
+                let sub = wire_type_min_bytes(m, it, depth + 1, mut cache, mut visiting, mut steps)
+                match sub {
+                    .Exact(hm) => { if hm.height + 1 > height { height = hm.height + 1 } }
+                    .Partial(_) => { partial = true }
+                }
+                let sc = sub.cost()
+                total = WireCost {
+                    decode: std.u64.saturating_add(total.decode, std.u64.saturating_add(WIRE_ITEM_COST, sc.decode)),
+                    bwalk: std.u64.saturating_add(total.bwalk, std.u64.saturating_add(WIRE_FIELD_COST, sc.bwalk)),
+                }
+                if total.exceeds() { break }
+            }
+            total
+        }
+        .Struct { def } => match wire_budget_struct_row(m, mut cache, def) {
+            .Some(at) => {
+                let total = wire_cost_leaf()
+                for f in m.structs[at].fields {
+                    if !wire_step_charge(mut steps) { return .Partial(wire_cost_over()) }
+                    let sub = wire_type_min_bytes(m, f.ty, depth + 1, mut cache, mut visiting, mut steps)
+                    match sub {
+                        .Exact(hm) => { if hm.height + 1 > height { height = hm.height + 1 } }
+                        .Partial(_) => { partial = true }
+                    }
+                    let sc = sub.cost()
+                    let dec_head = std.u64.saturating_add(WIRE_FIELD_COST, wire_name_cap(f.name.len()))
+                    total = WireCost {
+                        decode: std.u64.saturating_add(total.decode, std.u64.saturating_add(dec_head, sc.decode)),
+                        bwalk: std.u64.saturating_add(total.bwalk, std.u64.saturating_add(WIRE_FIELD_COST, sc.bwalk)),
+                    }
+                    if total.exceeds() { break }
+                }
+                total
+            }
+            .None => wire_cost_leaf(),
+        }
+        .Enum { def } => match wire_budget_enum_row(m, mut cache, def) {
+            .Some(at) => {
+                let worst = wire_cost_leaf()
+                for v in m.enums[at].variants {
+                    if !wire_step_charge(mut steps) { return .Partial(wire_cost_over()) }
+                    let total = WireCost {
+                        decode: std.u64.saturating_add(WIRE_NODE_COST, wire_name_cap(v.name.len())),
+                        bwalk: WIRE_NODE_COST,
+                    }
+                    for f in v.fields {
+                        if !wire_step_charge(mut steps) { return .Partial(wire_cost_over()) }
+                        let sub = wire_type_min_bytes(m, f.ty, depth + 1, mut cache, mut visiting, mut steps)
+                        match sub {
+                            .Exact(hm) => { if hm.height + 1 > height { height = hm.height + 1 } }
+                            .Partial(_) => { partial = true }
+                        }
+                        let sc = sub.cost()
+                        let dec_head = std.u64.saturating_add(WIRE_FIELD_COST, wire_name_cap(f.name.len()))
+                        total = WireCost {
+                            decode: std.u64.saturating_add(total.decode, std.u64.saturating_add(dec_head, sc.decode)),
+                            bwalk: std.u64.saturating_add(total.bwalk, std.u64.saturating_add(WIRE_FIELD_COST, sc.bwalk)),
+                        }
+                        if total.exceeds() { break }
+                    }
+                    worst = WireCost {
+                        decode: std.num.max(worst.decode, total.decode),
+                        bwalk: std.num.max(worst.bwalk, total.bwalk),
+                    }
+                    if worst.exceeds() { break }
+                }
+                worst
+            }
+            .None => wire_cost_leaf(),
+        }
+        .Str => WireCost {
+            decode: WIRE_NODE_COST,
+            bwalk: std.u64.saturating_add(WIRE_NODE_COST, wire_str_cap_for(0)),
+        },
+        .Buf { elem } => {
+            let eu = elem.to_u64()
+            if eu < m.types.len() && m.types[eu] is .Scalar { scalar: .U8 } {
+                WireCost {
+                    decode: WIRE_NODE_COST,
+                    bwalk: std.u64.saturating_add(WIRE_NODE_COST, 16),
+                }
+            } else {
+                wire_cost_leaf()
+            }
+        }
+        .Unit | .Bool | .Scalar { .. } | .Slice { .. }
+        | .Fn { .. } | .Closure { .. } | .View { .. } | .Mut { .. } | .RuntimeCell { .. } => wire_cost_leaf(),
+    }
+    if partial {
+        .Partial(cost)
+    } else {
+        let entry = WireMemo { cost, height }
+        cache.memo.insert(ty, entry)
+        .Exact(entry)
+    }
+}
+
+/// True when `root`'s static layout already exceeds `WIRE_MAX_BYTES` in the native result bridge
+/// (including structs, tuples, enums, SIMD vectors, and nested arrays), reusing `cache` across
+/// queries on the same `BirModule`.
+pub fn wire_type_exceeds_budget_cached(m: compiler.BirModule, root: u32, mut cache: WireBudgetCache) -> bool {
+    let root_u = root.to_u64()
+    if root_u >= m.types.len() { return false }
+    match m.types[root_u] {
+        .Array { .. } | .Tuple { .. } | .Struct { .. } | .Enum { .. } | .Simd { .. } => ()
+        .Unit | .Bool | .Scalar { .. } | .Slice { .. } | .Str | .Buf { .. }
+        | .Fn { .. } | .Closure { .. } | .View { .. } | .Mut { .. } | .RuntimeCell { .. } => return false,
+    }
+    let visiting: Set<u32> = Set.new()
+    let steps: u64 = 0
+    wire_type_min_bytes(m, root, 0, mut cache, mut visiting, mut steps).cost().exceeds()
+}
+
+/// True when `root`'s static layout already exceeds `WIRE_MAX_BYTES` in the native result bridge
+/// (including structs, tuples, enums, SIMD vectors, and nested arrays), so staged evaluation
+/// should use the VM.
+priv fn wire_type_exceeds_budget(m: compiler.BirModule, root: u32) -> bool {
+    let cache = WireBudgetCache.new()
+    wire_type_exceeds_budget_cached(m, root, mut cache)
+}
+
 /// Every refusal the structural wire codec reports.
 @derive(Copy, Eq)
 pub enum WireFault {

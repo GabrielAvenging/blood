@@ -63,6 +63,10 @@ priv const DECOMPRESS_UPSTREAM_READ_BYTES: u64 = CLIENT_READ_CHUNK_BYTES
 /// call before failing with [[RequestError.BodyRead]] to prevent a stalled loop.
 priv const DECOMPRESS_MAX_EMPTY_READS: u32 = 64u32
 
+/// Framing slack (64 KiB) allowed on top of stored-block overhead for valid gzip optional
+/// headers/padding and zstd frame/skippable headers when bounding compressed wire bytes.
+priv const DECOMPRESS_STREAM_WIRE_SLACK: u64 = 65_536u64
+
 /// Which content codings [[Client.DecompressWith]] advertises and automatically decodes.
 @derive(std.Eq, std.Show, Copy)
 pub struct ContentEncodings {
@@ -92,13 +96,22 @@ pub fn ContentEncodings.gzip_only() -> ContentEncodings {
 @derive(std.Eq, std.Show, Copy)
 pub struct DecompressConfig {
     /// Maximum decoded bytes allowed per response (defaults to [[CLIENT_DEFAULT_MAX_RESPONSE_BYTES]]).
-    /// Compressed wire bytes remain bounded upstream by `ClientRequest.max_response_bytes`.
+    /// Because `Client.Live` (`Client.Reactor`) leaves `max_stream_body_bytes` as `None` by default
+    /// and does not enforce `ClientRequest.max_response_bytes` during streaming `open`, compressed
+    /// wire bytes for activated `gzip`, `zstd`, and `deflate` streams are enforced directly by
+    /// `max_wire_bytes` (clamped to `ClientRequest.max_response_bytes`).
     pub max_bytes: u64 = CLIENT_DEFAULT_MAX_RESPONSE_BYTES,
     /// Maximum declared zstd frame window size in bytes (defaults to 8 MiB).
     /// Frames declaring a larger window fail with [[ResponseError.Decode]].
     pub max_zstd_window: u64 = DECOMPRESS_DEFAULT_MAX_ZSTD_WINDOW,
     /// Enabled content codings (defaults to [[ContentEncodings.all]]).
     pub encodings: ContentEncodings = ContentEncodings.all(),
+    /// Optional hard limit on compressed wire bytes accepted per decoded response (`0` admits
+    /// only an empty wire body). When `None`, defaults to `max_bytes` plus framing overhead
+    /// (RFC 1950/1951 stored-block overhead for `deflate`; stored-block + 18-byte header/trailer
+    /// + 64 KiB framing slack for `gzip` and `zstd`). Always clamped to
+    /// `ClientRequest.max_response_bytes` when smaller.
+    pub max_wire_bytes: Option<u64> = Option.None,
 }
 
 @derive(std.Eq, Copy)
@@ -133,8 +146,6 @@ priv enum DecompressCodec {
     },
     Deflate {
         wire: Vec<u8>,
-        wire_cap: u64,
-        wire_report_max: u64,
         inflated: Vec<u8>,
         inflated_off: u64,
         inflated_ready: bool,
@@ -151,7 +162,9 @@ priv linear struct DecompressStream {
     priv headers: ClientHeaders,
     priv max_bytes: u64,
     priv decoded_total: u64,
-    priv seen_wire_bytes: bool,
+    priv wire_bytes: u64,
+    priv max_wire_bytes: u64,
+    priv wire_report_max: u64,
     priv inner_eof: bool,
     priv done: bool,
     priv fatal_err: Option<ClientError>,
@@ -192,35 +205,8 @@ priv enum DecompressRemoveResult {
 
 // --------------------- pure header & encoding helpers ---------------------
 
-@inline
-priv fn decompress_is_ows(b: u8) -> bool {
-    b == ' ' || b == '\t'
-}
-
-priv fn decompress_trim_ows_bounds(bytes: [u8], start: u64, end: u64) -> (u64, u64) {
-    let lo: u64 = start
-    let hi: u64 = end
-    while lo < hi && decompress_is_ows(bytes[lo]) {
-        lo += 1u64
-    }
-    while hi > lo && decompress_is_ows(bytes[hi - 1u64]) {
-        hi -= 1u64
-    }
-    (lo, hi)
-}
-
-priv fn decompress_slice_eq_ci(bytes: [u8], start: u64, end: u64, lower: str) -> bool {
-    let target: [u8] = lower
-    let n: u64 = end - start
-    if n != target.len() {
-        return false
-    }
-    for i in 0u64..n {
-        if std.text.ascii_lower(bytes[start + i]) != target[i] {
-            return false
-        }
-    }
-    true
+priv fn decompress_eq_ci(tok: [u8], lower: [u8]) -> bool {
+    tok.len() == lower.len() && eq_ci_at(tok, 0u64, lower)
 }
 
 priv fn decompress_is_token_bytes(bytes: [u8], start: u64, end: u64) -> bool {
@@ -281,20 +267,22 @@ priv fn decompress_parse_encoding_line(raw: [u8], mut cur: ParsedCoding) fails {
         while comma < n && raw[comma] != ',' {
             comma += 1u64
         }
-        let (lo, hi): (u64, u64) = decompress_trim_ows_bounds(raw, pos, comma)
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        trim_ows(raw, pos, comma, mut lo, mut hi)
         if lo < hi {
             if !decompress_is_token_bytes(raw, lo, hi) {
                 fail ResponseError.Decode { detail: "invalid Content-Encoding header value" }
             }
-            if !decompress_slice_eq_ci(raw, lo, hi, "identity") {
+            if !decompress_eq_ci(raw[lo..hi], b"identity") {
                 if !(cur is ParsedCoding.None) {
                     fail ResponseError.Decode { detail: "unsupported stacked Content-Encoding" }
                 }
-                if decompress_slice_eq_ci(raw, lo, hi, "gzip") {
+                if decompress_eq_ci(raw[lo..hi], b"gzip") {
                     cur = ParsedCoding.Supported { coding: ContentCoding.Gzip }
-                } else if decompress_slice_eq_ci(raw, lo, hi, "zstd") {
+                } else if decompress_eq_ci(raw[lo..hi], b"zstd") {
                     cur = ParsedCoding.Supported { coding: ContentCoding.Zstd }
-                } else if decompress_slice_eq_ci(raw, lo, hi, "deflate") {
+                } else if decompress_eq_ci(raw[lo..hi], b"deflate") {
                     cur = ParsedCoding.Supported { coding: ContentCoding.Deflate }
                 } else {
                     cur = ParsedCoding.Other
@@ -316,7 +304,9 @@ priv fn decompress_is_explicit_zero_length(headers: ClientHeaders) -> bool {
         }
         saw = true
         let raw: [u8] = entries[i].value.view_of()
-        let (lo, hi): (u64, u64) = decompress_trim_ows_bounds(raw, 0u64, raw.len())
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        trim_ows(raw, 0u64, raw.len(), mut lo, mut hi)
         if lo == hi {
             return false
         }
@@ -387,7 +377,9 @@ priv fn decompress_is_strong_etag(raw: [u8], lo: u64, hi: u64) -> bool {
 /// Returns `Some(W/"...")` when `raw` (trimmed of ASCII OWS) is a valid strong RFC 9110
 /// entity-tag, or `None` when it is already weak (`W/"..."`) or not a valid strong tag.
 priv fn decompress_weaken_etag_bytes(raw: [u8]) -> Option<Vec<u8>> {
-    let (lo, hi): (u64, u64) = decompress_trim_ows_bounds(raw, 0u64, raw.len())
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    trim_ows(raw, 0u64, raw.len(), mut lo, mut hi)
     if !decompress_is_strong_etag(raw, lo, hi) {
         return Option.None
     }
@@ -414,7 +406,9 @@ priv fn decompress_strip_and_weaken_headers(mut headers: ClientHeaders) {
             }
             etag_count += 1u64
             let raw: [u8] = entries[i].value.view_of()
-            let (lo, hi): (u64, u64) = decompress_trim_ows_bounds(raw, 0u64, raw.len())
+            let lo: u64 = 0u64
+            let hi: u64 = 0u64
+            trim_ows(raw, 0u64, raw.len(), mut lo, mut hi)
             if decompress_is_strong_etag(raw, lo, hi) {
                 any_strong = true
             }
@@ -459,17 +453,37 @@ priv fn decompress_strip_and_weaken_headers(mut headers: ClientHeaders) {
     }
 }
 
-priv fn decompress_deflate_wire_cap(req_max: u64, config_max: u64) -> (u64, u64) {
-    // Allow RFC 1950/1951 worst-case stored-block framing overhead on top of `config_max`
-    // (`stored_block_count(n) * 5 + 6`, saturating) so an exact-`config_max` or short
-    // incompressible zlib payload is never rejected on framing bytes alone.
-    let blocks: u64 = std.compress.deflate.stored_block_count(config_max)
-    let overhead: u64 = std.u64.saturating_add(std.u64.saturating_mul(blocks, 5u64), 6u64)
-    let decoded_wire_cap: u64 = std.u64.saturating_add(config_max, overhead)
-    if req_max > 0u64 && req_max < decoded_wire_cap {
-        (req_max, req_max)
-    } else {
-        (decoded_wire_cap, config_max)
+priv fn decompress_wire_cap(coding: ContentCoding, req_max: u64, config: DecompressConfig) -> (u64, u64) {
+    if config.max_wire_bytes is .Some(explicit) {
+        let cap: u64 = std.num.min<u64>(explicit, req_max)
+        return (cap, cap)
+    }
+    let blocks: u64 = std.compress.deflate.stored_block_count(config.max_bytes)
+    let block_overhead: u64 = std.u64.saturating_mul(blocks, 5u64)
+    match coding {
+        ContentCoding.Deflate => {
+            let overhead: u64 = std.u64.saturating_add(block_overhead, 6u64)
+            let decoded_wire_cap: u64 = std.u64.saturating_add(config.max_bytes, overhead)
+            if req_max < decoded_wire_cap {
+                (req_max, req_max)
+            } else {
+                (decoded_wire_cap, config.max_bytes)
+            }
+        },
+        ContentCoding.Gzip | ContentCoding.Zstd => {
+            // Covers gzip's 18-byte header/trailer + stored-block overhead (which also exceeds
+            // zstd's 3-byte-per-128 KiB raw-block framing) plus `DECOMPRESS_STREAM_WIRE_SLACK`.
+            let overhead: u64 = std.u64.saturating_add(
+                std.u64.saturating_add(block_overhead, 18u64),
+                DECOMPRESS_STREAM_WIRE_SLACK,
+            )
+            let default_wire_cap: u64 = std.u64.saturating_add(config.max_bytes, overhead)
+            if req_max < default_wire_cap {
+                (req_max, req_max)
+            } else {
+                (default_wire_cap, default_wire_cap)
+            }
+        },
     }
 }
 
@@ -621,7 +635,7 @@ pub fn decode_content(
 
 // --------------------- linear stream & slot table helpers ---------------------
 
-priv fn decompress_codec_new(coding: ContentCoding, req_max: u64, config: DecompressConfig) -> DecompressCodec {
+priv fn decompress_codec_new(coding: ContentCoding, config: DecompressConfig) -> DecompressCodec {
     match coding {
         ContentCoding.Gzip => DecompressCodec.Gzip {
             decoder: std.compress.gzip.Decoder.with_options(
@@ -635,16 +649,11 @@ priv fn decompress_codec_new(coding: ContentCoding, req_max: u64, config: Decomp
             pending_in: [],
             pending_off: 0u64,
         },
-        ContentCoding.Deflate => {
-            let (wire_cap, wire_report_max): (u64, u64) = decompress_deflate_wire_cap(req_max, config.max_bytes)
-            DecompressCodec.Deflate {
-                wire: [],
-                wire_cap,
-                wire_report_max,
-                inflated: [],
-                inflated_off: 0u64,
-                inflated_ready: false,
-            }
+        ContentCoding.Deflate => DecompressCodec.Deflate {
+            wire: [],
+            inflated: [],
+            inflated_off: 0u64,
+            inflated_ready: false,
         },
     }
 }
@@ -680,7 +689,9 @@ priv fn decompress_stream_dispose(move stream: DecompressStream, propagate_close
         headers,
         max_bytes: _,
         decoded_total: _,
-        seen_wire_bytes: _,
+        wire_bytes: _,
+        max_wire_bytes: _,
+        wire_report_max: _,
         inner_eof: _,
         done: _,
         fatal_err,
@@ -916,6 +927,12 @@ priv fn decompress_stream_read_upstream(mut stream: DecompressStream, ask: u64) 
     }
 }
 
+priv fn decompress_stream_wire_ask(stream: DecompressStream) -> (u64, u64) {
+    let rem: u64 = std.u64.saturating_sub(stream.max_wire_bytes, stream.wire_bytes)
+    let probe: u64 = if rem == std.u64.MAX { std.u64.MAX } else { rem + 1u64 }
+    (rem, std.num.min<u64>(probe, DECOMPRESS_UPSTREAM_READ_BYTES))
+}
+
 priv fn decompress_stream_account_output(mut stream: DecompressStream, mut out: Vec<u8>) needs { Client } fails { ClientError } {
     let rem: u64 = std.u64.saturating_sub(stream.max_bytes, stream.decoded_total)
     if out.len() > rem {
@@ -945,7 +962,7 @@ priv fn decompress_stream_read_gzip(
             return ClientBodyChunk { data: move out, done: false }
         }
         if stream.inner_eof {
-            if !stream.seen_wire_bytes {
+            if stream.wire_bytes == 0u64 {
                 stream.done = true
                 return ClientBodyChunk { data: [], done: true }
             }
@@ -968,7 +985,8 @@ priv fn decompress_stream_read_gzip(
             }
             fail decompress_stream_response_error(mut stream, ResponseError.Decode { detail: "gzip decoder did not finish at EOF" })
         }
-        let chunk: ClientBodyChunk = decompress_stream_read_upstream(mut stream, DECOMPRESS_UPSTREAM_READ_BYTES)?
+        let (rem, ask): (u64, u64) = decompress_stream_wire_ask(stream)
+        let chunk: ClientBodyChunk = decompress_stream_read_upstream(mut stream, ask)?
         let ClientBodyChunk { data, done } = move chunk
         defer std.crypto.Wipe.wipe_in_place(mut data)
         if data.len() == 0u64 {
@@ -986,7 +1004,11 @@ priv fn decompress_stream_read_gzip(
             continue
         }
         empty_reads = 0u32
-        stream.seen_wire_bytes = true
+        if data.len() > rem {
+            let seen: u64 = std.u64.saturating_add(stream.wire_bytes, data.len())
+            fail decompress_stream_response_error(mut stream, ResponseError.BodyTooLarge { seen, max: stream.wire_report_max })
+        }
+        stream.wire_bytes += data.len()
         if done {
             stream.inner_eof = true
         }
@@ -1039,7 +1061,7 @@ priv fn decompress_stream_read_zstd(
             continue
         }
         if stream.inner_eof {
-            if !stream.seen_wire_bytes {
+            if stream.wire_bytes == 0u64 {
                 stream.done = true
                 return ClientBodyChunk { data: [], done: true }
             }
@@ -1056,7 +1078,8 @@ priv fn decompress_stream_read_zstd(
             stream.done = true
             return ClientBodyChunk { data: move out, done: true }
         }
-        let chunk: ClientBodyChunk = decompress_stream_read_upstream(mut stream, DECOMPRESS_UPSTREAM_READ_BYTES)?
+        let (rem, ask): (u64, u64) = decompress_stream_wire_ask(stream)
+        let chunk: ClientBodyChunk = decompress_stream_read_upstream(mut stream, ask)?
         let ClientBodyChunk { data, done } = move chunk
         if data.len() == 0u64 {
             std.crypto.Wipe.wipe_in_place(mut data)
@@ -1074,7 +1097,12 @@ priv fn decompress_stream_read_zstd(
             continue
         }
         empty_reads = 0u32
-        stream.seen_wire_bytes = true
+        if data.len() > rem {
+            let seen: u64 = std.u64.saturating_add(stream.wire_bytes, data.len())
+            std.crypto.Wipe.wipe_in_place(mut data)
+            fail decompress_stream_response_error(mut stream, ResponseError.BodyTooLarge { seen, max: stream.wire_report_max })
+        }
+        stream.wire_bytes += data.len()
         if done {
             stream.inner_eof = true
         }
@@ -1086,8 +1114,6 @@ priv fn decompress_stream_read_zstd(
 priv fn decompress_stream_read_deflate(
     mut stream: DecompressStream,
     mut wire: Vec<u8>,
-    wire_cap: u64,
-    wire_report_max: u64,
     mut inflated: Vec<u8>,
     mut inflated_off: u64,
     mut inflated_ready: bool,
@@ -1124,7 +1150,7 @@ priv fn decompress_stream_read_deflate(
             return ClientBodyChunk { data: move part, done: done_now }
         }
         if stream.inner_eof {
-            if !stream.seen_wire_bytes {
+            if stream.wire_bytes == 0u64 {
                 stream.done = true
                 return ClientBodyChunk { data: [], done: true }
             }
@@ -1151,10 +1177,7 @@ priv fn decompress_stream_read_deflate(
             inflated_ready = true
             continue
         }
-        let have: u64 = wire.len()
-        let rem: u64 = std.u64.saturating_sub(wire_cap, have)
-        let probe: u64 = if rem == std.u64.MAX { std.u64.MAX } else { rem + 1u64 }
-        let ask: u64 = std.num.min<u64>(probe, DECOMPRESS_UPSTREAM_READ_BYTES)
+        let (rem, ask): (u64, u64) = decompress_stream_wire_ask(stream)
         let chunk: ClientBodyChunk = decompress_stream_read_upstream(mut stream, ask)?
         let ClientBodyChunk { data, done } = move chunk
         defer std.crypto.Wipe.wipe_in_place(mut data)
@@ -1173,11 +1196,11 @@ priv fn decompress_stream_read_deflate(
             continue
         }
         empty_reads = 0u32
-        stream.seen_wire_bytes = true
         if data.len() > rem {
-            let seen: u64 = std.u64.saturating_add(have, data.len())
-            fail decompress_stream_response_error(mut stream, ResponseError.BodyTooLarge { seen, max: wire_report_max })
+            let seen: u64 = std.u64.saturating_add(stream.wire_bytes, data.len())
+            fail decompress_stream_response_error(mut stream, ResponseError.BodyTooLarge { seen, max: stream.wire_report_max })
         }
+        stream.wire_bytes += data.len()
         wire.push_bytes(data.view_of())
         if done {
             stream.inner_eof = true
@@ -1235,13 +1258,11 @@ priv fn decompress_stream_read(
                 },
             }
         },
-        DecompressCodec.Deflate { wire, wire_cap, wire_report_max, inflated, inflated_off, inflated_ready } => {
+        DecompressCodec.Deflate { wire, inflated, inflated_off, inflated_ready } => {
             let res: Result<ClientBodyChunk, ClientError> =
                 try decompress_stream_read_deflate(
                     mut stream,
                     mut wire,
-                    wire_cap,
-                    wire_report_max,
                     mut inflated,
                     mut inflated_off,
                     mut inflated_ready,
@@ -1255,8 +1276,6 @@ priv fn decompress_stream_read(
                     } else {
                         stream.codec = DecompressCodec.Deflate {
                             wire: move wire,
-                            wire_cap,
-                            wire_report_max,
                             inflated: move inflated,
                             inflated_off,
                             inflated_ready,
@@ -1322,16 +1341,20 @@ priv fn decompress_open(
         },
         DecompressAction.Decode { coding } => {
             decompress_strip_and_weaken_headers(mut headers)
+            let (max_wire_bytes, wire_report_max): (u64, u64) =
+                decompress_wire_cap(coding, req.max_response_bytes, config)
             let stream: DecompressStream = DecompressStream {
                 inner: Option.Some(move body),
-                codec: decompress_codec_new(coding, req.max_response_bytes, config),
+                codec: decompress_codec_new(coding, config),
                 method: req.method,
                 url: req.url.clone(),
                 status,
                 headers: headers.clone(),
                 max_bytes: config.max_bytes,
                 decoded_total: 0u64,
-                seen_wire_bytes: false,
+                wire_bytes: 0u64,
+                max_wire_bytes,
+                wire_report_max,
                 inner_eof: false,
                 done: false,
                 fatal_err: Option.None,
@@ -1513,23 +1536,21 @@ priv fn decompress_execute_all(
                             client_batch_settle(mut out, mut kept_bytes, slot, reqs[slot], orig_max, Result.Ok(move empty_resp))
                             continue
                         }
-                        if coding is ContentCoding.Deflate {
-                            let (wire_cap, wire_report_max): (u64, u64) =
-                                decompress_deflate_wire_cap(orig_max, config.max_bytes)
-                            if body.len() > wire_cap {
-                                let seen: u64 = body.len()
-                                std.crypto.Wipe.wipe_in_place(mut body)
-                                let err: ClientError = ClientError.Response {
-                                    method: reqs[slot].method,
-                                    url: reqs[slot].url.clone(),
-                                    status,
-                                    headers,
-                                    body: [],
-                                    kind: ResponseError.BodyTooLarge { seen, max: wire_report_max },
-                                }
-                                client_batch_settle(mut out, mut kept_bytes, slot, reqs[slot], orig_max, Result.Err(move err))
-                                continue
+                        let (wire_cap, wire_report_max): (u64, u64) =
+                            decompress_wire_cap(coding, orig_max, config)
+                        if body.len() > wire_cap {
+                            let seen: u64 = body.len()
+                            std.crypto.Wipe.wipe_in_place(mut body)
+                            let err: ClientError = ClientError.Response {
+                                method: reqs[slot].method,
+                                url: reqs[slot].url.clone(),
+                                status,
+                                headers,
+                                body: [],
+                                kind: ResponseError.BodyTooLarge { seen, max: wire_report_max },
                             }
+                            client_batch_settle(mut out, mut kept_bytes, slot, reqs[slot], orig_max, Result.Err(move err))
+                            continue
                         }
                         let room: u64 = client_batch_room(kept_bytes)
                         let item_limit: u64 = std.num.min<u64>(config.max_bytes, orig_max)
@@ -1607,12 +1628,15 @@ pub layer http.Client.Decompress(max_bytes: u64): Client needs { Client } {
 /// responses retain their original [[BodyHandle]] untouched. Any active handles still tracked
 /// when the `provide` scope exits are closed quietly via `defer`.
 ///
-/// For `deflate` (RFC 1950 zlib), compressed bytes are buffered up to `config.max_bytes` plus
-/// RFC 1950/1951 worst-case stored-block framing overhead (`stored_block_count(n) * 5 + 6`),
-/// clamped to `req.max_response_bytes` when non-zero, and inflated up to `config.max_bytes`.
+/// For activated `gzip`, `zstd`, and `deflate` streams, compressed wire bytes are bounded by
+/// `config.max_wire_bytes`, or by default `config.max_bytes` plus framing overhead
+/// (`stored_block_count(n) * 5` plus 6 bytes for RFC 1950/1951 `deflate` framing; or plus an
+/// 18-byte gzip header/trailer and 64 KiB framing slack for `gzip` and `zstd`), clamped to
+/// `req.max_response_bytes` when smaller. Both streaming reads and `execute_all` enforce the
+/// same wire cap before decoding or inflating.
 /// In `execute_all`, the wrapped `Client.execute_all` buffers compressed wire bytes up to
 /// `req.max_response_bytes` and [[CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES]] before headers are
-/// inspected; activated `deflate` entries still enforce the same wire cap before inflation.
+/// inspected; activated entries still enforce the wire cap before decoding.
 pub layer http.Client.DecompressWith(config: DecompressConfig): Client needs { Client } {
     let cap: BodyMintCap = next_client_issuer()
     let state: std.sync.Mutex<DecompressState> = decompress_state_new()

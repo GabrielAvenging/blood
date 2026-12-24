@@ -4,6 +4,7 @@ namespace bsqlite
 /// embedded NULs, integer precision and BLOBs all survive this boundary.
 priv struct Relation {
     pull: Option<ScanSpec> = .None,
+    rowids: Vec<i64> = [],
     storage: Vec<ColSpec> = [],
     outer: Option<u64> = .None,
     cols: Vec<ColSpec>,
@@ -36,12 +37,20 @@ priv fn relation() -> Relation { Relation { cols: [], set_coll: [], in_coll: [],
 enum Destination { Tsv, Typed, Discard }
 
 @derive(Copy)
+priv enum KeyProj { None, Replace(ExprId), Append(ExprId) }
+
+@derive(Copy)
 priv struct Run {
     priv destination: Destination,
     priv header: bool = false,
     priv depth: u64 = 0,
     priv pull: bool = false,
     priv exists_only: bool = false,
+    /// For decorrelated subqueries, replace (`Exists`/`SelfIn`) or append
+    /// (`Scalar`/`RowScalar`) the correlation key column after `bind_query` so star
+    /// expansion, projection aliases, and `ORDER BY` ordinals validate against the
+    /// original projection width first.
+    priv key_proj: KeyProj = .None,
     /// Caller-vouched secondary-index consistency (only from trusted writer sessions).
     priv trusted_indexes: bool = false,
 }
@@ -313,7 +322,22 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     bind_query(mut q, t)?
     if !env.used_nondet && query_exprs_nondet(q) { env.used_nondet = true }
     if rel.order_keys.len() > 0 { match_compound_order(q, s, t, rel.order_wrapped_values, mut rel.order_keys)? }
-    if mode.exists_only { suppress_exists_projection(mut q) }
+    match mode.key_proj {
+        .Replace(key_expr) => {
+            if mode.exists_only {
+                q.order.clear()
+                q.row_order = .None
+            }
+            q.cols.clear()
+            q.cols.push(ProjCol { expr: key_expr, alias: .None, is_star: false })
+            record_need(mut q, key_expr, false)
+        }
+        .Append(key_expr) => {
+            q.cols.push(ProjCol { expr: key_expr, alias: .None, is_star: false })
+            record_need(mut q, key_expr, q.has_agg)
+        }
+        .None => if mode.exists_only { suppress_exists_projection(mut q) },
+    }
     reject_indexed_between(t, q)?
     if q.defer_key_err && q.filter is .Some(fe) && expr_may_fail_mode(q, fe, t.cols, 0, false) {
         q.defer_filter = .Some(fe)
@@ -372,8 +396,13 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             }
         }
     }
-    let can_pull = mode.pull && mode.depth == 0 && q.stream && ids.len == 0 && !q.has_per_row_sub &&
-        !(q.row_order is .Some && index is .Some && q.sources[0].hint is .Force)
+    // `open_scan` skips unforced secondary indexes when `row_order` is set and
+    // cannot reorder index entries by rowid, so keep rowid-ordered indexed reads
+    // off the direct pull path and let `probe_physical_index` hand sorted,
+    // deduplicated rowids to the pull cursor (falling back to a lazy table pull
+    // if an unforced probe hits `probe_budget`), avoiding eager `MAX_RETAINED` buffering.
+    let want_pull = mode.pull && mode.depth == 0 && q.stream && ids.len == 0 && !q.has_per_row_sub
+    let can_pull = want_pull && !(q.row_order is .Some && index is .Some)
     // A prepared read binds its cursor source once. Nested results still
     // need the execution scope, so they describe only.
     if env.pass is .Describe && (!can_pull || q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0) {
@@ -383,7 +412,7 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     if q.limit == .Some(0) { return Outcome { rows: 0, plan: Plan.LimitZero, peak_rows: 0 } }
     if env.describe_only { return ss_none() }
     let empty_ids: Vec<u64> = []
-    if ids.len > 0 && !eval_eager_tvfs(q, t, mut env, ids)? {
+    if ids.len > 0 && !eval_eager_tvfs(mut q, t, mut env, ids)? {
         empty_ids.reserve(ids.len)
         for id in ids {
             let er: Relation = relation()
@@ -420,13 +449,36 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         let n: u64 = if ix_root >= 2 { count_index_cells(mut p, ix_root)? } else { count_cells(mut p, t.root)? }
         return emit_count_star(q, mode, n, mut rel, mut out)?
     }
+    q.resident = resident_slots(q, t)
+    if want_pull && !can_pull && t.root != 0 && !t.without_rowid {
+        let table: Option<u64> = if t.root > 1 { s.table_index(q.sources[0].name) } else { .None }
+        let probed = probe_physical_index(mut p, q, t, s, index)?
+        match move probed {
+            .Empty(range) => return Outcome { rows: 0, plan: Plan.RowidRange(range), peak_rows: 0 },
+            .Point(key) => {
+                rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
+                return Outcome { rows: 0, plan: Plan.RowidSeek(key), peak_rows: 0 }
+            }
+            .Rowids { ids: probed_ids, plan, .. } => {
+                if probed_ids.len() == 0 {
+                    return Outcome { rows: 0, plan, peak_rows: 0 }
+                }
+                rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
+                rel.rowids = move probed_ids
+                return Outcome { rows: 0, plan, peak_rows: 0 }
+            }
+            .Fallback(_) => {
+                rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
+                return Outcome { rows: 0, plan: .TableScan, peak_rows: 0 }
+            }
+        }
+    }
     if q.order.len() == 0 && !q.distinct && !has_win(q) && q.offset > 0 && q.skip_proj == 0 {
         q.skip_proj = q.offset
     }
     if q.value_rows.len() > 1 && !(mode.destination is .Typed) {
         q.skip_proj = 0
     }
-    q.resident = resident_slots(q, t)
     if q.has_per_row_sub {
         return run_correlated_rows(mut p, mut q, t, s, mut env, run_ids, index, mode, mut rel, mut out)?
     }
@@ -493,7 +545,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
     } else if ids.len > 0 {
         fts_guard_missing(mut q, env.tables.view_of(), ids)?
-        scan_relations(mut p, q, t, s, mut env, ids, mut acc, mut out)?
+        scan_relations(mut p, mut q, t, s, mut env, ids, mut acc, mut out)?
     } else {
         let row: RowView = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql: live_sql(p) }
         if q.value_rows.len() > 0 {
@@ -536,6 +588,7 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
     let first_cte = env.bindings.len()
     let saved_vis = env.visible
     let saved_desc: bool = env.describe_only
+    let saved_orefs: u64 = env.outer_refs.len()
     let saved_nvm: bool = env.no_values_merge
     let saved_used: bool = env.used_outer
     let saved_min_nt: u32 = env.min_non_trig_depth
@@ -551,6 +604,7 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
     // and release only tables and charges pushed in this frame, including on error.
     defer {
         env.describe_only = saved_desc
+        if !saved_desc { truncate_outer_refs(mut env, saved_orefs) }
         env.no_values_merge = saved_nvm
         if saved_used { env.used_outer = true }
         env.min_non_trig_depth = std.num.min(saved_min_nt, env.min_non_trig_depth)
@@ -657,8 +711,15 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
     env.used_outer = saved_used || used
     env.min_non_trig_depth = std.num.min(saved_min_nt, min_nt_d)
     env.min_outer_depth = std.num.min(saved_min_d, min_d)
-    if q.outer_refs.len() > 0 {
-        for r in q.outer_refs { env.outer_refs.push(r) }
+    if saved_desc && q.outer_refs.len() > 0 {
+        let pre_orefs: u64 = env.outer_refs.len()
+        let oref_res = try {
+            for r in q.outer_refs { push_outer_ref(mut env, r)? }
+        }
+        if oref_res is .Err(e) {
+            truncate_outer_refs(mut env, pre_orefs)
+            fail e
+        }
     }
     stamped.used_outer = used
     stamped.used_non_trig_outer = min_nt_d != std.u32.MAX

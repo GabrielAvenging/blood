@@ -3,6 +3,8 @@
 # published GitHub release tag on anomalyco/blood to Anomaly Releases' stable or dev channel.
 set -euo pipefail
 
+export LC_ALL=C
+
 . "$(dirname "$0")/lib.sh"
 
 [ $# -eq 2 ] || die "usage: compiler-release-head.sh <repo> <tag>"
@@ -19,6 +21,7 @@ version=${tag#v}
 is_semver "$version" || die "Invalid version '$version' from tag '$tag'."
 [ -n "${GH_TOKEN:-}" ] || die "GH_TOKEN is required."
 
+command -v curl > /dev/null 2>&1 || die "curl is required."
 command -v jq > /dev/null 2>&1 || die "jq is required."
 command -v gh > /dev/null 2>&1 || die "gh is required."
 
@@ -195,6 +198,43 @@ fi
 if [ "$has_windows" = true ]; then
   args+=(--target "windows-x64=$tmp/dl/$windows_name")
 fi
+
+# Monotonic promotion guard: refuse downgrading a live channel, allow equal (idempotent retry;
+# release-client.sh verifies digests), upgrades, and HTTP 404 (brand-new channel), and fail closed
+# on any other HTTP status, transport error, or invalid manifest payload.
+live_url="https://anoma.ly/release/blood/cli/${channel}.json"
+live_json="$tmp/live.json"
+curl_rc=0
+http_code=$(curl -sS --connect-timeout 20 --max-time 60 --retry 3 \
+  -o "$live_json" -w '%{http_code}' "$live_url") || curl_rc=$?
+if [ "$curl_rc" -ne 0 ]; then
+  die "Could not query live manifest $live_url (curl exit $curl_rc)."
+fi
+case "$http_code" in
+  404)
+    echo "No live manifest on channel '$channel' (HTTP 404); allowing initial promotion of $version."
+    ;;
+  200)
+    # Validate the raw JSON string inside jq with \A...\z (not ^...$, since Oniguruma's $
+    # matches before a trailing newline) before command substitution strips trailing newlines.
+    live_version=$(jq -er '.release.version | if type == "string" and test("\\A(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z") then . else error("invalid version") end' "$live_json") ||
+      die "Could not parse valid canonical semver .release.version from live manifest $live_url."
+    is_semver "$live_version" ||
+      die "Invalid live version '$live_version' in live manifest $live_url."
+    cmp_v=$(semver_cmp "$version" "$live_version") ||
+      die "Could not compare candidate version '$version' against live version '$live_version'."
+    if [ "$cmp_v" -lt 0 ]; then
+      die "Refusing non-monotonic promotion on channel '$channel': candidate $version < live $live_version."
+    elif [ "$cmp_v" -eq 0 ]; then
+      echo "Candidate version $version matches live version on channel '$channel'; allowing idempotent retry (release-client.sh verifies digests)."
+    else
+      echo "Promoting channel '$channel' from $live_version to $version."
+    fi
+    ;;
+  *)
+    die "Could not read live manifest $live_url (HTTP ${http_code:-unknown})."
+    ;;
+esac
 
 bash "$(dirname "$0")/release-client.sh" publish \
   --app blood --artifact cli --release "$tmp/release.json" --verify-downloads "${args[@]}"

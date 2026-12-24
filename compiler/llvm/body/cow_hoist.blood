@@ -329,16 +329,98 @@ priv fn cow_named_write_places_clean(op: BirOp) -> bool {
     match op {
         BirOp.DropSlot { .. } | BirOp.TakeSlot { .. } | BirOp.TakeRec { .. } => true,
         BirOp.StrPush { place, .. } | BirOp.StoreLe { place, .. } | BirOp.VolatileZero { place, .. }
-        | BirOp.BufPush { place, .. } | BirOp.BufPushWithinCap { place, .. } | BirOp.BufPop { place, .. }
+        | BirOp.BufPushWithinCap { place, .. } | BirOp.BufPop { place, .. }
         | BirOp.BufTruncate { place, .. } | BirOp.BufDropFrom { place, .. } | BirOp.BufCopyBytes { place, .. }
         | BirOp.BufGrowU8 { place, .. } => !cow_place_has_deref(place),
-        BirOp.SwapPlaces { a, b } => !cow_place_has_deref(a) && !cow_place_has_deref(b),
         _ => false,
     }
 }
 
-priv fn cow_build_exposed_slots(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>) -> buf<bool> {
-    let exposed: buf<bool> = std.buf.filled(f.slots.len(), false)
+/// Marks every entry in `bits` and returns `true` so callers can note full-table saturation.
+priv fn cow_expose_all(mut bits: buf<bool>) -> bool {
+    for si in 0..bits.len() { bits.set(si, true) }
+    true
+}
+
+/// Marks `slot` in `bits` (reusing [[mark_slot]]), or saturates every slot and returns `true`
+/// when `slot` is out of range.
+priv fn cow_mark_exposed_slot(mut bits: buf<bool>, slot: u32) -> bool {
+    if slot.to_u64() >= bits.len() { return cow_expose_all(mut bits) }
+    mark_slot(mut bits, slot)
+    false
+}
+
+/// Propagates exposure across [[cow_same_storage]] aliases. Any exposed indirect/view slot
+/// (`IndirectPtr` / `SsaView`, such as an H4 `LendingTemp` borrowing another slot) or a frame
+/// shorter than `bits` saturates every slot so aliasing lenders fail closed. Exposed `Ptr` slots
+/// mark matching non-empty `Ptr` names and indirect/view slots without transitively saturating
+/// unrelated `Ptr` slots.
+priv fn cow_spread_exposed_aliases(frame: ValueFrame, mut bits: buf<bool>) {
+    let n = bits.len()
+    let any = false
+    for si in 0u64..n {
+        if !bits.get(si) { continue }
+        any = true
+        if frame.slots.len() < n || !(frame.slots[si] is .Ptr { .. } | .SsaSlice { .. }) {
+            let _ = cow_expose_all(mut bits)
+            return
+        }
+    }
+    if !any { return }
+    for si in 0u64..n {
+        if !bits.get(si) || !(frame.slots[si] is .Ptr { .. }) { continue }
+        for sj in 0u64..n {
+            if !bits.get(sj) && cow_same_storage(frame, si.to_u32(), sj.to_u32()) {
+                bits.set(sj, true)
+            }
+        }
+    }
+}
+
+/// Whether `slot` is directly exposed or call/lend-exposed in the two-lane buffer returned by
+/// [[cow_build_exposed_slots]] (`[0..ns)` direct, `[ns..2*ns)` call/lend). Fails closed if
+/// `slot >= ns` or `exposed` is shorter than `2 * ns`.
+priv fn cow_is_call_exposed(exposed: buf<bool>, ns: u64, slot: u32) -> bool {
+    let su = slot.to_u64()
+    su >= ns || exposed.len() < ns || exposed.len() - ns < ns || exposed.get(su) || exposed.get(ns + su)
+}
+
+/// Marks the slot backing `reg`'s homed cell when `reg` crosses a potentially escaping pointer
+/// argument, returning `true` when it fails closed across every slot in `call_bits`.
+/// `InlinePlace` is excluded from call uses by H5 (`home/place_spans.blood`), and `DestField` /
+/// `DestSret` / `DestBuf` are backed by enclosing destinations; all fail closed here rather than
+/// duplicating `inline_chain_root`.
+priv fn cow_expose_reg_home(frame: ValueFrame, reg: u32, mut call_bits: buf<bool>) -> bool {
+    let cu = reg.to_u64()
+    if cu >= frame.homes.len() { return cow_expose_all(mut call_bits) }
+    match frame.homes[cu] {
+        .ScratchAlloca | .Dead => false
+        .BorrowedPtr { slot } | .BorrowPlace { slot } | .DestPlace { slot, .. } =>
+            cow_mark_exposed_slot(mut call_bits, slot)
+        .DestField { .. } | .InlinePlace { .. } | .DestSret | .DestBuf { .. } =>
+            cow_expose_all(mut call_bits)
+    }
+}
+
+/// Computes the two-lane slot exposure table cached opaquely by `body/function.blood` (keeping
+/// `cow_step_block_active`'s signature unchanged):
+/// - `[0..ns)` — direct exposure (`AtomicAddr`, `CCall`, `MakeStackFn`, atomics, `RtBindBorrow`,
+///   `RtSliceFromParts`, `BeginEdit`/`CommitEdit`). Blocks recording and loop hoisting outright.
+/// - `[ns..2*ns)` — call/lend exposure (`Lend`/`LendPlace`, `CallFn`, and direct `Call` args
+///   whose cached `FnAbi.escape` is not proven `PtrEscape.Cannot`, reusing [[escape_at]] and
+///   [[mark_slot]] without mutating `abi`; uncached callees, out-of-range slots, and non-scalar /
+///   non-coerced `ByValue` borrowed/enclosing homes fail closed via [[cow_expose_reg_home]]).
+///   Checked only by [[cow_call_preserves_key]] so an earlier external call does not suppress
+///   CoW dedup between subsequent call-free writes, while any later `Call` (which could write a
+///   captured `AtomicAddr` via `CellStore`) fails closed.
+/// A `setjmp`-family `CCall` saturates both lanes. Both lanes propagate via
+/// [[cow_spread_exposed_aliases]] (saturating when an indirect/view slot or short frame is hit).
+priv fn cow_build_exposed_slots(f: BirFunction, abi: AbiMemo, frame: ValueFrame, ops: Vec<BirOp>, start: buf<u64>) -> buf<bool> {
+    let ns = f.slots.len()
+    let hard: buf<bool> = std.buf.filled(ns, false)
+    let call_bits: buf<bool> = std.buf.filled(ns, false)
+    let hard_all = false
+    let call_all = false
     let defs: Vec<u32> = Vec.new()
     let reads: Vec<u32> = Vec.new()
     let slots: Vec<u32> = Vec.new()
@@ -348,33 +430,73 @@ priv fn cow_build_exposed_slots(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>
         for j in 0..insts.len() {
             let inst = insts[j]
             let op = ops[base + j]
-            match inst.ownership {
-                Option.Some(own) => match own {
-                    OwnershipOp.BeginEdit { access, .. } | OwnershipOp.CommitEdit { access, .. } => {
-                        let at = access_place(access)
-                        if at.root.to_u64() < exposed.len() { exposed.set(at.root.to_u64(), true) }
-                    }
-                    _ => ()
-                },
-                Option.None => match op {
-                    BirOp.AtomicAddr { place, .. } => {
-                        if place.root.to_u64() < exposed.len() { exposed.set(place.root.to_u64(), true) }
-                    }
-                    BirOp.MakeStackFn { .. } | BirOp.CCall { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. }
-                    | BirOp.AtomicCmpXchg { .. } | BirOp.AtomicLoad { .. }
-                    | BirOp.RtBindBorrow { .. } | BirOp.RtSliceFromParts { .. } => {
-                        defs.clear(); reads.clear(); slots.clear()
-                        home_push_operands(op, mut defs, mut reads, mut slots)
-                        for s in slots {
-                            if s.to_u64() < exposed.len() { exposed.set(s.to_u64(), true) }
-                        }
-                    }
+            if inst.ownership is .Some(own) {
+                match own {
+                    .BeginEdit { access, .. } | .CommitEdit { access, .. } =>
+                        if !hard_all && cow_mark_exposed_slot(mut hard, access_place(access).root) { hard_all = true }
+                    .Lend { access, .. } =>
+                        if !call_all && cow_mark_exposed_slot(mut call_bits, access_place(access).root) { call_all = true }
                     _ => ()
                 }
             }
+            match op {
+                .AtomicAddr { place, .. } =>
+                    if !hard_all && cow_mark_exposed_slot(mut hard, place.root) { hard_all = true }
+                .LendPlace { place, .. } =>
+                    if !call_all && cow_mark_exposed_slot(mut call_bits, place.root) { call_all = true }
+                .Call { callee, args, .. } if !call_all => {
+                    let opt_abi = abi.fn_abis.lookup(callee)
+                    for i in 0u64..args.len() {
+                        if opt_abi is .Some(fa) && escape_at(fa, i) is .Cannot { continue }
+                        let sat = match args[i] {
+                            .ByPlace { place, .. } => cow_mark_exposed_slot(mut call_bits, place.root)
+                            .ByValue { reg, .. } => {
+                                let by_val = opt_abi is .Some(fa) && i < fa.params.len() && fa.params[i] is .Scalar { .. } | .Coerced
+                                !by_val && cow_expose_reg_home(frame, reg, mut call_bits)
+                            }
+                        }
+                        if sat { call_all = true; break }
+                    }
+                }
+                .CallFn { args, .. } if !call_all => {
+                    for arg in args {
+                        let sat = match arg {
+                            .ByPlace { place, .. } => cow_mark_exposed_slot(mut call_bits, place.root)
+                            .ByValue { reg, .. } => cow_expose_reg_home(frame, reg, mut call_bits)
+                        }
+                        if sat { call_all = true; break }
+                    }
+                }
+                .MakeStackFn { .. } | .CCall { .. } | .AtomicStore { .. } | .AtomicRmw { .. }
+                | .AtomicCmpXchg { .. } | .AtomicLoad { .. }
+                | .RtBindBorrow { .. } | .RtSliceFromParts { .. } => {
+                    if op is .CCall { sig, .. } && is_setjmp_sym(sig.symbol) {
+                        return std.buf.filled(ns * 2u64, true)
+                    }
+                    if !hard_all {
+                        defs.clear(); reads.clear(); slots.clear()
+                        home_push_operands(op, mut defs, mut reads, mut slots)
+                        for s in slots {
+                            if cow_mark_exposed_slot(mut hard, s) { hard_all = true; break }
+                        }
+                    }
+                }
+                _ => ()
+            }
         }
     }
-    exposed
+    if !hard_all { cow_spread_exposed_aliases(frame, mut hard) }
+    if !call_all { cow_spread_exposed_aliases(frame, mut call_bits) }
+    for si in 0u64..ns { hard.push(call_bits.get(si)) }
+    hard
+}
+
+priv fn cow_ensure_exposed(f: BirFunction, abi: AbiMemo, frame: ValueFrame, ops: Vec<BirOp>, mut exposed: buf<bool>, mut exposed_ready: bool) {
+    if exposed_ready { return }
+    exposed_ready = true
+    if f.blocks.len() > 0u64 {
+        exposed = cow_build_exposed_slots(f, abi, frame, ops, block_starts(f))
+    }
 }
 
 priv fn cow_mark_reg_use(mut use_blk: buf<u32>, reg: u32, blk: u32) {
@@ -504,9 +626,102 @@ priv fn cow_inst_trap_and_effect_free(m: BirModule, mut abi: AbiMemo, c: FnCtx, 
     }
 }
 
+/// First index projection along an all-field path, or the full projection length when no
+/// `Index` follows a pure-`Field` prefix (including when a non-`Field` projection intervenes;
+/// `cow_key_from_place` subsequently rejects non-`Field` steps).
+priv fn cow_buf_prefix_len(place: BirPlace) -> u64 {
+    cow_first_index(place) ?? place.projections.len()
+}
+
+/// Whether slots `a` and `b` may share backing storage: same slot id, matching non-empty
+/// `SlotStorage.Ptr` name, out-of-range id, or indirect/view storage (`IndirectPtr` / `SsaView`,
+/// which holds a pointer to another slot and fails closed here). `SsaSlice` is a distinct
+/// register pair with no addressable slot cell.
+priv fn cow_same_storage(frame: ValueFrame, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    if au >= frame.slots.len() || bu >= frame.slots.len() { return true }
+    match (frame.slots[au], frame.slots[bu]) {
+        (.Ptr { name: an }, .Ptr { name: bn }) => an.len() > 0u64 && an == bn
+        (.SsaSlice { .. }, _) | (_, .SsaSlice { .. }) => false
+        _ => true
+    }
+}
+
+/// Whether mutating `place` leaves `key`'s buffer header untouched: no deref, and either a
+/// distinct non-joined root slot, an element inside `key`, or a disjoint sibling field.
+priv fn cow_place_preserves_key(frame: ValueFrame, place: BirPlace, key: CowBufKey) -> bool {
+    if cow_place_has_deref(place) { return false }
+    if place.root != key.root { return !cow_same_storage(frame, place.root, key.root) }
+    cow_place_indexes_into(place, key) || cow_place_disjoint_field(place, key)
+}
+
+/// Whether writing or directly moving `reg`'s homed cell cannot touch `root`'s backing storage.
+priv fn cow_home_preserves_root(frame: ValueFrame, reg: u32, root: u32) -> bool {
+    let ru = reg.to_u64()
+    if ru >= frame.homes.len() { return false }
+    match frame.homes[ru] {
+        .ScratchAlloca | .Dead => true
+        .DestPlace { slot, .. } | .BorrowedPtr { slot } | .BorrowPlace { slot } => !cow_same_storage(frame, slot, root)
+        .DestField { .. } | .InlinePlace { .. } | .DestSret | .DestBuf { .. } => false
+    }
+}
+
+/// Whether a direct Blood `Call` preserves `key`'s detached (`cap > 0`) buffer header. Reuses
+/// [[ty_read_may_write]] with caller-owned scratch `seen`, failing closed on wired/call
+/// capabilities, call/lend-exposed `key.root`, aliasing destination or moved/inout register homes, dereferenced or out-of-range
+/// places, mutable/writable-reaching arguments, or `Inout`/`Move` arguments aliasing `key`'s header.
+priv fn cow_call_preserves_key(
+    f: BirFunction,
+    m: BirModule,
+    abi: AbiMemo,
+    frame: ValueFrame,
+    exposed: buf<bool>,
+    dst: u32,
+    args: Vec<BirCallArg>,
+    key: CowBufKey,
+    mut seen: Vec<u32>,
+) -> bool {
+    if f.wired.len() != 0u64 || f.call_caps.len() != 0u64 { return false }
+    if cow_is_call_exposed(exposed, f.slots.len(), key.root) { return false }
+    if !cow_home_preserves_root(frame, dst, key.root) { return false }
+    for arg in args {
+        match arg {
+            .ByValue { reg, convention } => {
+                let ru = reg.to_u64()
+                if ru >= f.reg_types.len() { return false }
+                if !(convention is .Read) && !cow_home_preserves_root(frame, reg, key.root) { return false }
+                seen.clear()
+                if ty_read_may_write(m, abi, f.reg_types[ru], mut seen) { return false }
+            }
+            .ByPlace { place, convention } => {
+                if cow_place_has_deref(place) || place.root.to_u64() >= f.slots.len() { return false }
+                if !(convention is .Read) && !cow_place_preserves_key(frame, place, key) { return false }
+                seen.clear()
+                if ty_read_may_write(m, abi, place_type(f, place), mut seen) { return false }
+            }
+        }
+    }
+    true
+}
+
 /// Whether executing `inst`/`op` preserves `key`'s detached (`cap > 0`) buffer header.
 /// Assumes `key.root` is not address-exposed; shared by loop hoisting and intra-block dedup.
-priv fn cow_inst_preserves_key(inst: BirInst, op: BirOp, key: CowBufKey, mut defs: Vec<u32>, mut reads: Vec<u32>, mut slots: Vec<u32>) -> bool {
+/// `reads` is also reused as scratch by [[cow_call_preserves_key]] in the `Call` arm.
+priv fn cow_inst_preserves_key(
+    f: BirFunction,
+    m: BirModule,
+    abi: AbiMemo,
+    frame: ValueFrame,
+    exposed: buf<bool>,
+    inst: BirInst,
+    op: BirOp,
+    key: CowBufKey,
+    mut defs: Vec<u32>,
+    mut reads: Vec<u32>,
+    mut slots: Vec<u32>,
+) -> bool {
     match inst.ownership {
         Option.Some(own) => match own {
             OwnershipOp.Read { .. } | OwnershipOp.Copy { .. } | OwnershipOp.CopyReg { .. }
@@ -518,7 +733,7 @@ priv fn cow_inst_preserves_key(inst: BirInst, op: BirOp, key: CowBufKey, mut def
             OwnershipOp.Fill { access, .. } | OwnershipOp.Replace { access, .. } => {
                 if cow_mem_has_deref(access) { return false }
                 match access {
-                    BirMem.Root { at } => at.root != key.root || cow_place_indexes_into(at, key) || cow_place_disjoint_field(at, key),
+                    BirMem.Root { at } => cow_place_preserves_key(frame, at, key),
                     BirMem.Through { at, .. } => at.root != key.root,
                 }
             }
@@ -532,13 +747,19 @@ priv fn cow_inst_preserves_key(inst: BirInst, op: BirOp, key: CowBufKey, mut def
         Option.None => match op {
             BirOp.BufSet { place, taken, .. } => {
                 if cow_place_has_deref(place) { return false }
-                place.root != key.root || (!taken && (cow_place_matches_key(place, place.projections.len(), key)
-                    || cow_place_indexes_into(place, key) || cow_place_disjoint_field(place, key)))
+                if place.root != key.root { !cow_same_storage(frame, place.root, key.root) }
+                else { !taken && (cow_place_matches_key(place, place.projections.len(), key)
+                    || cow_place_indexes_into(place, key) || cow_place_disjoint_field(place, key)) }
             }
-            BirOp.StorePlace { place, .. } => {
-                if cow_place_has_deref(place) { return false }
-                place.root != key.root || cow_place_indexes_into(place, key) || cow_place_disjoint_field(place, key)
+            BirOp.BufPush { place, .. } => {
+                // `push_buf_reserve` traps on overflow/OOM and otherwise leaves `cap >= 1`
+                // (`buf_grow_val` always allocates `cap >= 4`, including zero-sized elements).
+                cow_place_preserves_key(frame, place, key)
+                    || (!cow_place_has_deref(place) && cow_place_matches_key(place, place.projections.len(), key))
             }
+            BirOp.StorePlace { place, .. } => cow_place_preserves_key(frame, place, key),
+            BirOp.SwapPlaces { a, b } => cow_place_preserves_key(frame, a, key) && cow_place_preserves_key(frame, b, key),
+            BirOp.Call { dst, args, .. } => cow_call_preserves_key(f, m, abi, frame, exposed, dst, args, key, mut reads),
             BirOp.BufGet { take, source, .. } => {
                 if !take { return true }
                 match source {
@@ -548,7 +769,7 @@ priv fn cow_inst_preserves_key(inst: BirInst, op: BirOp, key: CowBufKey, mut def
             }
             BirOp.BufSlice { place, writable, .. } => !(writable && (place.root == key.root || cow_place_has_deref(place))),
             BirOp.DropSlot { .. } | BirOp.TakeSlot { .. } | BirOp.TakeRec { .. } | BirOp.StrPush { .. } | BirOp.StoreLe { .. }
-            | BirOp.VolatileZero { .. } | BirOp.SwapPlaces { .. } | BirOp.BufPush { .. } | BirOp.BufPushWithinCap { .. }
+            | BirOp.VolatileZero { .. } | BirOp.BufPushWithinCap { .. }
             | BirOp.BufPop { .. } | BirOp.BufTruncate { .. } | BirOp.BufDropFrom { .. } | BirOp.BufCopyBytes { .. }
             | BirOp.BufGrowU8 { .. } => {
                 if !cow_named_write_places_clean(op) { return false }
@@ -562,7 +783,7 @@ priv fn cow_inst_preserves_key(inst: BirInst, op: BirOp, key: CowBufKey, mut def
     }
 }
 
-priv fn cow_buf_invariant_in_loop(c: FnCtx, f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, body_list: Vec<u64>, key: CowBufKey, exposed: buf<bool>) -> bool {
+priv fn cow_buf_invariant_in_loop(c: FnCtx, m: BirModule, abi: AbiMemo, frame: ValueFrame, f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, body_list: Vec<u64>, key: CowBufKey, exposed: buf<bool>) -> bool {
     if key.root.to_u64() >= c.f.slots.len() { return false }
     if exposed.get(key.root.to_u64()) { return false }
     let defs: Vec<u32> = Vec.new()
@@ -574,7 +795,7 @@ priv fn cow_buf_invariant_in_loop(c: FnCtx, f: BirFunction, ops: Vec<BirOp>, sta
         let base = start.get(bu)
         let insts = f.blocks[bu].insts
         for j in 0..insts.len() {
-            if !cow_inst_preserves_key(insts[j], ops[base + j], key, mut defs, mut reads, mut slots) { return false }
+            if !cow_inst_preserves_key(f, m, abi, frame, exposed, insts[j], ops[base + j], key, mut defs, mut reads, mut slots) { return false }
         }
     }
     true
@@ -605,7 +826,7 @@ priv fn cow_first_index(place: BirPlace) -> Option<u64> {
     Option<u64>.None
 }
 
-/// Cheap pre-filter so functions without indexed writes never compute `cow_build_exposed_slots`.
+/// Cheap pre-filter so functions without detaching writes never compute `cow_build_exposed_slots`.
 priv fn cow_inst_may_guard(inst: BirInst, op: BirOp) -> bool {
     match inst.ownership {
         Option.Some(OwnershipOp.Fill { access: BirMem.Root { at }, .. })
@@ -613,15 +834,42 @@ priv fn cow_inst_may_guard(inst: BirInst, op: BirOp) -> bool {
         Option.Some(_) => false,
         Option.None => match op {
             BirOp.StorePlace { place, .. } => place.projections.len() > 0u64,
+            BirOp.SwapPlaces { a, b } => a.projections.len() > 0u64 || b.projections.len() > 0u64,
             BirOp.BufSet { taken, .. } => !taken,
+            BirOp.BufPush { .. } => true,
             _ => false,
         },
     }
 }
 
+/// Records the buffer prefix `place[..upto]` into `active` when guarded, unexposed, and preserved by `inst`/`op`.
+priv fn cow_try_record_place(
+    c: FnCtx,
+    m: BirModule,
+    abi: AbiMemo,
+    frame: ValueFrame,
+    states: view Vec<SlotState>,
+    ops: Vec<BirOp>,
+    inst: BirInst,
+    op: BirOp,
+    place: BirPlace,
+    upto: u64,
+    mut exposed: buf<bool>,
+    mut exposed_ready: bool,
+    mut defs: Vec<u32>,
+    mut reads: Vec<u32>,
+    mut slots: Vec<u32>,
+    mut active: Vec<CowBufKey>,
+) {
+    let .Some(key) = cow_guarded_key_for_place(c, m, abi, frame, states, ops, place, upto, active, mut exposed, mut exposed_ready) else { return }
+    if cow_inst_preserves_key(c.f, m, abi, frame, exposed, inst, op, key, mut defs, mut reads, mut slots) {
+        cow_push_active(mut active, key)
+    }
+}
+
 /// Update `active` after emitting `inst`/`op` (not elided) inside a single basic block:
-/// drop any key invalidated by the instruction or no longer initialized, then record a
-/// buffer key just detached by `buf_static_guard` when the instruction itself preserves it.
+/// drop any key invalidated by the instruction or no longer initialized, then record each
+/// buffer key just detached (by `buf_static_guard` or `BufPush`) when `inst`/`op` preserves it.
 priv fn cow_step_block_active(
     c: FnCtx,
     m: BirModule,
@@ -640,12 +888,13 @@ priv fn cow_step_block_active(
     mut active: Vec<CowBufKey>,
 ) {
     if active.len() > 0u64 {
+        if op is .Call { .. } { cow_ensure_exposed(c.f, abi, frame, ops, mut exposed, mut exposed_ready) }
         let keep: u64 = 0u64
         for i in 0..active.len() {
             let k = active[i]
             let ru = k.root.to_u64()
             let init_ok = ru < states.len() && (states[ru] is SlotState.Init)
-            if init_ok && cow_inst_preserves_key(inst, op, k, mut defs, mut reads, mut slots) {
+            if init_ok && cow_inst_preserves_key(c.f, m, abi, frame, exposed, inst, op, k, mut defs, mut reads, mut slots) {
                 if keep != i { active[keep] = k }
                 keep += 1u64
             }
@@ -653,31 +902,34 @@ priv fn cow_step_block_active(
         active.truncate(keep)
     }
     if !local_ok || !cow_inst_may_guard(inst, op) { return }
-    let opt_key: Option<CowBufKey> = match inst.ownership {
+    match inst.ownership {
         Option.Some(OwnershipOp.Fill { access: BirMem.Root { at }, .. })
         | Option.Some(OwnershipOp.Replace { access: BirMem.Root { at }, .. }) => {
-            let Option.Some(idx) = cow_first_index(at) else { return }
-            cow_guarded_key_for_place(c, m, abi, frame, states, ops, at, idx, active, mut exposed, mut exposed_ready)
+            if cow_first_index(at) is .Some(idx) {
+                cow_try_record_place(c, m, abi, frame, states, ops, inst, op, at, idx, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
+            }
         }
         Option.None => match op {
             BirOp.StorePlace { place, .. } => {
-                let Option.Some(idx) = cow_first_index(place) else { return }
-                cow_guarded_key_for_place(c, m, abi, frame, states, ops, place, idx, active, mut exposed, mut exposed_ready)
-            }
-            BirOp.BufSet { place, taken: false, .. } => {
-                let u = match cow_first_index(place) {
-                    Option.Some(idx) => idx,
-                    Option.None => place.projections.len(),
+                if cow_first_index(place) is .Some(idx) {
+                    cow_try_record_place(c, m, abi, frame, states, ops, inst, op, place, idx, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
                 }
-                cow_guarded_key_for_place(c, m, abi, frame, states, ops, place, u, active, mut exposed, mut exposed_ready)
             }
-            _ => return,
+            BirOp.BufSet { place, taken: false, .. } | BirOp.BufPush { place, .. } => {
+                cow_try_record_place(c, m, abi, frame, states, ops, inst, op, place, cow_buf_prefix_len(place), mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
+            }
+            BirOp.SwapPlaces { a, b } => {
+                if cow_first_index(a) is .Some(idx) {
+                    cow_try_record_place(c, m, abi, frame, states, ops, inst, op, a, idx, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
+                }
+                if cow_first_index(b) is .Some(idx) {
+                    cow_try_record_place(c, m, abi, frame, states, ops, inst, op, b, idx, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
+                }
+            }
+            _ => (),
         },
-        _ => return,
+        _ => (),
     }
-    let Option.Some(key) = opt_key else { return }
-    if !cow_inst_preserves_key(inst, op, key, mut defs, mut reads, mut slots) { return }
-    cow_push_active(mut active, key)
 }
 
 priv fn cow_guarded_key_for_place(
@@ -696,12 +948,7 @@ priv fn cow_guarded_key_for_place(
     let key = cow_key_from_place(place, upto)?
     if !cow_slot_eligible(c.f, key.root) || buf_never_static_at(c, place, upto) { return Option.None }
     if cow_buf_is_active(active, place, upto) { return Option.None }
-    if !exposed_ready {
-        exposed_ready = true
-        if c.f.blocks.len() > 0u64 {
-            exposed = cow_build_exposed_slots(c.f, ops, block_starts(c.f))
-        }
-    }
+    cow_ensure_exposed(c.f, abi, frame, ops, mut exposed, mut exposed_ready)
     let ru = key.root.to_u64()
     if ru >= exposed.len() || exposed.get(ru) { return Option.None }
     let buf_ty = cow_plain_ptr_field_ty_at(c, m, abi, frame, states, place, upto)?
@@ -715,7 +962,7 @@ priv fn cow_try_add_candidate(c: FnCtx, m: BirModule, abi: AbiMemo, frame: Value
             if buf_ty.to_u64() < m.types.len() && m.types[buf_ty.to_u64()] is BirTypeNode.Buf { .. }
                 && cow_slot_eligible(f, key.root) && !never_static
                 && !cow_key_hoisted_enclosing(result, h.to_u32(), key)
-                && cow_buf_invariant_in_loop(c, f, ops, start, body_list, key, exposed) {
+                && cow_buf_invariant_in_loop(c, m, abi, frame, f, ops, start, body_list, key, exposed) {
                 return Option<CowHoistBuf>.Some(CowHoistBuf { key, buf_ty, site_block, site_index, site_origin })
             }
         }
@@ -1003,7 +1250,7 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
             if ct.to_u64() < m.types.len() && m.types[ct.to_u64()] is BirTypeNode.Bool { cond_ok = true }
         }
         if !cond_ok { continue }
-        if exposed.len() == 0u64 { exposed = cow_build_exposed_slots(f, ops, start) }
+        if exposed.len() == 0u64 { exposed = cow_build_exposed_slots(f, abi, frame, ops, start) }
 
         let cand: Option<CowHoistBuf> = Option<CowHoistBuf>.None
         let prefix_seen: Vec<u64> = Vec.new()

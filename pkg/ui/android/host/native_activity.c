@@ -36,6 +36,7 @@
 #include "../AndroidApp.h"
 #include "android_renderer.h"
 #include "image_store.h"
+#include "font_assets.h"
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
@@ -114,6 +115,7 @@ typedef struct BloodAndroidHost {
     float                       origin_y_dp;
     float                       previous_y_dp;
     AndroidImages               images;
+    BloodAndroidFonts           fonts;
     bool                        has_renderer;
     bool                        dragging;
     // `grabbed`: EV_DOWN returned BLOOD_ANDROID_REQ_DRAGGING (active View.on_drag).
@@ -149,6 +151,11 @@ typedef struct BloodAndroidHost {
     bool                        key_handled;
     // The app used the current Back press, so its repeats and UP stay away from Android too.
     bool                        back_captured;
+#ifdef BLOOD_ANDROID_VIEW
+    // Local references borrowed only during the JNI tick call.
+    JNIEnv                     *view_env;
+    jbooleanArray               surface_live;
+#endif
 } BloodAndroidHost;
 
 static void blood_android_pin(BloodAndroidHost *host);
@@ -1084,6 +1091,7 @@ static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool f
         node->renderer = r;
         node->window = win;
         node->ops = ops;
+        if (ops.set_fonts) ops.set_fonts(r, &host->fonts);
         if (ops.set_images) ops.set_images(r, &host->images);
         host->renderer = r;
         host->renderer_ops = ops;
@@ -1175,6 +1183,16 @@ done:
 }
 
 // --- WindowHost ABI bridge (matching pkg/ui/ios/BloodViewController.m) ---
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_font(
+    uint64_t host, uint64_t face, const uint8_t *path, uint64_t len, uint64_t style) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    jobject context = s->activity ? s->activity->clazz : s->fonts.context;
+    bool ok = blood_android_font_asset(&s->fonts, context, face, path, len, style);
+    (void)blood_android_unpin(s);
+    return ok;
+}
 
 BLOOD_ANDROID_EXPORT float blood_ui_measure_text(
     uint64_t host,
@@ -1328,6 +1346,19 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
             goto done;
         }
     }
+#ifdef BLOOD_ANDROID_VIEW
+    if (s->view_env && !s->surface_live) goto done;
+    JNIEnv *env = s->view_env;
+    if (s->surface_live) {
+        if ((*env)->MonitorEnter(env, s->surface_live) != JNI_OK) goto done;
+        jboolean live = JNI_FALSE;
+        (*env)->GetBooleanArrayRegion(env, s->surface_live, 0, 1, &live);
+        // BloodView clears BUSY after the enclosing tick returns.
+        if (live) (*env)->SetBooleanArrayRegion(env, s->surface_live, 1, 1, &live);
+        (*env)->MonitorExit(env, s->surface_live);
+        if (!live) goto done;
+    }
+#endif
     us = r_ops.present(
         r,
         quads_ptr,
@@ -2111,6 +2142,7 @@ static void blood_android_on_destroy(ANativeActivity *activity) {
     if (host == NULL) return;
     blood_android_pin(host);
     activity->instance = NULL;
+    blood_android_fonts_close(&host->fonts, activity->env);
     host->activity = NULL;
     blood_android_slot_release(host->frame_token);
     host->frame_token = 0uLL;
@@ -2407,3 +2439,7 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
         ops.on_activity_create(activity->vm);
     }
 }
+
+#ifdef BLOOD_ANDROID_VIEW
+#include "view_jni.inc"
+#endif

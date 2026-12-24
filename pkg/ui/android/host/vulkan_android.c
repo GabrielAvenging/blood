@@ -43,7 +43,6 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
-#include <android/native_window.h>
 #endif
 
 #define VK_USE_PLATFORM_ANDROID_KHR
@@ -288,18 +287,16 @@ static bool vk_pick_pre_transform(
     return false;
 }
 
-// On VK_KHR_android_surface, concrete currentExtent is in logical window coordinates and
-// must be swapped into panel-physical coordinates when preTransform rotates by 90/270 deg.
+// Match the window size used for layout, even if currentExtent still reports the
+// previous size. A quarter-turn pre-transform swaps the buffer axes.
 static VkExtent2D vk_pick_extent(
     const VkSurfaceCapabilitiesKHR *caps, VkSurfaceTransformFlagBitsKHR transform,
     uint32_t width_px, uint32_t height_px) {
-    bool have_cur = caps->currentExtent.width != UINT32_MAX && caps->currentExtent.height != UINT32_MAX;
-    uint32_t log_w = have_cur ? caps->currentExtent.width : width_px;
-    uint32_t log_h = have_cur ? caps->currentExtent.height : height_px;
-    if (log_w == 0u || log_h == 0u) return (VkExtent2D){ 0u, 0u };
+    if (!width_px || !height_px || !caps->currentExtent.width || !caps->currentExtent.height)
+        return (VkExtent2D){ 0u, 0u };
     bool swap_axes = vk_transform_swaps_axes(transform);
-    uint32_t phys_w = swap_axes ? log_h : log_w;
-    uint32_t phys_h = swap_axes ? log_w : log_h;
+    uint32_t phys_w = swap_axes ? height_px : width_px;
+    uint32_t phys_h = swap_axes ? width_px : height_px;
     return (VkExtent2D){
         vk_clamp_u32(phys_w, caps->minImageExtent.width, caps->maxImageExtent.width),
         vk_clamp_u32(phys_h, caps->minImageExtent.height, caps->maxImageExtent.height),
@@ -769,11 +766,6 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
         r->recreate_fails++;
         if (!vk_recreate_surface(r)) goto fail;
     }
-#if defined(__ANDROID__) || defined(TEST_VK_RENDERER)
-    // The last swapchain pinned its buffer size on the window, and `currentExtent` reports that pin,
-    // so a window resized in place (a SurfaceView) would keep the old extent and be stretched.
-    (void)ANativeWindow_setBuffersGeometry(r->window, (int32_t)r->width_px, (int32_t)r->height_px, 0);
-#endif
 
     VkSurfaceCapabilitiesKHR caps;
     VkResult rc = r->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(r->phys_device, r->surface, &caps);
@@ -1667,6 +1659,10 @@ static bool blood_vk_font_metrics(BloodAndroidRenderer *r, float size_pt, uint32
 
 static uint64_t blood_vk_dropped_frames(BloodAndroidRenderer *r) { return r != NULL ? r->dropped_frames : 0uLL; }
 
+static void blood_vk_set_fonts(BloodAndroidRenderer *r, struct BloodAndroidFonts *fonts) {
+    blood_vk_text_set_fonts(r->text_pass, fonts);
+}
+
 static void blood_vk_set_images(BloodAndroidRenderer *r, const AndroidImages *images) {
     r->images = images;
 }
@@ -1680,6 +1676,7 @@ static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
     .font_metrics = blood_vk_font_metrics,
     .dropped_frames = blood_vk_dropped_frames,
     .on_activity_create = blood_vk_on_activity_create,
+    .set_fonts = blood_vk_set_fonts,
     .set_images = blood_vk_set_images,
 };
 

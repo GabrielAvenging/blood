@@ -28,28 +28,460 @@ priv fn join_live_ty(mut s: State, join: blood.TyId) -> Option<blood.TyId> fails
     if ty_open(mut s, t) || ty_is_never(s.b.g.types, t) { .None } else { .Some(t) }
 }
 
-priv fn match_body(env: Env, mut s: State, req: Request, subject: PatSubject, bindings: Vec<PatBind>, mode: Mode, discard_match: bool, mut discard_all: bool, mut join: blood.TyId) -> VArmEnd fails { blood.Rejected, blood.Unsupported } {
+/// How a checked `match` or `catch` branch joins into its running `join` type.
+@derive(Copy)
+priv enum MatchJoin {
+    /// `Mode.Synth` value-used branch: join each branch eagerly.
+    Eager
+    /// `Mode.Synth` discarded `match`: widen to `()` once two live arms differ.
+    Discard
+    /// `Mode.Check` branch: refine each branch against the closed expected type, deferring only
+    /// non-constant branches that need a CFG range proof after the decision tree and guards wire.
+    Check
+    /// `Mode.Check` where at least one earlier branch was joined while the expected type was still
+    /// open; once a later branch closes it, earlier branches are re-refined and `join` is rebuilt.
+    CheckHadOpen
+}
+
+/// Join status of one `Mode.Check` branch after its body finishes checking.
+@derive(Copy)
+priv enum ArmJoinState { Joined, JoinedOpen, NeedsJoin, DeferredRange }
+
+/// Outcome of attempting eager refinement/alignment on one closed `Mode.Check` branch.
+@derive(Copy)
+priv enum ArmCheckOutcome { Ready, DeferredRange }
+
+/// Outcome of attempting deferred span refinement on one branch before emitting gaps.
+@derive(Copy)
+priv enum DeferredRefineOutcome { Done { value: u32 }, DeferGap }
+
+/// Per-branch tracking record kept by `BranchJoin` alongside `ends`.
+@derive(Copy)
+priv struct CheckedBranch {
+    priv state: ArmJoinState
+    priv origin: std.meta.Expr
+    priv obs_from: u64
+    priv obs_to: u64
+}
+
+/// Shared branch-join tracker for `match` and `catch`: joins branches eagerly under `Mode.Synth`
+/// or open `Mode.Check`, refreshes earlier open-joined branches once `Mode.closed` transitions
+/// from `.None` to `.Some(_)`, and drains deferred CFG range proofs once edges and guards wire.
+priv struct BranchJoin {
+    priv mode: Mode
+    priv state: MatchJoin
+    priv has_deferred: bool
+    priv branches: Vec<CheckedBranch>
+    priv at: blood.Site
+}
+
+priv fn branch_join_new(mode: Mode, state: MatchJoin, cap: u64, at: blood.Site) -> BranchJoin {
+    let branches: Vec<CheckedBranch> = if state is .Check { Vec.with_capacity(cap) } else { [] }
+    BranchJoin { mode, state, has_deferred: false, branches, at }
+}
+
+priv fn branch_join_has_deferred(bj: BranchJoin) -> bool { bj.has_deferred }
+
+priv fn match_dispatch_detached(
+    s: State,
+    mut cache: Option<bool>,
+    dispatch: Option<blood.cfg.BlockId>,
+) -> bool {
+    if cache is .Some(value) { return value }
+    let detached = match dispatch {
+        .Some(bb) => !s.b.reach_from(s.b.g.entry).contains(bb)
+        .None => false
+    }
+    cache = .Some(detached)
+    detached
+}
+
+/// Refine or align closed checked arm `n` against closed `expected` before the decision tree runs.
+/// Non-constant arms eligible for a CFG span proof return `.DeferredRange` so the proof sees
+/// enclosing `if` bounds and pattern guards once the decision tree is wired.
+priv fn match_try_refine_eager(
+    env: Env,
+    mut s: State,
+    mut n: u32,
+    mut at_block: Option<blood.cfg.BlockId>,
+    expected: blood.TyId,
+    origin: std.meta.Expr,
+) -> ArmCheckOutcome fails { blood.Rejected, blood.Unsupported } {
+    if flow_dead(s, n) || node_open(mut s, n)? { return .Ready }
+    let at = site(origin)
+    let actual = known_ty(mut s, n, at)?
+    if same(env, s.b.g.types, actual, expected, at)? { return .Ready }
+    if at_block is .None || v_is_dead(s, n) {
+        if refine_dead_target(env, mut s, actual, expected, at)? is .Some(target) {
+            n = v_dead(mut s, target, origin)
+        }
+        return .Ready
+    }
+    let is_const = s.vals[n.to_u64()].info is .Lit { .. } | .Const
+    if !is_const && refine_range_eligible(env, mut s, actual, expected, at)? {
+        // Direct `PendingLit` arms whose variable settled to the base type before a later arm
+        // narrowed `expected` defer refinement until `elab_finalize` fills the literal gap
+        // (narrowing a literal wrapped inside a nested join stays conservative). `at_block` is
+        // already known live (`.Some(_)`) from the check above.
+        if !s.in_guard && !s.in_defer && s.b.template is .None && pending_lit_at(s, n) {
+            let saved = s.b.at
+            s.b.at = at_block
+            n = elab_defer_coerce(mut s, n, expected, .View, .Refine, origin)?
+            at_block = s.b.at
+            s.b.at = saved
+            return .Ready
+        }
+        return .DeferredRange
+    }
+    let saved = s.b.at
+    s.b.at = at_block
+    n = refine_read(env, mut s, n, expected, .View, origin)?
+    at_block = s.b.at
+    s.b.at = saved
+    .Ready
+}
+
+priv fn pending_lit_at(s: State, n: u32) -> bool {
+    for pl in s.elab.lits {
+        if pl.node == n { break true }
+    } else {
+        false
+    }
+}
+
+/// Retarget open `Obligation.Coerce` entries in `obs_from..obs_to` when `new_n`'s resolved type
+/// changed away from `old_ty` (checking resolved types rather than node IDs so in-place rewrites
+/// such as `refine_project` on refined `str` views are also retargeted).
+priv fn branch_join_retarget(
+    env: Env,
+    mut s: State,
+    mode: Mode,
+    obs_from: u64,
+    obs_to: u64,
+    old_ty: blood.TyId,
+    new_n: u32,
+    at: blood.Site,
+) fails { blood.Rejected, blood.Unsupported } {
+    if obs_from >= obs_to || node_open(mut s, new_n)? { return }
+    let new_ty = known_ty(mut s, new_n, at)?
+    if same(env, s.b.g.types, new_ty, old_ty, at)? { return }
+    elab_retarget_coerce(env, mut s, mode, obs_from, obs_to, old_ty, new_ty, at)?
+}
+
+/// Snapshot `n`'s closed type before running `match_try_refine_eager` against `expected`, and
+/// retarget any stale `Obligation.Coerce` in `obs_from..obs_to` when eager refinement settles with
+/// a different resolved type (covering mid-arm closing and in-place refined-`str` widening).
+priv fn branch_join_try_refine(
+    env: Env,
+    mut s: State,
+    mode: Mode,
+    mut n: u32,
+    mut at_block: Option<blood.cfg.BlockId>,
+    expected: blood.TyId,
+    origin: std.meta.Expr,
+    obs_from: u64,
+    obs_to: u64,
+) -> ArmCheckOutcome fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let old_closed: Option<blood.TyId> =
+        if obs_from < obs_to && !flow_dead(s, n) && !node_open(mut s, n)? {
+        .Some(known_ty(mut s, n, at)?)
+    } else {
+        .None
+    }
+    let outcome = match_try_refine_eager(env, mut s, mut n, mut at_block, expected, origin)?
+    if outcome is .Ready && old_closed is .Some(old_ty) {
+        branch_join_retarget(env, mut s, mode, obs_from, obs_to, old_ty, n, at)?
+    }
+    outcome
+}
+
+/// Run the deferred span refinement for a single branch after the decision tree and guards close.
+/// Returns `.DeferGap` when the construct sits inside a detached enclosing `match`, `destructure`,
+/// or `catch` block so the caller can emit gaps after every sibling finishes `range_prove` on the
+/// shared CFG snapshot.
+priv fn match_refine_deferred(
+    env: Env,
+    mut s: State,
+    value: u32,
+    mut at_block: Option<blood.cfg.BlockId>,
+    expected: blood.TyId,
+    dispatch: Option<blood.cfg.BlockId>,
+    mut detached: Option<bool>,
+    origin: std.meta.Expr,
+) -> DeferredRefineOutcome fails { blood.Rejected, blood.Unsupported } {
+    let saved = s.b.at
+    s.b.at = at_block
+    let out: DeferredRefineOutcome = if range_prove(env, mut s, value, expected, origin)? is .Some(proved) {
+        .Done { value: proved }
+    } else if v_is_dead(s, value) {
+        let at = site(origin)
+        let actual = known_ty(mut s, value, at)?
+        let target = match refine_dead_target(env, mut s, actual, expected, at)? {
+            .Some(ty_id) => v_dead(mut s, ty_id, origin)
+            .None => value
+        }
+        .Done { value: target }
+    } else if !s.b.is_dead() && !s.in_guard && !s.in_defer && s.b.template is .None
+        && match_dispatch_detached(s, mut detached, dispatch)
+    {
+        .DeferGap
+    } else {
+        let at = site(origin)
+        let actual = known_ty(mut s, value, at)?
+        let resolved = if same(env, s.b.g.types, actual, expected, at)? {
+            value
+        } else {
+            refine_read_fallback(env, mut s, value, actual, expected, origin)?
+        }
+        .Done { value: resolved }
+    }
+    at_block = s.b.at
+    s.b.at = saved
+    out
+}
+
+/// Re-refine branches joined while `bj.mode`'s expected type was still open once a later branch
+/// closes it, and rebuild `join` from `Never` so subsequent branches join against refined types.
+priv fn branch_join_refresh(
+    env: Env,
+    mut s: State,
+    mut bj: BranchJoin,
+    mut join: blood.TyId,
+    mut ends: Vec<VArmEnd>,
+    expected: blood.TyId,
+) fails { blood.Rejected, blood.Unsupported } {
+    join = ty(mut s, .Never, bj.at)?
+    for i in 0..ends.len() {
+        let origin = bj.branches[i].origin
+        match bj.branches[i].state {
+            .DeferredRange => ()
+            .Joined => elab_join_arm(env, mut s, mut join, ends[i].n, bj.mode, site(origin))?
+            .NeedsJoin => {
+                elab_join_arm(env, mut s, mut join, ends[i].n, bj.mode, site(origin))?
+                bj.branches[i].state = .Joined
+            }
+            .JoinedOpen => {
+                let n = ends[i].n
+                let at_block = ends[i].at
+                let br = bj.branches[i]
+                match branch_join_try_refine(
+                    env,
+                    mut s,
+                    bj.mode,
+                    mut n,
+                    mut at_block,
+                    expected,
+                    origin,
+                    br.obs_from,
+                    br.obs_to,
+                )? {
+                    .DeferredRange => {
+                        bj.branches[i].state = .DeferredRange
+                        bj.has_deferred = true
+                    }
+                    .Ready => {
+                        ends[i].n = n
+                        ends[i].at = at_block
+                        elab_join_arm(env, mut s, mut join, ends[i].n, bj.mode, site(origin))?
+                        bj.branches[i].state = .Joined
+                    }
+                }
+            }
+        }
+    }
+    bj.state = .Check
+}
+
+/// Record one finished branch into `ends` and `bj`, refining eagerly when `bj.mode` is closed and
+/// refreshing earlier open-joined branches if `bj.mode` just closed.
+priv fn branch_join_push(
+    env: Env,
+    mut s: State,
+    mut bj: BranchJoin,
+    mut join: blood.TyId,
+    mut ends: Vec<VArmEnd>,
+    move end: VArmEnd,
+    origin: std.meta.Expr,
+    obs_from: u64,
+    obs_to: u64,
+) fails { blood.Rejected, blood.Unsupported } {
+    if bj.state is .Eager | .Discard {
+        elab_join_arm(env, mut s, mut join, end.n, bj.mode, site(origin))?
+        ends.push(move end)
+        return
+    }
+    let VArmEnd { at: at_block, n, locals } = move end
+    let arm_state: ArmJoinState = match Mode.closed(mut s, bj.mode)? {
+        .Some(expected) => {
+            match branch_join_try_refine(
+                env,
+                mut s,
+                bj.mode,
+                mut n,
+                mut at_block,
+                expected,
+                origin,
+                obs_from,
+                obs_to,
+            )? {
+                .DeferredRange => {
+                    bj.has_deferred = true
+                    .DeferredRange
+                }
+                .Ready => if bj.state is .CheckHadOpen {
+                    .NeedsJoin
+                } else {
+                    elab_join_arm(env, mut s, mut join, n, bj.mode, site(origin))?
+                    .Joined
+                }
+            }
+        }
+        .None => {
+            elab_join_arm(env, mut s, mut join, n, bj.mode, site(origin))?
+            bj.state = .CheckHadOpen
+            .JoinedOpen
+        }
+    }
+    ends.push(VArmEnd { at: at_block, n, locals })
+    bj.branches.push(CheckedBranch { state: arm_state, origin, obs_from, obs_to })
+    if bj.state is .CheckHadOpen {
+        if Mode.closed(mut s, bj.mode)? is .Some(expected) {
+            branch_join_refresh(env, mut s, mut bj, mut join, mut ends, expected)?
+        }
+    }
+}
+
+/// Drain every `.DeferredRange` branch in `bj` and join each result into `join`.
+/// Pre-materializes deferred branch reads before running `range_prove` and defers detached gaps
+/// until after eager proofs finish so sibling branches share one CFG snapshot and memo, plus a
+/// single cached reachability query for `dispatch`.
+priv fn branch_join_drain(
+    env: Env,
+    mut s: State,
+    bj: BranchJoin,
+    mut join: blood.TyId,
+    mut ends: Vec<VArmEnd>,
+    dispatch: Option<blood.cfg.BlockId>,
+) fails { blood.Rejected, blood.Unsupported } {
+    if !bj.has_deferred { return }
+    if Mode.closed(mut s, bj.mode)? is .Some(expected) {
+        let saved = s.b.at
+        for i in 0..ends.len() {
+            if !(bj.branches[i].state is .DeferredRange) { continue }
+            if ends[i].at is .None || flow_dead(s, ends[i].n) || node_open(mut s, ends[i].n)? {
+                continue
+            }
+            let at = site(bj.branches[i].origin)
+            let actual = known_ty(mut s, ends[i].n, at)?
+            if refine_range_eligible(env, mut s, actual, expected, at)? {
+                s.b.at = ends[i].at
+                let _ = v_value(env, mut s, ends[i].n)?
+                ends[i].at = s.b.at
+            }
+        }
+        s.b.at = saved
+        let detached: Option<bool> = .None
+        let defer_gap: Vec<u64> = []
+        for i in 0..ends.len() {
+            if !(bj.branches[i].state is .DeferredRange) { continue }
+            if flow_dead(s, ends[i].n) || node_open(mut s, ends[i].n)? { continue }
+            let br = bj.branches[i]
+            let origin = br.origin
+            let at = site(origin)
+            let old_n = ends[i].n
+            let old_ty = known_ty(mut s, old_n, at)?
+            if ends[i].at is .None {
+                if v_is_dead(s, old_n) {
+                    if refine_dead_target(env, mut s, old_ty, expected, at)? is .Some(target) {
+                        ends[i].n = v_dead(mut s, target, origin)
+                        branch_join_retarget(
+                            env, mut s, bj.mode, br.obs_from, br.obs_to, old_ty, ends[i].n, at,
+                        )?
+                    }
+                }
+                continue
+            }
+            let at_block = ends[i].at
+            match match_refine_deferred(
+                env,
+                mut s,
+                old_n,
+                mut at_block,
+                expected,
+                dispatch,
+                mut detached,
+                origin,
+            )? {
+                .Done { value } => {
+                    ends[i].n = value
+                    ends[i].at = at_block
+                    branch_join_retarget(
+                        env, mut s, bj.mode, br.obs_from, br.obs_to, old_ty, value, at,
+                    )?
+                }
+                .DeferGap => defer_gap.push(i)
+            }
+        }
+        for i in defer_gap {
+            let br = bj.branches[i]
+            let origin = br.origin
+            let at = site(origin)
+            let old_n = ends[i].n
+            let old_ty = known_ty(mut s, old_n, at)?
+            let saved_at = s.b.at
+            s.b.at = ends[i].at
+            let deferred = elab_defer_coerce(mut s, old_n, expected, .View, .Refine, origin)?
+            ends[i].at = s.b.at
+            s.b.at = saved_at
+            ends[i].n = deferred
+            branch_join_retarget(env, mut s, bj.mode, br.obs_from, br.obs_to, old_ty, deferred, at)?
+        }
+    }
+    for i in 0..ends.len() {
+        if !(bj.branches[i].state is .DeferredRange) { continue }
+        elab_join_arm(env, mut s, mut join, ends[i].n, bj.mode, site(bj.branches[i].origin))?
+    }
+}
+
+priv fn match_body(
+    env: Env,
+    mut s: State,
+    req: Request,
+    subject: PatSubject,
+    bindings: Vec<PatBind>,
+    mode: Mode,
+    join_mode: MatchJoin,
+    mut discard_all: bool,
+    mut join: blood.TyId,
+) -> VArmEnd fails { blood.Rejected, blood.Unsupported } {
     let locals = pat_locals(subject.holders[0].local, bindings)
     for i in 1..subject.holders.len() { locals.push(blood.Ordinal.of(subject.holders[i].local.to_u64())) }
     let n = pat_arm_expr(env, mut s, req, locals)?
-    if discard_match && !flow_dead(s, n) {
-        if ty_open(mut s, join) {
-            if elab_try_zonk(mut s, join)? is .Some(closed) { join = closed }
-        }
-        if !discard_all {
-            let join_live = ty_open(mut s, join) || !ty_is_never(s.b.g.types, join)
-            let arm_ty = node_ty(mut s, n)?
-            if join_live && elab_discard_differs(env, mut s, join, arm_ty, site(req.expr))? {
-                discard_all = true
+    let end = v_arm_end(mut s, n)
+    end.locals = locals
+    match join_mode {
+        .Eager => elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
+        .Discard => {
+            if !flow_dead(s, n) {
+                if ty_open(mut s, join) {
+                    if elab_try_zonk(mut s, join)? is .Some(closed) { join = closed }
+                }
+                if !discard_all {
+                    let join_live = ty_open(mut s, join) || !ty_is_never(s.b.g.types, join)
+                    let arm_ty = node_ty(mut s, n)?
+                    if join_live && elab_discard_differs(env, mut s, join, arm_ty, site(req.expr))? {
+                        discard_all = true
+                    } else {
+                        elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
+                    }
+                }
             } else {
                 elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
             }
         }
-    } else {
-        elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
+        .Check | .CheckHadOpen => ()
     }
-    let end = v_arm_end(mut s, n)
-    end.locals = locals
     end
 }
 
@@ -86,7 +518,15 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             let sites: Vec<blood.Site> = Vec.with_capacity(arms.len())
             let rows: Vec<DecisionRow> = Vec.with_capacity(arms.len())
             let join = ty(mut s, blood.TyNode.Never, at)?
-            let discard_match = r.ctx.value is ValueUse.Discard && r.ctx.elab is Mode.Synth
+            let join_mode: MatchJoin = if r.ctx.elab is .Check { .. } {
+                .Check
+            } else if r.ctx.value is .Discard {
+                .Discard
+            } else {
+                .Eager
+            }
+            let arm_join = branch_join_new(r.ctx.elab, join_mode, arms.len(), at)
+            let ends: Vec<VArmEnd> = Vec.with_capacity(arms.len())
             let discard_all = false
             let some_typed = for arm in arms { if !sibling_typed(env, arm.body) { break true } } else { false }
             let drafts: Vec<ArmDraft> = Vec.with_capacity(arms.len())
@@ -102,40 +542,50 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
                 let guard: Option<ArmGuard> = if arm.has_guard { .Some(pat_arm_guard(env, mut s, r, plan, arm.guard)?) } else { .None }
                 let defers_from = s.b.defers.len()
                 let live_ty = join_live_ty(mut s, join)?
-                let bare = r.ctx.elab is Mode.Synth && sibling_typed(env, arm.body)
+                let bare = r.ctx.elab is .Synth && sibling_typed(env, arm.body)
                 let (end, saved_scope): (Option<VArmEnd>, Vec<Binding>) = if bare && live_ty is .None && some_typed {
-                    (Option<VArmEnd>.None, scope)
+                    (.None, scope)
                 } else {
                     let arm_mode: Mode = if bare && live_ty is .Some(lt) {
-                        Mode.Check { expected: lt, origin: ExpectOrigin.Branch { site: site(arm.body) } }
+                        .Check { expected: lt, origin: .Branch { site: site(arm.body) } }
                     } else { r.ctx.elab }
-                    s.b.at = Option.Some(block)
+                    s.b.at = .Some(block)
                     let req = child_scoped(r, arm.body, move scope, arm_mode)
-                    if !(r.ctx.value is ValueUse.Read) && arm_mode is Mode.Synth { req.ctx.value = r.ctx.value }
-                    (Option.Some(match_body(env, mut s, req, subject, p.bindings, r.ctx.elab, discard_match, mut discard_all, mut join)?), [])
+                    if !(r.ctx.value is .Read) && arm_mode is .Synth { req.ctx.value = r.ctx.value }
+                    let obs_from = s.elab.obs.items.len()
+                    let arm_end = match_body(env, mut s, req, subject, p.bindings, r.ctx.elab, arm_join.state, mut discard_all, mut join)?
+                    if arm_join.state is .Check | .CheckHadOpen {
+                        let obs_to = s.elab.obs.items.len()
+                        branch_join_push(env, mut s, mut arm_join, mut join, mut ends, move arm_end, arm.body, obs_from, obs_to)?
+                        (.None, [])
+                    } else {
+                        (.Some(arm_end), [])
+                    }
                 }
                 drafts.push(ArmDraft { plan, pattern: p, scope: saved_scope, guard, block, end, defer_start: defers_from, defer_end: s.b.defers.len(), binds })
             }
-            let ends: Vec<VArmEnd> = Vec.with_capacity(arms.len())
+            let is_checked = arm_join.state is .Check | .CheckHadOpen
             for i in 0..arms.len() {
-                let late_from = s.b.defers.len()
-                let was_deferred = drafts[i].end is .None
-                let end: VArmEnd = match std.mem.take(mut drafts[i].end) {
-                    .Some(value) => value
-                    .None => {
-                        let hint: Option<blood.TyId> = join_live_ty(mut s, join)?
-                        s.b.at = Option.Some(drafts[i].block)
-                        let deferred_mode = Mode.from_hint(hint, ExpectOrigin.Slot { site: site(arms[i].body) })
-                        let req = child_scoped(r, arms[i].body, std.mem.take(mut drafts[i].scope), deferred_mode)
-                        if !(r.ctx.value is ValueUse.Read) && deferred_mode is Mode.Synth { req.ctx.value = r.ctx.value }
-                        match_body(env, mut s, req, subject, drafts[i].pattern.bindings, r.ctx.elab, discard_match, mut discard_all, mut join)?
+                if !is_checked {
+                    let late_from = s.b.defers.len()
+                    let was_deferred = drafts[i].end is .None
+                    let end: VArmEnd = match std.mem.take(mut drafts[i].end) {
+                        .Some(value) => value
+                        .None => {
+                            let hint: Option<blood.TyId> = join_live_ty(mut s, join)?
+                            s.b.at = .Some(drafts[i].block)
+                            let deferred_mode = Mode.from_hint(hint, .Slot { site: site(arms[i].body) })
+                            let req = child_scoped(r, arms[i].body, std.mem.take(mut drafts[i].scope), deferred_mode)
+                            if !(r.ctx.value is .Read) && deferred_mode is .Synth { req.ctx.value = r.ctx.value }
+                            match_body(env, mut s, req, subject, drafts[i].pattern.bindings, r.ctx.elab, arm_join.state, mut discard_all, mut join)?
+                        }
                     }
+                    if was_deferred {
+                        drafts[i].defer_start = late_from
+                        drafts[i].defer_end = s.b.defers.len()
+                    }
+                    ends.push(end)
                 }
-                if was_deferred {
-                    drafts[i].defer_start = late_from
-                    drafts[i].defer_end = s.b.defers.len()
-                }
-                ends.push(end)
                 sites.push(site(arms[i].body))
                 checked.push(Arm { pattern: std.mem.replace(mut drafts[i].pattern.normalized, Pat.Wild), guarded: arms[i].has_guard })
                 for ri in 0..drafts[i].plan.rows.len() {
@@ -158,6 +608,7 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             s.b.at = Option.None
             pat_close_guards(env, mut s, guards_from, r.expr)?
             s.pat_guards.truncate(guards_from)
+            branch_join_drain(env, mut s, arm_join, mut join, mut ends, dispatch)?
             if discard_all {
                 for i in 0..ends.len() {
                     if ends[i].at is Option.Some && !flow_dead(s, ends[i].n) {

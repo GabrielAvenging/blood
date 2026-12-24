@@ -3726,6 +3726,27 @@ priv fn pool_idle_sample_backoff_ns(prev_ns: u64) -> u64 {
     }
 }
 
+/// Publishes Clotmon's `state` word on `page` with `SeqCst` ordering; [[pool_rescue_loop]] is its
+/// sole writer while running.
+@inline
+@overflow(wrap)
+priv fn pool_clotmon_publish(page: u64, state: u32) {
+    std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, state, .SeqCst)
+}
+
+/// Switches `POOL_CLOTMON_ARMED_OFF` back to `CLOTMON_STATE_ARMED` when currently
+/// `CLOTMON_STATE_DISARMED`, leaving `0`, `ARMED`, `ARMED_IDLE`, and `BACKOFF` untouched.
+@inline
+@overflow(wrap)
+priv fn pool_clotmon_rearm_if_disarmed(page: u64) {
+    // Sole writer while `pool_rescue_loop` runs, so `.Relaxed` reads its own latest store.
+    if std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .Relaxed)
+        == CLOTMON_STATE_DISARMED
+    {
+        pool_clotmon_publish(page, CLOTMON_STATE_ARMED)
+    }
+}
+
 /// Inner rescue loop executed inside [[pool_rescue_main]]'s outer `rt_try_run` firewall.
 @overflow(wrap)
 priv fn pool_rescue_loop(page: u64) {
@@ -3758,7 +3779,12 @@ priv fn pool_rescue_loop(page: u64) {
     }
     loop {
         let gen: u32 = std.rt.atomic_load_at<u32>(gen_a, std.sync.Ordering.SeqCst);
-        std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 0, std.sync.Ordering.SeqCst);
+        // Clear `DISARMED` before dropping `POOL_RESCUE_NEEDED_OFF` so a waking pass never looks
+        // disarmed while active, suppressing redundant `pool_p_retake` nudges mid-pass.
+        if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst) != 0 {
+            pool_clotmon_rearm_if_disarmed(page)
+            std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 0, .SeqCst)
+        }
         std.sync.fence(std.sync.Ordering.SeqCst);
         if std.rt.atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, std.sync.Ordering.SeqCst) != 2 { break }
         if rt_try_run(rt_job_parts_fn(|| -> () { pool_rescue_pass(page) })) != 0 {
@@ -4004,7 +4030,7 @@ priv fn pool_rescue_loop(page: u64) {
             } else if keep_armed {
                 let wake_at: u64 = if sample_backoff_until > tick.next_ctl_ns { sample_backoff_until } else { tick.next_ctl_ns };
                 if !sampled_ctl && now_ns >= wake_at {
-                    std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_ARMED, std.sync.Ordering.SeqCst);
+                    pool_clotmon_publish(page, CLOTMON_STATE_ARMED)
                     continue
                 }
                 cm_sleep = pool_clotmon_ctl_sleep_ns(now_ns, wake_at)
@@ -4023,29 +4049,56 @@ priv fn pool_rescue_loop(page: u64) {
             } else {
                 CLOTMON_STATE_ARMED
             };
-            std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, cm_state, std.sync.Ordering.SeqCst);
+            let pub_state = if cm_disarmed
+                && std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst) != 0
+            {
+                CLOTMON_STATE_ARMED
+            } else {
+                cm_state
+            }
+            pool_clotmon_publish(page, pub_state)
+        } else if now_ns == 0
+            && page == std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+            && std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .Relaxed)
+                == CLOTMON_STATE_ARMED
+        {
+            // Monotonic clock returned 0 while armed (for example after leaving `DISARMED`); cap
+            // each sleep to one epoch instead of parking indefinitely as `ARMED`.
+            cm_sleep = POOL_CLOTMON_EPOCH_BASE_NS
         }
-        if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, std.sync.Ordering.SeqCst) != 0 { continue }
+        if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst) != 0 {
+            pool_clotmon_rearm_if_disarmed(page)
+            continue
+        }
         let r_wait: u64 = pool_rescue_sleep_ns(page);
         let wait_ns: u64 = if r_wait == 0 { cm_sleep } else if cm_sleep == 0 || r_wait < cm_sleep { r_wait } else { cm_sleep };
         if wait_ns == 0 && cm_disarmed {
-            // Dekker re-check paired with `pool_clotmon_nudge_after_seqcst`,
-            // `pool_wake_or_spawn_on`, and `pool_width_nudge_narrow`.
-            std.sync.fence(std.sync.Ordering.SeqCst);
+            // Best-effort refresh (not an exact atomic snapshot of `ST_TAKEN`) so startup
+            // telemetry I/O cannot leave a stale count that turns a later wake into `BACKOFF`.
+            // `fence(.SeqCst)` orders these `.Relaxed` loads before the `SeqCst` Dekker loads
+            // below (preventing ARM64/LLVM from reordering `ldr` past `ldar`) and pairs with
+            // `pool_clotmon_nudge_after_seqcst`, `pool_wake_or_spawn_on`, and
+            // `pool_width_nudge_narrow`.
+            let cur_taken = pool_stats_totals(page).1
+            std.sync.fence(.SeqCst)
             if pool_p_held_seqcst(page) != 0u64
                 || pool_any_work_on(page)
                 || (cm_can_probe && pool_narrowed_to_one_on(page)
                     && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, std.sync.Ordering.SeqCst) != 0u32)
             {
-                std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_ARMED, std.sync.Ordering.SeqCst);
+                pool_clotmon_publish(page, CLOTMON_STATE_ARMED)
                 continue
             }
+            last_taken = cur_taken
         } else if (cm_armed_idle || cm_disarmed) && (wait_ns == 0u64 || wait_ns > POOL_PREEMPT_QUANTUM_NS) {
             // Dekker re-check paired with `pool_need_wake_after_seqcst` / `pool_wake_or_spawn_on`
             // (and `pool_clotmon_nudge_after_seqcst` for timed `DISARMED` sleeps, plus
             // `pool_width_nudge_narrow` on `DISARMED` and `BACKOFF` sleeps) so newly queued work
-            // or a width probe wakes Clotmon promptly.
-            std.sync.fence(std.sync.Ordering.SeqCst);
+            // or a width probe wakes Clotmon promptly. When `cm_disarmed`, `cur_taken` is a
+            // best-effort refresh (not an exact atomic snapshot of `ST_TAKEN`), ordered before
+            // the `SeqCst` loads below by `fence(.SeqCst)`.
+            let cur_taken = if cm_disarmed { pool_stats_totals(page).1 } else { last_taken }
+            std.sync.fence(.SeqCst)
             let probe_wake = (cm_disarmed || cm_backoff) && cm_can_probe
                 && pool_narrowed_to_one_on(page)
                 && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, .SeqCst) != 0
@@ -4053,9 +4106,10 @@ priv fn pool_rescue_loop(page: u64) {
                 || (cm_disarmed && pool_p_held_seqcst(page) != 0)
                 || probe_wake
             {
-                std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_ARMED, std.sync.Ordering.SeqCst);
+                pool_clotmon_publish(page, CLOTMON_STATE_ARMED)
                 continue
             }
+            if cm_disarmed { last_taken = cur_taken }
         }
         if wait_ns == 0 { std.rt.park_u32(gen_a, gen) } else { park_u32_timeout(gen_a, gen, wait_ns) }
     }

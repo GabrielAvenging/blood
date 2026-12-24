@@ -2,21 +2,19 @@
 
 One meaning, one word. One word, one promise.
 
-Start with `["Ada", "Bo", "Cam", "Dee"]` and remove Bo at `i = 1`. This keeps the rest in order:
+With `["Ada", "Bo", "Cam", "Dee"]` and `i = 1`, `remove` keeps order:
 
 ```blood
 let gone = names.remove(i)?
 ```
 
-That leaves Ada, Cam, Dee. Start again with the same four names:
+That leaves Ada, Cam, Dee. `swap_remove` skips the shift:
 
 ```blood
 let gone = names.swap_remove(i)?
 ```
 
-Now you have Ada, Dee, Cam. Both calls return Bo. `remove` shifts every later name up one place. `swap_remove` fills the gap with the last name. The extra word tells a reviewer you gave up the ordering guarantee to avoid the shift.
-
-Name your own functions the same way. Start with the plain verb, and add a word only where a caller would be surprised without it.
+That leaves Ada, Dee, Cam. Both return Bo; the extra word signals giving up order. Start with the plain verb and name only what differs.
 
 ## 1. Core Laws
 
@@ -24,10 +22,10 @@ Name your own functions the same way. Start with the plain verb, and add a word 
 
 Blood's domain vocabulary is open. Its operation vocabulary is closed. Introduce `Handshake`, `Glyph`, or `Invoice` freely. Do not invent another word for retrieving, converting, or consuming one.
 
-1. **The path is the first word.** Qualification is mandatory. Write `csv.parse`, `sql.Error`, and `tls.Handshake.client`. Never repeat information the namespace already supplies.
+1. **The path is the first word.** Qualification is mandatory. Write `csv.parse_row`, `sql.Error`, and `tls.Handshake.client`. Never repeat information the namespace already supplies.
 2. **The verb predicts ownership.** A dot call doesn't show whether it borrows, copies, changes, or consumes its receiver, so the verb has to. Where one verb does more than one of these, like `close`, [§5](#lifecycle-promises) names the exceptions.
 3. **The signature declares failure and effects.** `fails` and `needs` carry those promises. Never add `_exn`, `_async`, `io_`, or a generic `try_` to repeat them.
-4. **Name only the difference.** Give the ordinary operation the shortest name. Without overloading, distinguish alternatives through ordered modifiers: `read_u32`, `read_u32_le`, `read_u32_le_into`.
+4. **Name only the difference.** Give the type's default the shortest name (`Vec.remove` keeps order, `swap_remove` is O(1); `Map`/`Set.remove` swaps the last entry in O(1), `shift_remove` keeps order). Distinguish other variants with ordered modifiers: `read_u32`, `read_u32_le`, `read_u32_le_into`.
 
 Name tuned kernels by their behavior. Keep public APIs free of `_fast`. When tuning obscures the operation, use the file header in `docs/blood-style.md` (Tuned kernels).
 
@@ -46,6 +44,7 @@ Name tuned kernels by their behavior. Keep public APIs free of `_fast`. When tun
 | Apps and tools | `kebab-case` | `blood-fmt`, `image-probe` |
 | Types and variants | `UpperCamel` | `Handshake`, `.NotFound` |
 | Functions, methods, fields | `snake_case` | `read_exact`, `byte_count` |
+| Constants | `SCREAMING_SNAKE_CASE` | `MAX_NESTING_DEPTH` |
 | Main package contract error | `Error` | `sql.Error` |
 | Error belonging to one type | `Owner.Error` | see [Companion names](#companion-names) |
 | Secondary operation error with no owning type | `FooError` | `toml.EditError` |
@@ -56,11 +55,11 @@ Name tuned kernels by their behavior. Keep public APIs free of `_fast`. When tun
 |---|---|
 | `noise.NoiseBasis` | `noise.Basis` |
 | `tls.TlsError` | `tls.Error` |
-| `csv.parse_csv` | `csv.parse` |
+| `csv.parse_csv` | `csv.parse_row` |
 | `tls.hs_client` | `tls.Handshake.client` |
 | `image.Value` when the thing is an image | `image.Image` |
 
-An error variant names the condition: `.Closed`, `.Timeout`, `.InvalidHeader`. Never `.ClosedError`.
+An error variant names the condition: `.Closed`, `.Timeout`, `.InvalidHeader`. Never `.ClosedError`. Always spell out `Error` on error type names, never `*Err` (`.Err` is only for `Result`). Use a flat `enum Error` when variants share no metadata; otherwise use `struct Error` starting with `kind: Error.Kind` plus whichever standard fields apply, in order (`at`, `line`, `column`, `message`), unifying `ErrorKind` and codec `Fault` *(locked target)*.
 
 ### Companion names
 
@@ -68,15 +67,9 @@ A companion is a declaration that belongs to one other type. Name a new companio
 with one more dot per nesting level; type, layer, and service names are `UpperCamelCase`, while
 functions, fields, and constants keep their own case (`Timebase.new`). Never concatenate the owner
 into the leaf (`OwnerError`, `ParticleSoAView`). Sample subordinate names are `Tree.Iter<T>`, `Token.Kind`,
-`Scan.Mode`, `Query.Builder` and `Parse.Options`. In the live compiler, this dotted companion shorthand
-for types applies to `struct` and `enum` declarations, plus `layer`s and companion `service`s (`layer
-ApiTodos.App`; `std.sys.Signals.TestControl`); trait and refinement declarations do not bind lexically
-that way. A top-level service has its own name (`std.sys.Signals`), and ordinary implementations follow
-[Service layer names](#service-layer-names). Package contracts (`sql.Error`, `csv.Options`, `http.Config`)
+`Error.Kind`, `Client.Request`, `Client.Config`, `Query.Builder`, and `Parse.Options`. Segment case shows structure: `http.Client.Request` lives in `package http` under `Client` (avoiding `http.client.Client`); lowercase `http.client.Request` is a separate child namespace or package. This applies to `struct`, `enum`, `layer`, and companion `service` declarations (`layer ApiTodos.App`, `std.sys.Signals.TestControl`), not traits or refinements. Top-level services keep their own name; implementations follow [Service layer names](#service-layer-names). Package contracts (`sql.Error`, `csv.Options`, `http.Config`)
 keep bare names in new and existing packages, as do typed identifiers (`TyId`, `ArgId`, `DefId`,
-`NodeId`). Enum variant names are reserved: a companion must not reuse a variant name of its owner
-(`Owner.Variant`), because the companion binds that dotted spelling as a definition, not necessarily a
-type, and hides qualified variant use. Contextual `.Variant` references can still work.
+`NodeId`). A companion must not reuse an owner's enum variant name (`Owner.Variant`), or it shadows qualified variant lookup.
 
 Generated companions follow the same form. `@deriver` outputs of kind `fn`, `struct`, `enum`, `layer`
 and `impl` may declare dotted patterns (`{T}.Companion`); `const` stays single-segment. A `@deriver` may
@@ -97,14 +90,15 @@ they implement another service (`http.App`). `@derive(std.SoA)` emits `Particle.
 | `into_*` | Move → owned representation; reuse existing storage | `buf.into_str()?` |
 | `from_*` | Construct from typed inputs; may validate | `Packet.from_parts(h, body)` |
 | `of_*` | Forbidden *(target)*; use `from_*` | `Color.from_rgb(r, g, b)` |
-| `parse` | Text grammar → value | `csv.parse(text)` |
+| `parse` | Text grammar → value | `csv.parse_row(text)` |
 | `format` | Value → grammatical text | `date.format(d)` |
 | `decode` | Encoded bytes → value | `png.decode(bytes)` |
 | `encode` | Value → encoded bytes | `png.encode(img)` |
-| `clone` | Explicit independent copy of the same type | `xs.clone()` |
+| `clone` | Explicit independent copy of the exact same type | `xs.clone()` |
+| `cloned` | Turn `Option<view T>` (or iterator) into owned `T` *(target)* | `m.get(k).cloned()` |
 | `to_owned` | Materialize a view as its owned counterpart | `part.to_owned()` |
 
-For `std.bytes.Bytes` or `Vec<u8>`, `buf.to_str()?` copies the bytes and leaves you `buf`. `buf.into_str()?` consumes `buf` and reuses its storage. Two letters save the copy. Both accept empty input and return `""`; in that case `into_str` drops any reserved storage.
+If a type can borrow for free, expose `as_*` alone with no `to_*` twin; callers chain `.to_owned()` to copy. If it must copy, validate UTF-8, or unescape, expose `to_*` instead. For `std.bytes.Bytes` or `Vec<u8>`, `buf.to_str()?` copies and keeps `buf`; `buf.into_str()?` consumes `buf` and reuses storage (dropping reserved storage on `""`). `clone()` preserves the exact type (`Option<view str>` stays borrowed); `cloned()` owns the inner view (`Option<str>`).
 
 `to_*`, `into_*`, and `from_*` may declare `fails`. Never introduce `try_from_*` merely for validation. A failed consuming conversion that must preserve its input returns a `Result` containing that input.
 
@@ -129,7 +123,7 @@ Reserve `pack` and `unpack` for `bind.Pack`. Ordinary codecs use `encode` and `d
 | `trim()` *(target)* | `trimmed()` *(target)* | Strip boundaries |
 | `dedup()` | `deduped()` *(target)* | Remove duplicates |
 | `push(x)` | `with_item(x)` on a builder *(target)* | Add one item |
-| `append(xs)` | `concat(a, b)` | Combine sequences |
+| `append_move(move xs)` | `concat(a, b)` | Combine sequences |
 | `set_timeout(t)` | `with_timeout(t)` | Replace a property |
 
 A transformation may borrow or consume, but never silently clone. To keep both versions today, write `let ranked = xs.clone()`, then `ranked.sort()`; that becomes `xs.clone().sorted()` *(target)*.
@@ -164,7 +158,7 @@ Every linear handle has a named acquisition and a consuming terminal operation.
 |---|---|---|---|
 | Pure value | `new`, `empty`, `default`, `from_*` | Ordinary methods | Scope drop |
 | Builder | `builder`, `new` | `set_*`, `with_*` | `finish` |
-| Incremental codec or hasher | `new` | `feed`, `step` | `finish` |
+| Incremental codec or hasher | `new` | `feed`, `step` (`std.crypto` uses `update` today) | `finish` |
 | File or store | `open` | `read`, `write`, `flush` | `close`, `abort` |
 | Client connection | `connect` | `send`, `recv` | `close` |
 | Server | `bind`, `listen` | `accept` | `shutdown` |
@@ -186,11 +180,11 @@ Every linear handle has a named acquisition and a consuming terminal operation.
 | `new` | Construct from required inputs; no hidden I/O |
 | `empty` | Explicit empty value when distinct from ordinary construction |
 | `default` | Construct with documented policy defaults |
-| `of` | Bare constructor for the set or flags holding exactly `x` (`std.Flags8.of`, `std.sys.Interest.of`, `std.sys.ReadySet.of`). The `of_*` prefix ban is unaffected: `from_*` is the validating constructor, so `from_bits`, not `from_bits_checked`, because safety-slot words are `unchecked`/`raw`. |
+| `of` | Bare constructor for the set or flags holding exactly `x` (`std.Flags8.of`, `std.sys.Interest.of`, `std.sys.ReadySet.of`). `of_*` stays banned; use `from_bits`, not `from_bits_checked` (safety-slot words are `unchecked`/`raw`). |
 | `flush` | Publish buffered output; remain usable |
 | `finish` | Consume a computation and return its product. Several live exceptions don't consume: `csv.StreamReader.finish(mut r)` only marks end-of-stream |
-| `close` | Gracefully end an I/O handle; may fail. Most calls consume the handle, like `grpc.Channel.close(move ch)`. Some leave it live: `std.sync.Channel.close(ch)` is a shared borrow, so live sinks get `Closed` and the owning channel can still drain its buffered items; `pool.Pool.close(mut p)` returns idle and retired resources even with leases outstanding |
-| `std.sync.Channel.release(move ch)` | Consumes the owning channel, closes it, and drains/drops queued items; for linear payloads use `Channel.close_drain(move ch, drop_item)` (drains FIFO through `drop_item`) or `Channel.into_vec(move ch)` (returns the buffered items) |
+| `close` | Gracefully end an I/O handle; may fail. Most consume the handle (`grpc.Channel.close(move ch)`). Live exceptions: `std.sync.Channel.close(ch)` borrows so the owner can drain; `pool.Pool.close(mut p)` returns idle/retired resources while leases finish |
+| `std.sync.Channel.release(move ch)` | Consumes, closes, and drops queued items; for linear payloads use `close_drain(move ch, drop_item)` or `into_vec(move ch)` |
 | `shutdown` | Stop intake, drain outstanding work, then close |
 | `abort` | Abandon immediately without completing work |
 | `cancel` | Request interruption without waiting: `Task.cancel(move t)` consumes the task handle and the scope exit waits for it; `CancelSource.cancel(s)` is an idempotent shared borrow that marks and wakes waiters; `CancelSource.close(move s)` releases a handle without cancelling |
@@ -215,11 +209,11 @@ A terminal operation must discharge linear ownership even on failure, or explici
 | `m.require(k)` | View, `fails { NotFound }` *(target)* | Required lookup |
 | `opt.expect(msg)` | Value or trap *(target)* | Assert a developer invariant |
 | `dns.lookup(name)` | Optional result; may fail *(target)* | External resolution |
-| `try_recv()` | Immediate attempt | Never wait for availability |
+| `try_recv()` | Immediate attempt | Never wait, block, or grow |
 
 `get`, `find`, `pop`, and `next` treat absence as normal *(target for `get`, `find`, and `pop`)*. Never return a sentinel index, invented default, or hidden clone.
 
-Today a miss gives `.None` in `Vec.find`, raises `NotFound` in `std.text.find` and `Map.find`, and returns the end offset in `std.bytes.find`.
+Today `Vec.find` returns `.None`, `std.text.find`/`Map.find` fail `NotFound`, and `std.bytes.find` returns the end offset.
 
 ### Absence and fallback
 
@@ -229,7 +223,7 @@ Today a miss gives `.None` in `Vec.find`, raises `NotFound` in `std.text.find` a
 | `_or` | No operation-specific variants. Use `Option.unwrap_or(value)` for eager defaults. |
 | `_or_else` | Use `Option.unwrap_or_else(f)` for lazy defaults. |
 | `??` | Supply a fallback for a failing expression: `m.get(k) ?? fallback` today, `m.require(k) ?? fallback` *(target)*. |
-| `try_*` | Reserve for nonblocking attempts in new APIs (`try_with`, `try_send`, `try_recv`). Today `Vec.try_pop` and `Vec.try_remove` use the prefix for an optional result. |
+| `try_*` | Reserve for immediate attempts that never block or grow/allocate (`try_with`, `try_send`, `try_recv`, `Vec.try_push`). Today `Vec.try_pop` returns `Option`. |
 
 A failed `try_send` must preserve an unsent owned payload. Never use `try_parse` merely because parsing can fail.
 
@@ -243,7 +237,7 @@ A failed `try_send` must preserve an unsent owned payload. Never use `try_parse`
 | `len()` | How many logical elements? O(1). |
 | `count()` | How many elements after computation or filtering? |
 | `size()` | How many bytes? |
-| `cap()` | How many element slots are reserved in total? |
+| `capacity()` | Reserved element slots *(target; renames `cap()`)* |
 | `is_empty()` | Is `len() == 0`? |
 
 ## 7. Noun & Suffix Taxonomy
@@ -266,7 +260,7 @@ Choose nouns by responsibility, not implementation.
 | `Service` | Capability contract; use a bare noun such as `Clock` |
 | `Layer` | Capability implementation or wiring, such as `Clock.Fixed` |
 
-Ambient capabilities belong in `needs`, not `Context`. Prefer `service Fs` over `service FsService`. Spell out `Options`, `Config`, and `Context` in new names; never `Opts`, `Cfg`, or `Ctx`.
+Ambient capabilities belong in `needs`, not `Context`. Prefer `service Fs` over `service FsService`. Use full names by default unless strong prior art or ubiquity applies (`len`, `id`, `fd`, `--json`); never write `Opts`, `Cfg`, `Ctx`, or `*Ctrl`.
 
 A noun belonging to one type takes `Owner.<Noun>` ([Companion names](#companion-names)).
 
@@ -295,7 +289,7 @@ Ordinary service implementations use the dotted `Service.Impl` form, both parts 
 
 - `.Live` — the production implementation backed by real resources (e.g. OS/network).
 - `.Memory` — the in-memory implementation.
-- Other suffixes name behavior: `.Fixed`, `.Test`, `.Sim`, `.Null`, `.Empty`, `.Stub`, `.Retry`.
+- Other suffixes name behavior: `.None` (no-op default), `.TestControl` (test hook), `.Fixed`, `.Test`, `.Sim`, `.Null`, `.Empty`, `.Stub`, `.Retry`.
 
 A bundle such as `std.sys.Host` groups layers under one name; provide a single-service layer bare (`provide { std.sys.Clock.Fixed }`).
 
@@ -334,7 +328,7 @@ Every operation follows one fixed grammar. Omit unused slots.
 | `get_header_mut_unchecked` | `get_header_unchecked_mut` |
 | `read_try_into_u32_be` | `try_read_u32_be_into` |
 
-## 9. Top 5 Existing Inconsistencies & Compiler Lints
+## 9. Cleanup & Compiler Lints
 
 ### Clean up first
 
@@ -344,7 +338,9 @@ Every operation follows one fixed grammar. Omit unused slots.
 | 2 | `get_view(k)`, `get_cloned(k)`, and `Map.lookup(k)`, which clones without saying so | `get(k)` and `get(k).cloned()`; delete `Map.lookup` | A copy shows in the call. |
 | 3 | `find_byte_opt(x)` returns `Option`; `find_byte(from, to, x)` returns `to` on a miss | One optional `find_byte` | No sentinels. |
 | 4 | `hs_`, `pool_`, `buf_`, `der_` recreate namespaces | Operations on their packages or receiver types | The path is the first word. |
-| 5 | `s.trim()` returns a copy; `bytes.view_span(span)`, `std.bytes.of_str(s)`, bare `active()` | `trimmed()`, `slice_in(span)`, a `from_*` name, `is_active()` | The word says what you get. |
+| 5 | `s.trim()` copies; `bytes.view_span`, `std.bytes.of_str`, bare `active()` | `trimmed()`, `slice_in(span)`, `from_*`, `is_active()` | The word says what you get. |
+| 6 | Copying `as_str` (6 byte-backed + 3 enum labels), `as_str_view` | Rename to `to_str`; borrow `as_str` on `json.Value`/`msgpack.Value` (and proven UTF-8 once `[u8] -> view str` lands) | `as_*` borrows only. |
+| 7 | `std.json.Bad`, `cap()`, 6 `Vec.*_linear` wrappers, 5 public `*Ctx`, flat `ClientRequest`/`ErrorKind`/`Fault` | `std.json.Error`, `capacity()`, ordinary `Vec` methods, `*Context`, `Client.Request`, `Error { kind: Error.Kind, .. }` | One canonical shape. |
 
 Update `docs/blood-style.md` alongside these APIs so examples teach the same rules as the compiler.
 
@@ -358,8 +354,8 @@ Update `docs/blood-style.md` alongside these APIs so examples teach the same rul
 | 4 | `lex_lifecycle` | Non-consuming terminal operations and undisposed linear handles on failure paths |
 | 5 | `lex_vocabulary` | Forbidden synonyms, incorrect predicate names, redundant getters, and inverted modifier slots |
 
-Maintain one vocabulary table for diagnostics, documentation, and automatic fixes. Check signatures mechanically; require semantic declarations where signatures alone cannot prove a promise.
+Maintain one vocabulary table for diagnostics, documentation, and automatic fixes. Check signatures mechanically where possible.
 
 ## 10. Enforcement
 
-Eleven naming rules run in `blood lint` (`compiler/lint/std_naming.blood`), always skipping the `blood` and `blood.*` namespaces: two at warning (`lex_stutter_error`, `derive_output_concat`), and nine at advice (`banned_knob_name`, `error_other_variant`, `multi_letter_generic`, `endian_suffix_missing`, `retired_std_alias`, `lex_stutter_type`, `lex_banned_suffix`, `lex_of_prefix`, `lex_make_constructor`). By default they judge public items (bare items still parse as public today) in non-test files under `std/` and `pkg/`. Setting `{"lexicon": true}` in the manifest-root `blood-lint.json` opts a repository into ten of the eleven rules across all paths, including tests; `multi_letter_generic` still requires both a non-test `std/` path and a `std.` namespace. Suppress individual rules by snake_case code, for example `{"allow": ["lex_stutter_error"]}`. Warnings gate; advice guides human review, and semantic naming still needs people to read the code. See `docs/blood-style.md` for everyday idioms, visibility rules, and lint details.
+Eleven rules run in `blood lint` (`compiler/lint/std_naming.blood`), skipping `blood`/`blood.*`: warnings (`lex_stutter_error`, `derive_output_concat`) and advice (`banned_knob_name`, `error_other_variant`, `multi_letter_generic`, `endian_suffix_missing`, `retired_std_alias`, `lex_stutter_type`, `lex_banned_suffix`, `lex_of_prefix`, `lex_make_constructor`). Today they check public items in non-test `std/` and `pkg/`; `{"lexicon": true}` in `blood-lint.json` opts a repo into ten of them across all paths (`multi_letter_generic` stays non-test `std/`). Suppress by code via `"allow"`. Locked direction: keep `lexicon` a 1-line opt-in preset (on in this repo and companions), bugs on by default, package-shared declarative rule packs via `package.blood`, and retire `Advice` plus hardcoded path gates once a Git merge-tip diff replaces shrinking debt ratchets (see `docs/blood-style.md`).

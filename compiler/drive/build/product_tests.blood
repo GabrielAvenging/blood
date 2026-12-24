@@ -1462,10 +1462,12 @@ test "build_product_spec caches FFI symbols by content and gates on frozen and V
         let spec1 = build_product_spec(mut d, "repo", stub.clone(), host, .Executable, cache) ?? fail std.sys.io(std.sys.IoKind.Invalid, "expected spec1")
         assert spec1.inputs.libs == ["demo"]
         let key_bytes = blood.codec.pack((stage, src_ok.clone()))
-        let entry_path = "store/ffi-symbols/${blood.digest("b2.ffi.symbols.v2", key_bytes.view_of()).hex()}"
-        let cached_raw = blood.drive_core.disk_read(mut d, entry_path)?
-        let cached_syms = blood.codec.unpack_bytes<Vec<str>>(cached_raw.view_of())?
-        assert cached_syms == ["c_ok"]
+        let key_hex = blood.digest("b2.ffi.symbols.split.v1", key_bytes.view_of()).hex()
+        let cached_raw = blood.drive_core.disk_read(mut d, "store/ffi-symbols/$key_hex")?
+        let (cached_syms, cached_exports) = blood.codec.unpack_bytes<(Vec<str>, Vec<str>)>(
+            cached_raw.view_of(),
+        )?
+        assert cached_syms == ["c_ok"] && cached_exports.len() == 0
         let spec2 = build_product_spec(mut d, "repo", stub.clone(), host, .Executable, cache) ?? fail std.sys.io(std.sys.IoKind.Invalid, "expected spec2")
         assert spec2.inputs.libs == ["demo"]
 
@@ -2875,7 +2877,6 @@ test "link_publish retires stale Apple .dSYM when keep_syms is off and preserves
         blood.drive_core.link_publish(blood.drive_core.LinkPlan { objects: [], out_path: out.clone(), target: apple, keep_syms: false }, scratch)?
         assert !std.os.exists(dsym)?
         assert std.sys.Fs.read_text(out)? == "v4"
-        blood.drive_core.link_scratch_cleanup(scratch)?
     }
 }
 
@@ -2927,14 +2928,6 @@ test "link_publish publishes staged Apple .dSYM, replaces non-empty stale bundle
             assert std.os.lstat_code(dsym, mut st) == std.os.ENOENT
             assert std.sys.Fs.read_text("$sentinel_dir/keep.txt")? == "keep"
         }
-
-        // 4. `link_scratch_cleanup` removes an unpublished `dsym_stage` directory.
-        let leftover = "$dir/.leftover.dSYM"
-        std.sys.Fs.make_dir_all("$leftover/Contents")?
-        blood.drive_core.write_rsp("$leftover/Contents/Info.plist", "tmp")?
-        let s_clean = blood.drive_core.LinkScratch { dsym_stage: .Some(leftover.clone()), ..base_scratch }
-        blood.drive_core.link_scratch_cleanup(s_clean)?
-        assert !std.os.exists(leftover)?
     }
 }
 
@@ -4030,5 +4023,95 @@ test "wasm32 build with a Clang lacking the WebAssembly backend blames clang and
                 assert bp_wasm_magic(wasm_bytes.view_of())
             }
         }
+    }
+}
+
+priv fn bp_owner_template(scratch_root: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let tpl_dir = "$scratch_root/.owner-tpl"
+    std.os.mkdir_all(tpl_dir)?
+    let owner_raw = std.bytes.Bytes.new()
+    {
+        let sample = blood.drive_core.link_open_stage_dir(tpl_dir, .Proof)?
+        defer blood.drive_core.LinkStageDir.cleanup(move sample)
+        std.os.read_file("${sample.path}/.blood-stage-owner", mut owner_raw)?
+    }
+    std.text.from_utf8_lossy(owner_raw.view_of())
+}
+
+priv fn bp_seed_owned_stage(dir: str, leaf: str, pid: u32, template: str) -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let own_pid = std.os.current_pid()
+    let owner_text = template.replace("pid=${own_pid.to_u64()}\n", "pid=${pid.to_u64()}\n")
+    let dst = "$dir/$leaf"
+    std.os.mkdir(dst, 448)?
+    if !(std.os.target() is .Windows | .Wasm) {
+        let d = std.os.DirFd.open_dir_nofollow(dst)?
+        defer std.os.DirFd.close_quiet(move d)
+        std.os.fchmod(d.raw_fd(), 448)?
+    }
+    bp_write("$dst/.blood-stage-owner", owner_text)?
+    dst
+}
+
+test "blood build first-chance and second-chance cache hits sweep dead Blood-owned .b2-link dirs without relinking (#1850)" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-bp-1850")?
+        defer { std.os.remove_all(dir) ?? () }
+        let db = "$dir/db"
+        let pkg = "$dir/pkg"
+        let out = "$pkg/out"
+        std.os.mkdir_all(pkg)?
+        let tpl = bp_owner_template(dir)?
+        bp_write("$pkg/package.blood", "Package { name: \"app\" }\n")?
+        bp_write("$pkg/main.blood", "namespace app;\npub fn main() -> u8 { 7 }\n")?
+        bp_write("$pkg/extra.blood", "namespace app;\npriv fn unused() -> u8 { 1 }\n")?
+
+        let cmd: Command = .Build { entry: "app.main", out: out.clone(), dev: true }
+        assert bp_build(db, pkg, cmd)? == 0
+        assert bp_exit(out)? == 7
+        let ino = bp_ino(out)
+
+        let sleep_cmd = std.sys.command("/bin/sleep")
+        std.sys.arg(mut sleep_cmd, "30")
+        let child = std.sys.spawn_io(sleep_cmd, std.sys.SpawnOptions.piped())?
+        let dead_pid = child.pid()
+        std.sys.IoChild.abort(move child)
+
+        let own_pid = std.os.current_pid()
+        let dead_hit = bp_seed_owned_stage(pkg, ".b2-link-${dead_pid.to_u64()}-12345", dead_pid, tpl)?
+        std.os.mkdir_all("$dead_hit/nested")?
+        bp_write("$dead_hit/nested/out", "stale")?
+
+        let unmarked_755 = "$pkg/.b2-link-${dead_pid.to_u64()}-12346"
+        std.os.mkdir(unmarked_755, 493)?
+        bp_write("$unmarked_755/keep", "user")?
+
+        let own_stage = bp_seed_owned_stage(pkg, ".b2-link-${own_pid.to_u64()}-12345", own_pid, tpl)?
+        bp_write("$own_stage/keep", "own")?
+        let custom_dir = "$pkg/.b2-link-custom"
+        std.os.mkdir_all(custom_dir)?
+        bp_write("$custom_dir/keep", "custom")?
+
+        // 1. First-chance cache hit: dead fixture exists before build, unchanged inode proves no relink.
+        assert std.os.exists(dead_hit)?
+        assert bp_build(db, pkg, cmd)? == 0
+        assert bp_ino(out) == ino && bp_exit(out)? == 7
+        assert !std.os.exists(dead_hit)?
+        assert std.os.exists("$unmarked_755/keep")?
+        assert std.os.exists("$own_stage/keep")?
+        assert std.os.exists("$custom_dir/keep")?
+
+        // 2. Second-chance cache hit (unrelated comment edit invalidates first-chance key):
+        //    dead fixture exists before build, unchanged inode proves no relink.
+        let dead_sc = bp_seed_owned_stage(pkg, ".b2-link-${dead_pid.to_u64()}-54321", dead_pid, tpl)?
+        bp_write("$dead_sc/out", "stale-sc")?
+        bp_write("$pkg/extra.blood", "// unrelated comment\nnamespace app;\npriv fn unused() -> u8 { 1 }\n")?
+        assert std.os.exists(dead_sc)?
+        assert bp_build(db, pkg, cmd)? == 0
+        assert bp_ino(out) == ino && bp_exit(out)? == 7
+        assert !std.os.exists(dead_sc)?
+        assert std.os.exists("$unmarked_755/keep")?
+        assert std.os.exists("$own_stage/keep")?
+        assert std.os.exists("$custom_dir/keep")?
     }
 }

@@ -532,6 +532,70 @@ priv fn k2_test_checkout(mut disk: blood.drive_core.Disk, inv: CliInvocation, re
     k2_test_checkout_with_fs(mut disk, inv, req, root, cwd, mut lib, identity, mut prof, .None, false)?
 }
 
+/// Retry at most 4 times after the initial attempt (5 total attempts) when an external writer
+/// advances `$db/k2/HEAD` monotonically past this attempt's observed/published fence.
+priv const K2_TEST_SUPERSEDED_MAX_RETRIES: u64 = 4
+
+/// Observe the current on-disk `PublishFence` of `store_dir`, returning `.None` when `HEAD` is
+/// absent or unreadable so retries never mask disk faults.
+priv fn k2_observe_disk_fence(store_dir: str) -> Option<blood_core.PublishFence> needs { std.sys.Fs } {
+    let anchor: Option<blood.store_v2.Anchor> = try blood.store_v2.disk_anchor(store_dir)
+    if anchor is .Some(a) { .Some(a.fence) } else { .None }
+}
+
+/// True only when an external writer has moved `$store_dir/HEAD` strictly forward in the same
+/// scope (`now.scope == before.scope && now.generation.value > before.generation.value`).
+/// Rollbacks, same-generation replacements, scope changes, and unreadable/uncertain states fail
+/// closed (`false`).
+priv fn k2_external_fence_advanced(
+    store_dir: str,
+    observed: Option<blood_core.PublishFence>,
+) -> bool needs { std.sys.Fs } {
+    let .Some(before) = observed else { return false }
+    let .Some(now) = k2_observe_disk_fence(store_dir) else { return false }
+    now.scope == before.scope && now.generation.value > before.generation.value
+}
+
+/// Whether `why` is a retryable superseded or stale-cache refusal produced by a concurrent writer
+/// advancing `$db/k2/HEAD` mid-checkout. Reuses the shared producer constants, `cli_is_superseded_line`
+/// (rejecting multi-line/annotated text), and `qv2_query_fault_text(.Cache(.Stale))`.
+priv fn k2_is_retryable_superseded_refusal(why: str) -> bool {
+    why == K2_SUPERSEDED_SELECTION_MSG
+        || why == K2_SUPERSEDED_RUN_MSG
+        || why == K2_SUPERSEDED_EXEC_MSG
+        || why == K2_SUPERSEDED_NATIVE_MSG
+        || cli_is_superseded_line(why)
+        || why == qv2_query_fault_text(.Cache(.Stale))
+}
+
+priv fn k2_choice_executed_unreplayable_effects(c: K2Choice) -> bool {
+    if c.executed_unreplayable { return true }
+    if c.cached || c.observation is .None { return false }
+    !k2_choice_cacheable(c)
+}
+
+/// True when `r` has zero test failures, no sticky `retry_vetoed` bit (from an evicted initial
+/// batch failure), zero freshly executed non-cacheable (host-effectful, run-dependent, or fiber)
+/// picks whose observable side effects must not be repeated, at least one refusal, and every
+/// refusal on `r.refusals` and `r.choices` is a retryable superseded/stale-cache refusal.
+/// `r.exclusions` holds non-refusal filter/skip notices and is intentionally not treated as a refusal.
+priv fn k2_receipt_was_superseded(r: K2Receipt) -> bool {
+    if r.failed != 0 || r.retry_vetoed { return false }
+    let saw_superseded = false
+    for n in r.refusals {
+        if !k2_is_retryable_superseded_refusal(n.why) { return false }
+        saw_superseded = true
+    }
+    for c in r.choices {
+        if k2_choice_executed_unreplayable_effects(c) { return false }
+        if c.refusal is .Some(why) {
+            if !k2_is_retryable_superseded_refusal(why) { return false }
+            saw_superseded = true
+        }
+    }
+    saw_superseded
+}
+
 fn k2_test_checkout_with_fs(mut disk: blood.drive_core.Disk, inv: CliInvocation, req: TestRequest, root: str, cwd: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, move partial: Option<K2PartialReplay>, system_fs: bool) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
     blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
 } {
@@ -539,6 +603,103 @@ fn k2_test_checkout_with_fs(mut disk: blood.drive_core.Disk, inv: CliInvocation,
 }
 
 fn k2_test_checkout_with_replays(mut disk: blood.drive_core.Disk, inv: CliInvocation, req: TestRequest, root: str, cwd: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, move partial: Option<K2PartialReplay>, system_fs: bool, move failed_replays: Map<str, K2FailedReplay>) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
+} {
+    let backing: K2TestFsBacking = if system_fs { .System } else { .Virtual }
+    let acquired = k2_acquire_test_lock_scope(disk, inv.db, inv.frozen, backing)?
+    defer k2_close_acquired_lock(move acquired)
+    let eff_inv = k2_inv_with_lock_scope(inv, acquired.scope)
+    provide { K2TestLockGuardFs(acquired.scope.held_lock_ids.clone()) } {
+        k2_test_checkout_in_scope(
+            mut disk, eff_inv, req, root, cwd, mut lib, identity, mut prof,
+            move partial, system_fs, move failed_replays, acquired.scope,
+        )?
+    }
+}
+
+/// Run a test checkout under an active `K2TestLockScope` (and `K2TestLockGuardFs`), retrying
+/// superseded outcomes while an external writer monotonically advances `$db/k2/HEAD`.
+priv fn k2_test_checkout_in_scope(
+    mut disk: blood.drive_core.Disk,
+    run_inv: CliInvocation,
+    req: TestRequest,
+    root: str,
+    cwd: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+    move partial: Option<K2PartialReplay>,
+    system_fs: bool,
+    move failed_replays: Map<str, K2FailedReplay>,
+    lock_scope: K2TestLockScope,
+) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
+} {
+    let can_retry = system_fs && !run_inv.frozen && run_inv.db != "" && disk.is_system()
+    if !can_retry {
+        let unused_fence: Option<blood_core.PublishFence> = .None
+        return k2_test_checkout_once(
+            mut disk, run_inv, req, root, cwd, mut lib, identity, mut prof,
+            move partial, system_fs, move failed_replays, lock_scope, mut unused_fence,
+        )?
+    }
+    let store = k2_store_dir(run_inv.db)
+    let held_partial: Option<K2PartialReplay> = move partial
+    let has_replays = failed_replays.len() != 0
+    loop (attempt: u64 = 0) {
+        // Populated immediately after `admit_open_store` succeeds (every open error is non-retryable).
+        let observed_fence: Option<blood_core.PublishFence> = .None
+        // A partial replay belongs to the prior fence only; failed-replay witnesses are input-only
+        // tokens cloned for retries and consumed on the final attempt.
+        let cur_partial = std.mem.replace<Option<K2PartialReplay>>(mut held_partial, .None)
+        let cur_replays: Map<str, K2FailedReplay> = if !has_replays {
+            Map.new()
+        } else if attempt < K2_TEST_SUPERSEDED_MAX_RETRIES {
+            failed_replays.clone()
+        } else {
+            std.mem.replace<Map<str, K2FailedReplay>>(mut failed_replays, Map.new())
+        }
+        let outcome: Result<K2Receipt, HostRefusal> = try {
+            .Ok(k2_test_checkout_once(
+                mut disk, run_inv, req, root, cwd, mut lib, identity, mut prof,
+                move cur_partial, system_fs, move cur_replays, lock_scope, mut observed_fence,
+            )?)
+        } catch {
+            HostRefusal { text, reason } => .Err(HostRefusal { text, reason })
+            _ => ?
+        }
+        match move outcome {
+            .Ok(r) => {
+                if !r.ok && attempt < K2_TEST_SUPERSEDED_MAX_RETRIES && k2_receipt_was_superseded(r) && k2_external_fence_advanced(store, observed_fence) {
+                    continue(attempt + 1)
+                }
+                break move r
+            }
+            .Err(refusal) => {
+                if attempt < K2_TEST_SUPERSEDED_MAX_RETRIES && k2_is_retryable_superseded_refusal(refusal.text) && k2_external_fence_advanced(store, observed_fence) {
+                    continue(attempt + 1)
+                }
+                fail refusal
+            }
+        }
+    }
+}
+
+priv fn k2_test_checkout_once(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    req: TestRequest,
+    root: str,
+    cwd: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+    move partial: Option<K2PartialReplay>,
+    system_fs: bool,
+    move failed_replays: Map<str, K2FailedReplay>,
+    lock_scope: K2TestLockScope,
+    mut observed_fence: Option<blood_core.PublishFence>,
+) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
     blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
 } {
     if inv.frozen { lib.frozen = true }
@@ -558,6 +719,7 @@ fn k2_test_checkout_with_replays(mut disk: blood.drive_core.Disk, inv: CliInvoca
         .Err(.WrongBranch) => fail HostRefusal { text: "this K2 store belongs to another branch" }
         .Err(.OpenFailed { message }) => fail HostRefusal { text: "cannot open $store: $message" }
     }
+    observed_fence = .Some(owner.owner())
     // A cold-staged head (`k2-staged-checkout` without `BranchGreen`) accelerates `checkout_edit` only and is not an accepted reachability baseline, so fixing an initial typo cannot trap subsequent runs on `prior incomplete reach`.
     let pre_edit_pin = blood.query.CacheStamp.of(owner)
     let staged_only = k2_head_is_staged_only(inv.db, pre_edit_pin)
@@ -569,7 +731,11 @@ fn k2_test_checkout_with_replays(mut disk: blood.drive_core.Disk, inv: CliInvoca
     let stage_target = blood.query.CloseTarget { triple: target.clone(), dev_image: false }
     let base = k2_checkout_root_base(disk, root, cwd)
     let args = [k2_target_arg(raw, k2_checkout_key(disk, root, base, cwd, raw)) for raw in req.targets]
-    let K2PreparedCheckout { projection, program, decls: raw_decls, sites, sources: admitted, checkout_digests, staged_genesis, was_cold, .. } = qv2_admit_and_stage_checkout(mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase, move stage_target, args.view_of())?
+    let K2PreparedCheckout { projection, program, decls: raw_decls, sites, sources: admitted, checkout_digests, staged_genesis, was_cold, staged_pub_uncertain, .. } = qv2_admit_and_stage_checkout(mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase, move stage_target, args.view_of())?
+    // If staged publication hit a non-superseded I/O fault (such as a post-rename dir sync error),
+    // HEAD on disk may have been installed by this invocation without updating `owner.owner()`.
+    // Mark `observed_fence` unreadable so we fail closed instead of mistaking it for an external advance.
+    observed_fence = if staged_pub_uncertain { .None } else { .Some(owner.owner()) }
     if staged_genesis is .Some(_) { q.staged_genesis = move staged_genesis }
     let sealed_files: Option<Map<str, blood_core.ContentDigest>> = if projection is .Complete {
         k2_sealed_checkout_map(admitted_seal, program)
@@ -620,10 +786,14 @@ fn k2_test_checkout_with_replays(mut disk: blood.drive_core.Disk, inv: CliInvoca
     selection.query.proofs = move exec_proofs
     let trusted = k2_trusted_tape(program, decls)
     let store_env: Option<blood.runner.TestStoreEnv> = if system_fs && !req.list {
+        let locked_stores: Vec<str> = if lock_scope.locked_store is .Some(s) { [s.clone()] } else { [] }
+        let locked_ids: Vec<str> = [k2_encode_file_id(fid) for fid in lock_scope.held_lock_ids]
         .Some(blood.runner.TestStoreEnv {
             db: inv.db.clone(),
             branch: inv.branch.clone(),
             compiler: blood.drive_core.self_image_path() ?? "",
+            locked_stores,
+            locked_ids,
         })
     } else { .None }
     let policy = blood.runner.TestPolicy.with_env(blood.runner.TestPolicy {
@@ -638,7 +808,7 @@ fn k2_test_checkout_with_replays(mut disk: blood.drive_core.Disk, inv: CliInvoca
         identity: identity.clone(), policy, limits, sites,
         program: .Some(program), lib: .Some(lib.clone()), sealed_files,
         workers: run_workers, mode: run_mode, frozen: inv.frozen, verdicts, partial, system_fs, failed_replays,
-        branch: inv.branch.clone(), witness_mode: test_witness_build_mode(req)
+        branch: inv.branch.clone(), witness_mode: test_witness_build_mode(req), held_lock_ids: lock_scope.held_lock_ids.clone()
     }
     let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
     let r = k2_run_selected_with(mut disk, owner, selection, move h, mut prof, mut phase)
@@ -698,18 +868,25 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
         let (lib, root) = qv2_library(mut disk, run_inv, identity.image, mut prof)?
         provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
             let cwd = blood.drive_core.call_cwd() ?? "."
-            // Non-empty `exact_targets` already bypasses whole-run/list caches (`k2_run_request` /
-            // `k2_list_request`), so when saved replay tokens exist we enter checkout execution
-            // directly with per-pick replay witnesses.
-            let r = if failed_replays.len() != 0u64 {
+            if base_req.update && !run_inv.frozen {
+                let acquired = k2_acquire_test_lock_scope(disk, run_inv.db, run_inv.frozen, .System)?
+                defer k2_close_acquired_lock(move acquired)
+                let eff_inv = k2_inv_with_lock_scope(run_inv, acquired.scope)
+                provide { K2TestLockGuardFs(acquired.scope.held_lock_ids.clone()) } {
+                    let r = k2_test_checkout_in_scope(
+                        mut disk, eff_inv, run_req, root, cwd, mut lib, identity, mut prof,
+                        .None, true, move failed_replays, acquired.scope,
+                    )?
+                    k2_apply_expect_updates(mut disk, root, eff_inv, mut lib, identity, mut r, base_req.show_output)
+                    r
+                }
+            } else if failed_replays.len() != 0 {
+                // Non-empty `exact_targets` already bypasses whole-run/list caches (`k2_run_request` /
+                // `k2_list_request`), so when saved replay tokens exist we enter checkout execution directly.
                 k2_test_checkout_with_replays(mut disk, run_inv, run_req, root, cwd, mut lib, identity, mut prof, .None, true, move failed_replays)?
             } else {
                 k2_test_remembered_with_fs(mut disk, run_inv, run_req, root, cwd, mut lib, identity, mut prof, true)?
             }
-            if base_req.update && !inv.frozen {
-                k2_apply_expect_updates(mut disk, root, run_inv, mut lib, identity, mut r, base_req.show_output)
-            }
-            r
         }
     } catch {
         blood.drive_core.BackingRefused { dir, .. } => k2_rejected(inv, "standard library backing refused at $dir")

@@ -40,6 +40,11 @@ pub struct CloseTarget {
 /// Whether this target closes library/export roots rather than one program or test entry.
 pub fn CloseTarget.library(t: CloseTarget) -> bool { t.exports.len() != 0 }
 
+/// Whether this target names a WebAssembly triple.
+priv fn CloseTarget.is_wasm(t: CloseTarget) -> bool {
+    compiler.target_from_triple(t.triple) is .Some(lt) && compiler.target_is_wasm(lt)
+}
+
 fn instance_target_key() -> blood_core.InputKey {
     blood_core.InputKey { subject: .Root(blood_core.digest("b2.query.instance-target.v1", b"runtime")), kind: .Environment }
 }
@@ -2194,31 +2199,85 @@ priv struct NativeCallbackStep {
     priv attached_to_root: bool = false
 }
 
-/// Indices `gi` of `root_groups` whose closure reaches at least one `UNIT_FLAG_CCALL` unit.
-/// Shared by `resolve_native_callbacks` (singleton step-tracking) and `attach_native_callbacks`.
+/// Seed filter for `close_root_groups_reaching_ccall`: `.Any` checks every `UNIT_FLAG_CCALL`
+/// unit (non-Wasm targets, or Wasm without a root-vouched `std`), while `.NonStd` skips trusted
+/// `std` units on Wasm so dead host branches inside `std` before target pruning do not count as
+/// Wasm C callers.
+@derive(Copy, Eq)
+priv enum CcallSeedFilter { Any, NonStd }
+
+/// Callback C-caller seed filter for `target`: shared across the Wasm admission gate,
+/// `.SingletonTest` attachment, and `.CohortTests` attachment so singleton and cohort closures
+/// agree on Wasm targets. Gates `.NonStd` on `std_pkg_trusted` so an unvouched package named
+/// `"std"` never has its `UNIT_FLAG_CCALL` units skipped.
+priv fn close_ccall_seed_filter<R: blood_core.Reads>(
+    mut ctx: R,
+    target: CloseTarget,
+) -> CcallSeedFilter fails { blood_core.ReadFault } {
+    if target.is_wasm() && std_pkg_trusted(mut ctx)? {
+        .NonStd
+    } else {
+        .Any
+    }
+}
+
+/// Whether `rec` qualifies as a `UNIT_FLAG_CCALL` seed under `filter`.
+priv fn close_is_ccall_seed(rec: UnitRecord, filter: CcallSeedFilter) -> bool {
+    (rec.summary.flags.bits & UNIT_FLAG_CCALL) != 0
+        && (filter is .Any || rec.row.name.pkg != "std")
+}
+
+/// Unit indices in `reach` that qualify as `UNIT_FLAG_CCALL` seeds under `filter`.
+priv fn close_ccall_seeds(
+    reach: Reach,
+    cached: Map<(u64, bool), UnitRecord>,
+    filter: CcallSeedFilter,
+) -> Vec<u64> fails { blood_core.ReadFault } {
+    let ccall_seeds: Vec<u64> = []
+    for u in 0..reach.units.len() {
+        let rec = cached.get_view((u, false)) ?? cached.get_view((u, true))
+            ?? fail blood_core.ReadFault.Inconsistent
+        if close_is_ccall_seed(rec, filter) { ccall_seeds.push(u) }
+    }
+    ccall_seeds
+}
+
+/// Indices `gi` of `root_groups` whose closure reaches at least one seed in `ccall_seeds`.
+priv fn close_root_groups_from_ccall_seeds(
+    nu: u64,
+    idx_by_memo: Map<blood.Hash, u64>,
+    rev: Vec<Vec<u64>>,
+    root_groups: Vec<Vec<blood_core.DefId>>,
+    move ccall_seeds: Vec<u64>,
+) -> Vec<u64> {
+    if ccall_seeds.len() == 0 { return [] }
+    let reaches_ccall = cohort_bfs_mask(rev, ccall_seeds, nu)
+    let out: Vec<u64> = []
+    for gi in 0..root_groups.len() {
+        let calls_c = for id in root_groups[gi] {
+            if idx_by_memo.get_cloned(close_identity(id)) is .Some(ru) && reaches_ccall[ru] {
+                break true
+            }
+        } else { false }
+        if calls_c { out.push(gi) }
+    }
+    out
+}
+
+/// Indices `gi` of `root_groups` whose closure reaches at least one matching `UNIT_FLAG_CCALL`
+/// unit under `filter`. Shared by `resolve_native_callbacks` and `attach_native_callbacks`.
 priv fn close_root_groups_reaching_ccall(
     reach: Reach,
     cached: Map<(u64, bool), UnitRecord>,
     idx_by_memo: Map<blood.Hash, u64>,
     rev: Vec<Vec<u64>>,
     root_groups: Vec<Vec<blood_core.DefId>>,
+    filter: CcallSeedFilter,
 ) -> Vec<u64> fails { blood_core.ReadFault } {
-    let nu = reach.units.len()
-    let ccall_seeds: Vec<u64> = []
-    for u in 0..nu {
-        let rec = cached.get_view((u, false)) ?? cached.get_view((u, true)) ?? fail blood_core.ReadFault.Inconsistent
-        if (rec.summary.flags.bits & UNIT_FLAG_CCALL) != 0 { ccall_seeds.push(u) }
-    }
-    if ccall_seeds.len() == 0 { return [] }
-    let reaches_ccall = cohort_bfs_mask(rev, ccall_seeds, nu)
-    let out: Vec<u64> = []
-    for gi in 0..root_groups.len() {
-        let calls_c = for id in root_groups[gi] {
-            if idx_by_memo.get_cloned(close_identity(id)) is .Some(ru) && reaches_ccall[ru] { break true }
-        } else { false }
-        if calls_c { out.push(gi) }
-    }
-    out
+    let ccall_seeds = close_ccall_seeds(reach, cached, filter)?
+    close_root_groups_from_ccall_seeds(
+        reach.units.len(), idx_by_memo, rev, root_groups, move ccall_seeds,
+    )
 }
 
 /// Resolve `target.native_callbacks` against `target.ffi_packages` (active on `target.triple`
@@ -2246,6 +2305,30 @@ priv fn resolve_native_callbacks<R: blood_core.Reads + FrontReads>(
     if target.native_callbacks.len() == 0 || target.ffi_packages.len() == 0 {
         return NativeCallbackStep {}
     }
+    // On Wasm targets, `qv2_wasm_filter_native` strips C sources of unreached packages after
+    // closure and pure-Blood Wasm modules do not link desktop OS hosts. Require at least one root
+    // group to reach a qualifying `UNIT_FLAG_CCALL` seed (skipping trusted `std` units) before
+    // rooting `target.native_callbacks`, so pure-Blood Wasm links do not pull unreferenced
+    // desktop `@c_fn` callbacks or unreached `allow_ffi` deps into closure while
+    // Blood-to-C-to-Blood Wasm links still root their `@c_fn` callbacks. Closure runs before C
+    // objects are compiled, so it cannot inspect native object references; on Wasm, a callback
+    // invoked solely from `__wasm_call_ctors`, a C-exported entry, or a `std`-only libc override
+    // with no reachable non-`std` Blood C call is intentionally not rooted unless referenced via
+    // a root-library `@export` (`--cdylib`/`--staticlib`) or a reachable `@c_symbol`.
+    let wasm_gate_hit = false
+    if target.is_wasm() && native_cb_ids.len() == 0 {
+        let gate_filter: CcallSeedFilter = if std_pkg_trusted(mut ctx)? { .NonStd } else { .Any }
+        let ccall_seeds = close_ccall_seeds(reach, cached, gate_filter)?
+        if ccall_seeds.len() == 0 { return NativeCallbackStep {} }
+        let (w_idx, _, w_rev) = close_build_reach_graph(
+            mut ctx, reach, target, root_groups, rt_extra, root_extra, split_rt_extra,
+        )?
+        let hits_ccall = close_root_groups_from_ccall_seeds(
+            reach.units.len(), w_idx, w_rev, root_groups, move ccall_seeds,
+        )
+        if hits_ccall.len() == 0 { return NativeCallbackStep {} }
+        wasm_gate_hit = true
+    }
     // Filter `held` strictly to `target.ffi_packages` so an already-reached same-name definition
     // in an ungranted package can never bypass `ffi_packages` via the carried-symbol shortcut.
     let ffi_held = close_ffi_held(reach, cached, target.ffi_packages)?
@@ -2266,16 +2349,27 @@ priv fn resolve_native_callbacks<R: blood_core.Reads + FrontReads>(
         return NativeCallbackStep { changed, added: close_sort_ids(added), attached_to_root: scope is .Program }
     }
     // Skip building the reach graph when direct callback additions already force another round and
-    // `scope` does not need the singleton step-tracking check.
-    if changed && !(scope is .SingletonTest) {
-        return NativeCallbackStep { changed, added: close_sort_ids(added), attached_to_root: scope is .Program }
+    // `scope` either needs no singleton check or already passed the Wasm C-call gate above.
+    if changed && (!(scope is .SingletonTest) || wasm_gate_hit) {
+        return NativeCallbackStep {
+            changed,
+            added: close_sort_ids(added),
+            attached_to_root: !(scope is .CohortTests),
+        }
     }
     let nu = reach.units.len()
-    let (idx_by_memo, fwd, rev) = close_build_reach_graph(mut ctx, reach, target, root_groups, rt_extra, root_extra, split_rt_extra)?
+    let (idx_by_memo, fwd, rev) = close_build_reach_graph(
+        mut ctx, reach, target, root_groups, rt_extra, root_extra, split_rt_extra,
+    )?
     let attached_to_root = match scope {
         .Program => true
         .CohortTests => false
-        .SingletonTest => close_root_groups_reaching_ccall(reach, cached, idx_by_memo, rev, root_groups)?.len() != 0
+        .SingletonTest => {
+            let filter = close_ccall_seed_filter(mut ctx, target)?
+            close_root_groups_reaching_ccall(
+                reach, cached, idx_by_memo, rev, root_groups, filter,
+            )?.len() != 0
+        }
     }
     if !changed {
         let native_seeds: Vec<u64> = []
@@ -2347,9 +2441,9 @@ priv fn resolve_native_callbacks<R: blood_core.Reads + FrontReads>(
 }
 
 /// Attach converged `native_cb_all` to each cohort `root_extra[gi]` whose Blood closure reaches
-/// a `UNIT_FLAG_CCALL` unit. Called strictly after `resolve_c_symbols` and
-/// `resolve_native_callbacks` converge so the unrestricted `resolve_c_symbols` pass never
-/// traverses newly attached native-callback edges.
+/// a matching `UNIT_FLAG_CCALL` seed under `close_ccall_seed_filter`. Called strictly after
+/// `resolve_c_symbols` and `resolve_native_callbacks` converge so the unrestricted
+/// `resolve_c_symbols` pass never traverses newly attached native-callback edges.
 priv fn attach_native_callbacks<R: blood_core.Reads + FrontReads>(
     mut ctx: R,
     reach: Reach,
@@ -2362,9 +2456,15 @@ priv fn attach_native_callbacks<R: blood_core.Reads + FrontReads>(
     native_cb_all: Vec<blood_core.DefId>,
 ) -> bool fails { blood_core.ReadFault } {
     if native_cb_all.len() == 0 { return false }
-    let (idx_by_memo, _, rev) = close_build_reach_graph(mut ctx, reach, target, root_groups, rt_extra, root_extra, split_rt_extra)?
+    let ccall_filter = close_ccall_seed_filter(mut ctx, target)?
+    let (idx_by_memo, _, rev) = close_build_reach_graph(
+        mut ctx, reach, target, root_groups, rt_extra, root_extra, split_rt_extra,
+    )?
     let attached = false
-    for gi in close_root_groups_reaching_ccall(reach, cached, idx_by_memo, rev, root_groups)? {
+    let ccall_groups = close_root_groups_reaching_ccall(
+        reach, cached, idx_by_memo, rev, root_groups, ccall_filter,
+    )?
+    for gi in ccall_groups {
         if close_merge_extra(mut root_extra[gi], native_cb_all) {
             attached = true
         }
@@ -2793,6 +2893,9 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     let .Member(root) = product.subject else { fail blood_core.ReadFault.Inconsistent }
     let library = target.library()
     let roots = close_roots(mut ctx, product, target)?
+    if !library && roots is .Main { .. } {
+        if entry_link_root_check(mut ctx, root)? is .Some(out) { return out }
+    }
     if target.state is .Some(id) {
         if link_state(mut ctx, id)? is .Some(reason) {
             return close_refused(display_name(close_name(mut ctx, id)?), reason)

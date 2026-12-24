@@ -9,10 +9,11 @@ priv fn kill_matrix(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Env, s
     let wal: str = "$dir/wal.db"
     copy_db(seed, wal)?
     let _ = run_sqlite(ctx, wal, "PRAGMA journal_mode=WAL;")?
+    let logged_src: str = "$dir/logged-src.db"
     let logged: str = "$dir/logged.db"
-    copy_db(wal, logged)?
+    copy_db(wal, logged_src)?
     let edit: str = "UPDATE t SET n=n+1000, v=v||'!';"
-    let _ = run_blood(ctx, logged, "PRAGMA wal_autocheckpoint=0;$edit")?
+    run_blood_keep_wal(ctx, logged_src, logged, "PRAGMA wal_autocheckpoint=0;$edit")?
     let probe: str = "PRAGMA journal_mode;SELECT count(*),sum(n),sum(length(v)) FROM t;"
     let old_s: str = "180\t16290\t720000\n"
     let new_s: str = "180\t196290\t720180\n"
@@ -49,6 +50,8 @@ priv fn kill_matrix(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Env, s
     c_delete.push(cs("pwrite64", "", 1i64))
     let c_towal: Vec<CutSpec> = Vec.new()
     push_cuts(mut c_towal, journal)
+    // wal_close adds a final unlink(-shm) + fsync(-dir) after stdout is published.
+    c_towal[c_towal.len() - 1u64] = cs("fsync", "-dir", -2i64)
     let c_todel: Vec<CutSpec> = [
         cs("unlink", "-wal", 0i64),
         cs("pwrite64", "-journal", 0i64),
@@ -61,10 +64,18 @@ priv fn kill_matrix(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Env, s
     ]
     let c_append: Vec<CutSpec> = Vec.new()
     push_cuts(mut c_append, wal_writes)
+    // Cover close-time teardown, including recovery between the two unlinks.
+    c_append.push(cs("unlink", "-wal", -1i64))
+    c_append.push(cs("unlink", "-shm", -1i64))
+    c_append.push(cs("fsync", "-dir", -1i64))
     let c_ckpt: Vec<CutSpec> = Vec.new()
     push_cuts(mut c_ckpt, backfill)
     let c_restart: Vec<CutSpec> = [cs("ftruncate", "-wal", 0i64), cs("fsync", "-wal", 1i64)]
     push_cuts(mut c_restart, wal_writes)
+    // wal_close adds a checkpoint fsync(-wal) after stdout is published, so -2
+    // targets the pre-stdout commit drain (relies on the pre-existing traced
+    // fdatasync/F_BARRIERFSYNC gap at main.blood:861).
+    c_restart[c_restart.len() - 1] = cs("fsync", "-wal", -2i64)
 
     let cases: Vec<KillCase> = [
         KillCase { name: "create", template: .None, sql: "CREATE TABLE t(id INTEGER PRIMARY KEY);", query: "SELECT count(*) FROM sqlite_schema WHERE type='table';", before: bytes_of("0\n"), after: bytes_of("1\n"), cuts: c_create },
@@ -121,8 +132,13 @@ priv fn kill_matrix(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Env, s
             let surviving: Vec<FileSnap> = files_snap(db)?
             let got: Vec<u8> = run_blood(ctx, db, query)?
             ensure(snap_eq(files_snap(db)?, surviving), "kill_matrix read mutated $db")?
-            ensure(run_blood_opt(ctx, db, "CREATE TRIGGER invalid", false)?.len() == 0u64, "kill_matrix invalid stdout")?
+            ensure(run_blood_opt(ctx, db, "SELECT 1 FROM", false)?.len() == 0u64, "kill_matrix invalid read stdout")?
             ensure(snap_eq(files_snap(db)?, surviving), "kill_matrix invalid mutated $db")?
+            // Writable invalid DDL still closes via wal_close; verify rejection on a copy.
+            let inv_db: str = "$dir/$name-$j-inv.db"
+            copy_db(db, inv_db)?
+            ensure(run_blood_opt(ctx, inv_db, "CREATE TRIGGER invalid", false)?.len() == 0u64, "kill_matrix invalid stdout")?
+            ensure(bytes_eq_v(run_blood(ctx, inv_db, query)?, got), "kill_matrix invalid query changed $db")?
             let want: Vec<u8> = run_sqlite(ctx, twin, "PRAGMA integrity_check;PRAGMA foreign_key_check;$query")?
             ensure(bytes_eq_v(want, prefix_bytes("ok\n", got.view_of())), "kill_matrix twin mismatch $db")?
             ensure(bytes_eq_v(got, before) || bytes_eq_v(got, after), "kill_matrix torn $db")?
@@ -131,7 +147,8 @@ priv fn kill_matrix(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Env, s
                 ensure(bytes_eq_v(got, exp), "kill_matrix commit boundary $name #$j")?
             }
             if name == "append" || name == "restart" {
-                let exp: Vec<u8> = if evt == "fsync" && pos == -1i64 { after.clone() } else { before.clone() }
+                let done = (evt == "fsync" && pos < 0i64) || evt == "unlink"
+                let exp: Vec<u8> = if done { after.clone() } else { before.clone() }
                 ensure(bytes_eq_v(got, exp), "kill_matrix wal boundary $name #$j")?
             }
             if name == "delete" && evt == "pwrite64" && side == "" && pos == 1i64 {
@@ -967,17 +984,20 @@ priv fn persisted_index(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Pr
     ensure(sv.len == 32768u64 && std.bytes.eq(sv[0u64..48u64], sv[48u64..96u64]) && any_nonzero(sv, 0u64, 48u64), "persist shm header")?
     ensure(snap_get(saved, "-wal")?.len() > 32u64, "persist wal len")?
     ensure(bytes_eq_s(run_blood(ctx, db, "SELECT sum(n) FROM t")?, "20\n"), "persist read")?
+    ensure(snap_eq(files_snap(db)?, saved), "persist read mutated")?
+    // Writable CREATE INDEX fails Unsupported without poisoning, so close runs
+    // wal_close and checkpoints/retires the idle sidecars (matching SQLite 3.55.0).
     ensure(run_blood_opt(ctx, db, "CREATE INDEX expr ON t(n+1)", false)?.len() == 0u64, "persist reject")?
-    ensure(snap_eq(files_snap(db)?, saved), "persist read/reject mutated")?
-    let _ = run_blood(ctx, db, "UPDATE t SET n=n+1;")?
-    let published: Vec<FileSnap> = files_snap(db)?
-    let pshm: Vec<u8> = snap_get(published, "-shm")?
-    let pv: [u8] = pshm.view_of()
-    ensure(!any_nonzero(pv, 0u64, 96u64) && std.bytes.eq(pv[96u64..pv.len], sv[96u64..sv.len]), "persist shm invalidate")?
-    check_s(ctx, db, "SELECT sum(n) FROM t", "22\n")?
-    let _ = run_sqlite(ctx, db, "INSERT INTO t VALUES(3,20);")?
-    check_s(ctx, db, "SELECT sum(n) FROM t", "42\n")?
-    say("stock PERSIST_WAL: nonzero idle index and WAL read unchanged, Blood append invalidates both header copies, stock rebuilds and commits")
+    ensure(!fs_exists("$db-wal")? && !fs_exists("$db-shm")?, "persist reject left sidecars")?
+    check_s(ctx, db, "SELECT sum(n) FROM t", "20\n")?
+    let db_upd: str = "$folder/persistent-upd.db"
+    write_snap(saved, db_upd)?
+    let _ = run_blood(ctx, db_upd, "UPDATE t SET n=n+1;")?
+    ensure(!fs_exists("$db_upd-wal")? && !fs_exists("$db_upd-shm")?, "persist update left sidecars")?
+    check_s(ctx, db_upd, "SELECT sum(n) FROM t", "22\n")?
+    let _ = run_sqlite(ctx, db_upd, "INSERT INTO t VALUES(3,20);")?
+    check_s(ctx, db_upd, "SELECT sum(n) FROM t", "42\n")?
+    say("stock PERSIST_WAL: nonzero idle index and WAL read unchanged, writable close checkpoints and retires sidecars, stock rebuilds and commits")
 
     let pa: [str; 4] = ["", "", "-journal", ""]
     let pb: [str; 4] = ["-wal", "-journal", "-wal", "-shm"]

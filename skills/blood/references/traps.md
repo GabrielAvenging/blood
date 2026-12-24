@@ -53,9 +53,9 @@ Common diagnostics and CLI refusals:
 A file with a syntax error stops at the first refusal (one diagnostic per typo, with an unclosed
 delimiter reported once at its opener). A checker refusal can still report multiple errors with
 source locations and optional fixes. A binding whose
-initializer failed keeps its declared type, and `[lower] unsupported construct: callee_facts` means a callee was refused — fix the root fault first, not its echoes. On `std.sys.Stat`,
+initializer failed keeps its declared type, and `[lower] unsupported construct: callee_facts` means a callee was refused: fix the root fault first, not its echoes. On `std.sys.Stat`,
 `st.len` is a `u64` struct field (read it without parentheses), unlike `.len()` on `str`, `Vec`,
-`Map`, and slices. Default-layer auto-wiring on `needs { ... }` applies only to a non-private, non-generic, parameterless top-level `main` (or `<ns>.main` with an ASCII-lowercase final namespace segment, never `Type.main` or `@export`/`@c_fn`) permitted by the root package manifest when present (without a manifest, the ceiling is all host capabilities except `Unsafe`). It covers only non-zero-op services (excluding zero-op non-foreign services such as `std.mem.Arena`) whose default layer is non-generic, stateless, parameterless, infallible, has no self type or `defer`/`errdefer` cleanups, and stays within the ceiling (never `Unsafe`). `test` blocks (and needs-free local-`ffi` `@export`/`@c_fn` roots) wire host layers directly with `provide { ... }`; non-`main` functions are not capability roots, so as helpers they must declare matching `needs { ... }` alongside any host-layer `provide { ... }`, and to build an executable using non-`extern` host services (such as `std.sys.Fs`), call them from an authorized `main` (unwired binary entries may list only `extern service`s in `needs`).
+`Map`, and slices. Default-layer auto-wiring on `needs { ... }` applies only to a non-private, non-generic, parameterless top-level `main` (or `<ns>.main` with an ASCII-lowercase final namespace segment, never `Type.main` or `@export`/`@c_fn`) in a root package, whether or not the manifest's `entry` names it (without a manifest, the ceiling is all host capabilities except `Unsafe`). It covers only non-zero-op services (excluding zero-op non-foreign services such as `std.mem.Arena`) whose default layer is non-generic, stateless, parameterless, infallible, has no self type or `defer`/`errdefer` cleanups, and stays within the ceiling (never `Unsafe`). `test` blocks (and needs-free local-`ffi` `@export`/`@c_fn` roots) wire host layers directly with `provide { ... }`; non-`main` functions are not capability roots, so as helpers they must declare matching `needs { ... }` alongside any host-layer `provide { ... }`, and to build an executable using non-`extern` host services (such as `std.sys.Fs`), call them from an authorized `main` (unwired binary entries may list only `extern service`s in `needs`).
 
 ## Runtime traps
 
@@ -110,9 +110,9 @@ A trap can surface through `blood test` as one failed row (`fail 101 blood trap:
 - **`std.sys.Net.send` on a non-blocking socket** can send part of `bytes` and then fail
   `std.sys.IoError` (`IoKind.WouldBlock`) without saying how much went out. Use
   `send_from(fd, tx: std.bytes.Bytes, from: u64) -> u64`, which returns how many bytes went out
-  (`Net.Live` returns `0` when `from == tx.len()`, fails `IoKind.Invalid` when `from > tx.len()`,
-  and forwards the raw send count for `from < tx.len()` without mapping `0` to an error;
-  `std.sim.SimNet` returns `0` for `from >= tx.len()`), and still fails `IoKind.WouldBlock` when
+  (both `Net.Live` and `std.sim.SimNet` return `0` when `from == tx.len()` and fail
+  `IoKind.Invalid` when `from > tx.len()`; `Net.Live` forwards the raw send count for
+  `from < tx.len()` without mapping `0` to an error), and still fails `IoKind.WouldBlock` when
   the send buffer is full — advance `from` by the returned count and retry after readiness.
 - **HashDoS on unseeded maps (`std.Map`, `std.Set`, `std.OrderedMap`):** `std.Map` uses a
   deterministic unseeded hash shared by `std.Set` and `std.OrderedMap`; adversarial keys can degrade

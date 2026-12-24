@@ -1,8 +1,8 @@
 # html
 
-WHATWG HTML character reference decoding, a sealed `Html` markup type, and context-aware
-escapers for HTML text, attributes, JavaScript, CSS, and URLs. Pure Blood (`caps: []`),
-no FFI, no C, and no I/O.
+WHATWG HTML character reference decoding, a sealed `Html` markup type, a `Buffer` document
+builder, attribute-name validation, and context-aware escapers for HTML text, attributes,
+JavaScript, CSS, and URLs. Pure Blood (`caps: []`), no FFI, no C, and no I/O.
 
 ```blood
 let title = html.decode_entities("Tom &amp; Jerry &notit; &#x20AC; &#128; &#00000065")
@@ -37,11 +37,36 @@ let _ = (title, href, text, url, color, raw.as_str())
 
 `Html` stores a `priv text: str` field and exposes `raw_trusted(move s)`,
 `as_str(v) -> view str`, `into_str(move v) -> str`, and `is_empty(v) -> bool`. It derives
-`Eq` and `Show`. `Html.raw_trusted` is the single unchecked escape hatch; pass only
-program-controlled or already-escaped markup.
+`Eq` and `Show`. Build escaped markup with `Buffer` and `Buffer.finish`; `Html.raw_trusted`
+and `Buffer.raw_trusted` are the unchecked escape hatches, so pass only program-controlled
+or already-escaped markup.
 
 `Error` (`@derive(Eq, Show)`) is a flat enum with `InvalidCss { value: str }` for rejected
 unquoted CSS values.
+
+## Buffer and attribute names
+
+`Buffer` builds an HTML document in one doubling buffer and seals it into `Html` via
+`Buffer.finish` without copying valid UTF-8 again.
+
+- `Buffer.new` / `Buffer.with_capacity(cap)` construct an empty buffer; `raw_trusted`
+  appends unescaped static markup; `safe` appends a nested `Html` fragment without
+  double-escaping; `u64` and `i64` write decimal values directly.
+- `text`, `js_string`, `js_value`, and `css_string` delegate to `escape_text_into`,
+  `escape_js_string_into`, `escape_js_value_into`, and `escape_css_string_into` (keeping
+  the same contracts, including `"__proto__"` preservation in `js_value`).
+- `open`, `close`, `void_element`, and `element` accept ASCII-letter-initial tag names of ASCII
+  letters, digits, or `-`, excluding `script` and `style` (ASCII case-insensitive), and
+  write nothing for refused tags.
+- `attr` and `attr_url` append ` name="value"` (escaped via `escape_attr_into`) and return
+  whether they wrote. Both reject names failing `is_valid_attr_name`, `on*` handlers,
+  `srcdoc`, `srcset`, and `imagesrcset` (ASCII case-insensitive). `attr` also checks
+  `is_safe_url` on `href`, `src`, `action`, `formaction`, `poster`, `cite`, `data`, and
+  `xlink:href`; `attr_url` checks `is_safe_url` regardless of `name`.
+- `is_valid_attr_name(name)` checks WHATWG HTML §13.1.2.3 syntax: non-empty, valid UTF-8
+  with no controls (C0 `U+0000..=U+001F`, DEL `U+007F`, C1 `U+0080..=U+009F`), `U+0020`
+  SPACE, `"`, `'`, `>`, `/`, `=`, or Unicode noncharacters (`U+FDD0..=U+FDEF` and
+  `U+xxFFFE`/`U+xxFFFF`).
 
 ## Context escapers
 
@@ -50,8 +75,7 @@ Every non-`_into` `escape_*` helper returns a `str` (`escape_css_value` also dec
 (`escape_attr_unquoted_into` has only the `_into` form).
 
 - `escape_text` / `escape_text_into` and `escape_attr` / `escape_attr_into`: escape
-  `&`, `<`, `>`, `"`, `'` to `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;` (matching
-  `pkg/http`).
+  `&`, `<`, `>`, `"`, `'` to `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`.
 - `escape_attr_unquoted_into`: produces a complete unquoted HTML attribute value (not a
   fragment), escaping HTML specials plus `` ` ``, `=`, `+`, ASCII C0 controls/space, and
   DEL (`NUL` becomes `&#65533;`). An empty string emits `""` so `name=` cannot consume a
@@ -82,7 +106,7 @@ Every non-`_into` `escape_*` helper returns a `str` (`escape_css_value` also dec
   `escape_css_value_into` writes zero bytes to `out` on failure.
 - `is_safe_url`: allows relative references (no `:` before `/`, `?`, `#`, including `//`)
   and `http`, `https`, or `mailto` after skipping leading ASCII bytes `<= 0x20` without
-  stripping embedded controls (matching `pkg/http`). Trailing whitespace does not affect
+  stripping embedded controls. Trailing whitespace does not affect
   the scheme check. Scheme filtering does not establish resource trust or same-origin
   policy.
 - `escape_url` / `escape_url_into`: emits `about:invalid` when

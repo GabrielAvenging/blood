@@ -67,7 +67,6 @@ _Static_assert(EV_TEXT == UI_INBOX_EV_TEXT, "EV_TEXT must match UI_INBOX_EV_TEXT
 _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT");
 
 #define INBOX_CAP         256u
-#define HOTKEYS_INIT_CAP  16u
 #define BENCH_MAX         4096u
 #define TICK_NS                   8333333uLL // ~120 Hz fallback pacing while animating
 #define FRAME_LATENCY_POLL_CAP_MS 50u        // Bounds waitable-swapchain poll sleep if occluded
@@ -3346,25 +3345,17 @@ static uint64_t unregister_hotkey_locked_slot(WinShell *s, uint32_t id) {
 }
 
 static ptrdiff_t reserve_hotkey_slot(WinShell *s) {
-    _Static_assert(HOTKEYS_INIT_CAP > 0u
-                   && (size_t)HOTKEYS_INIT_CAP <= (size_t)PTRDIFF_MAX
-                   && (size_t)HOTKEYS_INIT_CAP <= SIZE_MAX / sizeof(WinHotkeySlot),
-                   "HOTKEYS_INIT_CAP must fit in ptrdiff_t and size_t");
     for (size_t i = 0u; i < s->hotkeys_cap; i++) {
         if (!s->hotkeys[i].used) return (ptrdiff_t)i;
     }
-    if (s->hotkeys_cap > (size_t)PTRDIFF_MAX / 2u
-        || s->hotkeys_cap > (SIZE_MAX / sizeof(WinHotkeySlot)) / 2u) {
-        return -1;
-    }
-    size_t new_cap = (s->hotkeys_cap == 0u) ? (size_t)HOTKEYS_INIT_CAP : s->hotkeys_cap * 2u;
-    WinHotkeySlot *grown = realloc(s->hotkeys, new_cap * sizeof(WinHotkeySlot));
+    size_t old_cap = s->hotkeys_cap;
+    if (old_cap >= (size_t)PTRDIFF_MAX) return -1;
+    WinHotkeySlot *grown = (WinHotkeySlot *)win_ensure_buf(
+        s->hotkeys, &s->hotkeys_cap, old_cap + 1u, sizeof(WinHotkeySlot));
     if (!grown) return -1;
-    memset(grown + s->hotkeys_cap, 0, (new_cap - s->hotkeys_cap) * sizeof(WinHotkeySlot));
-    ptrdiff_t idx = (ptrdiff_t)s->hotkeys_cap;
     s->hotkeys = grown;
-    s->hotkeys_cap = new_cap;
-    return idx;
+    memset(grown + old_cap, 0, (s->hotkeys_cap - old_cap) * sizeof(WinHotkeySlot));
+    return (ptrdiff_t)old_cap;
 }
 
 uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods) {

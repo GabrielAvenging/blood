@@ -107,6 +107,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `color`: color spaces, corrections and `.cube` LUTs
 - `ffv1` (early): reads and writes FFV1 lossless video frames
 - `flac` (early): reads and writes FLAC audio
+- `font` (early): TrueType/OpenType parser
 - `gpu`: building blocks for GPU hosts, with a simulator for tests
 - `image`, `image.cabi`: decodes, resizes and encodes images, also from C and WebAssembly
 - `materials`: twenty OpenPBR materials and procedural surfaces

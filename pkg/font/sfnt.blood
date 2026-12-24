@@ -1,0 +1,469 @@
+/// SFNT container and TrueType Collection framing, checksum verification, and face parsing.
+namespace font
+
+/// Rejects font buffers larger than `MAX_FONT_BYTES`.
+priv fn check_font_len(bytes: [u8]) fails { Error } {
+    if bytes.len() > MAX_FONT_BYTES {
+        fail make_err(.LimitExceeded, MAX_FONT_BYTES)
+    }
+}
+
+/// Wrapping big-endian u32 checksum over `bytes[off..off + len]`, zero-padded on the right.
+@overflow(wrap)
+priv fn calc_table_checksum(bytes: [u8], off: u64, len: u64) -> u32 {
+    let end = off + len
+    let sum: u32 = 0
+    let p = off
+    while p + 4 <= end {
+        sum = sum + std.bytes.load_u32_be(bytes, p)
+        p += 4
+    }
+    let rem = end - p
+    if rem >= 1 {
+        sum = sum + (bytes[p].to_u32() << 24)
+    }
+    if rem >= 2 {
+        sum = sum + (bytes[p + 1].to_u32() << 16)
+    }
+    if rem >= 3 {
+        sum = sum + (bytes[p + 2].to_u32() << 8)
+    }
+    sum
+}
+
+/// Returns the number of font faces in `bytes`: `1` for SFNT, `numFonts` for `ttcf`.
+pub fn collection_count(bytes: [u8]) -> u32 fails { Error } {
+    check_font_len(bytes)?
+    if bytes.len() < 4 {
+        fail make_err(.Truncated, 0)
+    }
+    let tag = std.bytes.load_u32_be(bytes, 0)
+    if tag == TAG_TTCF {
+        if bytes.len() < 12 {
+            fail make_err(.Truncated, 0)
+        }
+        let major = std.bytes.load_u16_be(bytes, 4)
+        let minor = std.bytes.load_u16_be(bytes, 6)
+        if !((major == 1 && minor == 0) || (major == 2 && minor == 0)) {
+            fail make_err(.InvalidTable, 4)
+        }
+        let num_fonts = std.bytes.load_u32_be(bytes, 8)
+        if num_fonts == 0 {
+            fail make_err(.InvalidTable, 8)
+        }
+        let table_bytes: u64 = num_fonts.to_u64() * 4
+        let extra: u64 = if major == 2 { 12 } else { 0 }
+        if !span_fits(12, table_bytes + extra, bytes.len()) {
+            fail make_err(.Truncated, 12)
+        }
+        return num_fonts
+    }
+    if tag == TAG_TTF_V1 || tag == TAG_TRUE || tag == TAG_OTTO {
+        return 1
+    }
+    fail make_err(.InvalidMagic, 0)
+}
+
+/// Locates the SFNT header offset and container kind for face `index`.
+priv fn locate_sfnt(bytes: [u8], index: u32) -> (u32, ContainerKind) fails { Error } {
+    let count = collection_count(bytes)?
+    let tag = std.bytes.load_u32_be(bytes, 0)
+    if tag == TAG_TTCF {
+        if index >= count {
+            fail make_err(.InvalidIndex, 8)
+        }
+        let major = std.bytes.load_u16_be(bytes, 4)
+        let extra: u64 = if major == 2 { 12 } else { 0 }
+        let ttc_hdr_len: u64 = 12 + count.to_u64() * 4 + extra
+        let entry_off: u64 = 12 + index.to_u64() * 4
+        let sfnt_off = std.bytes.load_u32_be(bytes, entry_off).to_u64()
+        if !span_fits(sfnt_off, 12, bytes.len()) {
+            fail make_err(.OffsetOverflow, entry_off)
+        }
+        if sfnt_off < ttc_hdr_len {
+            fail make_err(.InvalidTable, entry_off)
+        }
+        return (sfnt_off.to_u32(), .Collection)
+    }
+    if index >= count {
+        fail make_err(.InvalidIndex, 0)
+    }
+    (0, .Single)
+}
+
+/// Raw table spans and feature flags discovered in an SFNT table directory.
+priv struct RawTables {
+    priv head: Option<std.bytes.Span>,
+    priv maxp: Option<std.bytes.Span>,
+    priv hhea: Option<std.bytes.Span>,
+    priv hmtx: Option<std.bytes.Span>,
+    priv loca: Option<std.bytes.Span>,
+    priv glyf: Option<std.bytes.Span>,
+    priv cmap: Option<std.bytes.Span>,
+    priv kern: Option<std.bytes.Span>,
+    priv os2: Option<std.bytes.Span>,
+    priv name: Option<std.bytes.Span>,
+    priv post: Option<std.bytes.Span>,
+    priv has_cff: bool,
+    priv has_cff2: bool,
+    priv has_hvgl: bool,
+    priv has_bitmap: bool,
+}
+
+/// Rejects duplicate tags and overlapping non-empty spans against earlier records.
+priv fn check_record_conflicts(
+    bytes: [u8],
+    dir_off: u64,
+    i: u64,
+    rec: u64,
+    tag: u32,
+    toff: u64,
+    tlen: u64,
+) fails { Error } {
+    let j: u64 = 0
+    while j < i {
+        let jrec = dir_off + j * 16
+        if std.bytes.load_u32_be(bytes, jrec) == tag {
+            fail make_err(.InvalidTable, rec)
+        }
+        let joff = std.bytes.load_u32_be(bytes, jrec + 8).to_u64()
+        let jlen = std.bytes.load_u32_be(bytes, jrec + 12).to_u64()
+        if tlen > 0 && jlen > 0 && toff < joff + jlen && joff < toff + tlen {
+            fail make_err(.InvalidTable, rec + 8)
+        }
+        j += 1
+    }
+}
+
+/// Verifies one table record's checksum in `Verify` mode; returns `head` adjustment or `0`.
+priv fn verify_record_checksum(
+    bytes: [u8],
+    tag: u32,
+    crc: u32,
+    rec: u64,
+    toff: u64,
+    tlen: u64,
+) -> u32 fails { Error } {
+    let computed = calc_table_checksum(bytes, toff, tlen)
+    if tag == TAG_HEAD {
+        if tlen < 54 {
+            fail make_err(.Truncated, toff)
+        }
+        let adj = std.bytes.load_u32_be(bytes, toff + 8)
+        if computed.wrapping_sub(adj) != crc {
+            fail make_err(.ChecksumMismatch, rec + 4)
+        }
+        return adj
+    }
+    if computed != crc {
+        fail make_err(.ChecksumMismatch, rec + 4)
+    }
+    0
+}
+
+/// Records a known table tag's span or presence flag into `raw`.
+priv fn record_known_table(mut raw: RawTables, tag: u32, sp: std.bytes.Span) {
+    if tag == TAG_HEAD {
+        raw.head = .Some(sp)
+    } else if tag == TAG_MAXP {
+        raw.maxp = .Some(sp)
+    } else if tag == TAG_HHEA {
+        raw.hhea = .Some(sp)
+    } else if tag == TAG_HMTX {
+        raw.hmtx = .Some(sp)
+    } else if tag == TAG_LOCA {
+        raw.loca = .Some(sp)
+    } else if tag == TAG_GLYF {
+        raw.glyf = .Some(sp)
+    } else if tag == TAG_CMAP {
+        raw.cmap = .Some(sp)
+    } else if tag == TAG_KERN {
+        raw.kern = .Some(sp)
+    } else if tag == TAG_OS2 {
+        raw.os2 = .Some(sp)
+    } else if tag == TAG_NAME {
+        raw.name = .Some(sp)
+    } else if tag == TAG_POST {
+        raw.post = .Some(sp)
+    } else if tag == TAG_CFF {
+        raw.has_cff = true
+    } else if tag == TAG_CFF2 {
+        raw.has_cff2 = true
+    } else if tag == TAG_HVGL {
+        raw.has_hvgl = true
+    } else if tag == TAG_SBIX || tag == TAG_CBDT || tag == TAG_EBDT || tag == TAG_BDAT {
+        raw.has_bitmap = true
+    }
+}
+
+/// Verifies the whole-file `head` checkSumAdjustment for a single SFNT container.
+priv fn verify_head_adjustment(
+    bytes: [u8],
+    container: ContainerKind,
+    head_off: u64,
+    head_adj: u32,
+) fails { Error } {
+    if container is .Single {
+        if (head_off & 3) != 0 {
+            fail make_err(.InvalidTable, head_off)
+        }
+        let total = calc_table_checksum(bytes, 0, bytes.len())
+        let without_adj = total.wrapping_sub(head_adj)
+        let expected = CHECKSUM_MAGIC.wrapping_sub(without_adj)
+        if expected != head_adj {
+            fail make_err(.ChecksumMismatch, head_off + 8)
+        }
+    }
+}
+
+/// Validates the SFNT table directory and collects raw table spans with zero allocations.
+priv fn scan_table_directory(
+    bytes: [u8],
+    sfnt_off: u32,
+    container: ContainerKind,
+    mode: ChecksumMode,
+) -> (u32, u16, RawTables) fails { Error } {
+    let base = sfnt_off.to_u64()
+    if !span_fits(base, 12, bytes.len()) {
+        fail make_err(.Truncated, base)
+    }
+    let sfnt_tag = std.bytes.load_u32_be(bytes, base)
+    if sfnt_tag != TAG_TTF_V1 && sfnt_tag != TAG_TRUE && sfnt_tag != TAG_OTTO {
+        fail make_err(.InvalidMagic, base)
+    }
+    let num_tables = std.bytes.load_u16_be(bytes, base + 4)
+    if num_tables == 0 {
+        fail make_err(.InvalidTable, base + 4)
+    }
+    if num_tables > MAX_TABLES {
+        fail make_err(.LimitExceeded, base + 4)
+    }
+    let dir_off = base + 12
+    let dir_len = num_tables.to_u64() * 16
+    if !span_fits(dir_off, dir_len, bytes.len()) {
+        fail make_err(.Truncated, dir_off)
+    }
+    let dir_end = dir_off + dir_len
+    let raw = RawTables {
+        head: .None,
+        maxp: .None,
+        hhea: .None,
+        hmtx: .None,
+        loca: .None,
+        glyf: .None,
+        cmap: .None,
+        kern: .None,
+        os2: .None,
+        name: .None,
+        post: .None,
+        has_cff: false,
+        has_cff2: false,
+        has_hvgl: false,
+        has_bitmap: false,
+    }
+    let head_info: Option<(u64, u32)> = .None
+    let n = num_tables.to_u64()
+    let i: u64 = 0
+    while i < n {
+        let rec = dir_off + i * 16
+        let tag = std.bytes.load_u32_be(bytes, rec)
+        let crc = std.bytes.load_u32_be(bytes, rec + 4)
+        let toff = std.bytes.load_u32_be(bytes, rec + 8).to_u64()
+        let tlen = std.bytes.load_u32_be(bytes, rec + 12).to_u64()
+        if !span_fits(toff, tlen, bytes.len()) {
+            fail make_err(.OffsetOverflow, rec + 8)
+        }
+        if tlen > 0 && toff < dir_end && toff + tlen > base {
+            fail make_err(.InvalidTable, rec + 8)
+        }
+        check_record_conflicts(bytes, dir_off, i, rec, tag, toff, tlen)?
+        if mode is .Verify {
+            let adj = verify_record_checksum(bytes, tag, crc, rec, toff, tlen)?
+            if tag == TAG_HEAD {
+                head_info = .Some((toff, adj))
+            }
+        }
+        let sp = std.bytes.Span { off: toff.to_u32(), len: tlen.to_u32() }
+        record_known_table(mut raw, tag, sp)
+        i += 1
+    }
+    if mode is .Verify {
+        let .Some((head_off, head_adj)) = head_info else {
+            fail make_err(.MissingTable, base)
+        }
+        verify_head_adjustment(bytes, container, head_off, head_adj)?
+    }
+    (sfnt_tag, num_tables, raw)
+}
+
+/// Chooses the face outline format from its SFNT flavor and table presence.
+priv fn resolve_outline_format(
+    sfnt_tag: u32,
+    raw: RawTables,
+    base: u64,
+) -> OutlineFormat fails { Error } {
+    if sfnt_tag == TAG_OTTO {
+        if raw.glyf is .Some(_) || raw.loca is .Some(_) {
+            fail make_err(.InvalidTable, base)
+        }
+        if raw.has_cff && raw.has_cff2 {
+            fail make_err(.InvalidTable, base)
+        }
+        if raw.has_cff2 {
+            return .Cff2
+        }
+        if raw.has_cff {
+            return .Cff
+        }
+        fail make_err(.MissingTable, base)
+    }
+    match (raw.loca, raw.glyf) {
+        (.Some(_), .Some(_)) => .TrueType,
+        (.Some(_), .None) | (.None, .Some(_)) => {
+            fail make_err(.MissingTable, base)
+        },
+        (.None, .None) => {
+            if raw.has_hvgl {
+                .AppleHvgl
+            } else if raw.has_bitmap {
+                .BitmapOnly
+            } else {
+                fail make_err(.MissingTable, base)
+            }
+        },
+    }
+}
+
+/// Verifies every table checksum and `head` checkSumAdjustment for face `index`.
+pub fn verify_checksums(bytes: [u8], index: u32 = 0) fails { Error } {
+    let (sfnt_off, container) = locate_sfnt(bytes, index)?
+    let _ = scan_table_directory(bytes, sfnt_off, container, .Verify)?
+    ()
+}
+
+/// Parses and indexes face `index` from borrowed font `bytes`.
+pub fn Face.from_bytes(bytes: [u8], index: u32 = 0) -> Face from { bytes } fails { Error } {
+    let data = parse_face_data(bytes, index)?
+    Face { bytes, coordinates: [], data: move data }
+}
+
+/// Assembles resolved face metrics from `hhea`, `OS/2`, and `post` values.
+priv fn assemble_metrics(
+    units_per_em: u16,
+    asc: i16,
+    desc: i16,
+    gap: i16,
+    os2: Option<Os2Data>,
+    post: Option<PostData>,
+) -> Face.Metrics {
+    let ascent: i32 = asc.to_i32()
+    let descent: i32 = desc.to_i32()
+    let line_gap: i32 = gap.to_i32()
+    let cap_height: i32 = 0
+    let x_height: i32 = 0
+    let strikeout_offset: i32 = 0
+    let strikeout_thickness: i32 = 0
+    if os2 is .Some(o) {
+        if o.use_typo_metrics {
+            ascent = o.typo_ascent.to_i32()
+            descent = o.typo_descent.to_i32()
+            line_gap = o.typo_line_gap.to_i32()
+        }
+        cap_height = o.cap_height.to_i32()
+        x_height = o.x_height.to_i32()
+        strikeout_offset = o.strikeout_offset.to_i32()
+        strikeout_thickness = o.strikeout_thickness.to_i32()
+    }
+    let underline_offset: i32 = 0
+    let underline_thickness: i32 = 0
+    if post is .Some(p) {
+        underline_offset = p.underline_offset.to_i32()
+        underline_thickness = p.underline_thickness.to_i32()
+    }
+    Face.Metrics {
+        units_per_em: units_per_em,
+        ascent: ascent,
+        descent: descent,
+        line_gap: line_gap,
+        cap_height: cap_height,
+        x_height: x_height,
+        underline_offset: underline_offset,
+        underline_thickness: underline_thickness,
+        strikeout_offset: strikeout_offset,
+        strikeout_thickness: strikeout_thickness,
+    }
+}
+
+/// Shared implementation for `Face.from_bytes` and `Store` face insertion.
+priv fn parse_face_data(bytes: [u8], index: u32) -> FaceData fails { Error } {
+    let (sfnt_off, container) = locate_sfnt(bytes, index)?
+    let (sfnt_tag, table_count, raw) =
+        scan_table_directory(bytes, sfnt_off, container, .Skip)?
+    let base = sfnt_off.to_u64()
+    let .Some(head_sp) = raw.head else { fail make_err(.MissingTable, base) }
+    let .Some(maxp_sp) = raw.maxp else { fail make_err(.MissingTable, base) }
+    let .Some(hhea_sp) = raw.hhea else { fail make_err(.MissingTable, base) }
+    let .Some(hmtx_sp) = raw.hmtx else { fail make_err(.MissingTable, base) }
+    let .Some(cmap_sp) = raw.cmap else { fail make_err(.MissingTable, base) }
+    let outline_format = resolve_outline_format(sfnt_tag, raw, base)?
+    let (units_per_em, bounds, loc_fmt) = parse_head(bytes, head_sp)?
+    let glyph_count = parse_maxp(bytes, maxp_sp)?
+    let (asc, desc, gap, h_metric_count) = parse_hhea(bytes, hhea_sp, glyph_count)?
+    let last_advance_width = validate_hmtx(bytes, hmtx_sp, glyph_count, h_metric_count)?
+    let glyf: Option<GlyfTables> = if outline_format is .TrueType {
+        let .Some(loca_sp) = raw.loca else { fail make_err(.MissingTable, base) }
+        let .Some(glyf_sp) = raw.glyf else { fail make_err(.MissingTable, base) }
+        let gt = GlyfTables { loca: loca_sp, glyf: glyf_sp, format: loc_fmt }
+        validate_loca(bytes, gt, glyph_count)?
+        .Some(gt)
+    } else {
+        .None
+    }
+    let cmap = parse_cmap(bytes, cmap_sp)?
+    let kern: Option<KernTable> = match raw.kern {
+        .Some(ks) => parse_kern(bytes, ks),
+        .None => .None,
+    }
+    let os2: Option<Os2Data> = match raw.os2 {
+        .Some(os) => parse_os2(bytes, os),
+        .None => .None,
+    }
+    let post: Option<PostData> = match raw.post {
+        .Some(ps) => parse_post(bytes, ps),
+        .None => .None,
+    }
+    let metrics = assemble_metrics(units_per_em, asc, desc, gap, os2, post)
+    FaceData {
+        sfnt_offset: sfnt_off,
+        table_count: table_count,
+        outline_format: outline_format,
+        glyph_count: glyph_count,
+        h_metric_count: h_metric_count,
+        last_advance_width: last_advance_width,
+        bounds: bounds,
+        metrics: metrics,
+        hmtx: hmtx_sp,
+        glyf: glyf,
+        name: raw.name,
+        cmap: cmap,
+        kern: kern,
+    }
+}
+
+/// Returns the bytes of table `tag` from this face's table directory, when present.
+pub fn Face.table_bytes(face: Face, tag: Tag) -> Option<[u8]> from { face } {
+    let base = face.data.sfnt_offset.to_u64()
+    let count = face.data.table_count.to_u64()
+    let wanted = Tag.to_u32(tag)
+    let i: u64 = 0
+    while i < count {
+        let rec = base + 12 + i * 16
+        if std.bytes.load_u32_be(face.bytes, rec) == wanted {
+            let off = std.bytes.load_u32_be(face.bytes, rec + 8).to_u64()
+            let len = std.bytes.load_u32_be(face.bytes, rec + 12).to_u64()
+            return .Some(face.bytes[off..off + len])
+        }
+        i += 1
+    }
+    .None
+}

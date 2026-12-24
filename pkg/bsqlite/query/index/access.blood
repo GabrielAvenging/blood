@@ -239,6 +239,13 @@ priv const CORRELATED_UNIQUE_SCORE: u64 = 10_000
 @derive(Copy, Eq)
 priv enum PlanMode { Query, CorrelatedProbe }
 
+@derive(Copy, Eq)
+priv enum ProbeMode { Auto, Forced }
+
+priv fn probe_mode(q: Query) -> ProbeMode {
+    if q.sources.len() == 1 && q.sources[0].hint is .Force(_) { .Forced } else { .Auto }
+}
+
 /// Identifies the schema index or clustered primary tree backing an [[IndexChoice]].
 @derive(Copy, Eq)
 priv enum IndexSource { Secondary(u64), Clustered(u64) }
@@ -274,7 +281,7 @@ priv enum LiftedKind { Seek, Scan }
 priv enum LiftedPlan {
     Rowid,
     Scan { plan: Option<IndexPlan>, source: Option<IndexSource>, dir: ScanDir },
-    Seek { plan: IndexPlan, source: IndexSource, dir: ScanDir, probe_col: u32, probe_coll: Collation },
+    Seek { plan: IndexPlan, source: IndexSource, dir: ScanDir, probe_key: ColKey },
 }
 
 /// Apply `narrow_keys` to `plan` and update `unique_eq` / `all_stripped` using
@@ -332,7 +339,7 @@ priv fn choose_index_scored(s: Schema, q: Query, t: TableRef, filter: Option<Exp
         return .None
     }
     let src: Source = q.sources[0]
-    let forced: bool = src.hint is .Force(_)
+    let forced: bool = probe_mode(q) is .Forced
     let deferred: bool = q.defer_filter is .Some(_)
     if (src.hint is .Table && (mode is .Query || !t.without_rowid)) || (!forced && filter is .None) { return .None }
     let best: Option<IndexChoice> = .None
@@ -433,10 +440,10 @@ priv fn source_index_meta(s: Schema, source: IndexSource) -> IndexMeta {
 /// Losslessly partition top-level `AND` conjuncts of `e` into `(guards, rest)`
 /// for the first `used` key columns of `source` via `partition_key_guards`.
 priv fn partition_source_guards(s: Schema, mut q: Query, t: TableRef, source: IndexSource,
-                                used: u64, e: ExprId) -> (Option<ExprId>, Option<ExprId>) {
+                                used: u64, skip_key: Option<ColKey>, e: ExprId) -> (Option<ExprId>, Option<ExprId>) {
     let .Some(keys) = source_index_keys(s, source) else { return (.None, .Some(e)) }
     if keys.len() == 0 || used == 0 { return (.None, .Some(e)) }
-    partition_key_guards(mut q, t, keys, used, e, 0)
+    partition_key_guards(mut q, t, keys, used, skip_key, e, 0)
 }
 
 /// Whether a full-index (`.All`) scan of `source` can visit rows sharing the same
@@ -477,23 +484,64 @@ priv fn real_choice_for_plan(s: Schema, q: Query, t: TableRef, fe: ExprId,
     real
 }
 
-priv fn scan_without_probe(s: Schema, q: Query, t: TableRef, fe: ExprId) -> LiftedPlan fails { Error } {
+/// Retain an un-narrowed `.All` clustered primary-tree scan on `WITHOUT ROWID`
+/// tables when `correlated_scan_dir` requires `.Reverse` (since `scan_primary`
+/// only walks forward).
+priv fn fallback_lifted_scan(s: Schema, q: Query, t: TableRef, mode: ProbeMode,
+                             lifted_key: Option<ColKey>) -> LiftedPlan {
+    if t.without_rowid && t.root >= 2 && q.sources.len() == 1 && mode is .Auto {
+        if s.table_index(q.sources[0].name) is .Some(ti) {
+            if s.tables[ti].cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
+                let source = IndexSource.Clustered(ti)
+                if correlated_scan_dir(s, q, t, source, .All, lifted_key) is .Reverse {
+                    let plan = IndexPlan { tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(), access: .All }
+                    return .Scan { plan: .Some(plan), source: .Some(source), dir: .Reverse }
+                }
+            }
+        }
+    }
+    .Scan { plan: .None, source: .None, dir: .Forward }
+}
+
+priv fn scan_without_probe(s: Schema, q: Query, t: TableRef, fe: ExprId, mode: ProbeMode,
+                           lifted_key: Option<ColKey>) -> LiftedPlan fails { Error } {
     match choose_index_scored(s, q, t, .Some(fe), .Some(fe), .CorrelatedProbe)? {
         .Some(choice) => .Scan {
             plan: .Some(choice.plan),
             source: .Some(choice.source),
-            dir: correlated_scan_dir(s, q, t, choice.source, choice.plan.access),
+            dir: correlated_scan_dir(s, q, t, choice.source, choice.plan.access, lifted_key),
         },
-        .None => .Scan { plan: .None, source: .None, dir: .Forward },
+        .None => fallback_lifted_scan(s, q, t, mode, lifted_key),
+    }
+}
+
+priv fn col_has_eq(q: Query, t: TableRef, ck: ColKey, fe: ExprId) -> bool {
+    let one = ColNarrow {}
+    narrow_col(q, t, IndexKey { column: ck.col, coll: ck.coll, desc: false }, column_affinity(t, ck.col), false, fe, mut one)
+    one.equal
+}
+
+priv fn drop_access_range(access: IndexAccess, ck: ColKey) -> IndexAccess {
+    match access {
+        .Bounded(key, _, _) if key.column == ck.col && key.coll == ck.coll => .All,
+        .Composite(s) if s.has_range && s.range_key.column == ck.col && s.range_key.coll == ck.coll => {
+            if s.eq_count == 0u8 { return .All }
+            let out = s
+            out.has_range = false
+            out.like_byte = 0u8
+            out.range_lo = .None
+            out.range_hi = .None
+            pack_access(out)
+        }
+        _ => access,
     }
 }
 
 /// Extracts suffix key constraints from `probe_access` strictly after the real
 /// narrowed equality prefix `plan_ord_start(real_access)`, skipping any repeat
-/// of the synthetic `(probe_col, probe_coll)` correlation equality (such as an
-/// `INDEX (x, x)` key).
+/// of the synthetic `probe_key` correlation equality (such as `INDEX (x, x)`).
 priv fn probe_suffix_guard(probe_access: IndexAccess, real_access: IndexAccess,
-                           probe_col: u32, probe_coll: Collation) -> Option<CompositeSpec> {
+                           probe_key: ColKey) -> Option<CompositeSpec> {
     let .Composite(ps) = probe_access else { return .None }
     let real_eq: u64 = plan_ord_start(real_access)
     let peq: u64 = ps.eq_count.to_u64()
@@ -501,7 +549,7 @@ priv fn probe_suffix_guard(probe_access: IndexAccess, real_access: IndexAccess,
     let out = CompositeSpec {}
     for k in (real_eq + 1)..peq {
         let key: IndexKey = ps.eq_keys[k]
-        if key.column == probe_col && key.coll == probe_coll { continue }
+        if key.column == probe_key.col && key.coll == probe_key.coll { continue }
         let dst: u64 = out.eq_count.to_u64()
         out.eq_keys[dst] = key
         out.eq_affs[dst] = ps.eq_affs[k]
@@ -525,10 +573,8 @@ priv fn finalize_lifted_index(s: Schema, q: Query, t: TableRef, source: IndexSou
                               real_plan: IndexPlan, guard: Option<ExprId>,
                               access_guard: Option<CompositeSpec>, dir: ScanDir,
                               mode: ProbeMode, kind: LiftedKind) -> CommittedLifted {
-    let keep_all: bool = kind is .Seek && (
-        index_reorders_within_key(s, t, source) ||
+    let keep_all: bool = (kind is .Seek && index_reorders_within_key(s, t, source)) ||
         (dir is .Reverse && (t.without_rowid || !(q.row_order is .Some(true))))
-    )
     if mode is .Forced || !(real_plan.access is .All) || keep_all {
         CommittedLifted { index: .Some(real_plan), scan_exec: ScanExec { order: .Preserve(dir), guard, access_guard } }
     } else {
@@ -547,54 +593,55 @@ priv fn finalize_lifted_index(s: Schema, q: Query, t: TableRef, source: IndexSou
 /// `INDEXED BY` / `NOT INDEXED` remain binding.
 priv fn plan_lifted_self_in(s: Schema, mut q: Query, t: TableRef, fe: ExprId,
                             key_expr: ExprId, lifted: LiftedSelfIn, mode: ProbeMode) -> LiftedPlan fails { Error } {
-    if t.root == 0 { return scan_without_probe(s, q, t, fe)? }
+    let key_kind: ExprKind = q.exprs[key_expr.raw].kind
+    let lifted_key: Option<ColKey> = match key_kind {
+        .Rowid => .Some(ColKey { col: ROWID_COL, coll: .Binary }),
+        .Col(ci) if is_rowid_col(t, ci) => .Some(ColKey { col: ci, coll: .Binary }),
+        .Col(ci) if ci.to_u64() < t.cols.len() => {
+            let inner_aff: Affinity = column_affinity(t, ci)
+            if numeric_affinity(lifted.outer_aff) && !numeric_affinity(inner_aff) {
+                .None
+            } else {
+                .Some(ColKey { col: ci, coll: if lifted.inner_first { t.cols[ci].coll } else { lifted.outer_coll } })
+            }
+        }
+        _ => .None,
+    }
+    if t.root == 0 { return scan_without_probe(s, q, t, fe, mode, lifted_key)? }
     if q.sources.len() != 1 { return .Scan { plan: .None, source: .None, dir: .Forward } }
     let forced: bool = mode is .Forced
-    let key_is_rowid: bool = match q.exprs[key_expr.raw].kind {
-        .Rowid => true,
-        .Col(ci) => is_rowid_col(t, ci),
-        _ => false,
-    }
-    if key_is_rowid {
-        return if !t.without_rowid && !forced { .Rowid } else { scan_without_probe(s, q, t, fe)? }
+    if lifted_key is .Some(lk) && is_rowid_col(t, lk.col) {
+        return if !t.without_rowid && !forced { .Rowid } else { scan_without_probe(s, q, t, fe, mode, lifted_key)? }
     }
     if !forced && !t.without_rowid {
         let range = RowRange {}
-        if narrow_rows_eq(q, t, fe, mut range) && range.lo == range.hi {
+        if narrow_bound_eq(q, t, fe, [], mut range) && range.lo == range.hi {
             return .Scan { plan: .None, source: .None, dir: .Forward }
         }
     }
-    match q.exprs[key_expr.raw].kind {
-        .Col(ci) => {
-            if ci.to_u64() >= t.cols.len() || t.cols[ci].generated_virtual {
-                return scan_without_probe(s, q, t, fe)?
-            }
-            let inner_aff: Affinity = column_affinity(t, ci)
-            if numeric_affinity(lifted.outer_aff) && !numeric_affinity(inner_aff) {
-                return scan_without_probe(s, q, t, fe)?
-            }
-            let cmp_coll: Collation = if lifted.inner_first { t.cols[ci].coll } else { lifted.outer_coll }
-            let saved: u64 = q.exprs.len()
-            let probe_eq: ExprId = push_node(mut q, .CmpCol(CmpCol { col: ci, op: CMP_EQ, lit: .Int(0), aff: inner_aff, coll: cmp_coll }))
-            q.facts.push(ExprFacts {})
-            let probe_filter: ExprId = push_node(mut q, .And(probe_eq, fe))
-            q.facts.push(ExprFacts {})
-            let probe_res = try { choose_index_scored(s, q, t, .Some(probe_filter), .Some(fe), .CorrelatedProbe)? }
-            q.exprs.truncate(saved)
-            q.facts.truncate(saved)
-            let chosen: Option<IndexChoice> = match probe_res {
-                .Ok(c) => c,
-                .Err(e) => fail e,
-            }
-            let .Some(pc) = chosen else { return .Scan { plan: .None, source: .None, dir: .Forward } }
-            let dir: ScanDir = correlated_scan_dir(s, q, t, pc.source, pc.plan.access)
-            if expr_strip_set_contains(pc.strip, probe_eq) {
-                .Seek { plan: pc.plan, source: pc.source, dir, probe_col: ci, probe_coll: cmp_coll }
-            } else {
-                .Scan { plan: .Some(pc.plan), source: .Some(pc.source), dir }
-            }
-        }
-        _ => scan_without_probe(s, q, t, fe)?,
+    let .Some(probe_key) = lifted_key else { return scan_without_probe(s, q, t, fe, mode, lifted_key)? }
+    if t.cols[probe_key.col].generated_virtual {
+        return scan_without_probe(s, q, t, fe, mode, lifted_key)?
+    }
+    let inner_aff: Affinity = column_affinity(t, probe_key.col)
+    let saved: u64 = q.exprs.len()
+    let probe_eq: ExprId = push_node(mut q, .CmpCol(CmpCol { col: probe_key.col, op: CMP_EQ, lit: .Int(0), aff: inner_aff, coll: probe_key.coll }))
+    q.facts.push(ExprFacts {})
+    let probe_filter: ExprId = push_node(mut q, .And(probe_eq, fe))
+    q.facts.push(ExprFacts {})
+    let probe_res = try { choose_index_scored(s, q, t, .Some(probe_filter), .Some(fe), .CorrelatedProbe)? }
+    q.exprs.truncate(saved)
+    q.facts.truncate(saved)
+    let chosen: Option<IndexChoice> = match probe_res {
+        .Ok(c) => c,
+        .Err(e) => fail e,
+    }
+    let .Some(pc) = chosen else { return fallback_lifted_scan(s, q, t, mode, lifted_key) }
+    let dir: ScanDir = correlated_scan_dir(s, q, t, pc.source, pc.plan.access, lifted_key)
+    if expr_strip_set_contains(pc.strip, probe_eq) {
+        .Seek { plan: pc.plan, source: pc.source, dir, probe_key }
+    } else {
+        .Scan { plan: .Some(pc.plan), source: .Some(pc.source), dir }
     }
 }
 
@@ -611,20 +658,28 @@ priv fn commit_lifted_self_in(s: Schema, mut q: Query, t: TableRef, fe: ExprId,
         if expr_may_fail_mode(q, q.order[i].expr, t.cols, 0, false) { break true }
     } else { false }
     if !fe_may_fail && !key_may_fail && !ord_may_fail { return .None }
-    let mode: ProbeMode = if q.sources.len() == 1 && q.sources[0].hint is .Force(_) { .Forced } else { .Auto }
+    let mode: ProbeMode = probe_mode(q)
     match plan_lifted_self_in(s, mut q, t, fe, key_expr, lifted, mode)? {
         .Rowid => {
-            if fe_may_fail {
+            let rowid_scope: RowidScope = if fe_may_fail {
                 q.defer_filter = .Some(fe)
                 q.filter = .None
-            }
-            .Some(CommittedLifted { index: .None, scan_exec: ScanExec {} })
+                let probe_range = RowRange {}
+                if narrow_bound_eq(q, t, fe, [], mut probe_range) { .All } else { .FilterOnly }
+            } else { .All }
+            .Some(CommittedLifted { index: .None, scan_exec: ScanExec { rowid_scope } })
         }
-        .Seek { plan, source, dir, probe_col, probe_coll } => {
+        .Seek { plan, source, dir, probe_key } => {
+            // For clustered PK equality probes without a constant equality on
+            // `probe_key`, keep residual inequalities on `probe_key` in SQL
+            // order instead of promoting them ahead of earlier fallible terms.
+            let pk_skip: Option<ColKey> = if fe_may_fail && source is .Clustered(_) && !col_has_eq(q, t, probe_key, fe) {
+                .Some(probe_key)
+            } else { .None }
             if fe_may_fail {
                 let saved: u64 = q.exprs.len()
                 let used: u64 = access_cols(plan.access)
-                let (kept, rest) = partition_source_guards(s, mut q, t, source, used, fe)
+                let (kept, rest) = partition_source_guards(s, mut q, t, source, used, pk_skip, fe)
                 if rest is .Some(_) {
                     q.filter = kept
                     q.defer_filter = rest
@@ -634,8 +689,9 @@ priv fn commit_lifted_self_in(s: Schema, mut q: Query, t: TableRef, fe: ExprId,
                 }
             }
             let real_plan: IndexPlan = real_choice_for_plan(s, q, t, fe, plan, source)
+            if pk_skip is .Some(sk) { real_plan.access = drop_access_range(real_plan.access, sk) }
             let access_guard: Option<CompositeSpec> = if q.defer_filter is .Some(_) {
-                probe_suffix_guard(plan.access, real_plan.access, probe_col, probe_coll)
+                probe_suffix_guard(plan.access, real_plan.access, probe_key)
             } else { .None }
             .Some(finalize_lifted_index(s, q, t, source, real_plan, .None, access_guard, dir, mode, .Seek))
         }
@@ -647,7 +703,7 @@ priv fn commit_lifted_self_in(s: Schema, mut q: Query, t: TableRef, fe: ExprId,
                 .None => 0u64,
             }
             let (kept_idx, rest_opt): (Option<ExprId>, Option<ExprId>) = match source {
-                .Some(src) if used > 0 => partition_source_guards(s, mut q, t, src, used, fe),
+                .Some(src) if used > 0 => partition_source_guards(s, mut q, t, src, used, .None, fe),
                 _ => (.None, .Some(fe)),
             }
             let (before, after): (Option<ExprId>, Option<ExprId>) = match rest_opt {
@@ -887,6 +943,19 @@ priv fn has_second_phase(plan: IndexPlan) -> bool {
     plan.access is .Composite(s) && s.like_byte != 0
 }
 
+@inline
+priv fn plan_phase_count(plan: IndexPlan) -> u8 {
+    if has_second_phase(plan) { 2u8 } else { 1u8 }
+}
+
+/// Yields the next single-phase plan in strictly descending physical order,
+/// starting from `rem = plan_phase_count(plan)` and returning `.None` at `0`.
+priv fn next_rev_phase(plan: IndexPlan, mut rem: u8) -> Option<IndexPlan> {
+    if rem == 0u8 { return .None }
+    rem -= 1u8
+    .Some(plan_for_phase(plan, rem))
+}
+
 /// Returns the effective single-pass plan for `phase` (`0` or `1`) in strictly
 /// increasing physical b-tree order (`TEXT` then `BLOB` for `ASC`; reversed for `DESC`).
 priv fn plan_for_phase(plan: IndexPlan, phase: u8) -> IndexPlan {
@@ -895,15 +964,15 @@ priv fn plan_for_phase(plan: IndexPlan, phase: u8) -> IndexPlan {
 }
 
 @cold
-priv fn plan_for_phase_like(plan: IndexPlan, phase: u8) -> IndexPlan {
-    let .Composite(s) = plan.access else { return plan }
+priv fn spec_for_phase_like(spec: CompositeSpec, phase: u8) -> CompositeSpec {
+    let s = spec
     let use_blob = if s.range_key.desc { phase == 0 } else { phase == 1 }
     if use_blob {
         let lo_b = std.text.ascii_upper(s.like_byte)
         let hi_b = std.text.ascii_lower(s.like_byte) + 1
         s.range_lo = .Some(KeyEdge { value: .BlobByte(lo_b), inclusive: true })
         s.range_hi = .Some(KeyEdge { value: .BlobByte(hi_b), inclusive: false })
-        return IndexPlan { tail: plan.tail, root: plan.root, arity: plan.arity, access: .Composite(s) }
+        return s
     }
     let below_blob = match s.range_hi {
         .Some(edge) => bound_is_below_blob(edge.value),
@@ -911,9 +980,14 @@ priv fn plan_for_phase_like(plan: IndexPlan, phase: u8) -> IndexPlan {
     }
     if !below_blob {
         s.range_hi = .Some(KeyEdge { value: .BlobByte(0), inclusive: false })
-        return IndexPlan { tail: plan.tail, root: plan.root, arity: plan.arity, access: .Composite(s) }
     }
-    plan
+    s
+}
+
+@cold
+priv fn plan_for_phase_like(plan: IndexPlan, phase: u8) -> IndexPlan {
+    let .Composite(s) = plan.access else { return plan }
+    IndexPlan { tail: plan.tail, root: plan.root, arity: plan.arity, access: .Composite(spec_for_phase_like(s, phase)) }
 }
 
 @inline

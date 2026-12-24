@@ -301,11 +301,10 @@ priv fn row_matches_spec(q: Query, row: RowView, spec: CompositeSpec, mut tmp: s
         let v: Val = real_affinity(read_col(q, row, key.column, mut tmp)?, aff)
         let buf: Buf = row.buf(q, tmp)
         let matched: bool = if spec.like_byte != 0u8 {
-            let dummy = IndexPlan { root: 0, arity: 1, access: .Composite(spec) }
-            let p0 = plan_for_phase_like(dummy, 0)
-            let p1 = plan_for_phase_like(dummy, 1)
-            let in0: bool = p0.access is .Composite(s0) && interval_order(v, aff, key.coll, s0.range_lo, s0.range_hi, false, buf) is .Equal
-            in0 || (p1.access is .Composite(s1) && interval_order(v, aff, key.coll, s1.range_lo, s1.range_hi, false, buf) is .Equal)
+            let s0: CompositeSpec = spec_for_phase_like(spec, 0)
+            let s1: CompositeSpec = spec_for_phase_like(spec, 1)
+            interval_order(v, aff, key.coll, s0.range_lo, s0.range_hi, false, buf) is .Equal ||
+                interval_order(v, aff, key.coll, s1.range_lo, s1.range_hi, false, buf) is .Equal
         } else {
             interval_order(v, aff, key.coll, spec.range_lo, spec.range_hi, false, buf) is .Equal
         }
@@ -692,18 +691,16 @@ priv fn narrow_rows(q: Query, t: TableRef, e: ExprId, mut range: RowRange) {
     let _ = narrow_bound_eq(q, t, e, [], mut range)
 }
 
-/// Narrow `range` from `e` and return `true` when at least one `CMP_EQ` rowid
-/// conjunct applied (distinguishing `rowid = k` from `rowid >= k AND rowid <= k`).
-priv fn narrow_rows_eq(q: Query, t: TableRef, e: ExprId, mut range: RowRange) -> bool {
-    narrow_bound_eq(q, t, e, [], mut range)
-}
-
 /// A prepared plan drops each `exact_rowid_bound` conjunct from its residual
 /// filter, so every such bound must narrow here exactly as `compare` decides.
 priv fn narrow_bound(q: Query, t: TableRef, e: ExprId, values: [OwnedVal], mut range: RowRange) {
     let _ = narrow_bound_eq(q, t, e, values, mut range)
 }
 
+/// Shared rowid-range narrowing traversal returning `true` when at least one
+/// `CMP_EQ` rowid conjunct applied (distinguishing `rowid = k` from
+/// `rowid >= k AND rowid <= k`). `narrow_rows` and `narrow_bound` discard the
+/// flag so callers outside this change remain untouched.
 priv fn narrow_bound_eq(q: Query, t: TableRef, e: ExprId, values: [OwnedVal], mut range: RowRange) -> bool {
     let kind: ExprKind = q.exprs[e.raw].kind
     if kind is .And(a, b) {
@@ -920,10 +917,13 @@ priv fn unwrap_order_expr(q: Query, e: ExprId) -> ExprId {
 
 /// Returns the traversal direction SQLite chooses when scanning `source` under
 /// `probe_access` for a correlated `SelfIn` query: skips leading `ORDER BY`
-/// terms pinned by the equality prefix `0..plan_ord_start(probe_access)` and
-/// matches the first remaining native-nulls term against the next index key (or
-/// implicit trailing `rowid` / `WITHOUT ROWID` primary-key term).
-priv fn correlated_scan_dir(s: Schema, q: Query, t: TableRef, source: IndexSource, probe_access: IndexAccess) -> ScanDir {
+/// terms pinned by the equality prefix `0..plan_ord_start(probe_access)` or by
+/// `lifted_key` (even when absent from `source`), and matches the first
+/// remaining native-nulls term against the next physical key (or implicit
+/// trailing `rowid` on rowid tables; `WITHOUT ROWID` indexes already carry
+/// their full PK suffix in `IndexLayout.keys`).
+priv fn correlated_scan_dir(s: Schema, q: Query, t: TableRef, source: IndexSource,
+                            probe_access: IndexAccess, lifted_key: Option<ColKey>) -> ScanDir {
     if q.group_by.len() != 0 || q.distinct || q.has_agg || has_win(q) { return .Forward }
     if q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 { return .Forward }
     let .Some(keys) = source_index_keys(s, source) else { return .Forward }
@@ -937,38 +937,33 @@ priv fn correlated_scan_dir(s: Schema, q: Query, t: TableRef, source: IndexSourc
     for oi in 0..q.order.len() {
         let ok_ord: OrderKey = q.order[oi]
         let target: ExprId = unwrap_order_expr(q, ok_ord.expr)
-        let eq_const: bool = if q.exprs[target.raw].kind is .Col(oc) {
+        let target_col: Option<u32> = match q.exprs[target.raw].kind {
+            .Col(oc) => .Some(oc),
+            .Rowid => .Some(ROWID_COL),
+            _ => .None,
+        }
+        let eq_const: bool = if target_col is .Some(oc) {
             let tc: Collation = expr_coll(q, ok_ord.expr)
-            for ek in 0..eq_len {
+            let by_lifted: bool = match lifted_key {
+                .Some(lk) => if is_rowid_col(t, oc) {
+                    is_rowid_col(t, lk.col)
+                } else {
+                    lk.col == oc && !(lk.coll is .Unknown) && lk.coll == tc
+                },
+                .None => false,
+            }
+            by_lifted || (for ek in 0..eq_len {
                 if keys[ek].column == oc && keys[ek].coll == tc { break true }
-            } else { false }
+            } else { false })
         } else { false }
         if eq_const { continue }
         if !order_nulls_native(ok_ord) { return .Forward }
         if ord_start < keys.len() {
             return match_order_key_dir(q, t, target, ok_ord.desc, keys[ord_start]) ?? .Forward
         }
-        if full_eq && source is .Secondary(i) {
-            if !t.without_rowid {
-                let is_rid: bool = match q.exprs[target.raw].kind {
-                    .Rowid => true,
-                    .Col(oc) => is_rowid_col(t, oc),
-                    _ => false,
-                }
-                return if is_rid && ok_ord.desc { .Reverse } else { .Forward }
-            }
-            if s.table_index(s.indexes[i].table) is .Some(ti) {
-                if s.tables[ti].cluster is .Some(cluster) && cluster.ordered {
-                    for term in cluster.terms {
-                        let in_keys: bool = for k in keys {
-                            if k.column == term.column && k.coll == term.coll { break true }
-                        } else { false }
-                        if !in_keys {
-                            return match_order_key_dir(q, t, target, ok_ord.desc, term) ?? .Forward
-                        }
-                    }
-                }
-            }
+        if full_eq && !t.without_rowid && source is .Secondary(_) {
+            let is_rid: bool = target_col is .Some(oc) && is_rowid_col(t, oc)
+            return if is_rid && ok_ord.desc { .Reverse } else { .Forward }
         }
         return .Forward
     }
@@ -997,53 +992,49 @@ priv enum IndexProbeResult {
 }
 
 /// Controls whether `scan_physical_probe` materializes up to `probe_budget` (or
-/// `MAX_INDEX_IDS` when forced) with rowid sorting past `INDEX_PROBE_CAP`, or
-/// streams the chosen index directly in forward or reverse index order via
-/// `scan_index_ordered` (used when a fallible decorrelated `SelfIn` relies on
-/// index traversal order).
+/// `MAX_INDEX_IDS` when forced) with rowid sorting past `INDEX_PROBE_CAP`
+/// (`.Default`, which also performs the sorted-probe duplicate-rowid `.Corrupt`
+/// check), or streams the chosen index directly in forward or reverse index
+/// order via `scan_index_ordered` (`.Preserve`, used when a fallible
+/// decorrelated `SelfIn` relies on index traversal order; streaming does not
+/// materialize rowids to deduplicate a corrupt index).
 @derive(Copy, Eq)
 priv enum ProbeOrder { Default, Preserve(ScanDir) }
+
+/// Whether physical rowid-range extraction includes `q.defer_filter` (`.All`)
+/// or restricts itself to `q.filter` (`.FilterOnly`, used when a correlated
+/// `INTEGER PRIMARY KEY` / `rowid` equality probe must keep residual rowid
+/// inequalities in SQL evaluation order ahead of no constant rowid equality).
+@derive(Copy, Eq)
+priv enum RowidScope { All, FilterOnly }
 
 /// Per-plan execution overrides carried from `run_bound` into `run_plan` without
 /// mutating `Run` for unrelated callers.
 priv struct ScanExec {
     priv order: ProbeOrder = .Default,
+    priv rowid_scope: RowidScope = .All,
     priv guard: Option<ExprId> = .None,
     priv access_guard: Option<CompositeSpec> = .None,
 }
 
-priv fn row_range_for(q: Query, t: TableRef) -> RowRange {
+priv fn row_range_for(q: Query, t: TableRef, scope: RowidScope) -> RowRange {
     let range = RowRange {}
     if q.filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
-    if q.defer_filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
+    if scope is .All && q.defer_filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
     range
 }
 
-@derive(Copy, Eq)
-priv enum ProbeMode { Auto, Forced }
-
-@derive(Copy)
-priv enum PhysicalProbeStart {
-    Empty(RowRange),
-    Point(i64),
-    Index { plan: IndexPlan, range: RowRange, mode: ProbeMode },
-    Fallback(RowRange),
-}
-
-priv enum IndexCollect {
-    Rowids { ids: Vec<i64>, plan: Plan, trimmed: bool, cap: u64 },
-    Fallback(RowRange),
-}
-
-priv fn classify_physical_probe(q: Query, t: TableRef, index: Option<IndexPlan>) -> PhysicalProbeStart {
-    let range = row_range_for(q, t)
-    if range.lo > range.hi { return .Empty(range) }
-    let mode: ProbeMode = if q.sources[0].hint is .Force(_) { .Forced } else { .Auto }
-    if mode is .Auto && range.lo == range.hi { return .Point(range.lo) }
-    match index {
-        .Some(plan) => .Index { plan, range, mode },
-        .None => .Fallback(range),
-    }
+/// Shared early-exit classification for `probe_physical_index` and
+/// `scan_physical_probe`: returns `.Some` when the range is empty, when an
+/// unforced singleton seeks a single rowid (skipped when `order is .Preserve`
+/// keeps a committed index authoritative over singleton rowid inequalities), or
+/// when no index is present; returns `.None` when `index` should execute.
+priv fn probe_prefix(q: Query, index: Option<IndexPlan>, order: ProbeOrder, range: RowRange) -> Option<IndexProbeResult> {
+    if range.lo > range.hi { return .Some(.Empty(range)) }
+    let preserve_idx: bool = order is .Preserve(_) && index is .Some(_)
+    if !preserve_idx && probe_mode(q) is .Auto && range.lo == range.hi { return .Some(.Point(range.lo)) }
+    if index is .None { return .Some(.Fallback(range)) }
+    .None
 }
 
 priv fn emit_ordered_rowid(mut p: Pager, q: Query, t: TableRef, id: i64, range: RowRange,
@@ -1074,10 +1065,9 @@ priv fn scan_index_ordered(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan,
             }
         }
         .Reverse => {
-            let rem: u8 = if has_second_phase(plan) { 2u8 } else { 1u8 }
-            while rem > 0u8 && !acc.stopped {
-                rem -= 1u8
-                let eff: IndexPlan = plan_for_phase(plan, rem)
+            let rem: u8 = plan_phase_count(plan)
+            while !acc.stopped {
+                let .Some(eff) = next_rev_phase(plan, mut rem) else { break }
                 let c: IndexCursor = IndexCursor.open(p, eff.root, .None)
                 while !acc.stopped {
                     let .Some(id) = c.prev_rowid(mut p, eff, lits, slots.view_of(), mut target)? else { break }
@@ -1090,7 +1080,7 @@ priv fn scan_index_ordered(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan,
 }
 
 priv fn collect_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ix: IndexPlan,
-                               range: RowRange, mode: ProbeMode) -> IndexCollect needs { std.sys.Fs } fails { Error } {
+                               range: RowRange, mode: ProbeMode) -> IndexProbeResult needs { std.sys.Fs } fails { Error } {
     let forced: bool = mode is .Forced
     let base_cap: u64 = if forced { MAX_INDEX_IDS } else { probe_budget(p) }
     let (trimmed, rev_scan, cap): (bool, bool, u64) = match trim_index_order(s, q, t, ix, base_cap) {
@@ -1138,48 +1128,50 @@ priv fn collect_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, i
 /// secondary index without fetching table rows. Returns `.Fallback(range)` only
 /// when no index applies or an unforced, untrimmed probe reaches `probe_budget`.
 /// Untrimmed `.Rowids` are filtered in place against `range` so deferred or
-/// forced-index rowid bounds run before residual predicates. Every sorted probe
-/// rejects duplicate rowids with `Error.Corrupt` so a corrupt index cannot emit
-/// a row twice.
+/// forced-index rowid bounds run before residual predicates. On this `.Default`
+/// path, every sorted probe rejects duplicate rowids with `.Corrupt` so a
+/// corrupt index cannot emit a row twice (streaming `.Preserve` scans do not
+/// buffer rowids for duplicate rejection).
 priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>) -> IndexProbeResult needs { std.sys.Fs } fails { Error } {
-    match classify_physical_probe(q, t, index) {
-        .Empty(range) => .Empty(range),
-        .Point(key) => .Point(key),
-        .Index { plan, range, mode } => match collect_physical_index(mut p, q, t, s, plan, range, mode)? {
-            .Rowids { ids, plan: rplan, trimmed, cap } => .Rowids { ids, plan: rplan, trimmed, cap },
-            .Fallback(fr) => .Fallback(fr),
-        },
-        .Fallback(range) => .Fallback(range),
-    }
+    let range: RowRange = row_range_for(q, t, .All)
+    if probe_prefix(q, index, .Default, range) is .Some(early) { return early }
+    let .Some(ix) = index else { return .Fallback(range) }
+    collect_physical_index(mut p, q, t, s, ix, range, probe_mode(q))?
 }
 
 /// Run the rowid-bound, point-seek, and optional index-probe prefix of
-/// `scan_physical`, honoring `INDEXED BY`. When `order is .Preserve(dir)`,
-/// streams the chosen index directly via `scan_index_ordered` (preserving exact
-/// index order past `INDEX_PROBE_CAP` and `MAX_INDEX_IDS` without materializing
-/// rowids). Otherwise collects via `collect_physical_index`, returning
-/// `.Fallback(range)` only when no index applies or an unforced, untrimmed
-/// probe reaches `probe_budget` with `acc` and `out` untouched.
-priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, order: ProbeOrder, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
-    match classify_physical_probe(q, t, index) {
-        .Empty(range) => .Done(.RowidRange(range)),
+/// `scan_physical`, honoring `INDEXED BY` and `rowid_scope`. When
+/// `order is .Preserve(dir)`, keeps a committed index authoritative (even over
+/// singleton rowid inequalities) and streams it via `scan_index_ordered`
+/// (preserving exact index order past `INDEX_PROBE_CAP` and `MAX_INDEX_IDS`
+/// without materializing rowids). Otherwise collects via
+/// `collect_physical_index`, returning `.Fallback(range)` only when no index
+/// applies or an unforced, untrimmed probe reaches `probe_budget` with `acc`
+/// and `out` untouched.
+priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>,
+                            order: ProbeOrder, rowid_scope: RowidScope, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
+    let range: RowRange = row_range_for(q, t, rowid_scope)
+    let probed: IndexProbeResult = match probe_prefix(q, index, order, range) {
+        .Some(early) => early,
+        .None => match (index, order) {
+            (.Some(ix), .Preserve(dir)) => return .Done(scan_index_ordered(mut p, q, t, ix, range, dir, mut acc, mut out)?),
+            (.Some(ix), .Default) => collect_physical_index(mut p, q, t, s, ix, range, probe_mode(q))?,
+            (.None, _) => .Fallback(range),
+        },
+    }
+    match move probed {
+        .Empty(r) => .Done(.RowidRange(r)),
         .Point(key) => {
             let b = scan_buffers(p)
             .Done(scan_point(mut p, q, t, key, mut b, mut acc, mut out)?)
         }
-        .Index { plan, range, mode } => match order {
-            .Preserve(dir) => .Done(scan_index_ordered(mut p, q, t, plan, range, dir, mut acc, mut out)?),
-            .Default => match collect_physical_index(mut p, q, t, s, plan, range, mode)? {
-                .Rowids { ids, plan: rplan, trimmed, cap } => {
-                    let b = scan_buffers(p)
-                    scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
-                    if trimmed && ids.len() == cap && acc.seen < ids.len() { fail .Corrupt }
-                    .Done(rplan)
-                }
-                .Fallback(fr) => .Fallback(fr),
-            },
-        },
-        .Fallback(range) => .Fallback(range),
+        .Rowids { ids, plan, trimmed, cap } => {
+            let b = scan_buffers(p)
+            scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
+            if trimmed && ids.len() == cap && acc.seen < ids.len() { fail .Corrupt }
+            .Done(plan)
+        }
+        .Fallback(r) => .Fallback(r),
     }
 }
 
@@ -1189,8 +1181,9 @@ priv fn scan_physical_table(mut p: Pager, q: Query, t: TableRef, range: RowRange
     Plan.TableScan
 }
 
-priv fn scan_physical(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, order: ProbeOrder, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
-    match scan_physical_probe(mut p, q, t, s, index, order, mut acc, mut out)? {
+priv fn scan_physical(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>,
+                      order: ProbeOrder, rowid_scope: RowidScope, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+    match scan_physical_probe(mut p, q, t, s, index, order, rowid_scope, mut acc, mut out)? {
         .Done(plan) => plan,
         .Fallback(range) => scan_physical_table(mut p, q, t, range, mut acc, mut out)?,
     }

@@ -223,7 +223,7 @@ fixture_expect_reason() {
         api_raw_and_mut_req) printf '%s\n' 'cannot combine `@http.raw_body` `[u8]` with `@http.request`' ;;
         api_reserved_clone) printf '%s\n' 'operation name `clone` collides with built-in' ;;
         api_reserved_copy) printf '%s\n' 'operation name `copy` collides with built-in' ;;
-        api_reserved_of) printf '%s\n' 'expands duplicate output `fn ReservedOfApi.Url.of`' ;;
+        api_reserved_of) printf '%s\n' 'expands duplicate output `fn ReservedOfApi.Http.Url.of`' ;;
         api_reserved_to_owned) printf '%s\n' 'operation name `to_owned` collides with built-in' ;;
         api_spool_no_max) printf '%s\n' '`body_plan: .Spool` requires an explicit `max_body: <bytes>`' ;;
         api_static_prefix_param) printf '%s\n' 'must be a static prefix without' ;;

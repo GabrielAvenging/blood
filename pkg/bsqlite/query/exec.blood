@@ -24,6 +24,9 @@ priv struct Acc {
     priv stopped: bool = false,
     priv tvf_retained: u64 = 0,
     priv tvf_cache: Vec<Option<Relation>> = [],
+    /// Safe index-key guard predicate evaluated before `q.filter` without
+    /// wrapping `q.filter` in a deeper `.And` node.
+    priv guard: Option<ExprId> = .None,
     priv header: bool,
 }
 
@@ -281,6 +284,11 @@ priv fn predicate_true(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Byt
 /// One row, a table cursor and a join all enter the same pipeline here.
 priv fn emit(mut p: Pager, q: Query, row: RowView, tail: RowTail, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
     acc.tmp.clear()
+    if acc.guard is .Some(ge) {
+        let ok: bool = predicate_true(q, row, ge, mut acc.tmp)?
+        acc.tmp.clear()
+        if !ok { return }
+    }
     if q.filter is .Some(fe) {
         let matched: bool = predicate_true(q, row, fe, mut acc.tmp)?
         acc.tmp.clear()
@@ -852,20 +860,72 @@ priv enum IndexProbeResult {
     Fallback(RowRange),
 }
 
-/// Probe rowid bounds and any chosen secondary index without fetching table
-/// rows. Returns `.Fallback(range)` only when no index applies or an unforced,
-/// untrimmed probe reaches `probe_budget`. Every sorted probe rejects duplicate
-/// rowids with `Error.Corrupt` so a corrupt index cannot emit a row twice.
-priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>) -> IndexProbeResult needs { std.sys.Fs } fails { Error } {
+/// Controls whether `scan_physical_probe` materializes up to `probe_budget` (or
+/// `MAX_INDEX_IDS` when forced) with rowid sorting past `INDEX_PROBE_CAP`, or
+/// streams the chosen index directly in index order via `scan_index_ordered`
+/// (used when a fallible decorrelated `SelfIn` relies on index traversal order).
+@derive(Copy, Eq)
+priv enum ProbeOrder { Default, Preserve }
+
+/// Per-plan execution overrides carried from `run_bound` into `run_plan` without
+/// mutating `Run` for unrelated callers.
+@derive(Copy)
+priv struct ScanExec {
+    priv order: ProbeOrder = .Default,
+    priv guard: Option<ExprId> = .None,
+}
+
+priv fn row_range_for(q: Query, t: TableRef) -> RowRange {
     let range = RowRange {}
     if q.filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
     if q.defer_filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
+    range
+}
+
+/// Stream matching rowids from `plan` in exact index order using an owned-page
+/// `IndexCursor` (bounded memory, no `MAX_INDEX_IDS` fallback to table order),
+/// applying `range` before fetching each table cell.
+priv fn scan_index_ordered(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan, range: RowRange, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+    let lits: [u8] = q.lits.view_of()
+    let eff = plan_for_phase(plan, 0)
+    let c: IndexCursor = IndexCursor.open(p, plan.root, .Some(eff))
+    let slots: Vec<u64> = []
+    let target: Vec<OwnedVal> = []
+    let b: ScanBuffers = scan_buffers(p)
+    while !acc.stopped {
+        let .Some(i) = c.next(mut p, lits)? else { break }
+        let (ord, rowid) = c.entry(mut p, i, eff, lits, slots.view_of(), mut target)?
+        if ord is .Greater {
+            if c.advance_phase(p, plan) {
+                eff = plan_for_phase_like(plan, 1)
+                continue
+            }
+            break
+        }
+        if ord is .Less { fail Error.Corrupt }
+        let .Some(id) = rowid else { fail Error.Corrupt }
+        if id >= range.lo && id <= range.hi {
+            let one: [i64; 1] = [id]
+            scan_rowids(mut p, one, q, t, true, mut b, mut acc, mut out)?
+        }
+    }
+    index_plan(plan)
+}
+
+/// Probe rowid bounds (across `q.filter` and `q.defer_filter`) and any chosen
+/// secondary index without fetching table rows. Returns `.Fallback(range)` only
+/// when no index applies or an unforced, untrimmed probe reaches `probe_budget`.
+/// Untrimmed `.Rowids` are filtered in place against `range` so deferred or
+/// forced-index rowid bounds run before residual predicates. Every sorted probe
+/// rejects duplicate rowids with `Error.Corrupt` so a corrupt index cannot emit
+/// a row twice.
+priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>) -> IndexProbeResult needs { std.sys.Fs } fails { Error } {
+    let range = row_range_for(q, t)
     if range.lo > range.hi { return .Empty(range) }
     let forced = q.sources[0].hint is .Force(_)
-    let keep_order = forced || q.defer_key_err
     if !forced && range.lo == range.hi { return .Point(range.lo) }
     if index is .Some(ix) {
-        let base_cap: u64 = if keep_order { MAX_INDEX_IDS } else { probe_budget(p) }
+        let base_cap: u64 = if forced { MAX_INDEX_IDS } else { probe_budget(p) }
         let (trimmed, rev_scan, cap): (bool, bool, u64) = match trim_index_order(s, q, t, ix, base_cap) {
             .Some(tr) => (true, tr.1, tr.0),
             .None => (false, false, base_cap),
@@ -880,7 +940,7 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
             // Preserve the old table walk's order once past the disk budget,
             // and honor `q.row_order` or trimmed scans. Reject duplicate rowids
             // on every sorted probe regardless of length.
-            let expanded = !keep_order && ids.len() >= INDEX_PROBE_CAP
+            let expanded = !forced && ids.len() >= INDEX_PROBE_CAP
             if trimmed || expanded || q.row_order is .Some(_) {
                 let n = ids.len()
                 if n > 1 {
@@ -909,10 +969,26 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
 }
 
 /// Run the rowid-bound, point-seek, and optional index-probe prefix of
-/// `scan_physical`, honoring `INDEXED BY`. Returns `.Fallback(range)` only when
-/// no index applies or an unforced, untrimmed probe reaches `probe_budget` with
-/// `acc` and `out` untouched.
-priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
+/// `scan_physical`, honoring `INDEXED BY`. When `order is .Preserve`, streams
+/// the chosen index directly via `scan_index_ordered` (preserving exact index
+/// order past `INDEX_PROBE_CAP` and `MAX_INDEX_IDS` without materializing rowids).
+/// Otherwise delegates to `probe_physical_index`, returning `.Fallback(range)`
+/// only when no index applies or an unforced, untrimmed probe reaches
+/// `probe_budget` with `acc` and `out` untouched.
+priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, order: ProbeOrder, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
+    if order is .Preserve {
+        let range = row_range_for(q, t)
+        if range.lo > range.hi { return .Done(Plan.RowidRange(range)) }
+        let forced = q.sources[0].hint is .Force(_)
+        if !forced && range.lo == range.hi {
+            let b = scan_buffers(p)
+            return .Done(scan_point(mut p, q, t, range.lo, mut b, mut acc, mut out)?)
+        }
+        if index is .Some(ix) {
+            return .Done(scan_index_ordered(mut p, q, t, ix, range, mut acc, mut out)?)
+        }
+        return .Fallback(range)
+    }
     let probed = probe_physical_index(mut p, q, t, s, index)?
     match move probed {
         .Empty(range) => .Done(Plan.RowidRange(range)),
@@ -936,8 +1012,8 @@ priv fn scan_physical_table(mut p: Pager, q: Query, t: TableRef, range: RowRange
     Plan.TableScan
 }
 
-priv fn scan_physical(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
-    match scan_physical_probe(mut p, q, t, s, index, mut acc, mut out)? {
+priv fn scan_physical(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, order: ProbeOrder, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+    match scan_physical_probe(mut p, q, t, s, index, order, mut acc, mut out)? {
         .Done(plan) => plan,
         .Fallback(range) => scan_physical_table(mut p, q, t, range, mut acc, mut out)?,
     }

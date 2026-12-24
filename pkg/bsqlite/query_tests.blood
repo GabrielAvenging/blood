@@ -3574,5 +3574,89 @@ test "decorrelated SelfIn defers filter errors per key without ORDER BY" {
         assert tp_rows(mut db, "SELECT id FROM on_o WHERE flag = 1 AND id IN (SELECT x FROM on_i2 WHERE abs(v) > 0 AND x = on_o.id)") == ""
         // Unforced exact rowid point predicates beat even UNIQUE secondary indexes without hoisting their conjuncts ahead of abs(v).
         assert (try db.query("SELECT id FROM rp_o WHERE id IN (SELECT x FROM rp_1 WHERE abs(v) > 0 AND a = 1 AND rowid = 1 AND x = rp_o.id)")) is .Err(.IntegerOverflow)
+        // Fallible ORDER BY on an infallible WHERE keeps the correlated (x, a DESC) traversal order with and without INDEXED BY.
+        assert (try db.query("SELECT id FROM rp_o WHERE id IN (SELECT x FROM ord_i WHERE x = rp_o.id ORDER BY json(j), abs(v))")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM rp_o WHERE id IN (SELECT x FROM ord_i INDEXED BY ix_ord_xad WHERE x = rp_o.id ORDER BY json(j), abs(v))")) is .Err(.IntegerOverflow)
+        // Prepared streaming SELECTs short-circuit Unknown AND operands before probing deferred sets.
+        let st_pk = db.prepare("SELECT id FROM on_o WHERE flag = 1 AND id IN (SELECT x FROM on_i1 WHERE x = on_o.id AND abs(v) > 0)")?
+        let r_pk = try st_pk.step(mut db)
+        checked_finish(move st_pk, mut db)?
+        assert r_pk is .Ok(.Done)
+        let st_ss = db.prepare("SELECT id FROM on_o WHERE flag = 1 AND id IN (SELECT x FROM on_i2 WHERE abs(v) > 0 AND x = on_o.id)")?
+        let r_ss = try st_ss.step(mut db)
+        checked_finish(move st_ss, mut db)?
+        assert r_ss is .Ok(.Done)
+        // Lossless guard partitioning keeps composite suffix `a = 1` eager past more than 16 leading key guards.
+        assert tp_exec_err(mut db, "CREATE TABLE cp16(x INT, a INT, v INT); CREATE INDEX ix_cp16_xa ON cp16(x, a); INSERT INTO cp16 VALUES (1, 0, -9223372036854775808);") == "OK"
+        let many_g = "SELECT id FROM rp_o WHERE id IN (SELECT x FROM cp16 WHERE x = rp_o.id AND abs(v) > 0"
+        for k in 1..21u64 { many_g.push(" AND x > -$k") }
+        many_g.push(" AND a = 1)")
+        assert tp_rows(mut db, many_g) == ""
+        // Streaming index-order preservation keeps (x, a DESC) first-error order beyond INDEX_PROBE_CAP (256) rows.
+        assert tp_exec_err(mut db, "CREATE TABLE ord_big(x INT, a INT, v INT, j TEXT); CREATE INDEX ix_ord_big ON ord_big(x, a DESC); INSERT INTO ord_big VALUES (1, 1, 5, 'bad'), (1, 2, -9223372036854775808, '{}');") == "OK"
+        let ins_big = "INSERT INTO ord_big VALUES "
+        for k in 0..300u64 {
+            if k > 0 { ins_big.push(",") }
+            ins_big.push("(2,$k,5,'{}')")
+        }
+        assert tp_exec_err(mut db, ins_big) == "OK"
+        assert (try db.query("SELECT id FROM rp_o WHERE id IN (SELECT x FROM ord_big WHERE x = rp_o.id AND json(j) IS NOT NULL AND abs(v) > 0)")) is .Err(.IntegerOverflow)
+        // Skewed AND tree right at MAX_EXPR_DEPTH with a hoisted non-seek index guard runs in Acc.guard without exceeding depth or raising overflow.
+        let deep = "abs(v) > 0"
+        let deep_n: u64 = 0
+        while deep_n < 96 {
+            let cand = "$deep AND 1 = 1"
+            if (try db.query("SELECT id FROM rp_o WHERE id IN (SELECT x FROM mb_i WHERE ($cand) AND (1 = 1 AND (a = 2 AND x = rp_o.id)))")) is .Err(.Unsupported) { break }
+            deep = cand
+            deep_n += 1
+        }
+        assert deep_n >= 90
+        let deep_sql = "SELECT id FROM rp_o WHERE id IN (SELECT x FROM mb_i WHERE ($deep) AND (1 = 1 AND (a = 2 AND x = rp_o.id)))"
+        assert tp_rows(mut db, deep_sql) == ""
+        let deep_over = "SELECT id FROM rp_o WHERE id IN (SELECT x FROM mb_i WHERE ($deep AND 1 = 1) AND (1 = 1 AND (a = 2 AND x = rp_o.id)))"
+        assert (try db.query(deep_over)) is .Err(.Unsupported)
+    }
+}
+
+priv fn selfin_child_plan(mut p: Pager, s: Schema, sql: str) -> str needs { std.sys.Fs } {
+    try {
+        let q = parse_select(sql)?
+        let .Some(fe) = q.filter else { fail Error.Corrupt }
+        let cmp = push_node(mut q, .Lit(.Int(1)))
+        q.filter = .Some(push_node(mut q, .And(cmp, fe)))
+        q.defer_key_err = true
+        let lifted = LiftedSelfIn { comparison: cmp, inner_first: true, outer_aff: .Integer, outer_coll: .Binary }
+        let mode = Run { destination: .Typed, depth: 1, key_proj: .Replace(q.cols[0].expr), lifted_self_in: .Some(lifted) }
+        let out = Output.memory()
+        match run(mut p, mut q, s, mode, mut out)?.plan {
+            .IndexRange => "IndexRange",
+            .IndexEq => "IndexEq",
+            .IndexScan => "IndexScan",
+            .TableScan => "TableScan",
+            .PrimaryIndex => "PrimaryIndex",
+            _ => "Other",
+        }
+    } catch { e => "ERR:${tp_err(e)}" }
+}
+
+test "decorrelated SelfIn keeps Query-mode index when infallible and skips non-reordering All scans" {
+    provide { std.sys.MemFs } {
+        let path = "/selfin_plan_chk.db"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            assert tp_exec_err(mut db, "CREATE TABLE mb(x INT, a INT, v INT); CREATE INDEX ix_mb_a ON mb(a); CREATE INDEX ix_mb_x ON mb(x); CREATE TABLE fr(x INT, v INT); CREATE INDEX ix_fr_x ON fr(x); CREATE TABLE oc(x INT, a INT, v INT); CREATE INDEX ix_oc_xad ON oc(x, a DESC); CREATE TABLE wr1(k INT PRIMARY KEY, x INT, v INT) WITHOUT ROWID; CREATE INDEX ix_wr1_x ON wr1(x); CREATE TABLE wrc(k INT PRIMARY KEY, x INT, a INT, v INT) WITHOUT ROWID; CREATE INDEX ix_wrc_xa ON wrc(x, a DESC);") == "OK"
+        }
+        let p = Pager.open(path)?
+        defer Pager.close(move p)
+        let s: Schema = load_schema(mut p)?
+        // Infallible filters (even when `ix_mb_x` is newer or higher-scored in CorrelatedProbe) fall back to Query-mode indexes.
+        assert selfin_child_plan(mut p, s, "SELECT x FROM mb WHERE a > 5") == "IndexRange"
+        assert selfin_child_plan(mut p, s, "SELECT x FROM mb WHERE a = 5") == "IndexEq"
+        // Fallible seeks whose index cannot reorder within a key skip the `.All` walk; composite indexes that can reorder keep it.
+        assert selfin_child_plan(mut p, s, "SELECT x FROM fr WHERE abs(v) > 0") == "TableScan"
+        assert selfin_child_plan(mut p, s, "SELECT x FROM oc WHERE abs(v) > 0") == "IndexScan"
+        assert selfin_child_plan(mut p, s, "SELECT x FROM wr1 WHERE abs(v) > 0") == "PrimaryIndex"
+        assert selfin_child_plan(mut p, s, "SELECT x FROM wrc WHERE abs(v) > 0") == "IndexScan"
     }
 }

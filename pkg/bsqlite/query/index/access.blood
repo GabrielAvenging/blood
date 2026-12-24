@@ -22,10 +22,9 @@ priv fn pack_access(spec: CompositeSpec) -> IndexAccess {
     .Composite(spec)
 }
 
-priv const CLUSTERED_TIE_BONUS: u64 = 2
 priv const ORDER_MATCH_BONUS: u64 = 8
 
-priv fn access_score(access: IndexAccess, is_clustered: bool, is_unique: bool, key_count: u64) -> u64 {
+priv fn access_score(access: IndexAccess, clustered_tie: bool, is_unique: bool, key_count: u64) -> u64 {
     let (eq, has_range, closed, like) = match access {
         .All => (0u64, false, false, false),
         .Bounded(_, _, b) => {
@@ -43,7 +42,7 @@ priv fn access_score(access: IndexAccess, is_clustered: bool, is_unique: bool, k
     let full_unique = if is_unique && key_count > 0 && eq == key_count { 1u64 } else { 0u64 }
     let range_pts = if closed { 40u64 } else if has_range { 15u64 } else { 0u64 }
     let non_like = if like { 0u64 } else { 4u64 }
-    let clustered = if is_clustered { CLUSTERED_TIE_BONUS } else { 0u64 }
+    let clustered = if clustered_tie { 2u64 } else { 0u64 }
     eq * 100 + full_unique * 80 + range_pts + non_like + clustered
 }
 
@@ -251,30 +250,53 @@ priv struct IndexChoice {
     priv strip: ExprStripSet,
 }
 
-/// Authoritative access plan chosen for a decorrelated `SelfIn` child under
-/// `PlanMode.CorrelatedProbe`, so `run_bound` never re-plans in `Query` mode.
-/// `strip` holds every safe `WHERE` conjunct on the winning plan's narrowed key
-/// columns (populated solely from the real `filter`, never from synthetic probe nodes).
-priv enum LiftedPlan {
-    Rowid,
-    Scan { plan: Option<IndexPlan>, strip: ExprStripSet },
-    Seek { plan: IndexPlan, strip: ExprStripSet },
+/// Uniqueness and partial-predicate properties shared across narrowing sites.
+@derive(Copy)
+priv struct IndexMeta {
+    priv unique: bool,
+    priv partial: bool,
 }
 
-/// Score a non-partial candidate plan under `mode`, passing `is_clustered` truthfully
-/// to `access_score` and stripping `CLUSTERED_TIE_BONUS` in `CorrelatedProbe`.
+/// Access plan chosen for a fallible decorrelated `SelfIn` child under
+/// `PlanMode.CorrelatedProbe`. `source` and `used` identify the winning index's
+/// narrowed key prefix so `run_bound` can partition real guard conjuncts losslessly
+/// via `partition_source_guards` without a fixed-capacity strip set.
+@derive(Copy)
+priv enum LiftedPlan {
+    Rowid,
+    Scan { plan: Option<IndexPlan>, source: Option<IndexSource>, used: u64 },
+    Seek { plan: IndexPlan, source: IndexSource, used: u64, reorders_within_key: bool },
+}
+
+/// Apply `narrow_keys` to `plan` and update `unique_eq` / `all_stripped` using
+/// the single deferred-filter rule (`q.defer_filter is .Some(_)`).
+priv fn narrow_plan(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, meta: IndexMeta,
+                    mut plan: IndexPlan, mut strip: ExprStripSet) -> bool {
+    let .Some(access) = narrow_keys(q, t, keys, fe, false, mut strip) else { return false }
+    plan.access = access
+    if !meta.partial {
+        let deferred: bool = q.defer_filter is .Some(_)
+        plan.unique_eq = !deferred && meta.unique && is_full_eq_access(access, keys.len())
+        plan.all_stripped = !deferred && expr_all_stripped(q, fe, strip)
+    }
+    true
+}
+
+/// Score a non-partial candidate plan under `mode`, deriving `is_clustered` from
+/// `plan.tail` and `full_uniq` from `plan.access`, `keys`, and `is_unique`.
 priv fn plan_candidate_score(q: Query, t: TableRef, keys: [IndexKey], plan: IndexPlan,
-                             is_clustered: bool, is_unique: bool, full_uniq: bool, mode: PlanMode) -> u64 {
+                             is_unique: bool, mode: PlanMode) -> u64 {
+    let is_clustered: bool = plan.tail is .Clustered(_)
+    let full_uniq: bool = is_unique && is_full_eq_access(plan.access, keys.len())
     match mode {
         .CorrelatedProbe => {
             if full_uniq { return CORRELATED_UNIQUE_SCORE }
-            let raw: u64 = access_score(plan.access, is_clustered, is_unique, keys.len)
-            if is_clustered && raw >= CLUSTERED_TIE_BONUS { raw - CLUSTERED_TIE_BONUS } else { raw }
+            access_score(plan.access, false, is_unique, keys.len())
         }
         .Query => {
             let ord_bonus: u64 = if plan.all_stripped && !has_second_phase(plan) &&
                 match_keys_order_limit(q, t, keys, plan.access, std.u64.MAX) is .Some(_) { ORDER_MATCH_BONUS } else { 0u64 }
-            access_score(plan.access, is_clustered, is_unique, keys.len) + ord_bonus
+            access_score(plan.access, is_clustered, is_unique, keys.len()) + ord_bonus
         }
     }
 }
@@ -335,16 +357,11 @@ priv fn choose_index_scored(s: Schema, q: Query, t: TableRef, filter: Option<Exp
             }
             if filter is .Some(fe) && ix.layout.keys.len() > 0 {
                 let strip = ExprStripSet {}
-                if narrow_keys(q, t, ix.layout.keys.view_of(), fe, false, mut strip) is .Some(access) {
-                    plan.access = access
-                    let full_uniq: bool = !is_partial && ix.unique && is_full_eq_access(access, ix.layout.keys.len())
-                    if !is_partial {
-                        plan.unique_eq = !deferred && full_uniq
-                        plan.all_stripped = !deferred && expr_all_stripped(q, fe, strip)
-                    }
+                let meta = IndexMeta { unique: ix.unique, partial: is_partial }
+                if narrow_plan(q, t, ix.layout.keys.view_of(), fe, meta, mut plan, mut strip) {
                     if forced { return .Some(IndexChoice { plan, source: .Secondary(i), strip }) }
                     if !is_partial {
-                        let sc: u64 = plan_candidate_score(q, t, ix.layout.keys.view_of(), plan, false, ix.unique, full_uniq, mode)
+                        let sc: u64 = plan_candidate_score(q, t, ix.layout.keys.view_of(), plan, ix.unique, mode)
                         if sc > 0 && (sc > best_score || (mode is .CorrelatedProbe && sc == best_score)) {
                             best_score = sc
                             best = .Some(IndexChoice { plan, source: .Secondary(i), strip })
@@ -368,12 +385,9 @@ priv fn choose_index_scored(s: Schema, q: Query, t: TableRef, filter: Option<Exp
                         all_stripped: !deferred && filter is .None,
                     }
                     let strip = ExprStripSet {}
+                    let meta = IndexMeta { unique: true, partial: false }
                     if filter is .Some(fe) {
-                        if narrow_keys(q, t, cluster.terms.view_of(), fe, false, mut strip) is .Some(access) {
-                            plan.access = access
-                            plan.unique_eq = !deferred && is_full_eq_access(access, cluster.terms.len())
-                            plan.all_stripped = !deferred && expr_all_stripped(q, fe, strip)
-                        }
+                        let _ = narrow_plan(q, t, cluster.terms.view_of(), fe, meta, mut plan, mut strip)
                     }
                     return .Some(IndexChoice { plan, source: .Clustered(ti), strip })
                 }
@@ -381,14 +395,12 @@ priv fn choose_index_scored(s: Schema, q: Query, t: TableRef, filter: Option<Exp
             }
         } else if filter is .Some(fe) && table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
             let strip = ExprStripSet {}
-            if narrow_keys(q, t, cluster.terms.view_of(), fe, false, mut strip) is .Some(access) {
-                let stripped = !deferred && expr_all_stripped(q, fe, strip)
-                let full_uniq: bool = is_full_eq_access(access, cluster.terms.len())
-                let cplan = IndexPlan {
-                    tail: .Clustered(ti), root: t.root, unique_eq: !deferred && full_uniq,
-                    arity: cluster.terms.len(), access, all_stripped: stripped,
-                }
-                let sc: u64 = plan_candidate_score(q, t, cluster.terms.view_of(), cplan, true, true, full_uniq, mode)
+            let cplan = IndexPlan {
+                tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(), access: .All,
+            }
+            let meta = IndexMeta { unique: true, partial: false }
+            if narrow_plan(q, t, cluster.terms.view_of(), fe, meta, mut cplan, mut strip) {
+                let sc: u64 = plan_candidate_score(q, t, cluster.terms.view_of(), cplan, true, mode)
                 if sc > best_score {
                     best_score = sc
                     best = .Some(IndexChoice { plan: cplan, source: .Clustered(ti), strip })
@@ -400,56 +412,83 @@ priv fn choose_index_scored(s: Schema, q: Query, t: TableRef, filter: Option<Exp
     best
 }
 
-/// Re-narrow the winning candidate index against the real `filter` (falling back to
-/// `.All` when the lifted correlation equality was the only prefix so within-key
-/// order stays intact) and collect all safe conjuncts on its narrowed key columns.
+priv fn source_index_keys(s: Schema, source: IndexSource) -> Option<[IndexKey]> from { s } {
+    match source {
+        .Secondary(i) => .Some(s.indexes[i].layout.keys.view_of()),
+        .Clustered(ti) => match s.tables[ti].cluster {
+            .Some(cluster) => .Some(cluster.terms.view_of()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn source_index_meta(s: Schema, source: IndexSource) -> IndexMeta {
+    match source {
+        .Secondary(i) => IndexMeta { unique: s.indexes[i].unique, partial: s.indexes[i].predicate.len() > 0 },
+        .Clustered(_) => IndexMeta { unique: true, partial: false },
+    }
+}
+
+/// Losslessly partition top-level `AND` conjuncts of `e` into `(guards, rest)`
+/// for the first `used` key columns of `source` via `partition_key_guards`.
+priv fn partition_source_guards(s: Schema, mut q: Query, t: TableRef, source: IndexSource,
+                                used: u64, e: ExprId) -> (Option<ExprId>, Option<ExprId>) {
+    let .Some(keys) = source_index_keys(s, source) else { return (.None, .Some(e)) }
+    if keys.len() == 0 || used == 0 { return (.None, .Some(e)) }
+    partition_key_guards(mut q, t, keys, used, e, 0)
+}
+
+/// Whether a full-index (`.All`) scan of `source` can visit rows sharing the same
+/// leading key `keys[0]` in a different order than the table's base scan (rowid
+/// ascending, or clustered primary key order for `WITHOUT ROWID` tables).
+priv fn index_reorders_within_key(s: Schema, t: TableRef, source: IndexSource) -> bool {
+    let .Secondary(i) = source else { return false }
+    let keys: [IndexKey] = s.indexes[i].layout.keys.view_of()
+    if keys.len() <= 1 { return false }
+    if !t.without_rowid { return true }
+    let .Some(ti) = s.table_index(s.indexes[i].table) else { return true }
+    let .Some(cluster) = s.tables[ti].cluster else { return true }
+    let lead: IndexKey = keys[0]
+    let pos: u64 = 1
+    for term in cluster.terms {
+        if term.column == lead.column && term.coll == lead.coll { continue }
+        if pos >= keys.len() { return true }
+        let k: IndexKey = keys[pos]
+        if k.column != term.column || k.coll != term.coll || k.desc != term.desc { return true }
+        pos += 1
+    }
+    pos != keys.len()
+}
+
+/// Re-narrow a probed candidate index against the real `filter` (falling back to
+/// `.All` when the lifted correlation equality was the only prefix).
 priv fn real_choice_for_plan(s: Schema, q: Query, t: TableRef, filter: Option<ExprId>,
-                             choice: IndexChoice, mut strip: ExprStripSet) -> IndexPlan {
+                             choice: IndexChoice) -> IndexPlan {
     let real: IndexPlan = choice.plan
     real.access = .All
     real.unique_eq = false
     real.all_stripped = false
     let .Some(fe) = filter else { return real }
-    let used: u64 = access_key_count(choice.plan.access)
-    let deferred: bool = q.defer_filter is .Some(_)
-    let (keys, is_unique, is_partial): ([IndexKey], bool, bool) = match choice.source {
-        .Secondary(i) => {
-            let ix: DbIndex = s.indexes[i]
-            (ix.layout.keys.view_of(), ix.unique, ix.predicate.len() > 0)
-        }
-        .Clustered(ti) => match s.tables[ti].cluster {
-            .Some(cluster) => (cluster.terms.view_of(), true, false),
-            .None => ([], true, false),
-        },
-    }
-    if keys.len == 0 { return real }
-    for k in 0..used {
-        if k >= keys.len { break }
-        collect_col_strips(q, t, keys[k], column_affinity(t, keys[k].column), fe, 0, mut strip)
-    }
+    let .Some(keys) = source_index_keys(s, choice.source) else { return real }
+    if keys.len() == 0 { return real }
+    let meta: IndexMeta = source_index_meta(s, choice.source)
     let real_strip = ExprStripSet {}
-    if narrow_keys(q, t, keys, fe, false, mut real_strip) is .Some(access) {
-        real.access = access
-        if !is_partial {
-            real.unique_eq = !deferred && is_unique && is_full_eq_access(access, keys.len)
-            real.all_stripped = !deferred && expr_all_stripped(q, fe, real_strip)
-        }
-    }
+    let _ = narrow_plan(q, t, keys, fe, meta, mut real, mut real_strip)
     real
 }
 
 priv fn scan_without_probe(s: Schema, q: Query, t: TableRef, filter: Option<ExprId>) -> LiftedPlan fails { Error } {
     match choose_index_scored(s, q, t, filter, filter, .CorrelatedProbe)? {
-        .Some(choice) => {
-            let strip = ExprStripSet {}
-            let plan = real_choice_for_plan(s, q, t, filter, choice, mut strip)
-            .Scan { plan: .Some(plan), strip }
-        }
-        .None => .Scan { plan: .None, strip: ExprStripSet {} },
+        .Some(choice) => .Scan {
+            plan: .Some(choice.plan),
+            source: .Some(choice.source),
+            used: access_key_count(choice.plan.access),
+        },
+        .None => .Scan { plan: .None, source: .None, used: 0 },
     }
 }
 
-/// Choose the authoritative access plan for a decorrelated `SelfIn` child under
+/// Choose the access plan for a fallible decorrelated `SelfIn` child under
 /// `PlanMode.CorrelatedProbe` (matching SQLite's `NOT INDEXED`, affinity, collation,
 /// uniqueness, and reverse index-creation order) and propagate any hint failure.
 /// Like `Query` mode, unforced partial indexes and SQLite's internal `where.c`
@@ -458,11 +497,8 @@ priv fn scan_without_probe(s: Schema, q: Query, t: TableRef, filter: Option<Expr
 /// / `NOT INDEXED` remain binding.
 priv fn plan_lifted_self_in(s: Schema, mut q: Query, t: TableRef, filter: Option<ExprId>,
                             key_expr: ExprId, lifted: LiftedSelfIn) -> LiftedPlan fails { Error } {
-    if t.root == 0 {
-        for src in q.sources { if src.hint is .Force(_) { fail .Unsupported } }
-        return .Scan { plan: .None, strip: ExprStripSet {} }
-    }
-    if q.sources.len() != 1 { return .Scan { plan: .None, strip: ExprStripSet {} } }
+    if t.root == 0 { return scan_without_probe(s, q, t, filter)? }
+    if q.sources.len() != 1 { return .Scan { plan: .None, source: .None, used: 0 } }
     let src: Source = q.sources[0]
     let forced: bool = src.hint is .Force(_)
     let key_is_rowid: bool = match q.exprs[key_expr.raw].kind {
@@ -476,7 +512,7 @@ priv fn plan_lifted_self_in(s: Schema, mut q: Query, t: TableRef, filter: Option
     if !forced && !t.without_rowid && filter is .Some(fe) {
         let range = RowRange {}
         narrow_rows(q, t, fe, mut range)
-        if range.lo == range.hi { return .Scan { plan: .None, strip: ExprStripSet {} } }
+        if range.lo == range.hi { return .Scan { plan: .None, source: .None, used: 0 } }
     }
     match q.exprs[key_expr.raw].kind {
         .Col(ci) => {
@@ -506,16 +542,21 @@ priv fn plan_lifted_self_in(s: Schema, mut q: Query, t: TableRef, filter: Option
                 .Ok(c) => c,
                 .Err(e) => fail e,
             }
-            let .Some(pc) = chosen else { return .Scan { plan: .None, strip: ExprStripSet {} } }
+            let .Some(pc) = chosen else { return .Scan { plan: .None, source: .None, used: 0 } }
             let seeks_key: bool = expr_strip_set_contains(pc.strip, probe_eq)
-            let strip = ExprStripSet {}
-            let real_plan: IndexPlan = real_choice_for_plan(s, q, t, filter, pc, mut strip)
+            let used: u64 = access_key_count(pc.plan.access)
+            let real_plan: IndexPlan = real_choice_for_plan(s, q, t, filter, pc)
             if seeks_key {
-                .Seek { plan: real_plan, strip }
+                .Seek {
+                    plan: real_plan,
+                    source: pc.source,
+                    used,
+                    reorders_within_key: index_reorders_within_key(s, t, pc.source),
+                }
             } else if forced || !(real_plan.access is .All) {
-                .Scan { plan: .Some(real_plan), strip }
+                .Scan { plan: .Some(real_plan), source: .Some(pc.source), used }
             } else {
-                .Scan { plan: .None, strip: ExprStripSet {} }
+                .Scan { plan: .None, source: .None, used: 0 }
             }
         }
         _ => scan_without_probe(s, q, t, filter)?,

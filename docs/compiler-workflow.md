@@ -90,8 +90,8 @@ On Linux and macOS, a program that runs with ASan skips the runtime's cache of f
 freed block is reported. You don't need `BLOOD_RT_NOCACHE=1`, and `BLOOD_RT_NOCACHE=0` doesn't turn the
 cache back on. `blood test --tsan` sets the switch for you; set it yourself to run a `--tsan` build.
 
-Static libraries build for Linux (GNU and musl) and for Apple arm64: macOS 15, iOS 17, Mac Catalyst 17,
-tvOS 17, visionOS 1 and watchOS 26 (10 in the simulator), or newer.
+Static libraries build for Linux (GNU and musl) and for Apple arm64: macOS 15, iOS 17.4, Mac Catalyst 17.4,
+tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in the simulator), or newer.
 
 ## Look things up
 

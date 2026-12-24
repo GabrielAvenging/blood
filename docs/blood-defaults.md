@@ -10,7 +10,7 @@ What Blood picks when you don't say, what each choice costs, and how to change i
 | [Maps](#maps) | Fast hash, no random seed | Chosen keys can make lookups slow | `std.SecureMap` |
 | [Memory](#memory) | Each thread keeps some freed memory | The process stays bigger after a burst | `BLOOD_RT_NOCACHE=1`, for debugging |
 | [CPU](#cpu) | AVX2 on x86-64, Apple M1 on a Mac | The program won't start on older CPUs | `BLOOD_CPU=generic` |
-| [macOS version](#macos-version) | 15.0 or newer | The program won't start on older systems | `MACOSX_DEPLOYMENT_TARGET=14.0` |
+| [macOS version](#macos-version) | 15.0 or newer | The program won't start on older systems | `MACOSX_DEPLOYMENT_TARGET=14.4` |
 | [Budgets](#budgets) | Compile-time code stops at 50 million steps or 1 million allocations | A long computation is refused | `@budget` |
 | [What a package may do](#what-a-package-may-do) | Fetched packages get no access or C calls | Grant access by hand | `Dep { caps, allow_ffi }`, `Grant` |
 | [TLS](#tls) | TLS 1.3 only | No check for revoked certificates | Don't use it in production |
@@ -83,9 +83,8 @@ reusing each other's results.
 
 ## macOS version
 
-Programs built for macOS need 15.0 or newer. `MACOSX_DEPLOYMENT_TARGET` accepts `14`, `14.0` or `14.2.1`;
-a value it can't read leaves the default. On Apple silicon the oldest possible version is 11.0. Builds for
-iOS and the other Apple systems ignore this variable.
+Programs built for macOS need 15.0 or newer. `MACOSX_DEPLOYMENT_TARGET` accepts `14.4`, `14.5.1` or `16`;
+values below 14.4 or unreadable ones keep the default. Builds for iOS and other Apple systems ignore it.
 
 ## Budgets
 

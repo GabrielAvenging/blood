@@ -84,27 +84,27 @@ listed; no arm64_32, arm64e, kernel or DriverKit target is accepted.
 | label | compiler triple (unversioned spelling) | short target | LC platform | floor | SDK | XCFramework member |
 |---|---|---|---|---|---|---|
 | `macos-arm64` | `arm64-apple-macos15.0` (`arm64-apple-macos`) | `macos-arm64` | 1 | 15.0 | `macosx` | `macos-arm64` |
-| `ios-arm64` | `arm64-apple-ios17.0` (`arm64-apple-ios`) | `ios-arm64` | 2 | 17.0 | `iphoneos` | `ios-arm64` |
-| `ios-arm64-simulator` | `arm64-apple-ios17.0-simulator` | `ios-sim-arm64` | 7 | 17.0 | `iphonesimulator` | `ios-arm64-simulator` |
-| `maccatalyst-arm64` | `arm64-apple-ios17.0-macabi` | `maccatalyst-arm64` | 6 | 17.0 | `macosx` + iOSSupport | `ios-arm64-maccatalyst` |
-| `tvos-arm64` | `arm64-apple-tvos17.0` (`arm64-apple-tvos`) | `tvos-arm64` | 3 | 17.0 | `appletvos` | `tvos-arm64` |
-| `tvos-arm64-simulator` | `arm64-apple-tvos17.0-simulator` | `tvos-sim-arm64` | 8 | 17.0 | `appletvsimulator` | `tvos-arm64-simulator` |
+| `ios-arm64` | `arm64-apple-ios17.4` (`arm64-apple-ios`) | `ios-arm64` | 2 | 17.4 | `iphoneos` | `ios-arm64` |
+| `ios-arm64-simulator` | `arm64-apple-ios17.4-simulator` | `ios-sim-arm64` | 7 | 17.4 | `iphonesimulator` | `ios-arm64-simulator` |
+| `maccatalyst-arm64` | `arm64-apple-ios17.4-macabi` | `maccatalyst-arm64` | 6 | 17.4 | `macosx` + iOSSupport | `ios-arm64-maccatalyst` |
+| `tvos-arm64` | `arm64-apple-tvos17.4` (`arm64-apple-tvos`) | `tvos-arm64` | 3 | 17.4 | `appletvos` | `tvos-arm64` |
+| `tvos-arm64-simulator` | `arm64-apple-tvos17.4-simulator` | `tvos-sim-arm64` | 8 | 17.4 | `appletvsimulator` | `tvos-arm64-simulator` |
 | `watchos-arm64` | `arm64-apple-watchos26.0` (`arm64-apple-watchos`) | `watchos-arm64` | 4 | 26.0 | `watchos` | `watchos-arm64` |
-| `watchos-arm64-simulator` | `arm64-apple-watchos10.0-simulator` | `watchos-sim-arm64` | 9 | 10.0 | `watchsimulator` | `watchos-arm64-simulator` |
-| `visionos-arm64` | `arm64-apple-xros1.0` (`arm64-apple-xros`) | `visionos-arm64` | 11 | 1.0 | `xros` | `xros-arm64` |
-| `visionos-arm64-simulator` | `arm64-apple-xros1.0-simulator` | `visionos-sim-arm64` | 12 | 1.0 | `xrsimulator` | `xros-arm64-simulator` |
+| `watchos-arm64-simulator` | `arm64-apple-watchos10.4-simulator` | `watchos-sim-arm64` | 9 | 10.4 | `watchsimulator` | `watchos-arm64-simulator` |
+| `visionos-arm64` | `arm64-apple-xros1.1` (`arm64-apple-xros`) | `visionos-arm64` | 11 | 1.1 | `xros` | `xros-arm64` |
+| `visionos-arm64-simulator` | `arm64-apple-xros1.1-simulator` | `visionos-sim-arm64` | 12 | 1.1 | `xrsimulator` | `xros-arm64-simulator` |
 
 The versioned triples are what `derive` passes to `blood build --target`; the compiler's triple
 parser accepts the unversioned OS spelling too. The short names are the compiler's CLI aliases,
 not `--slice` labels. The watchOS arm64 device target is `arm64-apple-watchos26.0`: this Xcode's
 watchOS SDK stamps arm64 device builds at `minos 26.0`, so that is the only floor the table
-advertises or accepts. The watchOS simulator slice keeps its distinct `minos 10.0` floor.
+advertises or accepts. The watchOS simulator slice keeps its distinct `minos 10.4` floor.
 `Package.swift` has no device/simulator split, so it declares `.watchOS("26.0")` whenever the
 watchOS family is selected; the two members are validated against their own floors.
 
 Mac Catalyst is an iOS-family destination of its own with no `--simulator` variant: `--platforms
 ios,maccatalyst` produces the iOS device, iOS simulator and `ios-arm64-maccatalyst` members, the
-full iOS + Catalyst framework. SwiftPM declares `.macCatalyst(.v17)` for the Catalyst family, and
+full iOS + Catalyst framework. SwiftPM declares `.macCatalyst("17.4")` for the Catalyst family, and
 the member carries Mach-O platform 6.
 
 `derive` checks every selected SDK with `xcrun --sdk <sdk> --show-sdk-path` before staging. If a
@@ -321,4 +321,4 @@ package into one XCFramework and each generated package builds with
 (platform 1 vs 2), a simulator archive under `ios-arm64` (7 vs 2), a duplicate label, a 16.0 iOS
 archive, an x86_64 simulator archive, a slice outside `--platforms`, and a missing slice; a failing
 repackage leaves the previous XCFramework's file-hash digest unchanged. The watchOS device member
-stamps `minos 26.0`; its simulator member stamps `10.0`.
+stamps `minos 26.0`; its simulator member stamped `10.0` (since raised to `10.4` for `os_sync_wait_on_address`).

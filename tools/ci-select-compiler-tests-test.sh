@@ -1170,6 +1170,23 @@ compiler/drive/qv2/staged_tests.blood
 compiler/drive/run_tests.blood
 EOF
 
+# 30b. Prove entry authorization and query edits select the shared regression suite.
+init_repo r30b
+put_file r30b compiler/query/stage/entry_needs.blood 'fn entry() -> u32 { 1 }'
+put_file r30b compiler/drive/profile/query_prove.blood 'fn prove() -> u32 { 1 }'
+put_file r30b compiler/drive/session/prepare_readonly_tests.blood 'test "p" {}'
+commit_all r30b base
+put_file r30b compiler/query/stage/entry_needs.blood 'fn entry() -> u32 { 2 }'
+commit_all r30b edit-entry
+check_select r30b "entry_needs selects prepare_readonly_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/session/prepare_readonly_tests.blood
+EOF
+put_file r30b compiler/drive/profile/query_prove.blood 'fn prove() -> u32 { 2 }'
+commit_all r30b edit-prove
+check_select r30b "query_prove selects prepare_readonly_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/session/prepare_readonly_tests.blood
+EOF
+
 # 31. Editing only compiler/lint/rules/<rule>.blood still selects lint_tests.blood.
 init_repo r31
 put_file r31 compiler/lint/rules/arena_view.blood 'fn arena_view() -> u32 { 1 }'

@@ -12981,6 +12981,40 @@ priv fn idle_poll_await_clotmon_state(page: u64, want: u32, timeout_ms: u64) -> 
     false
 }
 
+/// Whether every live spawned slot other than `worker_slot` is parked and ineligible to retire,
+/// so an already-woken idle carrier (for example when slot 0 popped and ran the worker inline
+/// before slot 1 was scheduled) cannot take `P` mid-observation.
+priv fn idle_poll_other_slots_parked(page: u64, worker_slot: u64) -> bool {
+    let spawned = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .SeqCst)
+    for s in 0..spawned {
+        if s == worker_slot || pool_slot_dead(page, s) { continue }
+        if pool_slot_may_retire_on(page, s) { return false }
+        let pka = page_mask_word_at(page, POOL_PARKED_OFF, CH_PARKED_OFF, s >> 6)
+        let dpka = page_mask_word_at(page, POOL_DEEP_PARKED_OFF, CH_DEEP_PARKED_OFF, s >> 6)
+        let bit: u64 = 1 << (s & 63)
+        let pk = if pka != 0 { std.rt.atomic_load_at<u64>(pka, .SeqCst) } else { 0 }
+        let dpk = if dpka != 0 { std.rt.atomic_load_at<u64>(dpka, .SeqCst) } else { 0 }
+        if ((pk | dpk) & bit) == 0 { return false }
+    }
+    true
+}
+
+/// Wakes the rescue thread once and waits until it finishes a pass after this call and settles in
+/// `CLOTMON_STATE_DISARMED` with `POOL_RESCUE_NEEDED_OFF == 0`. Callers must have already quiesced
+/// the pool so no peer takes `P` or wakes rescue concurrently. Because `pool_rescue_loop` clears
+/// `DISARMED` before dropping `POOL_RESCUE_NEEDED_OFF`, observing `needed == 0` then
+/// `state == CLOTMON_STATE_DISARMED` is ordered after the top-of-loop `ARMED` store.
+priv fn idle_poll_await_clotmon_disarmed_settled(page: u64, timeout_ms: u64) -> bool {
+    pool_rescue_wake(page)
+    for _i in 0..timeout_ms {
+        let needed = std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst)
+        let state = std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst)
+        if needed == 0 && state == CLOTMON_STATE_DISARMED { return true }
+        pr2937_sleep_ms(1)
+    }
+    false
+}
+
 priv fn idle_poll_quiet_observer(
     move s_ref: std.sync.Shared<std.sync.Atomic<u64>>,
     move w_ref: std.sync.Shared<std.sync.Atomic<u64>>,
@@ -13081,19 +13115,29 @@ priv fn disarmed_resume_busy_observer(
         std.sync.Shared.with(r_ref, { a => a.store(ready_code, .Release) })
         return
     }
-    // Wait until the worker has surrendered its token via enter_blocking and Clotmon disarms.
+    // Wait until the worker has surrendered its token via enter_blocking, no token is held,
+    // no work is queued, no carrier is booting, and every other live slot is parked. Bound the
+    // wait above `CARRIER_IDLE_NS` so a transiently over-spawned retiring slot can finish exiting.
+    let parked_timeout_ms = CARRIER_IDLE_NS / 1_000_000 + 2000
     let parked = false
-    for _i in 0..3000 {
-        if std.sync.Shared.with(p_ref, { a => a.load(.Acquire) }) == 1 {
+    for _i in 0..parked_timeout_ms {
+        let p_tag = std.sync.Shared.with(p_ref, { a => a.load(.Acquire) })
+        if p_tag != 0
+            && pool_p_held_seqcst(page) == 0
+            && !pool_any_work_on(page)
+            && pool_booting_count_on(page) == 0
+            && idle_poll_other_slots_parked(page, p_tag - 1)
+        {
             parked = true
             break
         }
         pr2937_sleep_ms(1)
     }
-    if !parked || !idle_poll_await_clotmon_state(page, CLOTMON_STATE_DISARMED, 3000) {
+    if !parked || !idle_poll_await_clotmon_disarmed_settled(page, 3000) {
         std.sync.Shared.with(r_ref, { a => a.store(52, .Release) })
         return
     }
+    let gen_disarmed = std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst)
     // Advance past the initial 230 +- 23 ms controller epoch while DISARMED so waking the worker
     // deterministically hits the post-disarm CPU baseline -> BACKOFF -> ARMED_IDLE path.
     pr2937_sleep_ms(300)
@@ -13101,7 +13145,10 @@ priv fn disarmed_resume_busy_observer(
         std.sync.Shared.with(r_ref, { a => a.store(55, .Release) })
         return
     }
-    let gen_disarmed = std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst)
+    if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst) != gen_disarmed {
+        std.sync.Shared.with(r_ref, { a => a.store(57, .Release) })
+        return
+    }
     // Wake the single worker in place (exit_blocking -> pool_p_retake, zero enqueueing).
     std.rt.atomic_store_at<u32>(gate_a, 1, .SeqCst)
     std.rt.wake_one_u32(gate_a)
@@ -13109,7 +13156,10 @@ priv fn disarmed_resume_busy_observer(
     // sustained CPU, exit BACKOFF, and resume normal ~230 ms monitoring (`CLOTMON_STATE_ARMED_IDLE`).
     let woke = false
     for _i in 0..1000 {
-        if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst) != gen_disarmed {
+        if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst) != gen_disarmed
+            || std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst)
+                != CLOTMON_STATE_DISARMED
+        {
             woke = true
             break
         }
@@ -13150,7 +13200,13 @@ priv fn disarmed_resume_busy_child() {
                         defer std.sync.Shared.release_atomic(move p_ref)
                         defer std.sync.Shared.release_atomic(move s_ref)
                         let tok = enter_blocking(.Readiness)
-                        std.sync.Shared.with(p_ref, { a => a.store(1, .Release) })
+                        let p = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+                        let slot_tag = if p != 0 {
+                            pool_slot_peek(p) + 1
+                        } else {
+                            POOL_MAX_SLOTS + 1
+                        }
+                        std.sync.Shared.with(p_ref, { a => a.store(slot_tag, .Release) })
                         while std.rt.atomic_load_at<u32>(gate_a, .SeqCst) == 0 {
                             std.rt.park_u32(gate_a, 0)
                         }

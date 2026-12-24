@@ -29,39 +29,56 @@ pub fn link_objects_with(plan: LinkPlan, inputs: LinkInputs, cc_path: str) -> Li
         knobs: link_knobs_for_driver(plan.knobs, link_driver_is_clang(target, plan.kind, resolved_cc, plan.knobs.lto)),
         ..plan.clone()
     }
+    link_sweep_stale_for_output(effective.out_path)
     let pid: i32 = std.os.current_pid().to_i32()
     let nonce: u64 = link_scratch_nonce(pid, effective.out_path)
     link_objects_with_raw_nonce(effective, inputs, raw_cc, resolved_cc, pid, nonce, started_ns)?
 }
 
+priv linear struct LinkScratchLease {
+    priv scratch: PinnedStageDir
+    priv pe: Option<PinnedStageDir>
+}
+
+priv fn link_scratch_lease_cleanup(move lease: LinkScratchLease) needs { std.os.Libc } {
+    let LinkScratchLease { scratch, pe } = lease
+    match move pe {
+        .Some(p) => link_pinned_stage_cleanup(move p)
+        .None => ()
+    }
+    link_pinned_stage_cleanup(move scratch)
+}
+
 /// Exclusively create this attempt's private `0700` scratch directory (and Windows PE stage dir
-/// when targeting COFF) via single `mkdir`, failing `EEXIST` without touching any pre-existing
-/// entry. If creating the PE stage dir fails, removes the freshly created scratch dir only.
-/// Returns the populated `LinkScratch` together with that owned scratch directory path.
-priv fn link_open_scratch(
-    plan: LinkPlan, pid: i32, nonce: u64, inputs: LinkInputs,
-) -> (LinkScratch, str) needs { std.os.Libc } fails { std.os.Errno } {
+/// when targeting COFF) through [[link_create_pinned_stage_dir]], pinning empty directories via
+/// `O_NOFOLLOW` + `FileId`, stamping `.blood-stage-owner` leases, and failing `EEXIST` without
+/// touching pre-existing entries.
+priv fn link_open_scratch(plan: LinkPlan, pid: i32, nonce: u64, inputs: LinkInputs) -> (LinkScratch, LinkScratchLease) needs { std.os.Libc } fails { std.os.Errno } {
     ensure_parent_dir(plan.out_path)?
     let scratch_dir = link_scratch_stem(plan.out_path, pid, nonce)
-    std.os.mkdir(scratch_dir.clone(), 448u32)?
+    let scratch_payload: Option<str> = if pid > 0 { link_stage_prepare_payload(.Scratch, pid.to_u32()) } else { .None }
+    let pinned_scratch = link_create_pinned_stage_dir(path_parent_dir(scratch_dir), path_basename(scratch_dir), scratch_dir, scratch_payload)?
     let scratch = LinkScratch.of(path_join_sep(scratch_dir.clone(), "link"), pid, nonce)
-    scratch.scratch_dir = .Some(scratch_dir.clone())
-    if plan.target.obj_format() is compiler.ObjFormat.Coff {
+    scratch.scratch_dir = .Some(scratch_dir)
+    let pinned_pe: Option<PinnedStageDir> = if plan.target.obj_format() is .Coff {
         let pdb_mode = if win_ld_flags_has_pdb(inputs.ld_flags) { WinPdbMode.External } else { WinPdbMode.Managed }
         let st = windows_pe_stage(plan.out_path, plan.kind, pid, nonce, pdb_mode)
-        let mk_err: Option<i32> = try {
-            std.os.mkdir(st.stage_dir.clone(), 448u32)?
-            .None
+        let pe_ok_name = !ascii_eq_ignore_case(link_trim_win_trailing_dots_spaces(path_basename(plan.out_path)), LINK_STAGE_OWNER_FILE)
+        let pe_payload: Option<str> = if pid > 0 && pe_ok_name { link_stage_prepare_payload(.WinPe, pid.to_u32()) } else { .None }
+        let pe_dir = try {
+            link_create_pinned_stage_dir(path_parent_dir(st.stage_dir), path_basename(st.stage_dir), st.stage_dir, pe_payload)?
         } catch {
-            std.os.Errno { code } => .Some(code)
-        }
-        if mk_err is .Some(code) {
-            let _ = try std.os.remove_all(scratch_dir)
-            fail std.os.Errno { code }
+            std.os.Errno { code } => {
+                link_pinned_stage_cleanup(move pinned_scratch)
+                fail std.os.Errno { code }
+            }
         }
         scratch.pe_stage = .Some(st)
+        .Some(move pe_dir)
+    } else {
+        .None
     }
-    (scratch, scratch_dir)
+    (scratch, LinkScratchLease { scratch: move pinned_scratch, pe: move pinned_pe })
 }
 
 /// The `-o` a WebAssembly link hands `wasm-ld`: `module.wasm` inside the attempt's exclusive
@@ -83,7 +100,8 @@ priv fn link_objects_with_nonce(
 priv fn link_objects_with_raw_nonce(
     plan: LinkPlan, inputs: LinkInputs, raw_cc: str, resolved_cc: str, pid: i32, nonce: u64, started_ns: u64,
 ) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
-    let (scratch, scratch_dir) = link_open_scratch(plan, pid, nonce, inputs)?
+    let (scratch, lease) = link_open_scratch(plan, pid, nonce, inputs)?
+    let scratch_dir = lease.scratch.path.clone()
     let outcome = try {
         let receipt = link_objects_staged(
             plan, inputs, raw_cc, resolved_cc, scratch, scratch_dir, started_ns,
@@ -93,11 +111,7 @@ priv fn link_objects_with_raw_nonce(
         std.os.Errno { code } => LinkAttempt.Io { code }
         fault => LinkAttempt.Failed { fault }
     }
-    // Best effort: the output binary may already be published and a linker's own stderr is the
-    // diagnostic worth reporting, so a transient unlink/rmdir error cannot fail or mask either.
-    // Safe because `link_open_scratch` created `scratch.scratch_dir` (and `pe_stage.stage_dir`)
-    // exclusively via `mkdir` before returning; any `EEXIST` exits before reaching this sweep.
-    link_scratch_sweep(scratch)
+    link_scratch_lease_cleanup(move lease)
     match outcome {
         LinkAttempt.Built { receipt } => receipt
         LinkAttempt.Io { code } => fail std.os.Errno { code }
@@ -428,7 +442,7 @@ pub fn stderr_has_stack_frame_overflow(stderr: str) -> bool {
 
 /// Exit-0 linker warnings go strictly to stderr so stdout (`--json`) is never perturbed.
 /// `out_path` is a diagnostic label for the final publish path; the linker writes to a staged
-/// scratch file cleaned up by `link_scratch_sweep` on failure, so `out_path` is never unlinked here.
+/// scratch file cleaned up by `link_scratch_lease_cleanup` on failure, so `out_path` is never unlinked here.
 fn run_link_command(cmd: std.sys.Command, target: Target, out_path: str) needs { std.os.Libc } fails { LinkFault } {
     link_run_tool(cmd, "link $out_path", Option.Some(target))?
 }

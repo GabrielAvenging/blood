@@ -110,9 +110,9 @@ A trap can surface through `blood test` as one failed row (`fail 101 blood trap:
 - **`std.sys.Net.send` on a non-blocking socket** can send part of `bytes` and then fail
   `std.sys.IoError` (`IoKind.WouldBlock`) without saying how much went out. Use
   `send_from(fd, tx: std.bytes.Bytes, from: u64) -> u64`, which returns how many bytes went out
-  (`Net.Live` returns `0` when `from == tx.len()`, fails `IoKind.Invalid` when `from > tx.len()`,
-  and forwards the raw send count for `from < tx.len()` without mapping `0` to an error;
-  `std.sim.SimNet` returns `0` for `from >= tx.len()`), and still fails `IoKind.WouldBlock` when
+  (both `Net.Live` and `std.sim.SimNet` return `0` when `from == tx.len()` and fail
+  `IoKind.Invalid` when `from > tx.len()`; `Net.Live` forwards the raw send count for
+  `from < tx.len()` without mapping `0` to an error), and still fails `IoKind.WouldBlock` when
   the send buffer is full — advance `from` by the returned count and retry after readiness.
 - **HashDoS on unseeded maps (`std.Map`, `std.Set`, `std.OrderedMap`):** `std.Map` uses a
   deterministic unseeded hash shared by `std.Set` and `std.OrderedMap`; adversarial keys can degrade

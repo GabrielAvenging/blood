@@ -151,6 +151,11 @@ typedef struct BloodAndroidHost {
     bool                        key_handled;
     // The app used the current Back press, so its repeats and UP stay away from Android too.
     bool                        back_captured;
+#ifdef BLOOD_ANDROID_VIEW
+    // Local references borrowed only during the JNI tick call.
+    JNIEnv                     *view_env;
+    jbooleanArray               surface_live;
+#endif
 } BloodAndroidHost;
 
 static void blood_android_pin(BloodAndroidHost *host);
@@ -1183,7 +1188,8 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_font(
     uint64_t host, uint64_t face, const uint8_t *path, uint64_t len, uint64_t style) {
     BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
     if (!s) return 0;
-    bool ok = s->activity && blood_android_font_asset(&s->fonts, s->activity->clazz, face, path, len, style);
+    jobject context = s->activity ? s->activity->clazz : s->fonts.context;
+    bool ok = blood_android_font_asset(&s->fonts, context, face, path, len, style);
     (void)blood_android_unpin(s);
     return ok;
 }
@@ -1340,6 +1346,19 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
             goto done;
         }
     }
+#ifdef BLOOD_ANDROID_VIEW
+    if (s->view_env && !s->surface_live) goto done;
+    JNIEnv *env = s->view_env;
+    if (s->surface_live) {
+        if ((*env)->MonitorEnter(env, s->surface_live) != JNI_OK) goto done;
+        jboolean live = JNI_FALSE;
+        (*env)->GetBooleanArrayRegion(env, s->surface_live, 0, 1, &live);
+        // BloodView clears BUSY after the enclosing tick returns.
+        if (live) (*env)->SetBooleanArrayRegion(env, s->surface_live, 1, 1, &live);
+        (*env)->MonitorExit(env, s->surface_live);
+        if (!live) goto done;
+    }
+#endif
     us = r_ops.present(
         r,
         quads_ptr,
@@ -2420,3 +2439,7 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
         ops.on_activity_create(activity->vm);
     }
 }
+
+#ifdef BLOOD_ANDROID_VIEW
+#include "view_jni.inc"
+#endif

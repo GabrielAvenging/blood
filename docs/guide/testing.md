@@ -7,11 +7,11 @@ test "greets" { assert greet("blood") == "hello, blood" }
 test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi" } }
 ```
 
-- `test "name" { ... }` in `*_tests.blood` (batch `"tests"`) allows `provide { ... }` and `?`.
-- `(seed: u64)` runs seeds 0..7. Add `mut t: std.Tape` for VM shrinking; native
-  uses `std.tape.fresh(seed)` and replays by seed. Both engines allocate strings.
-- `assert <bool>` uses `RecordAsserts` in tests and `needs { std.test.Asserts }` helpers;
-  elsewhere it traps. `a == b` can show both values.
+- Tests in `*_tests.blood` (batch `"tests"`) allow `provide` and `?`.
+- `(seed: u64)` runs seeds 0..7. `mut t: std.Tape` enables VM shrinking; native
+  replays `std.tape.fresh(seed)` by seed. Both engines allocate strings.
+- `assert` uses the built-in check in tests or with `std.test.Asserts` via `needs` or lexical
+  `provide`; otherwise it traps. `==` can show both values. `Asserts.check` calls its layer.
 - Helpers: `std.test.assert_eq(label, got, want)`, `fail_msg(label)`.
 - `dbg(expr)` returns the value and prints to stderr (no-op on Wasm; stripped in
   `--release` with `dbg_in_release`). Use `std.Log` in deps (`dbg_in_external`).

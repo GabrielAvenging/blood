@@ -1,0 +1,499 @@
+/// Nonblocking UDP batches via Linux `recvmmsg(2)` and `sendmmsg(2)`.
+/// The layouts target little-endian 64-bit Linux (`x86_64`, `aarch64`).
+/// Send and receive fail with `ENOSYS` on non-Linux or non-64-bit targets.
+///
+/// Use a UDP socket. Each send consumes only the accepted prefix; retry the
+/// remaining datagrams or discard them with `clear`. Each receive replaces
+/// the previous result. Check `was_truncated` before parsing a packet.
+namespace std.os
+
+/// Maximum number of messages in one Linux batch.
+pub const std.os.UDP_BATCH_MAX_CAPACITY: u64 = 1024
+
+/// Largest standard IPv6 UDP payload. The path or address family may impose a
+/// smaller limit.
+pub const std.os.UDP_BATCH_MAX_DATAGRAM: u64 = UDP_MAX_IPV6_PAYLOAD
+
+priv const UDP_BATCH_MSG_TRUNC: i32 = 32
+priv const UDP_BATCH_MSG_DONTWAIT: i32 = 64
+priv const UDP_BATCH_IOV_BYTES: u64 = 16
+priv const UDP_BATCH_ADDR_BYTES: u64 = 128
+
+@repr(C)
+@derive(Copy)
+priv struct UdpBatchIov {
+    priv base: u64,
+    priv iov_len: u64,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct UdpBatchMmsg {
+    priv hdr: NetMsgHdr2,
+    priv msg_len: u32,
+    priv pad: u32,
+}
+
+@repr(C)
+@align(8)
+priv struct UdpBatchAddr {
+    priv inner: std.os.SockAddrIn,
+}
+
+@derive(Copy, Eq)
+priv enum UdpBatchMode {
+    Idle,
+    RecvConnected,
+    RecvFrom,
+    SendConnected,
+    SendTo,
+}
+
+@derive(Copy, Eq)
+priv enum UdpBatchPeer {
+    Omit,
+    Store,
+}
+
+@derive(Copy, Eq)
+priv enum UdpBatchDir {
+    Recv,
+    Send,
+}
+
+@target(os: "linux")
+priv shareable extern service UdpBatchSys {
+    fn recvmmsg(
+        fd: i32,
+        msgvec: u64,
+        vlen: u32,
+        flags: i32,
+        timeout: u64,
+    ) -> i32 fails { std.os.Errno } = "recvmmsg"
+    fn sendmmsg(
+        fd: i32,
+        msgvec: u64,
+        vlen: u32,
+        flags: i32,
+    ) -> i32 fails { std.os.Errno } = "sendmmsg"
+}
+
+@overflow(trap)
+priv fn udp_batch_slice_ptr<T>(mut s: [T]) -> u64 = @intrinsic("rt_slice_ptr")
+
+/// Reusable storage for either received packets or one kind of staged send.
+/// The four vectors never resize. Only synchronous syscalls use their addresses,
+/// under an exclusive borrow of the batch. Packet views borrow the batch.
+pub struct std.os.UdpBatch {
+    priv data: Vec<u8>,
+    priv iovs: Vec<UdpBatchIov>,
+    priv addrs: Vec<UdpBatchAddr>,
+    priv msgs: Vec<UdpBatchMmsg>,
+    priv cap: u64,
+    priv max_dgram: u64,
+    priv count: u64,
+    // Slots dirty..cap are ready to receive in `prepared_peer` address mode.
+    priv dirty: u64,
+    priv prepared_peer: UdpBatchPeer,
+    priv mode: UdpBatchMode,
+    priv base_data: u64,
+    priv base_iovs: u64,
+    priv base_addrs: u64,
+}
+
+priv fn udp_batch_is_supported_target() -> bool {
+    std.os.linux() && std.mem.size_of<view u8>() == 8
+}
+
+priv fn udp_batch_message(iov: u64, name: u64, namelen: u32) -> UdpBatchMmsg {
+    UdpBatchMmsg {
+        hdr: NetMsgHdr2 {
+            name,
+            namelen,
+            pad0: 0,
+            iov,
+            iovlen: 1,
+            control: 0,
+            controllen: 0,
+            flags: 0,
+            pad1: 0,
+        },
+        msg_len: 0,
+        pad: 0,
+    }
+}
+
+/// Allocate fixed slots, clamping capacity to `1..=1024` and bytes per slot to
+/// `1..=65527`.
+pub fn std.os.UdpBatch.new(capacity: u64, max_datagram: u64) -> std.os.UdpBatch {
+    let cap = std.num.clamp(capacity, 1, std.os.UDP_BATCH_MAX_CAPACITY)
+    let max_dgram = std.num.clamp(max_datagram, 1, std.os.UDP_BATCH_MAX_DATAGRAM)
+    let b = std.os.UdpBatch {
+        data: Vec.filled(cap * max_dgram, 0u8),
+        iovs: Vec.filled(cap, UdpBatchIov { base: 0, iov_len: max_dgram }),
+        addrs: Vec.from_fn(cap, { _ => UdpBatchAddr { inner: std.os.sockaddr_in(0, 0) } }),
+        msgs: Vec.filled(cap, udp_batch_message(0, 0, SOCKADDR_STORAGE_LEN)),
+        cap,
+        max_dgram,
+        count: 0,
+        dirty: 0,
+        prepared_peer: .Store,
+        mode: .Idle,
+        base_data: 0,
+        base_iovs: 0,
+        base_addrs: 0,
+    }
+    udp_batch_sync_bases(mut b)
+    b.dirty = 0
+    b
+}
+
+/// Number of allocated packet slots.
+pub fn std.os.UdpBatch.capacity(b: std.os.UdpBatch) -> u64 {
+    b.cap
+}
+
+/// Maximum payload bytes stored in one slot.
+pub fn std.os.UdpBatch.max_datagram(b: std.os.UdpBatch) -> u64 {
+    b.max_dgram
+}
+
+/// Number of received packets or staged, unsent datagrams.
+pub fn std.os.UdpBatch.len(b: std.os.UdpBatch) -> u64 {
+    b.count
+}
+
+/// Whether the batch holds no received or staged datagrams.
+pub fn std.os.UdpBatch.is_empty(b: std.os.UdpBatch) -> bool {
+    b.count == 0
+}
+
+/// Discard all received or unsent datagrams, retaining storage for reuse.
+pub fn std.os.UdpBatch.clear(mut b: std.os.UdpBatch) {
+    if b.count > b.dirty {
+        b.dirty = b.count
+    }
+    b.count = 0
+    b.mode = .Idle
+}
+
+priv fn udp_batch_push(
+    mut b: std.os.UdpBatch,
+    mode: UdpBatchMode,
+    payload: [u8],
+) -> bool fails { std.os.Errno } {
+    if b.count > 0 && b.mode != mode {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if payload.len() > b.max_dgram {
+        fail std.os.Errno { code: std.os.EMSGSIZE }
+    }
+    if b.count >= b.cap {
+        return false
+    }
+    let i = b.count
+    if payload.len() > 0 {
+        let off = i * b.max_dgram
+        let data = b.data.view_of_mut()
+        let _ = std.slice.copy_bytes(mut data[off..off + payload.len()], payload)
+    }
+    b.iovs[i].iov_len = payload.len()
+    b.count += 1
+    b.mode = mode
+    if b.count > b.dirty {
+        b.dirty = b.count
+    }
+    true
+}
+
+/// Copy a datagram for a connected socket. Returns false when full; fails with
+/// `EINVAL` for mixed modes or `EMSGSIZE` for an oversized payload, even when full.
+pub fn std.os.UdpBatch.push_connected(
+    mut b: std.os.UdpBatch,
+    payload: [u8],
+) -> bool fails { std.os.Errno } {
+    udp_batch_push(mut b, .SendConnected, payload)?
+}
+
+/// Copy a datagram and destination. Returns false when full; fails with `EINVAL`
+/// for mixed modes or `EMSGSIZE` for an oversized payload, even when full.
+pub fn std.os.UdpBatch.push_to(
+    mut b: std.os.UdpBatch,
+    addr: std.sys.SocketAddr,
+    payload: [u8],
+) -> bool fails { std.os.Errno } {
+    let i = b.count
+    if !udp_batch_push(mut b, .SendTo, payload)? {
+        return false
+    }
+    let (sin, namelen) = std.os.sockaddr_encode(addr)
+    b.addrs[i].inner = sin
+    b.msgs[i].hdr.namelen = namelen
+    true
+}
+
+/// Expose all nested storage on every preparation and repair stale pointers
+/// without changing the payload or destination lengths of staged packets.
+priv fn udp_batch_sync_bases(mut b: std.os.UdpBatch) {
+    let data = b.data.view_of_mut()
+    let iovs = b.iovs.view_of_mut()
+    let addrs = b.addrs.view_of_mut()
+    let base_data = udp_batch_slice_ptr(mut data)
+    let base_iovs = udp_batch_slice_ptr(mut iovs)
+    let base_addrs = udp_batch_slice_ptr(mut addrs)
+    if b.base_data == base_data && b.base_iovs == base_iovs && b.base_addrs == base_addrs {
+        return
+    }
+    b.base_data = base_data
+    b.base_iovs = base_iovs
+    b.base_addrs = base_addrs
+    for i in 0..b.cap {
+        b.iovs[i].base = base_data + i * b.max_dgram
+        b.msgs[i].hdr.iov = base_iovs + i * UDP_BATCH_IOV_BYTES
+        b.msgs[i].hdr.iovlen = 1
+        if b.prepared_peer is .Store {
+            b.msgs[i].hdr.name = base_addrs + i * UDP_BATCH_ADDR_BYTES
+        }
+    }
+    b.dirty = b.cap
+}
+
+priv fn udp_batch_prepare_send(mut b: std.os.UdpBatch, peer: UdpBatchPeer) {
+    udp_batch_sync_bases(mut b)
+    if b.count > b.dirty {
+        b.dirty = b.count
+    }
+    for i in 0..b.count {
+        let iov = b.base_iovs + i * UDP_BATCH_IOV_BYTES
+        let (name, namelen) = match peer {
+            .Store => (b.base_addrs + i * UDP_BATCH_ADDR_BYTES, b.msgs[i].hdr.namelen),
+            .Omit => (0u64, 0u32),
+        }
+        b.msgs[i] = udp_batch_message(iov, name, namelen)
+    }
+}
+
+priv fn udp_batch_prepare_recv(mut b: std.os.UdpBatch, want_peer: UdpBatchPeer) {
+    udp_batch_sync_bases(mut b)
+    if b.prepared_peer != want_peer {
+        b.dirty = b.cap
+        b.prepared_peer = want_peer
+    }
+    for i in 0..std.num.min(b.dirty, b.cap) {
+        b.iovs[i].iov_len = b.max_dgram
+        let iov = b.base_iovs + i * UDP_BATCH_IOV_BYTES
+        let (name, namelen) = match want_peer {
+            .Store => (b.base_addrs + i * UDP_BATCH_ADDR_BYTES, SOCKADDR_STORAGE_LEN),
+            .Omit => (0u64, 0u32),
+        }
+        b.msgs[i] = udp_batch_message(iov, name, namelen)
+    }
+    b.dirty = 0
+}
+
+/// Shifts the unsent suffix down in place after a partial send (`sent > 0`).
+priv fn udp_batch_compact_sent(mut b: std.os.UdpBatch, sent: u64) {
+    let rem = b.count - sent
+    for i in 0..rem {
+        let len = b.iovs[i + sent].iov_len
+        if len > 0 {
+            b.data.copy_within(i * b.max_dgram, (i + sent) * b.max_dgram, len)
+        }
+        b.iovs[i].iov_len = len
+        if b.mode is .SendTo {
+            b.addrs[i].inner = b.addrs[i + sent].inner
+            b.msgs[i].hdr.namelen = b.msgs[i + sent].hdr.namelen
+        }
+    }
+    b.count = rem
+}
+
+priv fn udp_batch_fd(fd: std.os.BorrowedFd) -> i32 fails { std.os.Errno } {
+    if !udp_batch_is_supported_target() {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let raw = fd.raw_fd()
+    if raw < 0 {
+        fail std.os.Errno { code: std.os.EBADF }
+    }
+    raw
+}
+
+priv fn udp_batch_call(
+    mut b: std.os.UdpBatch,
+    raw: i32,
+    dir: UdpBatchDir,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    // Guard the target-specific externs directly for cross-compilation.
+    if !std.os.linux() {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let limit = match dir {
+        .Send => b.count,
+        .Recv => b.cap,
+    }
+    loop {
+        let msgs = b.msgs.view_of_mut()
+        let ptr = udp_batch_slice_ptr(mut msgs)
+        let attempt: std.os.Attempt<i32> = try {
+            let n = provide { UdpBatchSys } {
+                match dir {
+                    .Send => UdpBatchSys.sendmmsg(
+                        raw,
+                        ptr,
+                        limit.to_u32(),
+                        UDP_BATCH_MSG_DONTWAIT | std.os.MSG_NOSIGNAL,
+                    )?,
+                    .Recv => UdpBatchSys.recvmmsg(
+                        raw,
+                        ptr,
+                        limit.to_u32(),
+                        UDP_BATCH_MSG_DONTWAIT,
+                        0,
+                    )?,
+                }
+            }
+            .Done { value: n }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(attempt)? is .Some(n) {
+            if n < 0 || n.to_u64() > limit {
+                fail std.os.Errno { code: std.os.EIO }
+            }
+            return n.to_u64()
+        }
+    }
+}
+
+priv fn udp_batch_send(
+    mut b: std.os.UdpBatch,
+    fd: std.os.BorrowedFd,
+    mode: UdpBatchMode,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if b.count > 0 && b.mode != mode {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let raw = udp_batch_fd(fd)?
+    if b.count == 0 {
+        b.mode = .Idle
+        return 0
+    }
+    let peer = if mode is .SendTo { UdpBatchPeer.Store } else { UdpBatchPeer.Omit }
+    udp_batch_prepare_send(mut b, peer)
+    let sent = udp_batch_call(mut b, raw, .Send)?
+    if sent == b.count {
+        b.clear()
+    } else if sent > 0 {
+        udp_batch_compact_sent(mut b, sent)
+    }
+    sent
+}
+
+/// Send staged connected datagrams without blocking. Returns the accepted count.
+/// A short send keeps the unsent suffix; any error (including `EAGAIN` when none
+/// are accepted) fails and keeps the entire batch. Fails `EINVAL` on mode mismatch.
+pub fn std.os.UdpBatch.send_connected(
+    mut b: std.os.UdpBatch,
+    fd: std.os.BorrowedFd,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    udp_batch_send(mut b, fd, .SendConnected)?
+}
+
+/// Send staged addressed datagrams without blocking. Returns the accepted count.
+/// A short send keeps the unsent suffix; any error (including `EAGAIN` when none
+/// are accepted) fails and keeps the entire batch. Fails `EINVAL` on mode mismatch.
+pub fn std.os.UdpBatch.send_to_all(
+    mut b: std.os.UdpBatch,
+    fd: std.os.BorrowedFd,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    udp_batch_send(mut b, fd, .SendTo)?
+}
+
+priv fn udp_batch_recv(
+    mut b: std.os.UdpBatch,
+    fd: std.os.BorrowedFd,
+    want_peer: UdpBatchPeer,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if b.count > 0 && (b.mode is .SendConnected | .SendTo) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let raw = udp_batch_fd(fd) catch {
+        std.os.Errno { code } => {
+            b.clear()
+            fail std.os.Errno { code }
+        },
+    }
+    udp_batch_prepare_recv(mut b, want_peer)
+    let got = udp_batch_call(mut b, raw, .Recv) catch {
+        std.os.Errno { code } => {
+            if code != std.os.EAGAIN {
+                b.clear()
+                b.dirty = b.cap
+                fail std.os.Errno { code }
+            }
+            0u64
+        },
+    }
+    b.count = got
+    b.dirty = got
+    b.mode = if got == 0 {
+        .Idle
+    } else {
+        match want_peer {
+            .Store => .RecvFrom,
+            .Omit => .RecvConnected,
+        }
+    }
+    got
+}
+
+/// Replace received packets without collecting peers. Returns zero when none
+/// are ready. Fails `EINVAL` without clearing if sends are staged; other errors
+/// clear any prior received packets.
+pub fn std.os.UdpBatch.recv_connected(
+    mut b: std.os.UdpBatch,
+    fd: std.os.BorrowedFd,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    udp_batch_recv(mut b, fd, .Omit)?
+}
+
+/// Replace received packets and collect their peers. Returns zero when none are
+/// ready. Fails `EINVAL` without clearing if sends are staged; other errors
+/// clear any prior received packets.
+pub fn std.os.UdpBatch.recv_from(
+    mut b: std.os.UdpBatch,
+    fd: std.os.BorrowedFd,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    udp_batch_recv(mut b, fd, .Store)?
+}
+
+/// Borrow the stored bytes of received packet `i`. Traps outside the current
+/// receive result.
+pub fn std.os.UdpBatch.packet(b: std.os.UdpBatch, i: u64) -> [u8] from { b } {
+    assert (b.mode is .RecvConnected | .RecvFrom) && i < b.count
+    let len = std.num.min(b.msgs[i].msg_len.to_u64(), b.max_dgram)
+    let off = i * b.max_dgram
+    b.data.view_range(off, off + len)
+}
+
+/// Source of packet `i` from `recv_from`. Fails with `EINVAL` outside that
+/// result.
+pub fn std.os.UdpBatch.peer(
+    b: std.os.UdpBatch,
+    i: u64,
+) -> std.sys.SocketAddr fails { std.os.Errno } {
+    if !(b.mode is .RecvFrom) || i >= b.count {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    std.os.sockaddr_decode(b.addrs[i].inner, b.msgs[i].hdr.namelen)?
+}
+
+/// Whether Linux discarded trailing bytes of packet `i`. False outside the
+/// current receive result.
+pub fn std.os.UdpBatch.was_truncated(b: std.os.UdpBatch, i: u64) -> bool {
+    if !(b.mode is .RecvConnected | .RecvFrom) || i >= b.count {
+        return false
+    }
+    (b.msgs[i].hdr.flags & UDP_BATCH_MSG_TRUNC) != 0
+}

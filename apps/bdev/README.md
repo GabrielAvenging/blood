@@ -21,7 +21,7 @@ blood build bdev.main -o target/bdev
 | `release-diff` | Diff `gen-std-sig` outputs between releases (`--old` / `--new` / `--out`) or validate a `UPGRADE.md` draft for UTF-8, NUL bytes, non-emptiness, size, private references, and unreleased tooling (`--check` / `--max-bytes`) |
 | `changelog` | Aggregate per-app `CHANGELOG.md` files into the public changelog (`--check` in CI) |
 | `receipt` | Capture and inspect build/test receipts |
-| `bench-validate`, `bench-check-receipts`, `bench-run`, `bench-cli-suite`, `bench-render-docs` | Benchmark manifest validation, execution, receipt checks, and doc rendering |
+| `bench-validate`, `bench-run`, `bench-cli-suite` | Benchmark manifest validation and execution |
 | `ab` | Run isolated, interleaved AB/BA benchmarks for two `blood` binaries |
 | `strobe` | Interleaved ABBA statistical regression benchmarking over `std.perf.stats` |
 | `gen-std-sig`, `gen-errors`, `gen-guide`, `check-examples` | Generate stdlib signature/error/guide tables and run `skills/blood/examples/` |

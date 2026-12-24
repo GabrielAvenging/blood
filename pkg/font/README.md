@@ -31,18 +31,26 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
   bitmap-only faces).
 - `hhea`, `hmtx`: version 1.0 horizontal metrics, advance widths and left side bearings (following
   `USE_MY_METRICS` on compound glyphs and returning the queried glyph's own entry on a cycle).
-- `loca`, `glyf`: TrueType simple and compound glyph bounds and unscaled outlines.
+- `loca`, `glyf`: TrueType simple and compound glyph bounds and unscaled outlines. Compound records
+  reject conflicting transform flags, point matching on the first component, and truncated
+  `WE_HAVE_INSTRUCTIONS` blocks.
 - `cmap`: version 0, formats 0, 4, 6, 12 and 14 (Unicode variation sequences), including MacRoman
-  `(1, 0)` and Windows Symbol `(3, 0)`. A valid `cmap` containing only unsupported encodings or
-  formats loads with `glyph_id` returning `.None`.
-- `kern`: version 0 format 0 kerning pairs; applies up to 64 horizontal, non-minimum,
-  non-cross-stream subtables in order, honoring additive and override subtables, 16-bit `length`
-  wrap for subtables with more than 10,920 pairs, and saturating to `i16`.
+  `(1, 0)` and Windows Symbol `(3, 0)`. Subtable offsets must start at or after the encoding-record
+  array, and format 14 UVS is retained only when a supported Unicode base subtable is selected
+  (format-14-only, Symbol-only and MacRoman-only tables return `.None` for variation selectors). A
+  valid `cmap` containing only unsupported encodings or formats loads with `glyph_id` returning
+  `.None`.
+- `kern`: version 0 (subtable version 0, format 0) kerning pairs; applies up to 64 horizontal,
+  non-minimum, non-cross-stream subtables in order, honoring additive and override subtables,
+  genuine 16-bit `length` wrap for subtables with more than 10,920 pairs
+  (`(14 + n_pairs * 6) & 0xFFFF == length`), and saturating to `i16`.
 - `OS/2`, `post`: typographic metrics (`OS/2` versions 0 through 5; `USE_TYPO_METRICS` applies on
   version 4 and newer), underline (`post` versions 1.0, 2.0, 2.5, 3.0 and 4.0) and strikeout
   values.
 - `name`: versions 0 and 1; family, subfamily, full and PostScript names, including Windows Symbol
-  `(3, 0)` UTF-16BE and MacRoman `(1, 0)`.
+  `(3, 0)` UTF-16BE and MacRoman `(1, 0)`. Validates string storage placement after the header
+  (plus version 1 `langTagCount` and language-tag record spans) and skips individual records with
+  language IDs `>= 0x8000` lacking a version 1 language-tag entry.
 - Collections (`ttcf`) and single sfnt faces; table checksum verification is available through
   `verify_checksums` (`head.checkSumAdjustment` is verified only for standalone SFNT files, not
   `ttcf` collections).
@@ -65,6 +73,13 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 - `Store.insert_collection_into` enforces an internal 256 MiB (`268_435_456` byte) aggregate
   parse-work budget across all faces in a collection (directory scans, `loca`, scanned `cmap` and
   `kern` bytes).
+- `cmap` enforces separate `4 * cmap_len` scan budgets for base and format 14 UVS candidates, plus
+  a per-format-14 `4 * subtable_len` scan ceiling across its header, selector records and
+  referenced (including shared) default and non-default maps. A base candidate exceeding the
+  remaining base budget is treated as malformed and skipped, keeping or falling back to another
+  valid supported base subtable or failing with `Error.Kind.InvalidTable` if none is selected. A
+  format 14 candidate exceeding either UVS limit is ignored so base mapping continues (and UVS is
+  retained only with a supported Unicode base).
 - `kern` scans at most 64 subtables per face.
 - `MAX_COMPOUND_DEPTH = 32`
 - `MAX_COMPOUND_COMPONENTS = 1024`

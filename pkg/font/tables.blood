@@ -582,7 +582,8 @@ priv fn parse_cmap(
     if !span_fits(4, num_sub * 8, sp_len) {
         fail Error { kind: .Truncated, at: o + 2 }
     }
-    charge_work(mut work_left, 4 + num_sub * 8, o)?
+    let header_end = 4 + num_sub * 8
+    charge_work(mut work_left, header_end, o)?
     // Keep UVS and base budgets separate so malformed format 14 records cannot starve base cmap.
     let base_budget = sp_len * 4
     let uvs_budget = sp_len * 4
@@ -598,13 +599,13 @@ priv fn parse_cmap(
         let eid = std.bytes.load_u16_be(bytes, rec + 2)
         let rel = std.bytes.load_u32_be(bytes, rec + 4).to_u64()
         if pid == 0 && eid == 5 {
-            if (uvs is .None) && rel < sp_len {
+            if (uvs is .None) && rel >= header_end && rel < sp_len {
                 uvs = parse_cmap_fmt14(bytes, o + rel, cmap_end, mut uvs_budget, mut work_left)?
             }
         } else {
             let prio = cmap_priority(pid, eid)
             if prio > best_prio {
-                if rel >= sp_len {
+                if rel < header_end || rel >= sp_len {
                     saw_malformed = true
                 } else {
                     let res = parse_cmap_subtable(
@@ -633,7 +634,12 @@ priv fn parse_cmap(
     if (best is .None) && saw_malformed {
         fail Error { kind: .InvalidTable, at: o }
     }
-    CmapData { subtable: best, encoding: best_encoding, uvs }
+    let kept_uvs: Option<UvsTable> = if (best is .Some(_)) && (best_encoding is .Unicode) {
+        uvs
+    } else {
+        .None
+    }
+    CmapData { subtable: best, encoding: best_encoding, uvs: kept_uvs }
 }
 
 priv fn unicode_to_mac_roman_high(codepoint: u32) -> Option<u32> {
@@ -870,11 +876,13 @@ priv fn cmap_lookup_uvs(face: Face, scalar: u32, vs: u32) -> Option<GlyphId> {
 /// Maps a Unicode scalar value to its glyph in the face, or `.None` when unmapped or when no
 /// supported base `cmap` subtable is present.
 ///
-/// When `variation_selector` is `.Some(vs)`, only the format 14 variation-sequence subtable is
-/// consulted (using the base `cmap` for default-UVS matches); an unmatched `(scalar, vs)` pair
-/// returns `.None` even if the base `cmap` maps `scalar`. A malformed format 14 subtable is
-/// ignored during face parsing, so variation selectors then return `.None` while base mapping
-/// keeps working.
+/// Format 14 variation-sequence subtables are retained and consulted only when a supported Unicode
+/// base `cmap` subtable is selected; format-14-only, Windows Symbol-only and MacRoman-only `cmap`
+/// tables return `.None` for variation selectors. When `variation_selector` is `.Some(vs)`, only
+/// the format 14 subtable is consulted (using the base `cmap` for default-UVS matches); an
+/// unmatched `(scalar, vs)` pair returns `.None` even if the base `cmap` maps `scalar`. A malformed
+/// or over-budget format 14 subtable is ignored during face parsing, so variation selectors then
+/// return `.None` while base mapping keeps working.
 pub fn Face.glyph_id(
     face: Face,
     scalar: u32,
@@ -894,22 +902,21 @@ pub fn Face.glyph_id(
     }
 }
 
-/// Resolves a `kern` v0 subtable's effective byte length, recovering from 16-bit `length` wrap
-/// on format 0 subtables holding more than 10,920 pairs.
+/// Resolves a `kern` v0 subtable's effective byte length, recovering from genuine 16-bit `length`
+/// wrap on version 0 format 0 subtables holding more than 10,920 pairs.
 priv fn kern_subtable_len(
     bytes: [u8],
     pos: u64,
     end: u64,
+    sub_ver: u16,
     raw_len: u64,
     fmt: u16,
-    index: u64,
-    total: u64,
 ) -> u64 {
-    if fmt == 0 && span_fits(pos, 14, end) {
+    if sub_ver == 0 && fmt == 0 && span_fits(pos, 14, end) {
         let n_pairs = std.bytes.load_u16_be(bytes, pos + 6).to_u64()
         let pairs_len = 14 + n_pairs * 6
-        if pairs_len > raw_len && span_fits(pos, pairs_len, end)
-            && (index + 1 == total || (pairs_len & 0xFFFF) == raw_len) {
+        if pairs_len > 0xFFFF && span_fits(pos, pairs_len, end)
+            && (pairs_len & 0xFFFF) == raw_len {
             return pairs_len
         }
     }
@@ -941,10 +948,11 @@ priv fn parse_kern(
         if !span_fits(pos, 6, end) {
             break
         }
+        let sub_ver = std.bytes.load_u16_be(bytes, pos)
         let raw_len = std.bytes.load_u16_be(bytes, pos + 2).to_u64()
         let cov = std.bytes.load_u16_be(bytes, pos + 4)
         let fmt = cov >> 8
-        let eff_len = kern_subtable_len(bytes, pos, end, raw_len, fmt, i, n_tables)
+        let eff_len = kern_subtable_len(bytes, pos, end, sub_ver, raw_len, fmt)
         if eff_len < 6 || !span_fits(pos, eff_len, end) {
             break
         }
@@ -952,7 +960,7 @@ priv fn parse_kern(
         let is_horiz = (cov & 1) != 0
         let is_min = (cov & 2) != 0
         let is_cross = (cov & 4) != 0
-        if fmt == 0 && is_horiz && !is_min && !is_cross && eff_len >= 14 {
+        if sub_ver == 0 && fmt == 0 && is_horiz && !is_min && !is_cross && eff_len >= 14 {
             let n_pairs = std.bytes.load_u16_be(bytes, pos + 6).to_u64()
             if n_pairs > 0 && span_fits(14, n_pairs * 6, eff_len) {
                 let pairs_off = pos + 14
@@ -986,8 +994,9 @@ priv fn parse_kern(
 
 /// Returns the horizontal kerning adjustment in font design units for `left` and `right`.
 ///
-/// Applies horizontal, non-minimum, non-cross-stream `kern` version 0 format 0 subtables in
-/// order (up to 64), honoring additive and override subtables and saturating the result to `i16`.
+/// Applies horizontal, non-minimum, non-cross-stream `kern` version 0 (subtable version 0,
+/// format 0) subtables in order (up to 64), honoring additive and override subtables and saturating
+/// the result to `i16`.
 pub fn Face.kern_advance(face: Face, left: GlyphId, right: GlyphId) -> i16 {
     let l = left.to_u32()
     let r = right.to_u32()
@@ -1000,16 +1009,16 @@ pub fn Face.kern_advance(face: Face, left: GlyphId, right: GlyphId) -> i16 {
     let bytes = face.bytes
     let o = kt.span.off.to_u64()
     let end = o + kt.span.len.to_u64()
-    let n_tables = std.bytes.load_u16_be(bytes, o + 2).to_u64()
     let count = kt.subtable_count.to_u64()
     let key = (l << 16) | r
     let pos = o + 4
     let acc: i32 = 0
     let i: u64 = 0
     while i < count {
+        let sub_ver = std.bytes.load_u16_be(bytes, pos)
         let raw_len = std.bytes.load_u16_be(bytes, pos + 2).to_u64()
         let cov = std.bytes.load_u16_be(bytes, pos + 4)
-        let eff_len = kern_subtable_len(bytes, pos, end, raw_len, cov >> 8, i, n_tables)
+        let eff_len = kern_subtable_len(bytes, pos, end, sub_ver, raw_len, cov >> 8)
         if (kt.valid_mask & (1u64 << i)) != 0 {
             let n_pairs = std.bytes.load_u16_be(bytes, pos + 6).to_u64()
             let pairs_off = pos + 14
@@ -1240,11 +1249,37 @@ priv fn name_from_table(bytes: [u8], sp: std.bytes.Span, name_id: u16) -> Option
     }
     let count = std.bytes.load_u16_be(bytes, o + 2).to_u64()
     let str_off = std.bytes.load_u16_be(bytes, o + 4).to_u64()
-    if !span_fits(6, count * 12, sp_len) || str_off > sp_len {
+    if !span_fits(6, count * 12, sp_len) {
+        return .None
+    }
+    let records_end = 6 + count * 12
+    let header_end = records_end
+    let lang_tag_count: u64 = 0
+    if version == 1 {
+        if !span_fits(records_end, 2, sp_len) {
+            return .None
+        }
+        lang_tag_count = std.bytes.load_u16_be(bytes, o + records_end).to_u64()
+        if !span_fits(records_end + 2, lang_tag_count * 4, sp_len) {
+            return .None
+        }
+        header_end = records_end + 2 + lang_tag_count * 4
+    }
+    if str_off < header_end || str_off > sp_len {
         return .None
     }
     let storage = o + str_off
     let tbl_end = o + sp_len
+    let k: u64 = 0
+    while k < lang_tag_count {
+        let lt = o + records_end + 2 + k * 4
+        let lt_len = std.bytes.load_u16_be(bytes, lt).to_u64()
+        let lt_off = std.bytes.load_u16_be(bytes, lt + 2).to_u64()
+        if lt_off > sp_len - str_off || !span_fits(storage + lt_off, lt_len, tbl_end) {
+            return .None
+        }
+        k += 1
+    }
     let best_prio: u8 = 0
     let best_off: u64 = 0
     let best_len: u64 = 0
@@ -1257,7 +1292,8 @@ priv fn name_from_table(bytes: [u8], sp: std.bytes.Span, name_id: u16) -> Option
             let pid = std.bytes.load_u16_be(bytes, rec)
             let eid = std.bytes.load_u16_be(bytes, rec + 2)
             let lid = std.bytes.load_u16_be(bytes, rec + 4)
-            let prio = name_record_priority(pid, eid, lid)
+            let lid_ok = lid < 0x8000 || lid.to_u64() - 0x8000 < lang_tag_count
+            let prio: u8 = if lid_ok { name_record_priority(pid, eid, lid) } else { 0 }
             if prio > best_prio {
                 let rlen = std.bytes.load_u16_be(bytes, rec + 8).to_u64()
                 let roff = std.bytes.load_u16_be(bytes, rec + 10).to_u64()
@@ -1280,7 +1316,11 @@ priv fn name_from_table(bytes: [u8], sp: std.bytes.Span, name_id: u16) -> Option
     }
 }
 
-/// Reads the best-matching decoded string for `name_id` from the `name` table.
+/// Reads the best-matching decoded string for `name_id` from the `name` table (versions 0 and 1).
+///
+/// Returns `.None` when the table is absent or its version-specific header, string storage offset
+/// or version 1 language-tag records are malformed. Individual records with out-of-bounds string
+/// spans or language IDs `>= 0x8000` without a version 1 language-tag entry are skipped.
 pub fn Face.name(face: Face, name_id: u16) -> Option<str> {
     match face.data.name {
         .Some(sp) => name_from_table(face.bytes, sp, name_id),

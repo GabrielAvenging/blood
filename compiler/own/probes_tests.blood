@@ -2484,9 +2484,37 @@ priv fn resolve_stateful(path: str) -> PhysResolve {
     let rp_sys_lost = rp_sys.clone()
     let lost_sig = empty_sig(0)
     lost_sig.deterministic = false
-    lost_sig.copy_lost = [0]
+    lost_sig.may_lose_copy = true
     let _ = probe_set_slot_sig(mut rp_sys_lost, "StatelessLayer", lost_sig)
     assert probe_summary(rp_sys_lost)?.copy_lost == [0]
+
+    // Per-op `op_may_lose_copy` keeps clean op 0 transient even when sibling op 1 loses copies,
+    // while a truncated vector fails closed to `may_lose_copy`.
+    let two_op_src = """
+${CAPTURE_PRE}
+priv service Two { fn read(path: str) -> str; fn copy(path: str) -> str }
+priv layer TwoLayer: Two {
+    fn read(path: str) -> str { path.clone() }
+    fn copy(path: str) -> str { path.clone() }
+}
+priv fn call_read(p: str) -> bool { provide { TwoLayer } { Two.read(p).len() > 0 } }
+priv fn call_copy(p: str) -> bool { provide { TwoLayer } { Two.copy(p).len() > 0 } }
+"""
+    let split_sig = empty_sig(0)
+    split_sig.deterministic = false
+    split_sig.may_lose_copy = true
+    split_sig.op_may_lose_copy = [false, true]
+    let tr_read = compile_probe_closed_home(two_op_src, ".call_read")?
+    let _ = probe_set_slot_sig(mut tr_read, "TwoLayer", split_sig)
+    assert probe_summary(tr_read)?.copy_lost.len() == 0
+    let tr_copy = compile_probe_closed_home(two_op_src, ".call_copy")?
+    let _ = probe_set_slot_sig(mut tr_copy, "TwoLayer", split_sig)
+    assert probe_summary(tr_copy)?.copy_lost == [0]
+    let trunc_sig = split_sig.clone()
+    trunc_sig.op_may_lose_copy = [false]
+    let tr_trunc = compile_probe_closed_home(two_op_src, ".call_read")?
+    let _ = probe_set_slot_sig(mut tr_trunc, "TwoLayer", trunc_sig)
+    assert probe_summary(tr_trunc)?.copy_lost == [0]
 
     let rp_unshared = compile_probe_closed_home(fs_src, ".resolve_phys")?
     let un_sig = empty_sig(0)
@@ -2538,6 +2566,54 @@ priv fn check_det(key: str) -> bool { apply(1) { n => Lookup.tag(0u64, key).len(
     let det_tr_sig = probe_summary(det_tr_p)?
     assert det_tr_sig.copy_lost.len() == 0
     assert det_tr_sig.transient.contains(0) && det_tr_sig.lent_only.contains(0)
+
+    // A deterministic trait impl that records `may_lose_copy = true` (e.g. via a stored `Fn` field)
+    // still fails closed; per-op `op_may_lose_copy` keeps clean sibling methods transient.
+    let dirty_impl = impl_sig.clone()
+    dirty_impl.may_lose_copy = true
+    let dirty_tr = det_tr_p.clone()
+    for si in 0..dirty_tr.env.slot.len() {
+        let row = dirty_tr.env.slot[si]
+        if row != std.u32.MAX && row.to_u64() < dirty_tr.env.sig_count()
+            && dirty_tr.env.sig_view(row.to_u64()).node is .Impl { .. }
+        {
+            dirty_tr.callees[si] = .Some(dirty_impl.clone())
+        }
+    }
+    let dirty_sig = probe_summary(dirty_tr)?
+    assert dirty_sig.copy_lost == [0] && !dirty_sig.transient.contains(0)
+
+    let tr2_src = """
+${CAPTURE_PRE}
+priv trait PairT {
+    fn clean(s: Self, k: str) -> str from {}
+    fn stash(s: Self, k: str) -> str from {}
+}
+impl PairT for u64 {
+    fn clean(s: u64, k: str) -> str { let _ = s; k.clone() }
+    fn stash(s: u64, k: str) -> str { let _ = s; k.clone() }
+}
+priv fn go_clean(k: str) -> bool { apply(1) { n => PairT.clean(0u64, k).len() > n } }
+priv fn go_stash(k: str) -> bool { apply(1) { n => PairT.stash(0u64, k).len() > n } }
+"""
+    let impl2_sig = empty_sig(0)
+    impl2_sig.deterministic = true
+    impl2_sig.may_lose_copy = true
+    impl2_sig.op_may_lose_copy = [false, true]
+    for (nm, expect_lost) in [(".go_clean", false), (".go_stash", true)] {
+        let p2 = compile_probe_closed_home(tr2_src, nm)?
+        for si in 0..p2.env.slot.len() {
+            let row = p2.env.slot[si]
+            if row != std.u32.MAX && row.to_u64() < p2.env.sig_count()
+                && p2.env.sig_view(row.to_u64()).node is .Impl { .. }
+            {
+                p2.callees[si] = .Some(impl2_sig.clone())
+            }
+        }
+        p2.env.lineages = Vec.filled(p2.env.sig_count(), dummy_sub)
+        let s2 = probe_summary(p2)?
+        assert s2.copy_lost.contains(0) == expect_lost
+    }
 }
 
 test "own issue 459 soundness: a closure that copies or stores a captured formal still keeps it" {
@@ -2592,15 +2668,46 @@ priv fn closed_wrap(key: str) -> bool needs { Store } { apply(1) { n => wrap_svc
         assert "$s_kept: $name" == "false: $name"
         assert ssig.copy_lost == [0]
     }
+    // Both shareable and non-shareable `extern service` ops marshal `str` into call-scoped scratch
+    // buffers (`CParam.CStr`), so neither records `copy_lost`; unshared sets `unshared_extern`.
     let ext_src = """
 ${CAPTURE_PRE}
 priv extern service Ext { fn intern(s: str) -> u64 = "p_ext_intern"; }
-priv fn foreign_op(key: str) -> bool needs { Ext } { apply(1) { n => Ext.intern(key) > n } }
+priv shareable extern service ShExt { fn intern(s: str) -> u64 = "p_sh_intern"; }
+priv fn foreign_unshared(key: str) -> bool needs { Ext } { Ext.intern(key) > 0 }
+priv fn foreign_shared(key: str) -> bool needs { ShExt } { ShExt.intern(key) > 0 }
 """
-    let ep = compile_probe(ext_src, ".foreign_op")?
-    assert "ext: ${ep.verdict}" == "ext: accepted"
-    let esig = probe_summary(ep)?
-    assert esig.copy_lost == [0] && !esig.transient.contains(0) && !esig.lent_only.contains(0)
+    let eu = probe_summary(compile_probe(ext_src, ".foreign_unshared")?)?
+    assert eu.copy_lost.len() == 0 && eu.unshared_extern is .Some(_)
+    let es = probe_summary(compile_probe(ext_src, ".foreign_shared")?)?
+    assert es.copy_lost.len() == 0 && es.unshared_extern is .None
+
+    // Scalar-returning open service ops and `fails`-only ops holding text are excluded from
+    // `transient` and record `copy_lost`, both directly and inside closures.
+    let sf_src = """
+${CAPTURE_PRE}
+priv service SinkSvc { fn put(s: str) }
+priv service CheckSvc { fn go(s: str) fails { Boom } }
+priv trait CheckTr { fn go(c: Self, s: str) fails { Boom } }
+priv fn put_dir(key: str) needs { SinkSvc } { SinkSvc.put(key) }
+priv fn put_cl(key: str) -> bool needs { SinkSvc } { apply(1) { _ => SinkSvc.put(key); true } }
+priv fn chk_svc(key: str) -> bool needs { CheckSvc } {
+    apply(1) { _ => try { CheckSvc.go(key)?; true } catch { Boom { .. } => false } }
+}
+priv fn chk_tr<C: CheckTr>(c: C, key: str) -> bool {
+    apply(1) { _ => try { CheckTr.go(c, key)?; true } catch { Boom { .. } => false } }
+}
+"""
+    for nm in [".put_dir", ".put_cl", ".chk_svc"] {
+        let p = compile_probe(sf_src, nm)?
+        assert "$nm: ${p.verdict}" == "$nm: accepted"
+        let s = probe_summary(p)?
+        assert s.copy_lost == [0] && !s.transient.contains(0)
+    }
+    let ct_p = compile_probe(sf_src, ".chk_tr")?
+    assert "chk_tr: ${ct_p.verdict}" == "chk_tr: accepted"
+    let ct_s = probe_summary(ct_p)?
+    assert ct_s.copy_lost.contains(1) && !ct_s.transient.contains(1)
 
     // Open trait `Callee.Op` returning `str` discarded inside a closure or wrapper is kept.
     let tr_src = """
@@ -2661,6 +2768,11 @@ priv fn chan_send_ptr<T>(ptr: u64, move item: T) -> SendRes<T> {
 pub fn chan_send<T>(ch: FakeChan<T>, move item: T) -> SendRes<T> {
     chan_send_ptr<T>(ch.ptr, move item)
 }
+@interior_mut
+pub struct CellStr { pub s: str }
+pub fn stash_view_sync<T>(addr: u64, x: view T) {
+    std.rt.cell_store_at<view T>(addr, move x)
+}
 namespace p
 priv fn stash(m: std.sync.FakeMutex<std.Vec<str>>, key: str) -> str {
     std.sync.mutex_with(m) { mut xs => std.Vec.push<str>(mut xs, key.clone()) }
@@ -2682,6 +2794,34 @@ priv fn cap_chan(dummy: str, ch: std.sync.FakeChan<str>) -> bool {
 }
 priv fn cap_shared(dummy: str, sh: std.sync.FakeShared<str>) -> bool {
     apply(1) { _ => dummy.len() > 0 && sh.ptr > 0 }
+}
+priv fn stash_move(m: std.sync.FakeMutex<std.Vec<str>>, move s: str, d: str) -> u64 {
+    std.sync.mutex_with(m) { mut xs => std.Vec.push<str>(mut xs, s.clone()) }
+    d.len()
+}
+priv fn stash_move_caller(m: std.sync.FakeMutex<std.Vec<str>>, key: str) -> u64 {
+    stash_move(m, key.clone(), key)
+}
+priv fn stash_chan_str(ch: std.sync.FakeChan<str>, move s: str) {
+    let t = s
+    let _ = std.sync.chan_send<str>(ch, move t)
+}
+priv fn stash_move_vec(ch: std.sync.FakeChan<std.Vec<str>>, move v: std.Vec<str>) {
+    let _ = std.sync.chan_send<std.Vec<str>>(ch, move v)
+}
+priv struct TextWrap { pub s: str }
+priv fn wrap_move_str(move text: str) -> TextWrap { TextWrap { s: text } }
+priv fn cap_view_pair<T>(p: view (str, T), n: u64) -> bool {
+    apply(n) { k => p.0.len() > k }
+}
+priv fn cap_slice_pair<T>(xs: [(str, T)], n: u64) -> bool {
+    apply(n) { k => xs.len() > k }
+}
+priv fn cap_view_mux(m: view std.sync.FakeMutex<std.Vec<str>>) -> bool {
+    apply(1) { n => m.addr > n }
+}
+priv fn cap_vec_mux(ms: std.Vec<std.sync.CellStr>) -> bool {
+    apply(1) { n => std.Vec.len<std.sync.CellStr>(ms) > n }
 }
 """
     let mw_p = compile_probe_closed(sync_src, ".mutex_with")?
@@ -2705,6 +2845,74 @@ priv fn cap_shared(dummy: str, sh: std.sync.FakeShared<str>) -> bool {
     let wc_sig = probe_summary(wc_p)?
     assert !wc_sig.transient.contains(1) && !wc_sig.lent_only.contains(1)
     assert probe_actual(compile_probe_closed(sync_src, ".bad_chan")?) == "view_escapes"
+
+    // Monomorphic `move` text formals and `use_loan[site]` propagate `copy_lost`, while
+    // returning a moved `str` without a hidden sink preserves `transient`.
+    let sm_p = compile_probe_closed(sync_src, ".stash_move")?
+    assert "sm: ${sm_p.verdict}" == "sm: accepted"
+    let sm_sig = probe_summary(sm_p)?
+    assert sm_sig.copy_lost.contains(1) && !sm_sig.transient.contains(1)
+    let smc_p = compile_probe_closed(sync_src, ".stash_move_caller")?
+    assert "smc: ${smc_p.verdict}" == "smc: accepted"
+    let smc_sig = probe_summary(smc_p)?
+    assert !smc_sig.transient.contains(1) && !smc_sig.lent_only.contains(1)
+    let scs_p = compile_probe_closed(sync_src, ".stash_chan_str")?
+    assert "scs: ${scs_p.verdict}" == "scs: accepted"
+    let scs_sig = probe_summary(scs_p)?
+    assert scs_sig.copy_lost.contains(1) && !scs_sig.transient.contains(1)
+    let smv_p = compile_probe_closed(sync_src, ".stash_move_vec")?
+    assert "smv: ${smv_p.verdict}" == "smv: accepted"
+    let smv_sig = probe_summary(smv_p)?
+    assert smv_sig.copy_lost.contains(1) && !smv_sig.transient.contains(1)
+    let wm_p = compile_probe_closed(sync_src, ".wrap_move_str")?
+    assert "wm: ${wm_p.verdict}" == "wm: accepted"
+    let wm_str = probe_summary(wm_p)?
+    assert wm_str.copy_lost.len() == 0 && wm_str.transient.contains(0)
+
+    // `view T` participates in `copy_lost`, and `sg_is_tracked_view_text` rejects type params and
+    // interior-mut / linear handles hidden behind `view`, slice, or `buf`/`Vec`.
+    let sv_p = compile_probe_closed(sync_src, ".stash_view_sync")?
+    assert "sv: ${sv_p.verdict}" == "sv: accepted"
+    assert probe_summary(sv_p)?.copy_lost.contains(1)
+    for nm in [".cap_view_pair", ".cap_slice_pair", ".cap_view_mux", ".cap_vec_mux"] {
+        let p = compile_probe_closed(sync_src, nm)?
+        assert "$nm: ${p.verdict}" == "$nm: accepted"
+        let d = build_body_domains_with(p.cfg, p.env, p.callees)?
+        assert !sg_is_tracked_view_text(p.cfg, p.env, d, p.cfg.locals.rows[0].ty)
+    }
+
+    // Composites mixing `Task` and `T` still propagate `copy_lost` on `T`, while
+    // `atomic_into_inner` on `Task<T, E>` keeps `Task.join` transient.
+    let task_comp_src = """
+namespace std
+pub trait Discard {}
+pub trait Clone {}
+pub trait Copy {}
+namespace std.rt
+pub fn cell_store_at<T: ?Discard>(addr: u64, move val: T) = @intrinsic("cell_store_at")
+pub fn cell_load_at<T: ?Discard>(addr: u64) -> T = @intrinsic("cell_load_at")
+namespace std.tasks
+@derive(Copy) pub struct NoError {}
+pub struct TaskInner<T, E> { pub cell: u64, pub out: std.Option<T> }
+pub linear struct Task<T, E> { priv inner: TaskInner<T, E> }
+priv fn task_unwrap<T, E>(move t: Task<T, E>) -> TaskInner<T, E> = @intrinsic("atomic_into_inner")
+pub fn join_ok<T>(move t: Task<T, NoError>) -> T {
+    let d = task_unwrap<T, NoError>(move t)
+    match d.out {
+        std.Option.Some { value: v } => v
+        std.Option.None => std.rt.cell_load_at<T>(d.cell)
+    }
+}
+pub fn stash_pair<T>(addr: u64, move p: (std.Option<Task<u64, NoError>>, T)) {
+    std.rt.cell_store_at<(std.Option<Task<u64, NoError>>, T)>(addr, move p)
+}
+"""
+    let tp = compile_probe_closed_home(task_comp_src, ".stash_pair")?
+    assert "task_pair: ${tp.verdict}" == "task_pair: accepted"
+    assert probe_summary(tp)?.copy_lost.contains(1)
+    let tj = compile_probe_closed_home(task_comp_src, ".join_ok")?
+    assert "task_join: ${tj.verdict}" == "task_join: accepted"
+    assert probe_summary(tj)?.transient.contains(0)
 
     // Non-`has_str` `.View` captures (`Channel<str>`, `Shared<str>`, and closures) stay kept even
     // when a sibling `str` triggers `sg_captures_view_text`.
@@ -2798,19 +3006,23 @@ priv fn add(key: str, mut out: buf<str>) -> bool { apply(1) { n => mark(key, n, 
     let key_uid = cl_caps[0]
     let d0 = build_body_domains_with(base.cfg, base.env, base.callees)?
     let cl0 = base.cfg.closures.rows[0].clone()
-    assert sg_captures_kept(base.cfg, d0, cl_caps, cl0, []) is .None
-    assert sg_captures_kept(base.cfg, d0, cl_caps, cl0, [1]) is .None
+    assert sg_captures_kept(base.cfg, base.env, d0, cl_caps, cl0, []) is .None
+    assert sg_captures_kept(base.cfg, base.env, d0, cl_caps, cl0, [1]) is .None
     let cl_long = cl0.clone()
     cl_long.captures.push(blood.Ordinal.of(0))
-    assert sg_captures_kept(base.cfg, d0, cl_caps, cl_long, [0]) is .None
+    assert sg_captures_kept(base.cfg, base.env, d0, cl_caps, cl_long, [0]) is .None
     let cl_mode_len = cl0.clone()
     cl_mode_len.capture_modes = [.View]
-    assert sg_captures_kept(base.cfg, d0, cl_caps, cl_mode_len, [0]) is .None
+    assert sg_captures_kept(base.cfg, base.env, d0, cl_caps, cl_mode_len, [0]) is .None
+    // Empty `capture_modes` defaults to `.View` in `check_closure_input_ordered`, rejecting `.Mut`.
+    let cl_empty_modes = cl0.clone()
+    cl_empty_modes.capture_modes = []
+    assert sg_captures_kept(base.cfg, base.env, d0, cl_caps, cl_empty_modes, [0]) is .None
     let bad_modes: [blood.Binder; 2] = [.Mut, .Move]
     for bm in bad_modes {
         let cl_bm = cl0.clone()
         cl_bm.capture_modes = [bm, .Mut]
-        assert sg_captures_kept(base.cfg, d0, cl_caps, cl_bm, [0]) is .None
+        assert sg_captures_kept(base.cfg, base.env, d0, cl_caps, cl_bm, [0]) is .None
     }
     let bad_uses: [blood.cfg.Use; 3] = [.Move, .Copy, .Value]
     for how in bad_uses {
@@ -2819,7 +3031,7 @@ priv fn add(key: str, mut out: buf<str>) -> bool { apply(1) { n => mark(key, n, 
         site.how = how
         blood.put(mut mut_p.cfg.uses, key_uid, site)?
         let dm = build_body_domains_with(mut_p.cfg, mut_p.env, mut_p.callees)?
-        assert sg_captures_kept(mut_p.cfg, dm, cl_caps, cl0, [0]) is .None
+        assert sg_captures_kept(mut_p.cfg, mut_p.env, dm, cl_caps, cl0, [0]) is .None
         let sig_m = probe_summary(mut_p)?
         assert !sig_m.transient.contains(0) && !sig_m.lent_only.contains(0)
     }
@@ -2838,6 +3050,11 @@ priv fn add(key: str, mut out: buf<str>) -> bool { apply(1) { n => mark(key, n, 
     bad_oracle.closure_kept.insert(blood.Ordinal.index(cl_dst), [cl_caps[1]])
     let loc_sig = summarize_body(loc_p.cfg, loc_p.env, d0, ml, fl, bad_oracle, [])?
     assert !loc_sig.transient.contains(0) && !loc_sig.lent_only.contains(0)
+    // Draining `g.closures` after building a root oracle fails closed (`!closures_from_owner`).
+    let drained_cfg = base.cfg.clone()
+    drained_cfg.closures = blood.Column.new()
+    let drained_sig = summarize_body(drained_cfg, base.env, d0, ml, fl, bad_oracle, [])?
+    assert !drained_sig.transient.contains(0) && !drained_sig.lent_only.contains(0)
 
     let step_p = base.clone()
     let sp_id = step_p.cfg.use_site(key_uid).place

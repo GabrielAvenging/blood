@@ -58,6 +58,7 @@ Name tuned kernels by their behavior. Keep public APIs free of `_fast`. When tun
 | `csv.parse_csv` | `csv.parse_row` |
 | `tls.hs_client` | `tls.Handshake.client` |
 | `image.Value` when the thing is an image | `image.Image` |
+| `html.SafeHtml`, `ReloadSafe` *(redundant `Safe`)* | `html.Html` + `raw_trusted`, `Reloadable` *(target)* |
 
 An error variant names the condition: `.Closed`, `.Timeout`, `.InvalidHeader`. Never `.ClosedError`. Always spell out `Error` on error type names, never `*Err` (`.Err` is only for `Result`). Use a flat `enum Error` when variants share no metadata; otherwise use `struct Error` starting with `kind: Error.Kind` plus whichever standard fields apply, in order (`at`, `line`, `column`, `message`), unifying `ErrorKind` and codec `Fault` *(locked target)*.
 
@@ -67,7 +68,7 @@ A companion is a declaration that belongs to one other type. Name a new companio
 with one more dot per nesting level; type, layer, and service names are `UpperCamelCase`, while
 functions, fields, and constants keep their own case (`Timebase.new`). Never concatenate the owner
 into the leaf (`OwnerError`, `ParticleSoAView`). Sample subordinate names are `Tree.Iter<T>`, `Token.Kind`,
-`Error.Kind`, `Client.Request`, `Client.Config`, `Query.Builder`, and `Parse.Options`. Segment case shows structure: `http.Client.Request` lives in `package http` under `Client` (avoiding `http.client.Client`); lowercase `http.client.Request` is a separate child namespace or package. This applies to `struct`, `enum`, `layer`, and companion `service` declarations (`layer ApiTodos.App`, `std.sys.Signals.TestControl`), not traits or refinements. Top-level services keep their own name; implementations follow [Service layer names](#service-layer-names). Package contracts (`sql.Error`, `csv.Options`, `http.Config`)
+`Error.Kind`, `Client.Request`, `Client.Config`, `Query.Builder`, and `Parse.Options`. Segment case shows structure: `http.Client.Request` lives in `package http` under `Client` (avoiding `http.client.Client`); lowercase `http.client.Request` is a separate child namespace or package. This applies to `struct`, `enum`, `layer`, and companion `service` declarations (`std.sys.Signals.TestControl`), and a `trait` may own companions such as `{Trait}.Attrs` (not refinements, `fn`, or `layer`). Never invent a dummy owner type solely to group unrelated names. Top-level services keep their own name; implementations follow [Service layer names](#service-layer-names). Package contracts (`sql.Error`, `csv.Options`, `http.Config`)
 keep bare names in new and existing packages, as do typed identifiers (`TyId`, `ArgId`, `DefId`,
 `NodeId`). A companion must not reuse an owner's enum variant name (`Owner.Variant`), or it shadows qualified variant lookup.
 
@@ -75,10 +76,17 @@ Generated companions follow the same form. `@deriver` outputs of kind `fn`, `str
 and `impl` may declare dotted patterns (`{T}.Companion`); `const` stays single-segment. A `@deriver` may
 target a service (its `{op}` patterns expand per operation), but `service` is not an output kind. Live
 examples: `@derive(sql.Table)` emits `User.Cols`, `@derive(sql.Params)` emits `PairParams.Slots`, and
-`@derive(http.Api)` emits `ApiTodos.Routes`, `ApiTodos.Route`, `ApiTodos.Url` and `layer ApiTodos.App`.
-Generated adapters such as `layer ApiTodos.App` use the derive target (`ApiTodos`) as owner even though
-they implement another service (`http.App`). `@derive(std.SoA)` emits `Particle.SoA`,
-`Particle.SoA.View`, `Particle.SoA.Ref` and `Particle.SoA.Iter`.
+`@derive(http.Api)` emits `ApiTodos.Routes`, `ApiTodos.Route`, `ApiTodos.Url` and `layer ApiTodos.App` today *(target: nested under `ApiTodos.Http.*` below)*.
+Generated adapters use the derive target (`ApiTodos`) as owner even though they implement another service (`http.App`). `@derive(std.SoA)` emits `Particle.SoA`, `Particle.SoA.View`, `Particle.SoA.Ref` and `Particle.SoA.Iter`.
+
+### Derive and attribute naming
+
+Locked target for `@derive` and `service` DSLs (existing derives migrate without shims; `@http.get` and `@std.Json` show the live split until multi-owner field attributes land):
+
+- **Tag casing:** `UpperCamel` for the derived trait itself (`@std.Json`, `@sql.Table`, `@cli.Command`, `@http.Api`, `@mcp.Api`). Lowercase `snake_case` for verb, member, and parameter tags whenever a member is its own part (`@http.get`, `@http.header`, `@mcp.tool`, `@sql.column` shared across `Table`/`Row`/`Patch`, `@cli.arg`, `@config.key`). Reuse the capital trait tag for format-only derives with no separate part (`@std.Json`, `@std.Name`, `@http.Query`).
+- **Shared keys:** `name:` (first positional argument where unambiguous, e.g. `@sql.Table("users")`, `@sql.column("email_addr")`, `@std.Name("GET")`), `case:` and `field_case:` with enum variants such as `.CamelCase` (replacing `rename_all` / `rename_all_fields`), `description:` defaulting to `///` doc comments (replacing `help` / `about` / `summary`), `alias:`, `skip`, bare boolean flags, and bare `@std.Default` on enum variants. Keep `short:`/`long:` for CLI flags and `env:` for environment variables.
+- **Schema structs:** name attribute-schema structs `{Trait}.Attrs` (e.g. `std.Json.Attrs`, `sql.Table.Attrs`, `http.Api.Attrs`), replacing `<Trait>Attrs` and `std.json.Attrs`.
+- **Stacked service derives:** nest every protocol derive's generated companions under `{T}.{Protocol}.*` with an emitted owner `struct {T}.{Protocol} {}` (preserving visibility on `priv` services): `Todos.Http.{App,Client,Routes,Route,Url,handle,contract}`, `Todos.Mcp.{App,Client,tools,handle}`. Multiple protocol derives then stack on one `service` with zero collisions.
 
 ## 3. Ownership & Conversion Matrix
 
@@ -219,11 +227,12 @@ Today `Vec.find` returns `.None`, `std.text.find`/`Map.find` fail `NotFound`, an
 
 | Form | Rule |
 |---|---|
-| `_opt` | Forbidden *(target)*. Optionality belongs to the operation's contract. |
+| `_opt` | Forbidden *(target)*. Optionality belongs to the contract; conditional setters that skip `.None` use `*_if_some`. |
 | `_or` | No operation-specific variants. Use `Option.unwrap_or(value)` for eager defaults. |
 | `_or_else` | Use `Option.unwrap_or_else(f)` for lazy defaults. |
 | `??` | Supply a fallback for a failing expression: `m.get(k) ?? fallback` today, `m.require(k) ?? fallback` *(target)*. |
 | `try_*` | Reserve for immediate attempts that never block or grow/allocate (`try_with`, `try_send`, `try_recv`, `Vec.try_push`). Today `Vec.try_pop` returns `Option`. |
+| `_strict` | Fallible twin of an already-safe, fail-closed default (never `try_*` or `_checked`; omit when no fail-closed twin exists). |
 
 A failed `try_send` must preserve an unsent owned payload. Never use `try_parse` merely because parsing can fail.
 
@@ -289,7 +298,7 @@ Ordinary service implementations use the dotted `Service.Impl` form, both parts 
 
 - `.Live` — the production implementation backed by real resources (e.g. OS/network).
 - `.Memory` — the in-memory implementation.
-- Other suffixes name behavior: `.None` (no-op default), `.TestControl` (test hook), `.Fixed`, `.Test`, `.Sim`, `.Null`, `.Empty`, `.Stub`, `.Retry`.
+- Other suffixes name behavior: `.None` (no-op default), `.Denied` (actively refuses, e.g. `std.sys.Caps.Denied`), `.TestControl` (test hook), `.Fixed`, `.Test`, `.Sim`, `.Null`, `.Empty`, `.Stub`, `.Retry`.
 
 A bundle such as `std.sys.Host` groups layers under one name; provide a single-service layer bare (`provide { std.sys.Clock.Fixed }`).
 
@@ -341,6 +350,7 @@ Every operation follows one fixed grammar. Omit unused slots.
 | 5 | `s.trim()` copies; `bytes.view_span`, `std.bytes.of_str`, bare `active()` | `trimmed()`, `slice_in(span)`, `from_*`, `is_active()` | The word says what you get. |
 | 6 | Copying `as_str` (6 byte-backed + 3 enum labels), `as_str_view` | Rename to `to_str`; borrow `as_str` on `json.Value`/`msgpack.Value` (and proven UTF-8 once `[u8] -> view str` lands) | `as_*` borrows only. |
 | 7 | `std.json.Bad`, `cap()`, 6 `Vec.*_linear` wrappers, 5 public `*Ctx`, flat `ClientRequest`/`ErrorKind`/`Fault` | `std.json.Error`, `capacity()`, ordinary `Vec` methods, `*Context`, `Client.Request`, `Error { kind: Error.Kind, .. }` | One canonical shape. |
+| 8 | `Safe*` prefixes, `<Trait>Attrs` / `std.json.Attrs`, `rename`/`rename_all`/`text`/`help`/`summary`, bare `http.Api` outputs, `std.Pinned` | Bare safe names + `raw_trusted`, `{Trait}.Attrs`, `name`/`case`/`description`, `{T}.{Protocol}.*`, `@thread_pinned` | Safety by default; one DSL shape. |
 
 Update `docs/blood-style.md` alongside these APIs so examples teach the same rules as the compiler.
 

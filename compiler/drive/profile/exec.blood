@@ -189,15 +189,11 @@ priv struct ProfPerfAttempt {
     note: str,
 }
 
-/// Lowercase marker embedded by `prof_perf_paranoid_hint` once the `--all-user` ladder ran.
-priv const PROFILE_PERF_TRIED_USER_MARKER: str = "tried --all-user"
-
 /// Whether a Linux `prof_collect_samples` failure looks like `perf record` being rejected for
 /// kernel-callchain/PMU permissions (e.g. exit 255 under `kernel.perf_event_paranoid=2`).
 priv fn prof_linux_perf_should_retry(f: ProfileFailure) -> bool {
     if f.verdict != "profiler_unavailable" { return false }
     let low = std.text.ascii_lower_str(f.reason)
-    if low.contains(PROFILE_PERF_TRIED_USER_MARKER) { return false }
     if !low.contains("perf record") { return false }
     low.contains("status 255")
         || low.contains("permission")
@@ -297,12 +293,32 @@ priv fn prof_perf_split_flat_script(text: str) -> str {
     out
 }
 
-priv fn prof_perf_paranoid_hint(err_msg: str, paranoid: str, perf_inst: str) -> str {
+/// Whether a Linux `perf` exhaustion hint may recommend `--sampler=sigprof`.
+@derive(Copy, Eq)
+priv enum ProfSigprofHint {
+    Allow
+    ForbidCallers
+}
+
+priv fn prof_perf_paranoid_hint(
+    err_msg: str,
+    paranoid: str,
+    perf_inst: str,
+    sigprof: ProfSigprofHint,
+) -> str {
     let par_s = if paranoid != "" { " (kernel.perf_event_paranoid=$paranoid)" } else { "" }
-    let tried = "$PROFILE_PERF_TRIED_USER_MARKER --user-callchains and cpu-clock:u"
+    let tried = "tried --all-user --user-callchains and cpu-clock:u"
     let hint = "run `sudo sysctl kernel.perf_event_paranoid=1` (or `-1` for kernel stacks)"
-    let lib = "build libprof.so (`sh tools/prof/build.sh`) and set PROF_DIR=target/prof"
-    "$err_msg$par_s; $tried; $hint, $perf_inst, or $lib for --sampler=sigprof"
+    match sigprof {
+        .Allow => {
+            let lib = "build libprof.so (`sh tools/prof/build.sh`) and set PROF_DIR=target/prof"
+            "$err_msg$par_s; $tried; $hint, $perf_inst, or $lib for --sampler=sigprof"
+        }
+        .ForbidCallers => {
+            let why = "--callers requires call stacks; SIGPROF fallback is disabled"
+            "$err_msg$par_s; $tried; $hint, or $perf_inst ($why)"
+        }
+    }
 }
 
 priv fn prof_run_linux_perf_user_once(
@@ -312,42 +328,82 @@ priv fn prof_run_linux_perf_user_once(
     data_path: str,
     event: str,
     call_graph: Option<str>,
-) -> Result<ProfSampleParsed, (bool, str)> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<ProfSampleParsed, (ProfPerfFailKind, str)> needs { std.sys.Fs, std.sys.Process } {
     if !(std.os.target() is .Linux) {
-        return Result.Err((true, "perf is only supported on Linux"))
+        return .Err((.Unavailable, "perf is only supported on Linux"))
     }
     let rec_args = prof_perf_record_user_args(event, call_graph, data_path, bin, req.args)
-    match psamp_run_cmd(perf, rec_args, Option.None, 600_000_000_000u64, true) {
-        Result.Err(err) => {
-            let unavail = !prof_asm_is_efbig(err)
-            return Result.Err((unavail, prof_sample_fmt_io_error("perf record", err)))
+    match psamp_run_cmd(perf, rec_args, .None, 600_000_000_000, true) {
+        .Err(err) => {
+            let kind: ProfPerfFailKind = if prof_asm_is_efbig(err) {
+                .ToolError
+            } else {
+                .Unavailable
+            }
+            return .Err((kind, prof_sample_fmt_io_error("perf record", err)))
         }
-        Result.Ok(out) => {
-            let has_data = (psamp_lstat_regular_size(data_path) ?? 0u64) > 0u64
-            if psamp_perf_record_failure(out.status, out.stderr, has_data, req.allow_exit) is Option.Some(pair) {
-                let (unavail, msg) = pair
-                let success = out.status is std.sys.Exit.Code { code: 0u8 }
-                let detail = if unavail && (has_data || !success) {
-                    prof_perf_fmt_exit_error(out.status, out.stderr)
-                } else {
-                    msg
-                }
-                return Result.Err((unavail, detail))
+        .Ok(out) => {
+            let has_data = (psamp_lstat_regular_size(data_path) ?? 0) > 0
+            if psamp_perf_record_failure(
+                out.status, out.stderr, has_data, req.allow_exit,
+            ) is .Some((unavail, msg)) {
+                let kind: ProfPerfFailKind = if unavail { .Unavailable } else { .TargetExit }
+                return .Err((kind, msg))
             }
         }
     }
     let sc_args = psamp_perf_script_args(data_path)
-    match psamp_run_cmd(perf, sc_args, Option.None, 120_000_000_000u64, false) {
-        Result.Err(err) => Result.Err((false, prof_sample_fmt_io_error("perf script", err)))
-        Result.Ok(out) => {
-            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
-                Result.Err((false, prof_asm_fmt_exit_error("perf script", out.status, out.stderr)))
+    match psamp_run_cmd(perf, sc_args, .None, 120_000_000_000, false) {
+        .Err(err) => .Err((.ToolError, prof_sample_fmt_io_error("perf script", err)))
+        .Ok(out) => {
+            if !(out.status is std.sys.Exit.Code { code: 0 }) {
+                .Err((.ToolError, prof_asm_fmt_exit_error("perf script", out.status, out.stderr)))
             } else {
-                let script_out = if call_graph is Option.Some { out.stdout } else { prof_perf_split_flat_script(out.stdout) }
-                Result.Ok(prof_sample_parse_perf_script(script_out))
+                let script_out = if call_graph is .Some(_) {
+                    out.stdout
+                } else {
+                    prof_perf_split_flat_script(out.stdout)
+                }
+                .Ok(prof_sample_parse_perf_script(script_out))
             }
         }
     }
+}
+
+/// Ordered `--all-user` `perf record` ladder for Linux sampling retries.
+/// Omits flat (stackless) attempts when `--callers` is requested.
+priv fn prof_linux_perf_user_attempts(mode: ProfileMode, paranoid: str) -> Vec<ProfPerfAttempt> {
+    let want_callers = mode is ProfileMode.Sample { callers: .Some(_), .. }
+    let par_pfx = if paranoid != "" { "perf_event_paranoid=$paranoid: " } else { "" }
+    let n0 = "${par_pfx}retried perf record with --all-user --user-callchains"
+    let n1 = "${par_pfx}retried perf record with cpu-clock:u --all-user --user-callchains"
+    let attempts: Vec<ProfPerfAttempt> = [
+        ProfPerfAttempt {
+            event: "cycles:u",
+            call_graph: .Some("fp"),
+            note: "$n0 (kernel frames excluded)",
+        },
+        ProfPerfAttempt {
+            event: "cpu-clock:u",
+            call_graph: .Some("fp"),
+            note: "$n1 (software clock; kernel frames excluded)",
+        },
+    ]
+    if !want_callers {
+        let n2 = "${par_pfx}perf call-graph unavailable; retried with --all-user flat samples"
+        let n3 = "${par_pfx}perf hardware PMU and call-graph unavailable;"
+        attempts.push(ProfPerfAttempt {
+            event: "cycles:u",
+            call_graph: .None,
+            note: "$n2 (no call stacks)",
+        })
+        attempts.push(ProfPerfAttempt {
+            event: "cpu-clock:u",
+            call_graph: .None,
+            note: "$n3 retried with cpu-clock:u --all-user flat samples (no call stacks)",
+        })
+    }
+    attempts
 }
 
 priv fn prof_run_linux_perf_user_ladder(
@@ -358,150 +414,60 @@ priv fn prof_run_linux_perf_user_ladder(
     work_dir: str,
     paranoid: str,
 ) -> Result<(ProfSampleParsed, str, str), (bool, str)> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    let want_callers = req.mode is ProfileMode.Sample { callers: Option.Some(_), .. }
-    let par_pfx = if paranoid != "" { "perf_event_paranoid=$paranoid: " } else { "" }
-    let attempts: Vec<ProfPerfAttempt> = [
-        ProfPerfAttempt { event: "cycles:u", call_graph: Option.Some("fp"), note: "${par_pfx}retried perf record with --all-user --user-callchains (kernel frames excluded)" },
-        ProfPerfAttempt { event: "cpu-clock:u", call_graph: Option.Some("fp"), note: "${par_pfx}retried perf record with cpu-clock:u --all-user --user-callchains (software clock; kernel frames excluded)" },
-        ProfPerfAttempt { event: "cycles:u", call_graph: Option<str>.None, note: "${par_pfx}perf call-graph unavailable; retried with --all-user flat samples (no call stacks)" },
-        ProfPerfAttempt { event: "cpu-clock:u", call_graph: Option<str>.None, note: "${par_pfx}perf hardware PMU and call-graph unavailable; retried with cpu-clock:u --all-user flat samples (no call stacks)" },
-    ]
+    let attempts = prof_linux_perf_user_attempts(req.mode, paranoid)
     let active_perf = perf.clone()
     let first_err = ""
     let last_err = ""
     for i in 0..attempts.len() {
-        if want_callers && attempts[i].call_graph is Option.None { continue }
         let data_path = "$work_dir/perf-user-$i.data"
-        let res = prof_run_linux_perf_user_once(active_perf, bin, req, data_path, attempts[i].event, attempts[i].call_graph)
-        if i == 0u64 {
+        let att = attempts[i].clone()
+        let res = prof_run_linux_perf_user_once(
+            active_perf, bin, req, data_path, att.event, att.call_graph,
+        )
+        if i == 0 {
             let swap_to: Option<str> = match res {
-                Result.Err(pair) => if psamp_is_perf_kernel_mismatch(active_perf, pair.0, pair.1) {
+                .Err((kind, msg)) => if psamp_is_perf_kernel_mismatch(
+                    active_perf, kind is .Unavailable, msg,
+                ) {
                     match psamp_find_linux_tools_perf(tools_root) {
-                        Option.Some(alt) if alt != active_perf => Option.Some(alt)
-                        _ => Option<str>.None
+                        .Some(alt) if alt != active_perf => .Some(alt)
+                        _ => .None
                     }
-                } else { Option<str>.None }
-                Result.Ok(_) => Option<str>.None
+                } else { .None }
+                .Ok(_) => .None
             }
-            if swap_to is Option.Some(alt) {
+            if swap_to is .Some(alt) {
                 active_perf = alt.clone()
-                res = prof_run_linux_perf_user_once(active_perf, bin, req, "$work_dir/perf-user-0-alt.data", attempts[i].event, attempts[i].call_graph)
+                let alt_path = "$work_dir/perf-user-0-alt.data"
+                res = prof_run_linux_perf_user_once(
+                    active_perf, bin, req, alt_path, att.event, att.call_graph,
+                )
             }
         }
         match res {
-            Result.Ok(p) => {
-                if i == 0 && p.total_samples > 0 && p.multi_frame_samples == 0 {
+            .Ok(p) => {
+                let chosen = if i == 0 && p.total_samples > 0 && p.multi_frame_samples == 0 {
                     let dw_path = "$work_dir/perf-user-dwarf.data"
-                    let dw_cg = Option.Some("dwarf,8192")
-                    match prof_run_linux_perf_user_once(
-                        active_perf, bin, req, dw_path, attempts[i].event, dw_cg,
-                    ) {
-                        Result.Ok(p_dw) => {
-                            if p_dw.multi_frame_samples > 0 || p_dw.total_samples > 0 {
-                                let ev = attempts[i].event.clone()
-                                let nt = attempts[i].note.clone()
-                                return Result.Ok((p_dw, ev, nt))
-                            }
-                        }
-                        Result.Err((false, msg)) => return Result.Err((false, msg))
-                        Result.Err((true, _)) => {}
+                    let dw = prof_run_linux_perf_user_once(
+                        active_perf, bin, req, dw_path, att.event, .Some("dwarf,8192"),
+                    )
+                    match psamp_resolve_dwarf_retry(move p, move dw) {
+                        .Ok(resolved) => resolved
+                        .Err(err) => return .Err(err)
                     }
+                } else {
+                    p
                 }
-                return Result.Ok((p, attempts[i].event.clone(), attempts[i].note.clone()))
+                return .Ok((chosen, att.event.clone(), att.note.clone()))
             }
-            Result.Err(pair) => {
-                let (unavail, msg) = pair
-                if !unavail { return Result.Err((false, msg)) }
+            .Err((kind, msg)) => {
+                if !(kind is .Unavailable) { return .Err((false, msg)) }
                 if first_err == "" { first_err = msg.clone() }
                 last_err = msg
             }
         }
     }
-    Result.Err((true, if first_err != "" { first_err } else { last_err }))
-}
-
-/// Retries a permission-rejected Linux `perf` sampling run with `--all-user --user-callchains`
-/// (then `cpu-clock:u` and flat `--all-user` modes), and replaces truncated `"Error:"` failures
-/// with an actionable `perf_event_paranoid` / `libprof.so` diagnostic.
-priv fn prof_retry_linux_perf_user(
-    req: ProfileRequest,
-    bin: str,
-    cc_path: str,
-    labels: Map<str, (str, str)>,
-    sym_mode: ProfSymPathMode,
-    move prev: ProfSampleOutcome,
-) -> ProfSampleOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    let (sample_lines, sample_callers, sample_sampler, sample_folded): (bool, Option<str>, Option<str>, Option<str>) = match req.mode {
-        ProfileMode.Sample { lines, callers, sampler, folded } => (lines || callers is Option.Some, callers.clone(), sampler.clone(), folded.clone())
-        _ => (false, Option<str>.None, Option<str>.None, Option<str>.None)
-    }
-    let should_retry = if !(std.os.target() is .Linux) || prev.samples is Option.Some || (sample_sampler ?? "auto") == "sigprof" {
-        false
-    } else {
-        match prev.failure {
-            Option.Some(pf) => prof_linux_perf_should_retry(pf)
-            Option.None => false
-        }
-    }
-    if !should_retry { return move prev }
-    let Option.Some(perf) = blood.drive_core.find_host_tool("perf", blood.drive_core.ToolKind.LinuxPerf) else {
-        return move prev
-    }
-    let Option.Some(work_dir) = (try blood.drive_core.scratch_work_dir("blood-sample")).ok() else {
-        return move prev
-    }
-    defer { let _ = try { std.os.remove_all(work_dir)?; true } catch { std.os.Errno { .. } => false } }
-    let paranoid = match prof_read_file_bounded("/proc/sys/kernel/perf_event_paranoid", 64u64) {
-        Option.Some(b) => ((try b.to_str()).ok() ?? "").trim()
-        Option.None => ""
-    }
-    let notes = prev.notes.clone()
-    let (parsed, event, retry_note) = match prof_run_linux_perf_user_ladder(perf, "/usr/lib", bin, req, work_dir, paranoid.clone()) {
-        Result.Ok(triple) => triple
-        Result.Err(pair) => {
-            let (unavail, err_msg) = pair
-            if !unavail {
-                return ProfSampleOutcome {
-                    failure: Option.Some(ProfileFailure { verdict: "sample_failed", reason: err_msg }),
-                    notes,
-                }
-            }
-            let perf_inst = blood.drive_core.host_tool_install_hint_for(0u8, "perf")
-            return ProfSampleOutcome {
-                failure: Option.Some(ProfileFailure { verdict: "profiler_unavailable", reason: prof_perf_paranoid_hint(err_msg, paranoid, perf_inst) }),
-                notes,
-            }
-        }
-    }
-    notes.push(retry_note)
-    let bin_base = prof_asm_basename(bin)
-    let mapped_base = parsed.binary_loads.get_cloned_str(bin_base) ?? parsed.load_addr
-    let (mmap_pgoff, mmap_len) = parsed.binary_mmap_ranges.get_cloned_str(bin_base) ?? (0u64, 0u64)
-    let load_addr = psamp_file_elf_pie_load_addr(bin, mapped_base, mmap_pgoff, mmap_len)
-    let sym_name = "none"
-    let sym_map = Map.new<u64, Vec<ProfSymLoc>>()
-    let need_addrs = psamp_collect_target_addrs(parsed, bin_base, "perf", sample_lines)
-    if need_addrs.len() > 0u64 {
-        let (sn, sm, sw) = prof_symbolize_addrs(bin, Option.None, psamp_host_atos_arch(), load_addr, need_addrs, cc_path)
-        sym_name = sn
-        sym_map = sm
-        if sw is Option.Some(w) { notes.push("symbolizer warning: $w") }
-    }
-    prof_normalize_sample_sources(mut parsed, mut sym_map, sym_mode)
-    let eff_filter = match sample_callers { Option.Some(cs) => cs.clone(), Option.None => req.filter.clone() }
-    let (sp, folded_text) = prof_sample_aggregate(parsed, event, "perf", sym_name, sym_map, labels, bin_base, eff_filter, sample_lines, req.limit, sample_folded)
-    sp.callers_filter = move sample_callers
-    if sample_folded is Option.Some(fp) {
-        if psamp_write_folded(fp, folded_text) is Option.Some(werr) {
-            return ProfSampleOutcome {
-                samples: Option.Some(sp),
-                failure: Option.Some(ProfileFailure { verdict: "save_failed", reason: werr }),
-                notes,
-            }
-        }
-        notes.push("folded stacks written to $fp")
-    }
-    ProfSampleOutcome { samples: Option.Some(sp), failure: Option.None, notes }
+    .Err((true, if first_err != "" { first_err } else { last_err }))
 }
 
 /// Preflights Linux CPU sampler availability (`perf` or `libprof.so`) before spending a build or

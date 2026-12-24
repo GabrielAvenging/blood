@@ -16,6 +16,8 @@
 #     pkg/http/tls/, compiler/own/, or compiler/prove/.
 #   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood) and std/sys/*tls_roots*
 #     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood).
+#   - compiler/codegen/hot_sizes_tests.blood for any non-test .blood edit under compiler/, std/,
+#     or pkg/core/.
 #   - Host-input manifest entries from `tools/ci-host-test-inputs.tsv` (read from HEAD, format
 #     `test<TAB>required_os<TAB>input_roots`): selected when any changed, added, deleted, or
 #     renamed path (including non-.blood files) matches one of `input_roots`, or when
@@ -609,6 +611,25 @@ while IFS= read -r f; do
       fi
   fi
 done < "$tmp/changed"
+
+# compiler/codegen/hot_sizes_tests.blood pins 64-bit byte-size ceilings across compiler/,
+# std/meta/, and pkg/core/ (plus their transitive field types and layout rules). Scan
+# all_changed separately so pkg/core/ triggers it without joining the `set --` test roots,
+# existing per-file `case $f in` arms are never shadowed, and transitive edits cannot drift
+# past a hand-maintained subdirectory list.
+while IFS= read -r hf; do
+  case $hf in
+    *.blood|*.blood\") ;;
+    *) continue ;;
+  esac
+  if is_test_file "$hf"; then continue; fi
+  case $hf in
+    compiler/*|std/*|pkg/core/*|\"pkg/core/*)
+      pick "compiler/codegen/hot_sizes_tests.blood"
+      break
+      ;;
+  esac
+done < "$tmp/all_changed"
 
 if [ -s "$tmp/prefixes" ]; then
   sort -u "$tmp/prefixes" > "$tmp/prefixes.u"

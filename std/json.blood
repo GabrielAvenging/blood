@@ -79,11 +79,9 @@ pub enum std.json.Token {
 }
 
 /// Why `from_json` stopped: at byte `at` it wanted a value of type `expected` (a type name,
-/// or the punctuation it wanted) and found `found`. `field` is the path from the root to the
-/// failing member or element (`Option.None` at the root): plain keys join with `.`, zero-based
-/// array indices use `[i]`, and keys that are empty (when nested) or contain `.`, `[`, `]`, `"`,
-/// `\`, spaces, or ASCII control bytes (`<= 0x20` or `0x7f`) use JSON-quoted `["..."]` brackets.
-/// A standalone empty key remains `.Some("")`.
+/// or the punctuation it wanted) and found `found`. `field` holds the path from the root to
+/// the failing member or element (`Option.None` at the root); see [[std.json.Bad.path]] for the
+/// path format.
 @derive(std.Eq, std.Show)
 pub struct std.json.Bad {
     pub at: u64,
@@ -108,10 +106,15 @@ pub fn std.json.Bad.offset(b: std.json.Bad) -> u64 {
 }
 
 /// Path from the root to the failing member or element, or `.None` at the root.
-/// Plain JSON wire keys join with `.`, zero-based array indices use `[i]`, and keys requiring
-/// quoting (empty when nested, or containing `.`, `[`, `]`, `"`, `\`, spaces, or ASCII control
-/// bytes) use `["..."]` so a literal `"a.b"` key stays distinct from nested `a` then `b`.
-/// A standalone empty key remains `.Some("")`.
+/// Plain JSON wire keys join with `.` and zero-based array indices use `[i]`. Keys that are
+/// empty (when nested), longer than 256 bytes, or contain `.`, `[`, `]`, `"`, `\`, spaces, or
+/// ASCII control bytes (`<= 0x20` or `0x7f`) use JSON-quoted `["..."]` brackets so a literal
+/// `"a.b"` stays distinct from nested `a` then `b`; a standalone empty key remains `.Some("")`.
+/// Keys over 256 bytes are truncated at a UTF-8 boundary as `["<prefix>"...]`, and paths whose
+/// formatted length would exceed 4096 bytes keep the innermost suffix prefixed with `...` (at
+/// most 4099 bytes). Wrapped externally-tagged enum variants include their wire key, while a bare
+/// variant missing a required field reports that field under the enum's parent (for example
+/// `{"event":"jobStarted"}` yields `event.jobId`).
 @inline
 pub fn std.json.Bad.path(b: std.json.Bad) -> Option<str> {
     match b.field {
@@ -120,9 +123,21 @@ pub fn std.json.Bad.path(b: std.json.Bad) -> Option<str> {
     }
 }
 
-/// Whether `key` can appear bare in a formatted [[std.json.Bad.path]] without ambiguity.
+/// Maximum raw byte length of a single key segment formatted verbatim in [[std.json.Bad.path]].
+priv const JSON_PATH_MAX_SEG: u64 = 256
+
+/// Maximum formatted byte length kept before prepending `...` and dropping outer segments.
+priv const JSON_PATH_MAX_LEN: u64 = 4096
+
+/// Formatted segment representing a nested empty object key (`""`).
+priv const JSON_PATH_EMPTY_SEG: str = "[\"\"]"
+
+/// Marker for truncated key segments (`["<prefix>"...]`) and omitted outer path prefixes (`...`).
+priv const JSON_PATH_ELLIPSIS: str = "..."
+
+/// Whether `key` can appear bare in [[std.json.Bad.path]] without ambiguity or truncation.
 priv fn json_path_is_plain(key: str) -> bool {
-    if key.len() == 0 { return false }
+    if key.len() == 0 || key.len() > JSON_PATH_MAX_SEG { return false }
     for i in 0..key.len() {
         let c: u8 = key.byte(i)
         if c <= ' ' || c == 0x7fu8 || c == '.' || c == '[' || c == ']' || c == '"' || c == '\\' {
@@ -132,13 +147,32 @@ priv fn json_path_is_plain(key: str) -> bool {
     true
 }
 
-/// Formats `key` as a non-empty path segment (`key` when plain, else `["<json-escaped>"]`).
+/// Formats `key` as a non-empty path segment (`key` when plain, `["<json>"]` when quoting is
+/// required, or `["<prefix>"...]` when `key.len()` exceeds [[JSON_PATH_MAX_SEG]]).
 priv fn json_path_segment(key: str) -> str {
-    if json_path_is_plain(key) {
-        key.clone()
-    } else {
-        "[".concat(std.json.encode(key)).concat("]")
+    if key.len() == 0 { return JSON_PATH_EMPTY_SEG }
+    if json_path_is_plain(key) { return key.clone() }
+    let raw: [u8] = key
+    let trunc = raw.len() > JSON_PATH_MAX_SEG
+    let slice_len = std.text.floor_char_boundary(key, JSON_PATH_MAX_SEG)
+    let part: [u8] = raw[0..slice_len]
+    let extra: u64 = if trunc { 5 } else { 2 }
+    let total = std.json.bytes_encoded_len(part) + extra
+    // Allocate via `buf.filled` intrinsic rather than `std.text.with_capacity` so `derive_json`'s
+    // `@budget(max_steps)` closure does not pull in `std.rt.buf`'s scrub-mode free-list checks.
+    let out: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let dst: [u8] = std.buf.slice_u8_mut(mut out, 0, total)
+    dst[0] = '['
+    let at: u64 = 1
+    std.json.put_str_bytes(mut dst, mut at, part)
+    if trunc {
+        dst[at] = '.'
+        dst[at + 1] = '.'
+        dst[at + 2] = '.'
+        at += 3
     }
+    dst[at] = ']'
+    json_into_str(out, total)
 }
 
 /// Formats a standalone leaf key, preserving `""` for a single top-level empty key.
@@ -146,32 +180,69 @@ priv fn json_path_leaf(key: str) -> str {
     if key.len() == 0 { "" } else { json_path_segment(key) }
 }
 
-/// Joins an already-formatted non-empty `parent` segment/path with a formatted `child` path.
-priv fn json_path_join(parent: str, child: str) -> str {
-    let out: str = parent.clone()
-    if child.len() == 0 {
-        out.push("[\"\"]")
-    } else if child.byte(0) == '[' {
-        out.push(child)
-    } else {
-        out.push(".")
-        out.push(child)
+/// Prepends an already-formatted non-empty `parent` segment or path to `field`, normalizing a
+/// standalone empty-key sentinel back to `""` and keeping the result within `JSON_PATH_MAX_LEN`
+/// (plus the 3-byte `...` prefix when truncated, even if an incoming custom `Bad.field` is longer).
+priv fn json_path_prepend(move parent: str, move field: Option<str>) -> Option<str> {
+    match move field {
+        .None => .Some(if parent == JSON_PATH_EMPTY_SEG { "" } else { parent }),
+        .Some(tail0) => {
+            let tail = if tail0.len() == 0 { JSON_PATH_EMPTY_SEG } else { tail0 }
+            let tlen = tail.len()
+            if tlen <= JSON_PATH_MAX_LEN + 3 && tail.starts_with(JSON_PATH_ELLIPSIS) {
+                return .Some(tail)
+            }
+            let bracket = tail.byte(0) == '['
+            let sep: u64 = if bracket { 0 } else { 1 }
+            let plen = parent.len()
+            if plen > JSON_PATH_MAX_LEN || tlen > JSON_PATH_MAX_LEN - plen
+                || sep > JSON_PATH_MAX_LEN - plen - tlen {
+                let start: u64 = if tlen > JSON_PATH_MAX_LEN { tlen - JSON_PATH_MAX_LEN } else { 0 }
+                while start < tlen && (tail.byte(start) & 0xc0u8) == 0x80u8 {
+                    start += 1
+                }
+                let keep = tlen - start
+                let total = 3 + keep
+                let out: buf<u8> = std.buf.filled<u8>(total, 0u8)
+                std.buf.copy_from_str(mut out, 0, JSON_PATH_ELLIPSIS, 0, 3)
+                if keep > 0 { std.buf.copy_from_str(mut out, 3, tail, start, keep) }
+                return .Some(json_into_str(out, total))
+            }
+            let total = plen + sep + tlen
+            let out: buf<u8> = std.buf.filled<u8>(total, 0u8)
+            if plen > 0 { std.buf.copy_from_str(mut out, 0, parent, 0, plen) }
+            if !bracket { std.buf.set(mut out, plen, '.') }
+            if tlen > 0 { std.buf.copy_from_str(mut out, plen + sep, tail, 0, tlen) }
+            .Some(json_into_str(out, total))
+        },
     }
-    out
+}
+
+/// Joins an already-formatted non-empty `parent` segment or path with a formatted `child` path.
+priv fn json_path_join(parent: str, child: str) -> str {
+    match json_path_prepend(parent.clone(), .Some(child.clone())) {
+        .Some(joined) => joined,
+        .None => "",
+    }
 }
 
 /// Prepends object key `key` to an inner [[std.json.Bad]] error's path.
 @cold
 priv fn json_bad_in_field(move e: std.json.Bad, key: str) -> std.json.Bad {
     let std.json.Bad { at, field, expected, found } = move e
-    let next: Option<str> = match field {
+    let next: Option<str> = match move field {
         .None => .Some(json_path_leaf(key)),
-        .Some(tail) => .Some(json_path_join(json_path_segment(key), tail)),
+        .Some(tail) => if tail.len() <= JSON_PATH_MAX_LEN + 3
+            && tail.starts_with(JSON_PATH_ELLIPSIS) {
+            .Some(tail)
+        } else {
+            json_path_prepend(json_path_segment(key), .Some(tail))
+        },
     }
     std.json.Bad { at, field: next, expected, found }
 }
 
-/// `namespace std.json` alias for [[json_bad_in_field]].
+/// `namespace std.json` alias for [[json_bad_in_field]] (required by `std/json/patch.blood`).
 @cold
 priv fn std.json.bad_in_field(move e: std.json.Bad, key: str) -> std.json.Bad {
     json_bad_in_field(move e, key)
@@ -181,12 +252,16 @@ priv fn std.json.bad_in_field(move e: std.json.Bad, key: str) -> std.json.Bad {
 @cold
 priv fn json_bad_in_index(move e: std.json.Bad, index: u64) -> std.json.Bad {
     let std.json.Bad { at, field, expected, found } = move e
-    let head = "["
-    head.push_u64(index)
-    head.push("]")
-    let next: Option<str> = match field {
-        .None => .Some(head),
-        .Some(tail) => .Some(json_path_join(head, tail)),
+    let next: Option<str> = match move field {
+        .Some(tail) if tail.len() <= JSON_PATH_MAX_LEN + 3
+            && tail.starts_with(JSON_PATH_ELLIPSIS) => .Some(tail),
+        other => {
+            let head = ""
+            head.push("[")
+            head.push_u64(index)
+            head.push("]")
+            json_path_prepend(head, move other)
+        },
     }
     std.json.Bad { at, field: next, expected, found }
 }

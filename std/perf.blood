@@ -148,12 +148,18 @@ priv struct PerfScaledCount {
     time_running: u64,
 }
 
-/// 40-byte atomic group read filled by `read(2)` on a `PERF_FORMAT_GROUP` leader fd (up to 4 events).
+/// Maximum number of events stored in `PerfGroup.vals`.
+priv const PERF_GROUP_SLOTS: u8 = 4u8
+
+/// 56-byte atomic group read filled by `read(2)` on a leader fd opened with
+/// `PERF_FORMAT_GROUP | PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING`.
 @derive(Copy)
 @repr(C, nopad)
 priv struct PerfGroup {
-    nr: u64,
-    vals: [u64; 4],
+    priv nr: u64,
+    priv time_enabled: u64,
+    priv time_running: u64,
+    priv vals: [u64; 4],
 }
 
 /// Stack buffer for `/proc/self/statm` so `rss_bytes` allocates zero heap memory.
@@ -831,6 +837,31 @@ priv fn scale_perf_delta(after: Option<PerfScaledCount>, before: Option<PerfScal
     }
 }
 
+/// Scales a single cumulative `perf_event_open` counter reading by `time_enabled / time_running`.
+/// Returns `None` when never scheduled (`time_running == 0`) or when scaling overflows `u64`.
+@overflow(trap)
+priv fn scale_perf_value(raw: u64, time_enabled: u64, time_running: u64) -> Option<u64> {
+    let cur = PerfScaledCount { value: raw, time_enabled, time_running }
+    let zero = PerfScaledCount { value: 0u64, time_enabled: 0u64, time_running: 0u64 }
+    scale_perf_delta(Option.Some(cur), Option.Some(zero))
+}
+
+@overflow(trap)
+priv fn scale_perf_opt(raw: Option<u64>, time_enabled: u64, time_running: u64) -> Option<u64> {
+    match raw {
+        .Some(v) => scale_perf_value(v, time_enabled, time_running)
+        .None => Option.None
+    }
+}
+
+@overflow(trap)
+priv fn perf_read_scaled_value_opt(fd: i32) -> Option<u64> {
+    match perf_read_scaled_opt(fd) {
+        .Some(c) => scale_perf_value(c.value, c.time_enabled, c.time_running)
+        .None => Option.None
+    }
+}
+
 @overflow(trap)
 priv fn perf_read_group_raw(fd: i32, mut grp: PerfGroup, want: u64) -> i64 {
     if !std.os.linux() { return -1i64 }
@@ -881,10 +912,10 @@ priv fn diff_rss_i64(after: Option<u64>, before: Option<u64>) -> Option<i64> {
 }
 
 /// Snapshot or delta of user-space hardware performance counters.
-/// Every unavailable counter is `Option.None` — never a fake `0`.
-/// `HwCounters.read` (including `Span.end_with` and `Bencher.step_hw`) intentionally leaves
-/// `time_enabled` and `time_running` as `Option.None` on all platforms; only
-/// `open_profile_{core,mem,aux}` + `snap_extended` + `HwExtended.diff` populate them.
+/// Every unavailable counter is `Option.None` - never a fake `0`.
+/// On Linux, grouped `HwCounters.open` reads (and `Span`/`Bencher.step_hw` deltas backed by them)
+/// scale counters by `time_enabled / time_running` and populate those two fields; macOS and
+/// standalone counters leave them `Option.None`.
 @derive(std.Eq, std.Show, std.Json, Copy)
 pub struct std.perf.HwSample {
     instructions: Option<u64>,
@@ -970,6 +1001,97 @@ priv fn group_slot(vals: [u64; 4], slot: u8) -> Option<u64> {
         Option.Some(vals[slot.to_u64()])
     } else {
         Option.None
+    }
+}
+
+@overflow(trap)
+priv fn perf_group_raw_sample(
+    grp: PerfGroup,
+    slot_cycles: u8,
+    slot_branch_misses: u8,
+    slot_cache_misses: u8,
+) -> std.perf.HwSample {
+    std.perf.HwSample {
+        instructions: Option.Some(grp.vals[0]),
+        cycles: group_slot(grp.vals, slot_cycles),
+        branch_misses: group_slot(grp.vals, slot_branch_misses),
+        cache_misses: group_slot(grp.vals, slot_cache_misses),
+        time_enabled: Option.Some(grp.time_enabled),
+        time_running: Option.Some(grp.time_running),
+    }
+}
+
+/// Converts a grouped `PerfGroup` reading into a multiplex-scaled `HwSample`.
+/// When `time_running == 0` or scaling overflows `u64`, affected counters become `Option.None`.
+@overflow(trap)
+priv fn perf_group_scaled_sample(
+    grp: PerfGroup,
+    slot_cycles: u8,
+    slot_branch_misses: u8,
+    slot_cache_misses: u8,
+) -> std.perf.HwSample {
+    let te = grp.time_enabled
+    let tr = grp.time_running
+    std.perf.HwSample {
+        instructions: scale_perf_value(grp.vals[0], te, tr),
+        cycles: scale_perf_opt(group_slot(grp.vals, slot_cycles), te, tr),
+        branch_misses: scale_perf_opt(group_slot(grp.vals, slot_branch_misses), te, tr),
+        cache_misses: scale_perf_opt(group_slot(grp.vals, slot_cache_misses), te, tr),
+        time_enabled: Option.Some(te),
+        time_running: Option.Some(tr),
+    }
+}
+
+@overflow(trap)
+priv fn scale_sample_slot(
+    after: Option<u64>,
+    before: Option<u64>,
+    ae: u64,
+    ar: u64,
+    be: u64,
+    br: u64,
+) -> Option<u64> {
+    match (after, before) {
+        (.Some(a), .Some(b)) => scale_perf_delta(
+            Option.Some(PerfScaledCount { value: a, time_enabled: ae, time_running: ar }),
+            Option.Some(PerfScaledCount { value: b, time_enabled: be, time_running: br }),
+        )
+        _ => Option.None
+    }
+}
+
+/// Delta between two raw grouped snapshots from `hw_read_raw_for_delta`, scaling each counter
+/// delta by `delta_enabled / delta_running`. Falls back to `HwSample.diff` when residency times
+/// are absent (already-scaled standalone counters, macOS, or inactive handles).
+@overflow(trap)
+priv fn perf_sample_diff_scaled(
+    after: std.perf.HwSample,
+    before: std.perf.HwSample,
+) -> std.perf.HwSample {
+    match (after.time_enabled, before.time_enabled, after.time_running, before.time_running) {
+        (.Some(ae), .Some(be), .Some(ar), .Some(br)) => {
+            let time_enabled = diff_opt_u64(after.time_enabled, before.time_enabled)
+            let raw_running = diff_opt_u64(after.time_running, before.time_running)
+            let time_running: Option<u64> = match (time_enabled, raw_running) {
+                (.Some(de), .Some(rdr)) => Option.Some(if rdr > de { de } else { rdr })
+                _ => raw_running
+            }
+            std.perf.HwSample {
+                instructions: scale_sample_slot(
+                    after.instructions, before.instructions, ae, ar, be, br,
+                ),
+                cycles: scale_sample_slot(after.cycles, before.cycles, ae, ar, be, br),
+                branch_misses: scale_sample_slot(
+                    after.branch_misses, before.branch_misses, ae, ar, be, br,
+                ),
+                cache_misses: scale_sample_slot(
+                    after.cache_misses, before.cache_misses, ae, ar, be, br,
+                ),
+                time_enabled,
+                time_running,
+            }
+        }
+        _ => std.perf.HwSample.diff(after, before)
     }
 }
 
@@ -1145,7 +1267,10 @@ pub fn std.perf.HwCounters.open() -> std.perf.HwCounters {
         if !std.rt.perf_self_fd_try_acquire(4u32) {
             return std.perf.HwCounters.none()
         }
-        let leader: i32 = perf_open_event(PERF_COUNT_HW_INSTRUCTIONS, -1i32, PERF_FORMAT_GROUP)
+        let fmt: u64 = PERF_FORMAT_GROUP
+            | PERF_FORMAT_TOTAL_TIME_ENABLED
+            | PERF_FORMAT_TOTAL_TIME_RUNNING
+        let leader: i32 = perf_open_event(PERF_COUNT_HW_INSTRUCTIONS, -1i32, fmt)
         if leader >= 0i32 {
             let count: u8 = 1u8
             let fd_cyc: i32 = perf_open_event(PERF_COUNT_HW_CPU_CYCLES, leader, 0u64)
@@ -1167,10 +1292,10 @@ pub fn std.perf.HwCounters.open() -> std.perf.HwCounters {
                 self_budget_fds: perf_self_fd_settle(4u32, count),
             }
         } else {
-            // Leader refused; probe remaining counters standalone so partial PMUs still report.
-            let fd_cyc: i32 = perf_open_event(PERF_COUNT_HW_CPU_CYCLES, -1i32, 0u64)
-            let fd_br: i32 = perf_open_event(PERF_COUNT_HW_BRANCH_MISSES, -1i32, 0u64)
-            let fd_cm: i32 = perf_open_event(PERF_COUNT_HW_CACHE_MISSES, -1i32, 0u64)
+            // Leader refused; probe remaining counters standalone with multiplex timing.
+            let fd_cyc: i32 = perf_open_event(PERF_COUNT_HW_CPU_CYCLES, -1i32, PERF_FORMAT_SCALED)
+            let fd_br: i32 = perf_open_event(PERF_COUNT_HW_BRANCH_MISSES, -1i32, PERF_FORMAT_SCALED)
+            let fd_cm: i32 = perf_open_event(PERF_COUNT_HW_CACHE_MISSES, -1i32, PERF_FORMAT_SCALED)
             let opened: u8 = (if fd_cyc >= 0i32 { 1u8 } else { 0u8 })
                 + (if fd_br >= 0i32 { 1u8 } else { 0u8 })
                 + (if fd_cm >= 0i32 { 1u8 } else { 0u8 })
@@ -1228,10 +1353,11 @@ pub fn std.perf.HwCounters.open_inherited() -> std.perf.HwCounters needs { std.s
     let buf: StatmBuf = StatmBuf { bytes: [0u8; 128] }
     let n: i64 = if std.os.host_cpu() is std.os.CpuArch.X86_64 { read_proc_small("/proc/cpuinfo", mut buf) } else { -1i64 }
     let fd_stlf: i32 = if n > 0i64 { match parse_stlf_cpuinfo(buf.bytes, n.to_u64()) { .Some(cfg) => perf_open_typed(PERF_TYPE_RAW, cfg, -1i32, 0u64, fl), .None => -1i32 } } else { -1i32 }
-    let fd_inst: i32 = perf_open_typed(PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS, -1i32, 0u64, fl)
-    let fd_cycles: i32 = perf_open_typed(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, -1i32, 0u64, fl)
-    let fd_branch: i32 = perf_open_typed(PERF_TYPE_HARDWARE, PERF_COUNT_HW_BRANCH_MISSES, -1i32, 0u64, fl)
-    let fd_cache: i32 = perf_open_typed(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES, -1i32, 0u64, fl)
+    let sc = PERF_FORMAT_SCALED
+    let fd_inst = perf_open_typed(PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS, -1i32, sc, fl)
+    let fd_cycles = perf_open_typed(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, -1i32, sc, fl)
+    let fd_branch = perf_open_typed(PERF_TYPE_HARDWARE, PERF_COUNT_HW_BRANCH_MISSES, -1i32, sc, fl)
+    let fd_cache = perf_open_typed(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES, -1i32, sc, fl)
     let opened: u8 = (if fd_inst >= 0i32 { 1u8 } else { 0u8 }) + (if fd_cycles >= 0i32 { 1u8 } else { 0u8 })
         + (if fd_branch >= 0i32 { 1u8 } else { 0u8 }) + (if fd_cache >= 0i32 { 1u8 } else { 0u8 })
         + (if fd_stlf >= 0i32 { 1u8 } else { 0u8 })
@@ -1363,25 +1489,62 @@ pub fn std.perf.HwCounters.available(hw: std.perf.HwCounters) -> bool {
         || hw.fd_cache_misses >= 0i32
 }
 
-/// Reads cumulative counter values; unavailable counters are `Option.None`.
-/// Intentionally leaves `time_enabled` and `time_running` as `Option.None` on all platforms
-/// (including `Span.end_with` and `Bencher.step_hw`); only `open_profile_{core,mem,aux}` +
-/// `snap_extended` + `HwExtended.diff` populate them.
+@overflow(trap)
+priv fn hw_read_group_opt(hw: std.perf.HwCounters) -> Option<PerfGroup> {
+    if hw.group_count == 0u8 || hw.group_count > PERF_GROUP_SLOTS || hw.fd_inst < 0i32 {
+        return Option.None
+    }
+    let want: u64 = (3u64 + hw.group_count.to_u64()) * 8u64
+    let grp: PerfGroup = PerfGroup {
+        nr: 0u64,
+        time_enabled: 0u64,
+        time_running: 0u64,
+        vals: [0u64; 4],
+    }
+    let n: i64 = perf_read_group_raw(hw.fd_inst, mut grp, want)
+    if n == want.to_i64() && grp.nr == hw.group_count.to_u64() {
+        Option.Some(grp)
+    } else {
+        Option.None
+    }
+}
+
+/// Reads an unscaled cumulative snapshot for grouped Linux handles so `Span` and `Bencher` can
+/// scale exact interval deltas via `perf_sample_diff_scaled`; other handles delegate to `read`.
+@overflow(trap)
+priv fn hw_read_raw_for_delta(hw: std.perf.HwCounters) -> std.perf.HwSample {
+    if hw.group_count > 0u8 && hw.fd_inst >= 0i32 {
+        match hw_read_group_opt(hw) {
+            .Some(grp) => perf_group_raw_sample(
+                grp,
+                hw.slot_cycles,
+                hw.slot_branch_misses,
+                hw.slot_cache_misses,
+            )
+            .None => std.perf.HwSample.empty()
+        }
+    } else {
+        hw.read()
+    }
+}
+
+/// Reads cumulative counter values, scaled by `time_enabled / time_running` on Linux; unavailable,
+/// unscheduled (`time_running == 0`), or overflowing counters are `Option.None`.
+/// Grouped Linux handles also populate `time_enabled` and `time_running`, and `Span` / `Bencher`
+/// compute exact interval-delta scaling for them. Standalone fallback and `open_inherited`
+/// handles scale each cumulative reading independently without those fields; use
+/// `open_profile_core` + `snap_extended` + `HwExtended.diff` for per-FD interval scaling.
 @overflow(trap)
 pub fn std.perf.HwCounters.read(hw: std.perf.HwCounters) -> std.perf.HwSample {
     if hw.group_count > 0u8 && hw.fd_inst >= 0i32 {
-        let want: u64 = (1u64 + hw.group_count.to_u64()) * 8u64
-        let grp: PerfGroup = PerfGroup { nr: 0u64, vals: [0u64; 4] }
-        let n: i64 = perf_read_group_raw(hw.fd_inst, mut grp, want)
-        if n == want.to_i64() && grp.nr == hw.group_count.to_u64() {
-            std.perf.HwSample {
-                instructions: Option.Some(grp.vals[0]),
-                cycles: group_slot(grp.vals, hw.slot_cycles),
-                branch_misses: group_slot(grp.vals, hw.slot_branch_misses),
-                cache_misses: group_slot(grp.vals, hw.slot_cache_misses),
-            }
-        } else {
-            std.perf.HwSample.empty()
+        match hw_read_group_opt(hw) {
+            .Some(grp) => perf_group_scaled_sample(
+                grp,
+                hw.slot_cycles,
+                hw.slot_branch_misses,
+                hw.slot_cache_misses,
+            )
+            .None => std.perf.HwSample.empty()
         }
     } else if hw.darwin_fp != 0u64 {
         match darwin_read_rusage_with_fp(hw.darwin_fp) {
@@ -1394,15 +1557,19 @@ pub fn std.perf.HwCounters.read(hw: std.perf.HwCounters) -> std.perf.HwSample {
                     branch_misses: Option.None,
                     cache_misses: Option.None,
                 }
-            },
-            .None => std.perf.HwSample.empty(),
+            }
+            .None => std.perf.HwSample.empty()
         }
-    } else if hw.fd_inst >= 0i32 || hw.fd_cycles >= 0i32 || hw.fd_branch_misses >= 0i32 || hw.fd_cache_misses >= 0i32 {
+    } else if hw.fd_inst >= 0i32
+        || hw.fd_cycles >= 0i32
+        || hw.fd_branch_misses >= 0i32
+        || hw.fd_cache_misses >= 0i32
+    {
         std.perf.HwSample {
-            instructions: perf_read_opt(hw.fd_inst),
-            cycles: perf_read_opt(hw.fd_cycles),
-            branch_misses: perf_read_opt(hw.fd_branch_misses),
-            cache_misses: perf_read_opt(hw.fd_cache_misses),
+            instructions: perf_read_scaled_value_opt(hw.fd_inst),
+            cycles: perf_read_scaled_value_opt(hw.fd_cycles),
+            branch_misses: perf_read_scaled_value_opt(hw.fd_branch_misses),
+            cache_misses: perf_read_scaled_value_opt(hw.fd_cache_misses),
         }
     } else {
         std.perf.HwSample.empty()
@@ -1551,8 +1718,8 @@ priv fn span_delta(move s: std.perf.Span, end_ns: u64, end_hw: Option<std.perf.H
         Option.None
     }
     let hw: std.perf.HwSample = match end_hw {
-        .Some(after) => std.perf.HwSample.diff(after, start_hw),
-        .None => std.perf.HwSample.empty(),
+        .Some(after) => perf_sample_diff_scaled(after, start_hw)
+        .None => std.perf.HwSample.empty()
     }
     std.perf.SpanDelta {
         elapsed_ns: diff_sat_u64(end_ns, start_ns),
@@ -1572,7 +1739,7 @@ pub fn std.perf.Span.begin() -> std.perf.Span {
 
 /// Starts a span seeded with a reading from `hw`. Finish with `Span.end_with(move s, hw)`.
 pub fn std.perf.Span.begin_with(hw: std.perf.HwCounters) -> std.perf.Span {
-    span_mark(Option.None, hw.read())
+    span_mark(Option.None, hw_read_raw_for_delta(hw))
 }
 
 /// Starts a span that also snapshots `rss_bytes()` at begin and end. Starts without a begin RSS
@@ -1592,7 +1759,7 @@ pub fn std.perf.Span.end(move s: std.perf.Span) -> std.perf.SpanDelta {
 /// Ends `s` started via `hw.span()`, reading `hw` for hardware counter deltas without opening FDs.
 pub fn std.perf.Span.end_with(move s: std.perf.Span, hw: std.perf.HwCounters) -> std.perf.SpanDelta {
     let end_ns: u64 = std.perf.now_ns()
-    let end_hw: std.perf.HwSample = hw.read()
+    let end_hw: std.perf.HwSample = hw_read_raw_for_delta(hw)
     span_delta(move s, end_ns, Option.Some(end_hw))
 }
 

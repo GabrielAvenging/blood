@@ -23,6 +23,14 @@ priv const BENCH_HEAP_ABS: f64 = 64.0
 priv const BENCH_WALL_FLOOR_NS: u64 = 1_000_000u64
 priv const BENCH_WALL_SUSPECT_RATIO: f64 = 1.10
 priv const BENCH_WALL_CONFIRM_RATIO: f64 = 1.12
+priv const BENCH_WALL_SEVERE_RATIO: f64 = 1.50
+priv const BENCH_WALL_MIN_SAMPLES: u64 = 3u64
+priv const BENCH_WARN_PREFIX: str = "bench: warning: "
+priv const BENCH_HW_UNAVAILABLE_COMPARE_WARN: str =
+    "bench: warning: PMU instruction counters unavailable; comparing wall time only"
+/// Warning emitted when `--hw` is requested on a host without accessible PMU counters.
+pub const BENCH_HW_UNAVAILABLE_WARN: str =
+    "bench: warning: hardware PMU counters unavailable on this host (--hw has no counters)"
 priv const BENCH_RSS_PCT: f64 = 10.0
 priv const BENCH_RSS_ABS: u64 = 4_194_304u64
 priv const BENCH_INST_ROWS: u64 = 27u64
@@ -451,8 +459,20 @@ pub fn bench_render_table(rows: Vec<BenchRow>) -> str {
 
 /// Wrap verbatim `BenchReport.to_json()` entries in a presentation-free JSON envelope.
 pub fn bench_render_json(rows: Vec<BenchRow>) -> str {
-    let items: Vec<str> = [r.raw_json.clone() for r: BenchRow in rows]
-    "{\"ok\":true,\"benchmarks\":[${std.text.join(items, ",")}]}\n"
+    bench_render_json_with_warning(rows, Option<str>.None)
+}
+
+/// Like `bench_render_json`, adding a `"warnings"` array when `warning` is `Some`.
+pub fn bench_render_json_with_warning(rows: Vec<BenchRow>, warning: Option<str>) -> str {
+    let items: Vec<str> = [r.raw_json.clone() for r in rows]
+    let joined = std.text.join(items, ",")
+    match warning {
+        .Some(w) => {
+            let ew = std.json.encode<str>(w)
+            "{\"ok\":true,\"warnings\":[$ew],\"benchmarks\":[$joined]}\n"
+        }
+        .None => "{\"ok\":true,\"benchmarks\":[$joined]}\n"
+    }
 }
 
 priv fn bench_exit_reason(status: std.sys.Exit) -> str {
@@ -639,13 +659,89 @@ priv fn bench_fmt_pct(p: f64) -> str { "${if p >= 0.0 { "+" } else { "" }}${benc
 /// Whether enough rows reported instruction counts (`insts_ok * 29 >= rows * 27`).
 priv fn bench_insts_reported(rows: u64, insts_ok: u64) -> bool { rows == 0u64 || insts_ok * BENCH_INST_TOTAL >= rows * BENCH_INST_ROWS }
 
-/// Whether both instruction readings exist, are positive, and stayed within `±1.0%`.
-priv fn bench_flat_work(cur: Option<f64>, prev: Option<f64>) -> bool {
+/// How instruction counts compare between the current row and the saved baseline row.
+@derive(Copy, Eq)
+priv enum BenchWorkState {
+    Flat
+    Moved
+    NoInsts
+}
+
+/// Inputs for the pure single-pass wall-time suspect classifier.
+@derive(Copy)
+priv struct BenchWallInput {
+    priv work: BenchWorkState
+    priv above_floor: bool
+    priv ci: Option<std.perf.RatioCi>
+}
+
+/// Single-pass wall-time suspect classification.
+@derive(Copy, Eq)
+priv enum BenchWallDecision {
+    Clean
+    SuspectFlat { priv ratio: f64, priv ci_lo: f64, priv ci_hi: f64 }
+    SuspectNoInsts { priv ratio: f64, priv ci_lo: f64, priv ci_hi: f64 }
+    SuspectSevere { priv ratio: f64, priv ci_lo: f64, priv ci_hi: f64 }
+}
+
+/// Classifies whether positive instruction counts stayed within `+/-1.0%`, moved, or are absent.
+priv fn bench_classify_work(cur: Option<f64>, prev: Option<f64>) -> BenchWorkState {
     match (cur, prev) {
-        (.Some(c), .Some(p)) =>
-            c > 0.0 && p > 0.0 && { let d = bench_pct(c, p); (if d < 0.0 { -d } else { d }) <= BENCH_INST_FLAT_PCT }
-        _ => false
+        (.Some(c), .Some(p)) if c > 0.0 && p > 0.0 => {
+            let d = bench_pct(c, p)
+            if (if d < 0.0 { -d } else { d }) <= BENCH_INST_FLAT_PCT { .Flat } else { .Moved }
+        }
+        _ => .NoInsts
     }
+}
+
+/// Pure wall-time suspect rule:
+/// - Below the 1 ms batch floor or without a CI: `Clean`.
+/// - `Flat` or `NoInsts`: flag when `ci_lo > 1.10`.
+/// - `Moved` (`|delta insts| > 1.0%`): flag only severe slowdowns (`ci_lo > 1.50`).
+priv fn bench_decide_wall(inp: BenchWallInput) -> BenchWallDecision {
+    if !inp.above_floor { return .Clean }
+    let .Some(ci) = inp.ci else { return .Clean }
+    match inp.work {
+        .Flat => if ci.ci_lo > BENCH_WALL_SUSPECT_RATIO {
+            .SuspectFlat { ratio: ci.median, ci_lo: ci.ci_lo, ci_hi: ci.ci_hi }
+        } else {
+            .Clean
+        }
+        .NoInsts => if ci.ci_lo > BENCH_WALL_SUSPECT_RATIO {
+            .SuspectNoInsts { ratio: ci.median, ci_lo: ci.ci_lo, ci_hi: ci.ci_hi }
+        } else {
+            .Clean
+        }
+        .Moved => if ci.ci_lo > BENCH_WALL_SEVERE_RATIO {
+            .SuspectSevere { ratio: ci.median, ci_lo: ci.ci_lo, ci_hi: ci.ci_hi }
+        } else {
+            .Clean
+        }
+    }
+}
+
+/// Returns a warning note when both baseline and host target triples are set and differ.
+priv fn bench_target_mismatch_note(prev_target: str, host_target: str) -> Option<str> {
+    if prev_target != "" && host_target != "" && prev_target != host_target {
+        let msg = "baseline target '$prev_target' differs from host '$host_target'"
+        Option.Some("${BENCH_WARN_PREFIX}$msg")
+    } else {
+        Option.None
+    }
+}
+
+priv fn bench_format_wall_suspect(
+    name: str,
+    ratio: f64,
+    ci_lo: f64,
+    ci_hi: f64,
+    tag: str,
+) -> str {
+    let r = bench_fmt_f64(ratio, 3u8)
+    let lo = bench_fmt_f64(ci_lo, 3u8)
+    let hi = bench_fmt_f64(ci_hi, 3u8)
+    "wall_suspect $name ratio=${r}x ci95=[$lo, $hi] ($tag)"
 }
 
 /// 1-pass deterministic `buffer_copies` regression (`>0` from `0`, else `>+0.5%` and `>= +1/iter`).
@@ -665,6 +761,14 @@ priv fn bench_rss_regressed(cur: Option<u64>, prev: Option<u64>) -> bool {
             p > 0u64 && c > p && (c - p) >= BENCH_RSS_ABS && bench_pct(c.to_f64(), p.to_f64()) > BENCH_RSS_PCT
         _ => false
     }
+}
+
+priv fn bench_positive_samples(row: BenchBaselineRow) -> u64 {
+    let count = 0u64
+    for ns in row.batch_ns {
+        if ns > 0 { count += 1 }
+    }
+    count
 }
 
 priv fn bench_median_batch_ns(row: BenchBaselineRow) -> u64 {
@@ -716,12 +820,15 @@ priv fn bench_geomean_twin(rows: [BenchBaselineRow]) -> Option<f64> {
 /// Exit codes: `0` ok/watch/lone suspect, `1` integrity/checksum/PMU failure, `2` deterministic regression.
 priv fn bench_judge_pass(rows: Vec<BenchRow>, twin: Option<Map<str, BenchTwinSample>>, cfg: BenchJudgeConfig) -> BenchVerdict {
     let prev_map = Map.new<str, BenchBaselineRow>()
+    let notes: Vec<str> = []
     if cfg.prev is .Some(pb) {
+        if bench_target_mismatch_note(pb.target, cfg.target) is .Some(warn) {
+            notes.push(warn)
+        }
         for i: u64 in 0..pb.rows.len() { prev_map.insert(pb.rows[i].name.clone(), pb.rows[i].clone()) }
     }
-    let has_sums = cfg.sums is Option.Some
+    let has_sums = cfg.sums is Option.Some(_)
     let b_rows: Vec<BenchBaselineRow> = Vec.with_capacity<BenchBaselineRow>(rows.len())
-    let notes: Vec<str> = []
     let suspects: Vec<BenchSuspect> = []
     let integrity_bad = false
     let regressed = false
@@ -772,15 +879,44 @@ priv fn bench_judge_pass(rows: Vec<BenchRow>, twin: Option<Map<str, BenchTwinSam
                     regressed = true; row_convicted = true
                 }
                 if !row_convicted {
-                    let wall_lo: Option<f64> = Option<f64>.None
-                    if bench_median_batch_ns(cur) >= BENCH_WALL_FLOOR_NS && bench_median_batch_ns(pm) >= BENCH_WALL_FLOOR_NS && bench_flat_work(cur.insts, pm.insts) {
-                        if bench_row_ratio_ci(cur, pm) is .Some(ci) {
-                            cur.ci_lo = Option<f64>.Some { value: ci.ci_lo }
-                            cur.ci_hi = Option<f64>.Some { value: ci.ci_hi }
-                            if ci.ci_lo > BENCH_WALL_SUSPECT_RATIO {
-                                wall_lo = Option<f64>.Some { value: ci.ci_lo }
-                                notes.push("wall_suspect $rname ratio=${bench_fmt_f64(ci.median, 3u8)}x ci95=[${bench_fmt_f64(ci.ci_lo, 3u8)}, ${bench_fmt_f64(ci.ci_hi, 3u8)}] (insts held)")
-                            }
+                    let above_floor = bench_median_batch_ns(cur) >= BENCH_WALL_FLOOR_NS
+                        && bench_median_batch_ns(pm) >= BENCH_WALL_FLOOR_NS
+                    let work = bench_classify_work(cur.insts, pm.insts)
+                    let enough_samples = bench_positive_samples(cur) >= BENCH_WALL_MIN_SAMPLES
+                        && bench_positive_samples(pm) >= BENCH_WALL_MIN_SAMPLES
+                    if above_floor && !enough_samples && work is .NoInsts {
+                        let min_s = BENCH_WALL_MIN_SAMPLES
+                        notes.push("wall_skip $rname insufficient samples (need >= $min_s)")
+                    }
+                    let ci_opt = if above_floor && enough_samples {
+                        bench_row_ratio_ci(cur, pm)
+                    } else {
+                        Option<std.perf.RatioCi>.None
+                    }
+                    let win = BenchWallInput { work, above_floor, ci: ci_opt }
+                    let decision = bench_decide_wall(win)
+                    if ci_opt is .Some(ci)
+                        && (work is .Flat | .NoInsts || decision is .SuspectSevere { .. })
+                    {
+                        cur.ci_lo = Option<f64>.Some { value: ci.ci_lo }
+                        cur.ci_hi = Option<f64>.Some { value: ci.ci_hi }
+                    }
+                    let wall_lo: Option<f64> = match decision {
+                        .Clean => Option<f64>.None
+                        .SuspectFlat { ratio, ci_lo, ci_hi } => {
+                            let tag = "insts held"
+                            notes.push(bench_format_wall_suspect(rname, ratio, ci_lo, ci_hi, tag))
+                            Option<f64>.Some { value: ci_lo }
+                        }
+                        .SuspectNoInsts { ratio, ci_lo, ci_hi } => {
+                            let tag = "no insts; wall-only"
+                            notes.push(bench_format_wall_suspect(rname, ratio, ci_lo, ci_hi, tag))
+                            Option<f64>.Some { value: ci_lo }
+                        }
+                        .SuspectSevere { ratio, ci_lo, ci_hi } => {
+                            let tag = "severe slowdown; insts moved"
+                            notes.push(bench_format_wall_suspect(rname, ratio, ci_lo, ci_hi, tag))
+                            Option<f64>.Some { value: ci_lo }
                         }
                     }
                     let rss_bad = bench_rss_regressed(cur.peak_rss_bytes, pm.peak_rss_bytes)
@@ -797,7 +933,12 @@ priv fn bench_judge_pass(rows: Vec<BenchRow>, twin: Option<Map<str, BenchTwinSam
         b_rows.push(cur)
     }
 
-    if cfg.check_hw_coverage && cfg.hw_available && !bench_insts_reported(rows.len(), insts_ok) {
+    if cfg.check_hw_coverage && !cfg.hw_available {
+        notes.push(BENCH_HW_UNAVAILABLE_COMPARE_WARN.clone())
+    } else if cfg.check_hw_coverage
+        && cfg.hw_available
+        && !bench_insts_reported(rows.len(), insts_ok)
+    {
         notes.push("bench: fail-closed $insts_ok/${rows.len()} rows report insts (27 of 29 required)")
         integrity_bad = true
     }
@@ -886,16 +1027,24 @@ priv fn bench_merge_three_rows(pass1: Vec<BenchBaselineRow>, pass2: Vec<BenchBas
 }
 
 /// Combine pass 1 with 2 confirmation passes over pass-1 suspect rows.
+priv fn bench_append_retry_notes(mut dst: Vec<str>, src: Vec<str>) {
+    for i in 0..src.len() {
+        let line = src[i].clone()
+        if line.starts_with(BENCH_WARN_PREFIX) && dst.contains(line) { continue }
+        dst.push(line)
+    }
+}
+
 priv fn bench_finalize_three_passes(p1: BenchVerdict, p2: BenchVerdict, p3: BenchVerdict) -> BenchVerdict {
     let notes = p1.notes.clone()
     if p2.code == 1u8 || p3.code == 1u8 {
-        for i: u64 in 0..p2.notes.len() { notes.push(p2.notes[i].clone()) }
-        for i: u64 in 0..p3.notes.len() { notes.push(p3.notes[i].clone()) }
+        bench_append_retry_notes(mut notes, p2.notes)
+        bench_append_retry_notes(mut notes, p3.notes)
         return BenchVerdict { code: 1u8, baseline: p1.baseline.clone(), suspects: [], notes }
     }
     if p2.code == BENCH_EXIT_REGRESSION || p3.code == BENCH_EXIT_REGRESSION {
-        for i: u64 in 0..p2.notes.len() { notes.push(p2.notes[i].clone()) }
-        for i: u64 in 0..p3.notes.len() { notes.push(p3.notes[i].clone()) }
+        bench_append_retry_notes(mut notes, p2.notes)
+        bench_append_retry_notes(mut notes, p3.notes)
         return BenchVerdict { code: BENCH_EXIT_REGRESSION, baseline: p1.baseline.clone(), suspects: [], notes }
     }
     let confirmed = bench_agreed_suspects(p1.suspects.view_of(), p2.suspects.view_of(), p3.suspects.view_of())

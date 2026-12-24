@@ -351,27 +351,66 @@ priv fn bench_k2_build_failed(faults: Vec<blood.drive_core.Fault>, fmt: blood.di
     render_bench_error("build_failed", "build refused\n${std.text.trim(text)}", fmt)
 }
 
+/// Selected benchmarks plus the evaluated K2 workspace head digest for saved baselines.
+priv struct BenchK2Picked {
+    priv picks: Vec<blood.runner.BenchPick>
+    priv head: str
+}
+
+/// Inputs deciding whether the driver itself emits a missing-PMU warning (outside `--compare`).
+@derive(Copy)
+priv struct BenchHwDiagReq {
+    priv hw_requested: bool
+    priv hw_available: bool
+    priv comparing: bool
+}
+
+/// Picks the workspace head digest when non-empty, falling back to the compiler image digest.
+priv fn bench_resolve_head(k2_head: str, image_head: str) -> str {
+    if k2_head != "" { k2_head.clone() } else { image_head.clone() }
+}
+
+/// Whether a probe `HwSample` shows usable instruction counting (or an unscheduled grouped read).
+priv fn bench_sample_has_insts(sample: std.perf.HwSample) -> bool {
+    sample.instructions is .Some(_)
+        || (sample.time_enabled is .Some(_) && sample.time_running == .Some(0))
+}
+
+/// Returns a warning when `--hw` is requested without `--compare` on a host with no PMU counters.
+/// (`--compare` emits its own wall-only warning inside `bench_judge_pass`.)
+priv fn bench_hw_unavailable_note(req: BenchHwDiagReq) -> Option<str> {
+    if req.hw_requested && !req.hw_available && !req.comparing {
+        Option.Some(blood.runner.BENCH_HW_UNAVAILABLE_WARN)
+    } else {
+        Option.None
+    }
+}
+
 /// Discovery on its own read-only evaluation. The session is dropped when this returns, so the
 /// driver build below opens the only live K2 cursor.
-priv fn bench_k2_picks(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, targets: Vec<str>, filter: str, mut held: Map<str, blood_core.ContentDigest>, mut prof: blood.drive_core.RunProfile) -> Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+priv fn bench_k2_picks(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, targets: Vec<str>, filter: str, mut held: Map<str, blood_core.ContentDigest>, mut prof: blood.drive_core.RunProfile) -> Result<BenchK2Picked, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let fmt = inv.format
     let read = match qv2_b2b_prepare(inv, root, mut lib, identity, inv.cmd, [], Option<Qv2Injection>.None, [], mut prof)? {
         .Ok(value) => value
-        .Err(error) => return Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered>.Err(error)
+        .Err(error) => return Result<BenchK2Picked, blood.diag.Rendered>.Err(error)
     }
     defer read.cs.close()
     held = read.observed.clone()
+    let head = prof_k2_head(read)
     if !read.cs.is_clean() {
-        return Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered>.Err(qv2_b2b_verdict(mut read, fmt, "bench"))
+        return .Err(qv2_b2b_verdict(mut read, fmt, "bench"))
     }
     try {
         let (bencher_lin, bencher_def) = match bench_k2_bencher(mut read)? {
             .Some(value) => value
-            .None => return Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered>.Err(render_bench_error("missing_std_perf", "`std.perf.Bencher` is not loaded on this branch", fmt))
+            .None => return Result<BenchK2Picked, blood.diag.Rendered>.Err(render_bench_error("missing_std_perf", "`std.perf.Bencher` is not loaded on this branch", fmt))
         }
-        bench_k2_discover(mut read, BenchK2Ask { targets: targets.clone(), filter: filter.clone(), fmt }, bencher_lin, bencher_def, root)?
+        match bench_k2_discover(mut read, BenchK2Ask { targets: targets.clone(), filter: filter.clone(), fmt }, bencher_lin, bencher_def, root)? {
+            .Ok(picks) => .Ok(BenchK2Picked { picks, head })
+            .Err(error) => .Err(error)
+        }
     } catch {
-        fault => Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt))
+        fault => Result<BenchK2Picked, blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt))
     }
 }
 
@@ -429,10 +468,12 @@ fn exec_bench_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blo
     let judge_mode = save_path is Option.Some || req.compare is Option.Some || sums_map is Option.Some || req.twin is Option.Some
     let opts = bench_k2_opts(req)
     let held = Map.new<str, blood_core.ContentDigest>()
-    let picks = match bench_k2_picks(inv, root, mut lib, identity, req.targets, req.filter, mut held, mut prof)? {
+    let picked = match bench_k2_picks(inv, root, mut lib, identity, req.targets, req.filter, mut held, mut prof)? {
         .Ok(value) => value
         .Err(error) => return error
     }
+    let picks = picked.picks
+    let bench_head = bench_resolve_head(picked.head, prof_short_hex(identity.image))
     let names: Vec<str> = [p.name.clone() for p in picks]
     let cfg = blood.runner.bench_config_from_opts(opts)
     let src = match blood.runner.bench_driver_source(names, cfg, opts.hw) {
@@ -499,30 +540,50 @@ fn exec_bench_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blo
     } catch {
         HostRefusal { text, .. } => return render_bench_error("build_failed", text, fmt)
     }
-    let hw_available: bool = if opts.hw {
+    let (hw_available, insts_available): (bool, bool) = if opts.hw {
         let probe = std.perf.HwCounters.open()
-        let ok = probe.available()
+        let avail = probe.available()
+        let insts_ok = if avail { bench_sample_has_insts(probe.read()) } else { false }
         std.perf.HwCounters.close(move probe)
-        ok
-    } else { false }
+        (avail, insts_ok)
+    } else {
+        (false, false)
+    }
+    let comparing = req.compare is .Some(_)
     let judge_cfg = blood.runner.BenchJudgeConfig {
-        head: ""
+        head: bench_head
         target: blood.drive_core.host_target_triple()
         sums: sums_map
         prev: prev_baseline
         twin_bin: req.twin.clone()
-        check_hw_coverage: req.compare is Option.Some
-        hw_available
+        check_hw_coverage: comparing
+        hw_available: insts_available
     }
+    let hw_warn = bench_hw_unavailable_note(BenchHwDiagReq {
+        hw_requested: req.opts.hw,
+        hw_available,
+        comparing,
+    })
     let outcome = blood.runner.bench_judge_linked(bin, picks, judge_cfg, built.target, mut prof)
     match outcome {
         blood.runner.BenchJudgeOutcome.Done { rows: reports, verdict } => {
             if !judge_mode {
                 return match fmt {
-                    blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered { text: blood.runner.bench_render_table(reports), code: 0u8 }
-                    blood.diag.RenderFormat.Json => blood.diag.Rendered { text: blood.runner.bench_render_json(reports), code: 0u8 }
+                    blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => {
+                        let text = blood.runner.bench_render_table(reports)
+                        if hw_warn is .Some(w) { text.push("$w\n") }
+                        blood.diag.Rendered { text, code: 0u8 }
+                    }
+                    blood.diag.RenderFormat.Json => {
+                        let text = match hw_warn {
+                            .Some(w) => blood.runner.bench_render_json_with_warning(reports, .Some(w))
+                            .None => blood.runner.bench_render_json(reports)
+                        }
+                        blood.diag.Rendered { text, code: 0u8 }
+                    }
                 }
             }
+            if hw_warn is .Some(w) { verdict.notes.push(w) }
             let saved_out: Option<str> = Option<str>.None
             if verdict.code == 0u8 {
                 if save_path is .Some(sp) {

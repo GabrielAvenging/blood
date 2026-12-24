@@ -19,6 +19,11 @@
 #     a per-version lock directory.
 #   - Guard-safe: refuses to overwrite any non-symlink file or real directory at shim
 #     paths (including $HOME/.local/bin/blood).
+# TMPDIR must enforce owner permissions and, with its ancestors, prevent other
+# users from redirecting the path or renaming/removing our directory (including
+# through ACLs). A private temp or a correctly configured sticky temp suffices.
+# The install root and its ancestors must likewise protect staging and live paths
+# from replacement by other users.
 set -eu
 
 say() { printf '%s\n' "$*"; }
@@ -31,8 +36,8 @@ usage: install.sh [options]
   --version VER      Install exact X.Y.Z version (or "latest"; default: BLOOD_VERSION or latest)
   --repo OWNER/REPO  GitHub release repository (default: BLOOD_TOOLCHAIN_REPO, BLOOD_RELEASE_REPO, or anomalyco/blood)
   --root DIR         Toolchain root directory (default: BLOOD_HOME or $HOME/.blood; note: `blood` auto-dispatch reads $HOME/.blood)
-  --archive FILE     Install from a local .tar.gz archive instead of downloading
-  --checksums FILE   Local SHA256SUMS.txt to verify --archive against
+  --archive FILE     Install from a local .tar.gz archive instead of downloading (max 512 MiB)
+  --checksums FILE   Local SHA256SUMS.txt to verify --archive against (max 1 MiB)
   --no-default       Install into toolchains/v<ver> without updating default/bin symlinks
   -h, --help         Show this help
 EOF
@@ -102,6 +107,45 @@ sha256_of() {
     die "neither sha256sum nor shasum is available on PATH"
   fi
 }
+
+# An inherited Darwin ACL may grant access even to a mode-0700 directory.
+# Lock it down before trusting its contents, then reject anything planted early.
+secure_temp_dir() {
+  if [ "$system_os" = Darwin ]; then
+    # Use the system tools for Darwin ACLs even when GNU coreutils is on PATH.
+    command -p chmod -N "$1" || die "cannot remove inherited $2 ACLs"
+    command -p chmod 0700 "$1" || die "cannot secure $2"
+    temp_access=$(command -p stat -f '%u:%Lp' "$1") || die "cannot inspect $2"
+    [ "$temp_access" = "$(id -u):700" ] || die "$2 must be owner-only"
+  fi
+  first_entry=$(find -P "$1" -mindepth 1 -maxdepth 1 -print -quit) || die "cannot inspect $2"
+  [ -z "$first_entry" ] || die "$2 is not empty"
+}
+
+# Snapshot only the opened regular file, never an unbounded stream. Match the
+# Blood toolchain manager's limits; one extra byte detects growth while reading.
+copy_local_input() (
+  kind=$1
+  source_path=$2
+  dest_path=$3
+  limit=$4
+  exec 3< "$source_path" || die "cannot open $kind: $source_path"
+  [ -f /dev/fd/3 ] || die "$kind must be a regular file: $source_path"
+  if stat -Lc %s /dev/null >/dev/null 2>&1; then
+    stat_opts=-Lc
+    stat_format=%s
+  else
+    stat_opts=-Lf
+    stat_format=%z
+  fi
+  size=$(stat "$stat_opts" "$stat_format" /dev/fd/3) || die "cannot inspect $kind: $source_path"
+  case "$size" in ''|*[!0-9]*) die "invalid $kind size: $source_path" ;; esac
+  [ "$size" -le "$limit" ] || die "$kind exceeds maximum size of $limit bytes: $source_path"
+  head -c "$((size + 1))" <&3 > "$dest_path" || die "failed to copy $kind: $source_path"
+  final_size=$(stat "$stat_opts" "$stat_format" /dev/fd/3) || die "cannot inspect $kind: $source_path"
+  copied=$(stat "$stat_opts" "$stat_format" "$dest_path") || die "cannot inspect $kind snapshot"
+  [ "$copied" = "$size" ] && [ "$final_size" = "$size" ] || die "$kind changed size while copying: $source_path"
+)
 
 parse_sha256sums() {
   sums_file=$1
@@ -270,17 +314,19 @@ swap_symlink() {
     die "refusing to overwrite existing non-symlink $link_path"
   fi
   if [ "${mv_swap_flag:-}" != "ln" ]; then
-    tdir=$(mktemp -d "$parent/.tc-link.XXXXXX")
-    swap_tmp=$tdir
+    swap_tmp_ready=0
+    swap_tmp=$(mktemp -d "$parent/.tc-link.XXXXXX")
+    secure_temp_dir "$swap_tmp" "symlink temp directory"
+    swap_tmp_ready=1
     if [ -z "${mv_swap_flag:-}" ]; then
-      probe_mv_swap_flag "$tdir"
+      probe_mv_swap_flag "$swap_tmp"
     fi
   fi
   if [ "$mv_swap_flag" = "ln" ]; then
     ln -sfn -- "$target" "$link_path"
   else
-    ln -s -- "$target" "$tdir/link"
-    mv "$mv_swap_flag" -- "$tdir/link" "$link_path"
+    ln -s -- "$target" "$swap_tmp/link"
+    mv "$mv_swap_flag" -- "$swap_tmp/link" "$link_path"
   fi
   if [ -n "${swap_tmp:-}" ]; then
     rmdir -- "$swap_tmp" 2>/dev/null || rm -rf -- "$swap_tmp"
@@ -407,14 +453,17 @@ main() {
   is_semver "$ver" || die "invalid version '$ver': expected X.Y.Z (e.g. 0.1.0)"
 
   host=$(detect_host)
+  system_os=$(command -p uname -s) || die "failed to detect host operating system"
   archive_name="blood-$ver-$host.tar.gz"
   target_dir="$root/toolchains/v$ver"
 
-  dl_tmp=""
+  work_tmp=""
+  work_tmp_ready=0
   stage_tmp=""
+  stage_tmp_ready=0
+  nested_tmp=""
   swap_tmp=""
-  list_tmp=""
-  verb_tmp=""
+  swap_tmp_ready=0
   tar_tmp=""
   lock_dir=""
   mv_swap_flag=""
@@ -429,10 +478,26 @@ main() {
   }
   cleanup() {
     rc=$?
-    for f in "$list_tmp" "$verb_tmp" "$tar_tmp"; do
-      [ -n "$f" ] && rm -f -- "$f" 2>/dev/null || :
-    done
-    for d in "$dl_tmp" "$stage_tmp" "$swap_tmp"; do
+    # Before lockdown, an inherited ACL may have allowed an unexpected entry.
+    # Never recursively clean a directory we have not established as private.
+    if [ "$work_tmp_ready" -eq 0 ] && [ -n "$work_tmp" ]; then
+      rmdir -- "$work_tmp" 2>/dev/null || :
+      work_tmp=""
+    fi
+    if [ "$stage_tmp_ready" -eq 0 ] && [ -n "$stage_tmp" ]; then
+      rmdir -- "$stage_tmp" 2>/dev/null || :
+      stage_tmp=""
+    fi
+    if [ "$swap_tmp_ready" -eq 0 ] && [ -n "$swap_tmp" ]; then
+      rmdir -- "$swap_tmp" 2>/dev/null || :
+      swap_tmp=""
+    fi
+    # If mv did not move our payload, or the target is a symlink, a nested
+    # path is not safe to clean. Keep the private parent independently tracked.
+    if [ -n "$nested_tmp" ] && { [ -L "$target_dir" ] || [ -e "$stage_payload" ] || [ -L "$stage_payload" ]; }; then
+      nested_tmp=""
+    fi
+    for d in "$nested_tmp" "$work_tmp" "$stage_tmp" "$swap_tmp"; do
       if [ -n "$d" ] && [ ! -L "$d" ] && [ -d "$d" ]; then
         find -P "$d" -type d -exec chmod u+w {} + 2>/dev/null || :
         rm -rf -- "$d" 2>/dev/null || :
@@ -451,25 +516,34 @@ main() {
     if [ -n "$local_archive" ]; then
       [ -f "$local_archive" ] || die "archive not found: $local_archive"
       [ -f "$local_sums" ] || die "checksums file not found: $local_sums"
-      archive_path=$local_archive
-      sums_path=$local_sums
+    fi
+    install_umask=$(umask)
+    umask 077
+    work_tmp=$(mktemp -d "${TMPDIR:-/tmp}/blood-install.XXXXXX")
+    secure_temp_dir "$work_tmp" "archive temp directory"
+    work_tmp_ready=1
+    archive_path="$work_tmp/$archive_name"
+    sums_path="$work_tmp/SHA256SUMS.txt"
+    if [ -n "$local_archive" ]; then
+      copy_local_input checksums "$local_sums" "$sums_path" 1048576
     else
-      dl_tmp=$(mktemp -d "${TMPDIR:-/tmp}/blood-install.XXXXXX")
       say "Downloading blood $ver ($host) from $repo..."
-      download_asset "$repo" "v$ver" "SHA256SUMS.txt" "$dl_tmp"
-      download_asset "$repo" "v$ver" "$archive_name" "$dl_tmp"
-      archive_path="$dl_tmp/$archive_name"
-      sums_path="$dl_tmp/SHA256SUMS.txt"
+      download_asset "$repo" "v$ver" "SHA256SUMS.txt" "$work_tmp"
+      download_asset "$repo" "v$ver" "$archive_name" "$work_tmp"
     fi
 
     expected=$(parse_sha256sums "$sums_path" "$archive_name")
+    if [ -n "$local_archive" ]; then
+      # The caller's path may change after hashing. Only verify and unpack our copy.
+      copy_local_input archive "$local_archive" "$archive_path" 536870912
+    fi
     actual=$(sha256_of "$archive_path")
     [ "$actual" = "$expected" ] || die "SHA-256 mismatch for $archive_name (got $actual, expected $expected)"
 
-    list_tmp=$(mktemp "${TMPDIR:-/tmp}/blood-tarlist.XXXXXX")
-    verb_tmp=$(mktemp "${TMPDIR:-/tmp}/blood-tarverb.XXXXXX")
+    list_tmp=$(mktemp "$work_tmp/blood-tarlist.XXXXXX")
+    verb_tmp=$(mktemp "$work_tmp/blood-tarverb.XXXXXX")
     if command -v gzip >/dev/null 2>&1; then
-      tar_tmp=$(mktemp "${TMPDIR:-/tmp}/blood-tar.XXXXXX")
+      tar_tmp=$(mktemp "$work_tmp/blood-tar.XXXXXX")
       gzip -dc < "$archive_path" > "$tar_tmp" 2>/dev/null || die "failed to unpack archive: $archive_name"
       tar_src=$tar_tmp
       tar_z=""
@@ -479,25 +553,41 @@ main() {
     fi
     check_archive_safe "$tar_src" "$list_tmp" "$verb_tmp" "$tar_z"
 
+    umask "$install_umask"
     mkdir -p "$root/toolchains"
+    umask 077
     stage_tmp=$(mktemp -d "$root/toolchains/.stage-$ver.XXXXXX")
-    tar -x"${tar_z}"f "$tar_src" -C "$stage_tmp"
+    secure_temp_dir "$stage_tmp" "staging directory"
+    stage_tmp_ready=1
+    # The archive can include permissions for "."; keep a private parent that
+    # tar never modifies while the staged executable is being checked. Give
+    # the payload the same unique basename for nested-mv race recovery.
+    stage_base=${stage_tmp##*/}
+    stage_payload="$stage_tmp/$stage_base"
+    mkdir -m 0700 "$stage_payload"
+    umask "$install_umask"
+    tar -x"${tar_z}"f "$tar_src" -C "$stage_payload"
     if [ -n "$tar_tmp" ]; then
       rm -f "$tar_tmp"
       tar_tmp=""
     fi
 
-    [ -f "$stage_tmp/blood" ] && [ ! -L "$stage_tmp/blood" ] || die "$archive_name did not unpack a regular blood executable"
-    chmod +x "$stage_tmp/blood"
-    if [ -f "$stage_tmp/blood-dev" ] && [ ! -L "$stage_tmp/blood-dev" ]; then
-      chmod +x "$stage_tmp/blood-dev"
+    [ -f "$stage_payload/blood" ] && [ ! -L "$stage_payload/blood" ] || die "$archive_name did not unpack a regular blood executable"
+    chmod +x "$stage_payload/blood"
+    if [ -f "$stage_payload/blood-dev" ] && [ ! -L "$stage_payload/blood-dev" ]; then
+      chmod +x "$stage_payload/blood-dev"
     fi
-    is_install_complete "$stage_tmp" || die "$archive_name did not unpack a complete toolchain (blood + std-store/sysroot.k2)"
-    stage_abs=$(CDPATH='' cd -P -- "$stage_tmp" && pwd -P) || die "cannot resolve staging directory: $stage_tmp"
-    smoke_cwd=$(CDPATH='' cd -P -- "${TMPDIR:-/tmp}" && pwd -P) || die "cannot resolve temporary directory: ${TMPDIR:-/tmp}"
-    smoke_err="$stage_abs/.smoke.err"
+    is_install_complete "$stage_payload" || die "$archive_name did not unpack a complete toolchain (blood + std-store/sysroot.k2)"
+    stage_abs=$(CDPATH='' cd -P -- "$stage_payload" && pwd -P) || die "cannot resolve staging directory: $stage_payload"
+    smoke_cwd=$(CDPATH='' cd -P -- "$work_tmp" && pwd -P) || die "cannot resolve temporary directory: $work_tmp"
+    smoke_err="$smoke_cwd/.smoke.err"
     smoke_rc=0
-    smoke_out=$(CDPATH='' cd -- "$smoke_cwd" && unset BLOOD_DB BLOOD_HOME BLOOD_STD_STORE && TMPDIR="$smoke_cwd" BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 BLOOD_CALLS=off "$stage_abs/blood" --version 2>"$smoke_err") || smoke_rc=$?
+    # Clear caller-relative loader and command paths before changing directory.
+    # Use the private workspace, never the potentially shared TMPDIR, as the cwd.
+    # shellcheck disable=SC2016  # Expand the positional arguments in the clean shell.
+    smoke_out=$(command -p env -i PATH=/usr/bin:/bin HOME="$smoke_cwd" TMPDIR="$smoke_cwd" \
+      BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 BLOOD_CALLS=off \
+      sh -c 'cd -- "$1" && exec "$2" --version' sh "$smoke_cwd" "$stage_abs/blood" 2>"$smoke_err") || smoke_rc=$?
     smoke_stderr=$(cat "$smoke_err" 2>/dev/null || true)
     rm -f "$smoke_err"
     if [ "$smoke_rc" -ne 0 ]; then
@@ -509,11 +599,11 @@ main() {
       "blood $ver" | "blood $ver "*) ;;
       *) die "staged blood --version produced unexpected output: ${smoke_first:-<empty>}" ;;
     esac
-    rm -f "$stage_tmp/.source-repo"
-    printf '%s\n' "$repo" > "$stage_tmp/.source-repo"
-    rm -f "$stage_tmp/.archive-sha256"
-    printf '%s\n' "$actual" > "$stage_tmp/.archive-sha256"
-    chmod 0755 "$stage_tmp"
+    rm -f "$stage_payload/.source-repo"
+    printf '%s\n' "$repo" > "$stage_payload/.source-repo"
+    rm -f "$stage_payload/.archive-sha256"
+    printf '%s\n' "$actual" > "$stage_payload/.archive-sha256"
+    chmod 0755 "$stage_payload"
 
     # Serialize install.sh publication per version using an atomic POSIX mkdir lock.
     # Uses a distinct .lock.d directory so it does not collide with manage.blood's
@@ -547,28 +637,27 @@ main() {
       fi
     fi
     if [ "$published_concurrent" -eq 0 ]; then
-      stage_base=${stage_tmp##*/}
-      mv -- "$stage_tmp" "$target_dir"
+      nested_tmp="${target_dir:?}/${stage_base:?}"
+      mv -- "$stage_payload" "$target_dir"
       if [ -L "$target_dir" ]; then
-        stage_tmp=""
+        nested_tmp=""
         die "concurrent installation raced while publishing $target_dir; please retry"
-      elif [ -e "$target_dir/$stage_base" ] || [ -L "$target_dir/$stage_base" ]; then
-        stage_tmp="${target_dir:?}/${stage_base:?}"
-        if [ ! -L "$stage_tmp" ] && [ -d "$stage_tmp" ]; then
-          find -P "$stage_tmp" -type d -exec chmod u+w {} + 2>/dev/null || :
+      elif [ -e "$nested_tmp" ] || [ -L "$nested_tmp" ]; then
+        if [ ! -L "$nested_tmp" ] && [ -d "$nested_tmp" ]; then
+          find -P "$nested_tmp" -type d -exec chmod u+w {} + 2>/dev/null || :
         fi
-        rm -rf -- "${target_dir:?}/${stage_base:?}" || die "failed to remove nested staging directory ${target_dir:?}/${stage_base:?}"
-        if [ -e "${target_dir:?}/${stage_base:?}" ] || [ -L "${target_dir:?}/${stage_base:?}" ]; then
-          die "failed to remove nested staging directory ${target_dir:?}/${stage_base:?}"
+        rm -rf -- "$nested_tmp" || die "failed to remove nested staging directory $nested_tmp"
+        if [ -e "$nested_tmp" ] || [ -L "$nested_tmp" ]; then
+          die "failed to remove nested staging directory $nested_tmp"
         fi
-        stage_tmp=""
+        nested_tmp=""
         if is_install_complete "$target_dir" && is_provenance_match "$target_dir" "$repo"; then
           say "blood $ver was installed concurrently at $target_dir"
         else
           die "concurrent installation raced while publishing $target_dir; please retry"
         fi
       else
-        stage_tmp=""
+        nested_tmp=""
         say "Installed blood $ver to $target_dir"
       fi
     fi

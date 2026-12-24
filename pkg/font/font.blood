@@ -6,6 +6,8 @@ namespace font
 pub const MAX_FONT_BYTES: u64 = 268_435_456
 /// Maximum number of tables accepted in one font or collection face.
 pub const MAX_TABLES: u16 = 256
+/// Maximum number of faces accepted in one TrueType Collection (`ttcf`).
+pub const MAX_COLLECTION_FACES: u32 = 256
 /// Maximum nesting depth for compound glyph components.
 pub const MAX_COMPOUND_DEPTH: u32 = 32
 /// Maximum total components expanded for one compound glyph.
@@ -15,7 +17,10 @@ pub const MAX_OUTLINE_POINTS: u32 = 65_536
 /// Maximum absolute coordinate magnitude accepted in an outline.
 pub const MAX_OUTLINE_COORDINATE: f32 = 67_108_864.0
 
-/// Identifier for a font face (such as a catalog entry or collection slot).
+/// Aggregate parse-work budget (256 MiB) enforced across `Store.insert_collection_into`.
+priv const MAX_COLLECTION_WORK_BYTES: u64 = 268_435_456
+
+/// Identifier for a face registered in a `Store` (distinct from a collection `index`).
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct FaceId {
     priv raw: std.NonMaxU32,
@@ -43,11 +48,12 @@ pub struct GlyphId {
 }
 
 /// The missing-glyph identifier (`0`).
-pub const GlyphId.NOTDEF: GlyphId = GlyphId { raw: 0u32 }
+pub const GlyphId.NOTDEF: GlyphId = GlyphId { raw: 0 }
 
 /// Converts a `u16` glyph index into a `GlyphId` (all `u16` values fit below `std.u32.MAX`).
 pub fn GlyphId.from_u16(raw: u16) -> GlyphId {
-    let v: u32 = raw.to_u32()
+    let v = raw.to_u32()
+    // Required to narrow u32 to std.NonMaxU32.
     if v < std.u32.MAX {
         GlyphId { raw: v }
     } else {
@@ -81,11 +87,7 @@ pub fn Tag.from_u32(raw: u32) -> Tag { Tag { raw } }
 
 /// Builds a tag from four bytes in big-endian order.
 pub fn Tag.from_bytes(bytes: [u8; 4]) -> Tag {
-    let raw: u32 = (bytes[0].to_u32() << 24u32)
-        | (bytes[1].to_u32() << 16u32)
-        | (bytes[2].to_u32() << 8u32)
-        | bytes[3].to_u32()
-    Tag { raw }
+    Tag { raw: std.bytes.load_u32_be(bytes[0..4], 0) }
 }
 
 /// Returns the packed big-endian `u32` value.
@@ -119,9 +121,10 @@ pub enum Error.Kind {
     InvalidTable,
     /// A compound glyph references itself directly or indirectly.
     CyclicGlyph,
-    /// A resource limit such as table, point or component count was exceeded.
+    /// A resource limit such as face, table, point, component or work budget was exceeded.
     LimitExceeded,
-    /// The face has no supported TrueType outline data.
+    /// The face lacks supported TrueType outline data, or uses an unsupported outline feature
+    /// such as compound phantom-point matching.
     UnsupportedOutline,
     /// Non-empty variation coordinates were supplied, which are not yet supported.
     UnsupportedVariation,
@@ -141,7 +144,7 @@ pub fn Error.message(err: Error) -> str {
         .InvalidTable => "malformed font table",
         .CyclicGlyph => "cyclic compound glyph",
         .LimitExceeded => "font resource limit exceeded",
-        .UnsupportedOutline => "unsupported outline format",
+        .UnsupportedOutline => "unsupported outline format or feature",
         .UnsupportedVariation => "variable font coordinates are not supported",
         .InvalidSize => "invalid pixel size",
     }
@@ -215,7 +218,10 @@ priv const HEAD_MAGIC: u32 = 0x5F0F_3CF5
 priv const CHECKSUM_MAGIC: u32 = 0xB1B0_AFBA
 
 @derive(Copy, Eq)
-priv enum ContainerKind { Single, Collection }
+priv enum ContainerKind {
+    Single,
+    Collection { header_len: u32, face_count: u32 },
+}
 
 @derive(Copy, Eq)
 priv enum ChecksumMode { Skip, Verify }
@@ -224,7 +230,7 @@ priv enum ChecksumMode { Skip, Verify }
 priv enum LocaFormat { Short, Long }
 
 @derive(Copy, Eq)
-priv enum CmapEncoding { Unicode, MacRoman }
+priv enum CmapEncoding { Unicode, MacRoman, Symbol }
 
 @derive(Copy)
 priv struct GlyfTables {
@@ -235,7 +241,7 @@ priv struct GlyfTables {
 
 @derive(Copy)
 priv enum CmapSubtable {
-    Format0 { sub_off: u32 },
+    Format0(u32),
     Format4 {
         sub_end: u32,
         seg_count: u16,
@@ -251,21 +257,21 @@ priv enum CmapSubtable {
 @derive(Copy)
 priv struct UvsTable {
     priv sub_off: u32,
-    priv sub_len: u32,
     priv record_count: u32,
 }
 
 @derive(Copy)
 priv struct CmapData {
-    priv subtable: CmapSubtable,
+    priv subtable: Option<CmapSubtable>,
     priv encoding: CmapEncoding,
     priv uvs: Option<UvsTable>,
 }
 
 @derive(Copy)
 priv struct KernTable {
-    priv pairs_off: u32,
-    priv pair_count: u32,
+    priv span: std.bytes.Span,
+    priv subtable_count: u8,
+    priv valid_mask: u64,
 }
 
 @derive(Copy)
@@ -322,10 +328,15 @@ priv struct CompFrame {
 }
 
 @inline
-priv fn make_err(kind: Error.Kind, at: u64) -> Error { Error { kind, at } }
+priv fn span_fits(off: u64, len: u64, total: u64) -> bool { off <= total && len <= total - off }
 
 @inline
-priv fn span_fits(off: u64, len: u64, total: u64) -> bool { off <= total && len <= total - off }
+priv fn charge_work(mut work_left: u64, cost: u64, at: u64) fails { Error } {
+    if cost > work_left {
+        fail Error { kind: .LimitExceeded, at }
+    }
+    work_left -= cost
+}
 
 @inline
 priv fn is_unicode_scalar(cp: u32) -> bool { cp <= 0x10_FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) }
@@ -355,11 +366,14 @@ pub fn Scratch.new() -> Scratch {
 pub struct Face.Metrics {
     /// Font design units per em square.
     pub units_per_em: u16,
-    /// Typographic ascender.
+    /// Typographic ascender: taken from `OS/2` when `OS/2` version 4 or newer sets
+    /// `USE_TYPO_METRICS`, and from `hhea` otherwise.
     pub ascent: i32,
-    /// Typographic descender (typically negative).
+    /// Typographic descender (typically negative): taken from `OS/2` when `OS/2` version 4 or
+    /// newer sets `USE_TYPO_METRICS`, and from `hhea` otherwise.
     pub descent: i32,
-    /// Extra line spacing between lines.
+    /// Extra line spacing between lines: taken from `OS/2` when `OS/2` version 4 or newer sets
+    /// `USE_TYPO_METRICS`, and from `hhea` otherwise.
     pub line_gap: i32,
     /// Capital height.
     pub cap_height: i32,
@@ -405,25 +419,6 @@ priv struct FaceData {
     priv kern: Option<KernTable>,
 }
 
-/// Copies all scalar face metadata fields without heap allocation.
-priv fn copy_face_data(d: FaceData) -> FaceData {
-    FaceData {
-        sfnt_offset: d.sfnt_offset,
-        table_count: d.table_count,
-        outline_format: d.outline_format,
-        glyph_count: d.glyph_count,
-        h_metric_count: d.h_metric_count,
-        last_advance_width: d.last_advance_width,
-        bounds: d.bounds,
-        metrics: d.metrics,
-        hmtx: d.hmtx,
-        glyf: d.glyf,
-        name: d.name,
-        cmap: d.cmap,
-        kern: d.kern,
-    }
-}
-
 /// Parsed TrueType or OpenType face borrowing its source font bytes.
 pub struct Face {
     priv bytes: [u8],
@@ -445,35 +440,28 @@ pub fn Face.with_coordinates(
     face: Face,
     coordinates: [i16],
 ) -> Face from { face, coordinates } fails { Error } {
-    face_with_coordinates(face, coordinates)?
-}
-
-/// Shared implementation for `Face.with_coordinates`.
-priv fn face_with_coordinates(
-    face: Face,
-    coordinates: [i16],
-) -> Face from { face, coordinates } fails { Error } {
     if !coordinates.is_empty() {
-        fail make_err(.UnsupportedVariation, 0)
+        fail Error { kind: .UnsupportedVariation, at: 0 }
     }
-    Face { bytes: face.bytes, coordinates: [], data: copy_face_data(face.data) }
+    // Scalar-only copy; avoids large_copy_struct (>64 B) while staying zero-alloc.
+    Face { bytes: face.bytes, coordinates: [], data: face.data.clone() }
 }
 
 /// Scales the face-wide vertical metrics to `pixels_per_em`.
 pub fn Face.line_metrics(face: Face, pixels_per_em: f32) -> Face.LineMetrics fails { Error } {
     let m = face.data.metrics
     if !std.f32.is_finite(pixels_per_em) || pixels_per_em <= 0.0 {
-        fail make_err(.InvalidSize, 0)
+        fail Error { kind: .InvalidSize, at: 0 }
     }
-    let upm: f32 = m.units_per_em.to_f32()
-    let scale: f32 = pixels_per_em / upm
-    let ascent: f32 = m.ascent.to_f32() * scale
-    let descent: f32 = m.descent.to_f32() * scale
-    let line_gap: f32 = m.line_gap.to_f32() * scale
-    let line_height: f32 = ascent - descent + line_gap
+    let upm = m.units_per_em.to_f32()
+    let scale = pixels_per_em / upm
+    let ascent = m.ascent.to_f32() * scale
+    let descent = m.descent.to_f32() * scale
+    let line_gap = m.line_gap.to_f32() * scale
+    let line_height = ascent - descent + line_gap
     if !std.f32.is_finite(ascent) || !std.f32.is_finite(descent)
         || !std.f32.is_finite(line_gap) || !std.f32.is_finite(line_height) {
-        fail make_err(.InvalidSize, 0)
+        fail Error { kind: .InvalidSize, at: 0 }
     }
     Face.LineMetrics { ascent, descent, line_gap, line_height }
 }
@@ -522,39 +510,13 @@ pub fn Store.insert(
     move bytes: Vec<u8>,
     index: u32 = 0,
 ) -> FaceId fails { Error } {
-    store_insert(mut store, move bytes, index)?
-}
-
-/// Parses every face in a font collection and appends them to the store and `out` as new
-/// `FaceId`s, leaving pre-existing items in `out` intact. Any parse failure truncates
-/// `store.entries` and `out` back to their prior lengths without keeping `bytes`.
-pub fn Store.insert_collection_into(
-    mut store: Store,
-    move bytes: Vec<u8>,
-    mut out: Vec<FaceId>,
-) fails { Error } {
-    let _ = store_insert_collection_into(mut store, move bytes, mut out)?
-    ()
-}
-
-/// Returns a borrowed view of the registered face `id`, or `.None` when out of range.
-pub fn Store.face(store: Store, id: FaceId) -> Option<Face> from { store } {
-    store_face(store, id)
-}
-
-/// Shared implementation for `Store.insert`.
-priv fn store_insert(
-    mut store: Store,
-    move bytes: Vec<u8>,
-    index: u32,
-) -> FaceId fails { Error } {
     if store.entries.len() >= std.u32.MAX.to_u64()
         || store.blobs.len() >= std.u32.MAX.to_u64() {
-        fail make_err(.LimitExceeded, 0)
+        fail Error { kind: .LimitExceeded, at: 0 }
     }
     let data = parse_face_data(bytes.view_of(), index)?
     let .Some(id) = FaceId.from_u32(store.entries.len().to_u32()) else {
-        fail make_err(.LimitExceeded, 0)
+        fail Error { kind: .LimitExceeded, at: 0 }
     }
     let blob_index = store.blobs.len().to_u32()
     store.blobs.push(move bytes)
@@ -562,8 +524,11 @@ priv fn store_insert(
     id
 }
 
-/// Shared implementation for `Store.insert_collection_into`.
-priv fn store_insert_collection_into(
+/// Parses every face in a font collection and appends them to the store and `out` as new
+/// `FaceId`s, leaving pre-existing items in `out` intact. Enforces `MAX_COLLECTION_FACES` and a
+/// 256 MiB aggregate parse-work budget across the collection; any failure restores the store's
+/// registered faces and `out` to their prior lengths without keeping `bytes`.
+pub fn Store.insert_collection_into(
     mut store: Store,
     move bytes: Vec<u8>,
     mut out: Vec<FaceId>,
@@ -571,16 +536,17 @@ priv fn store_insert_collection_into(
     let count = collection_count(bytes.view_of())?
     if store.blobs.len() >= std.u32.MAX.to_u64()
         || count.to_u64() > std.u32.MAX.to_u64() - store.entries.len() {
-        fail make_err(.LimitExceeded, 0)
+        fail Error { kind: .LimitExceeded, at: 0 }
     }
     let saved_entries = store.entries.len()
     let saved_out = out.len()
     let blob_index = store.blobs.len().to_u32()
     let total = count.to_u64()
+    let work_left = MAX_COLLECTION_WORK_BYTES
     let i: u64 = 0
     while i < total {
         let parsed = try {
-            parse_face_data(bytes.view_of(), i.to_u32())?
+            parse_face_data_budgeted(bytes.view_of(), i.to_u32(), mut work_left)?
         } catch {
             e => {
                 store.entries.truncate(saved_entries)
@@ -591,7 +557,7 @@ priv fn store_insert_collection_into(
         let .Some(id) = FaceId.from_u32(store.entries.len().to_u32()) else {
             store.entries.truncate(saved_entries)
             out.truncate(saved_out)
-            fail make_err(.LimitExceeded, 0)
+            fail Error { kind: .LimitExceeded, at: 0 }
         }
         store.entries.push(StoreEntry { blob_index, data: move parsed })
         out.push(id)
@@ -600,14 +566,15 @@ priv fn store_insert_collection_into(
     store.blobs.push(move bytes)
 }
 
-/// Shared implementation for `Store.face`.
-priv fn store_face(store: Store, id: FaceId) -> Option<Face> from { store } {
+/// Returns a borrowed view of the registered face `id`, or `.None` when out of range.
+pub fn Store.face(store: Store, id: FaceId) -> Option<Face> from { store } {
     let idx = id.to_u32().to_u64()
     if idx >= store.entries.len() {
         return .None
     }
     let bi = store.entries[idx].blob_index.to_u64()
-    let data = copy_face_data(store.entries[idx].data)
+    // Scalar-only copy; avoids large_copy_struct (>64 B) while staying zero-alloc.
+    let data = store.entries[idx].data.clone()
     .Some(Face {
         bytes: store.blobs[bi].view_of(),
         coordinates: [],

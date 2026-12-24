@@ -17,10 +17,11 @@ state, and `std.mem.Arena`.
   requests are accepted in `Initializing` and `Ready`; capabilities are snapshotted at `initialize`;
   unsolicited notifications (`log`, `*/list_changed`) queue only in `Ready`.
 - **Primitives:** tools (`inputSchema`, `outputSchema`, `structuredContent`, `Tool.Annotations`,
-  `isError`), resources and URI templates (static or dynamic), prompts (static or dynamic, with
+  `isError`), resources (static or dynamic), static URI templates, prompts (static or dynamic, with
   `Vec<(str, str)>` arguments to avoid unseeded map HashDoS), and cursor-based `Page<T>`.
 - **Notifications & hooks:** inbound `notifications/cancelled` (with bounded FIFO
-  recent-cancellation tracking), `_meta.progressToken`, outbound `notifications/progress` via
+  recent-cancellation tracking), request `_meta.progressToken` (string or integer `i64`;
+  notification `_meta` stays an open JSON object), outbound `notifications/progress` via
   `Session.notify_progress(call, Progress { progress, total, message })` (using the token stored for
   `call` and requiring strictly increasing finite `progress`), `logging/setLevel` +
   `notifications/message`, automatic `*/list_changed` on `Session.set_catalog`, and manual

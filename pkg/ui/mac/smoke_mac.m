@@ -4280,6 +4280,65 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
 }
 #endif
 
+#ifdef UI_METAL_TEST
+extern uint32_t ui_shell_test_hotkey_sig(uint64_t host);
+#endif
+
+// Exercises hotkey table growth past 32 slots, replacement, slot reuse, sibling isolation,
+// adopt cleanup/signature rotation, re-growth from an empty table, and close with live entries.
+static bool verify_growable_hotkeys(void) {
+    static const char title_a[] = "hk-grow-a";
+    static const char title_b[] = "hk-grow-b";
+    const uint64_t hk_flags = UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X;
+    uint64_t a = blood_ui_open(64u, 64u, (const uint8_t *)title_a, sizeof(title_a) - 1u, hk_flags);
+    if (a == 0uLL) return false;
+    uint64_t b = blood_ui_open(64u, 64u, (const uint8_t *)title_b, sizeof(title_b) - 1u, hk_flags);
+    if (b == 0uLL) {
+        (void)blood_ui_close(a);
+        return false;
+    }
+
+    bool ok = true;
+    // 150 distinct hotkeys cross 0 -> 32 -> 64 -> 128 -> 256.
+    for (uint64_t hk_id = 100uLL; hk_id <= 249uLL && ok; hk_id++) {
+        ok = blood_ui_register_hotkey(a, hk_id, 49uLL, UI_MOD_CTRL | UI_MOD_OPT) == 1uLL;
+    }
+    ok = ok && blood_ui_register_hotkey(a, 150uLL, 40uLL, UI_MOD_CMD) == 1uLL;
+    ok = ok && blood_ui_unregister_hotkey(a, 120uLL) == 1uLL;
+    ok = ok && blood_ui_unregister_hotkey(a, 120uLL) == 0uLL;
+    ok = ok && blood_ui_register_hotkey(a, 999uLL, 49uLL, UI_MOD_CMD | UI_MOD_SHIFT) == 1uLL;
+    ok = ok && blood_ui_register_hotkey(b, 100uLL, 49uLL, UI_MOD_CMD) == 1uLL;
+
+#ifdef UI_METAL_TEST
+    uint32_t sig_a0 = ui_shell_test_hotkey_sig(a);
+    uint32_t sig_b = ui_shell_test_hotkey_sig(b);
+    ok = ok && sig_a0 != 0u && sig_b != 0u && sig_a0 != sig_b;
+#endif
+
+    ok = ok && blood_ui_adopt(a) == a;
+
+#ifdef UI_METAL_TEST
+    uint32_t sig_a1 = ui_shell_test_hotkey_sig(a);
+    ok = ok && sig_a1 != 0u && sig_a1 != sig_a0 && sig_a1 != sig_b;
+#endif
+
+    for (uint64_t hk_id = 100uLL; hk_id <= 249uLL && ok; hk_id++) {
+        ok = blood_ui_unregister_hotkey(a, hk_id) == 0uLL;
+    }
+    ok = ok && blood_ui_unregister_hotkey(a, 999uLL) == 0uLL;
+    ok = ok && blood_ui_unregister_hotkey(b, 100uLL) == 1uLL;
+
+    // Re-grow from the freed NULL/0 table after adopt and leave 64 live entries for close.
+    for (uint64_t hk_id = 500uLL; hk_id <= 564uLL && ok; hk_id++) {
+        ok = blood_ui_register_hotkey(a, hk_id, 49uLL, UI_MOD_OPT) == 1uLL;
+    }
+    ok = ok && blood_ui_unregister_hotkey(a, 532uLL) == 1uLL;
+
+    uint64_t close_a = blood_ui_close(a);
+    uint64_t close_b = blood_ui_close(b);
+    return ok && close_a == 0uLL && close_b == 0uLL;
+}
+
 int main(int argc, char **argv) {
 #ifdef UI_METAL_TEST
     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
@@ -4362,7 +4421,15 @@ int main(int argc, char **argv) {
     uint64_t hk_two = blood_ui_register_hotkey(host, 9, 49, UI_MOD_CMD);
     uint64_t hk_drop = blood_ui_unregister_hotkey(host, 9);
     uint64_t hk_gone = blood_ui_unregister_hotkey(host, 9);
-    bool hk_ok = shown == 1 && hk_add == 1 && hk_swap == 1 && hk_two == 1 && hk_drop == 1 && hk_gone == 0;
+    bool hk_extra = true;
+    for (uint64_t hk_id = 1000uLL; hk_id < 1040uLL; hk_id++) {
+        if (blood_ui_register_hotkey(host, hk_id, 49, UI_MOD_CTRL | UI_MOD_OPT) != 1) hk_extra = false;
+    }
+    for (uint64_t hk_id = 1000uLL; hk_id < 1040uLL; hk_id++) {
+        if (blood_ui_unregister_hotkey(host, hk_id) != 1) hk_extra = false;
+    }
+    bool hk_ok = shown == 1 && hk_add == 1 && hk_swap == 1 && hk_two == 1 && hk_drop == 1 && hk_gone == 0
+        && hk_extra && verify_growable_hotkeys();
     GlassKnobs knobs = { .glass_opacity = 1.0f, .frost_opacity = 0.4f, .tint_alpha = 0.2f, .corner_radius = 16.0f,
                          .tint_rgb = 0x203040u, .style = GlassStyle_Clear, .appearance = GlassAppearance_Dark };
     bool glass_ok = blood_ui_set_glass(host, &knobs, 1) == 1 && blood_ui_set_glass(host, NULL, 1) == 0 && blood_ui_set_glass(host, &knobs, 0) == 0;

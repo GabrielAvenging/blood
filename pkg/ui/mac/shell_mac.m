@@ -34,6 +34,8 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,7 +48,7 @@
 
 #define INBOX_CAP 256
 #define BENCH_MAX 512
-#define MAX_HOTKEYS 32
+#define HOTKEYS_INIT_CAP 32u
 #define UI_OVERLAY_INLINE_CAP 32u
 // Max lead accepted from CADisplayLink.targetTimestamp ahead of mach_absolute_time (covers 24-120 Hz
 // displays with triple buffering while rejecting stale or bogus post-sleep/mock timestamps).
@@ -181,7 +183,8 @@ typedef struct MacShell {
     EventHandlerRef    hotkey_handler;
     // Carbon EventHotKeyID.signature for this shell/generation; atomic for cross-thread headless adopt.
     _Atomic uint32_t   hotkey_sig;
-    HotkeySlot         hotkeys[MAX_HOTKEYS];
+    HotkeySlot        *hotkeys;
+    size_t             hotkeys_cap;
 
     _Atomic uint32_t   cursor_kind;
     UiMacA11y         *a11y;
@@ -950,8 +953,8 @@ static void set_display_link_active(MacShell *s, bool active) {
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-static int hotkey_slot(const MacShell *s, uint32_t id) {
-    for (int i = 0; i < MAX_HOTKEYS; i++) if (s->hotkeys[i].used && s->hotkeys[i].id == id) return i;
+static ptrdiff_t hotkey_slot(const MacShell *s, uint32_t id) {
+    for (size_t i = 0; i < s->hotkeys_cap; i++) if (s->hotkeys[i].used && s->hotkeys[i].id == id) return (ptrdiff_t)i;
     return -1;
 }
 
@@ -2670,7 +2673,7 @@ static uint64_t headless_next_event(MacShell *s, HostEvent *ev_buf) {
         case 6: ev.kind = 7u; ev.mods = 1u | 8u; ev.a = 'f'; break;
         case 7: ev.kind = 1u;
             // The first registered hotkey fires once, as Carbon would deliver it.
-            for (int i = 0; i < MAX_HOTKEYS; i++) {
+            for (size_t i = 0; i < s->hotkeys_cap; i++) {
                 if (s->hotkeys[i].used) { ev.kind = UI_EV_HOTKEY; ev.a = (int32_t)s->hotkeys[i].id; break; }
             }
             break;
@@ -3502,11 +3505,46 @@ uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
 }
 
 static uint64_t unregister_hotkey_shell(MacShell *s, uint32_t id) {
-    int i = hotkey_slot(s, id);
+    ptrdiff_t i = hotkey_slot(s, id);
     if (i < 0) return 0;
     if (s->hotkeys[i].ref) UnregisterEventHotKey(s->hotkeys[i].ref);
     s->hotkeys[i] = (HotkeySlot){ 0 };
     return 1;
+}
+
+static void clear_hotkeys_shell(MacShell *s) {
+    for (size_t i = 0; i < s->hotkeys_cap; i++) {
+        if (s->hotkeys[i].used) (void)unregister_hotkey_shell(s, s->hotkeys[i].id);
+    }
+    if (s->hotkey_handler) {
+        RemoveEventHandler(s->hotkey_handler);
+        s->hotkey_handler = NULL;
+    }
+    free(s->hotkeys);
+    s->hotkeys = NULL;
+    s->hotkeys_cap = 0u;
+}
+
+static ptrdiff_t reserve_hotkey_slot(MacShell *s) {
+    _Static_assert(HOTKEYS_INIT_CAP > 0u
+                   && (size_t)HOTKEYS_INIT_CAP <= (size_t)PTRDIFF_MAX
+                   && (size_t)HOTKEYS_INIT_CAP <= SIZE_MAX / sizeof(HotkeySlot),
+                   "HOTKEYS_INIT_CAP must fit in ptrdiff_t and size_t");
+    for (size_t i = 0; i < s->hotkeys_cap; i++) {
+        if (!s->hotkeys[i].used) return (ptrdiff_t)i;
+    }
+    if (s->hotkeys_cap > (size_t)PTRDIFF_MAX / 2u
+        || s->hotkeys_cap > (SIZE_MAX / sizeof(HotkeySlot)) / 2u) {
+        return -1;
+    }
+    size_t new_cap = (s->hotkeys_cap == 0u) ? (size_t)HOTKEYS_INIT_CAP : s->hotkeys_cap * 2u;
+    HotkeySlot *grown = realloc(s->hotkeys, new_cap * sizeof(HotkeySlot));
+    if (!grown) return -1;
+    memset(grown + s->hotkeys_cap, 0, (new_cap - s->hotkeys_cap) * sizeof(HotkeySlot));
+    ptrdiff_t idx = (ptrdiff_t)s->hotkeys_cap;
+    s->hotkeys = grown;
+    s->hotkeys_cap = new_cap;
+    return idx;
 }
 
 uint64_t blood_ui_unregister_hotkey(uint64_t host, uint64_t id) {
@@ -3519,8 +3557,7 @@ uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code,
     BORROW_SHELL(s, host);
     if (!s || id > UINT32_MAX || key_code > UINT32_MAX) return 0;
     (void)unregister_hotkey_shell(s, (uint32_t)id);
-    int free_i = -1;
-    for (int i = 0; i < MAX_HOTKEYS && free_i < 0; i++) if (!s->hotkeys[i].used) free_i = i;
+    ptrdiff_t free_i = reserve_hotkey_slot(s);
     if (free_i < 0) return 0;
     EventHotKeyRef ref = NULL;
     if (!s->headless) {
@@ -4804,11 +4841,7 @@ static void finish_close_shell(MacShell *s) {
     ui_metal_set_shader_ready_cb(s->metal, NULL, NULL);
     ui_metal_set_post_pass(s->metal, NULL, NULL);
     ui_metal_set_overlay_layer(s->metal, NULL);
-    for (int i = 0; i < MAX_HOTKEYS; i++) if (s->hotkeys[i].used) (void)unregister_hotkey_shell(s, s->hotkeys[i].id);
-    if (s->hotkey_handler) {
-        RemoveEventHandler(s->hotkey_handler);
-        s->hotkey_handler = NULL;
-    }
+    clear_hotkeys_shell(s);
     if (!s->headless) {
         @autoreleasepool {
             detach_appkit(s);
@@ -4863,11 +4896,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
 
     unwatch_all_fds_for_host(host);
     if (s->metal) ui_metal_set_post_pass(s->metal, NULL, NULL);
-    for (int i = 0; i < MAX_HOTKEYS; i++) if (s->hotkeys[i].used) (void)unregister_hotkey_shell(s, s->hotkeys[i].id);
-    if (s->hotkey_handler) {
-        RemoveEventHandler(s->hotkey_handler);
-        s->hotkey_handler = NULL;
-    }
+    clear_hotkeys_shell(s);
     bool focused = true;
     if (!s->headless && s->window) {
         @autoreleasepool {

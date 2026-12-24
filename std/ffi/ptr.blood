@@ -12,14 +12,21 @@
 /// borrowing it by reference. Use a null handle for a nullable C field: Blood's
 /// tagged `Option` cannot cross inside a C record.
 ///
-/// Reading, writing, stepping and minting one from an address (`read`, `write`, `add`,
-/// `byte_add`, `from_raw`) need `needs { std.Unsafe }`: Blood cannot check that the address is live, aligned
-/// or holds a `T`. Only std, the compiler and a local package that declares
-/// `ffi: .Some { .. }` may hold `std.Unsafe` (Decision D4): one of that package's roots writes
-/// `provide { std.Unsafe } { .. }` and hands it on through `needs`. A pure package and every
-/// external dependency are refused the `needs` itself, so `T` is `std.Copy` data C laid out
-/// and no Blood owner is ever read or written through one.
-namespace std.ffi;
+/// Reading, writing, unaligned/bulk transfers, scoped borrows, stepping, and minting a pointer
+/// from an address (`read`, `write`, `read_unaligned`, `write_unaligned`, `copy_nonoverlapping`,
+/// `with_slice`, `with_slice_try`, `with_slice_mut`, `with_slice_mut_try`, `with_ref`,
+/// `with_mut`, `add`, `byte_add`, `from_raw`) need `needs { std.Unsafe }`: Blood
+/// cannot check that the address is live, aligned, initialized, or free of aliasing. Only std,
+/// the compiler and a local package that declares `ffi: .Some { .. }` may hold `std.Unsafe`
+/// (Decision D4): one of that package's roots writes `provide { std.Unsafe } { .. }` and hands it
+/// on through `needs`. A pure package and every external dependency are refused the `needs`
+/// itself. By-value `read`/`write` and unaligned/bulk transfers operate on `std.Copy` data; the
+/// scoped `with_*` helpers also accept non-`Copy` affine types so static or foreign storage can be
+/// borrowed and mutated in place without copying, while preventing the borrow from escaping the
+/// callback (since `Ptr<T>` and `MutPtr<T>` are `Copy` handles carrying no owning lifetime;
+/// because Blood drops locals at their last use, keep any local backing `p` live until after the
+/// call returns).
+namespace std.ffi
 
 @derive(Copy)
 @repr(transparent)
@@ -67,6 +74,246 @@ pub fn MutPtr.write<T: std.Copy>(p: MutPtr<T>, move value: T) needs { std.Unsafe
     std.rt.cell_store_at<T>(p.addr, move value)
 }
 
+/// Reads a `T` from `p` without requiring `align_of<T>()` alignment.
+///
+/// `p` must be non-null and readable for `size_of<T>()` bytes containing a valid bit pattern for
+/// `T` (for example `0` or `1` for `bool`), without wrapping the address space; null or wraparound
+/// traps. `T` is bounded by `std.Copy + std.Storable` so borrowed views (`view U`, `[U]`),
+/// closures, and bare `fn` pointers are rejected at check time. Stages through an aligned stack
+/// slot via an untyped byte copy with zero heap allocations and no `std.Default` requirement.
+@inline
+@overflow(trap)
+pub fn Ptr.read_unaligned<T: std.Copy + std.Storable>(p: Ptr<T>) -> T needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    let size = std.mem.size_of<T>()
+    let _ = ffi_check_span_end(p.addr, size)
+    let slot: FfiUninitSlot<T> = FfiUninitSlot { raw: .Empty }
+    let a = ffi_uninit_slot_addr(slot)
+    if size != 0 { ffi_memcpy(a, 0, p.addr, 0, size) }
+    std.rt.cell_load_at<T>(a)
+}
+
+/// Mutable-pointer companion to [[Ptr.read_unaligned]].
+@inline
+pub fn MutPtr.read_unaligned<T: std.Copy + std.Storable>(p: MutPtr<T>) -> T needs { std.Unsafe } {
+    Ptr.as_const(p).read_unaligned()
+}
+
+/// Writes `value` to `p` without requiring `align_of<T>()` alignment.
+///
+/// `p` must be non-null and writable for `size_of<T>()` bytes without wrapping the address space;
+/// null or wraparound traps. `T` is bounded by `std.Copy + std.Storable` to match
+/// [[Ptr.read_unaligned]]. Copies raw bytes out of an aligned stack slot with zero heap
+/// allocations.
+@inline
+@overflow(trap)
+pub fn MutPtr.write_unaligned<T: std.Copy + std.Storable>(p: MutPtr<T>, move value: T) needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    let size = std.mem.size_of<T>()
+    let _ = ffi_check_span_end(p.addr, size)
+    if size == 0 { return }
+    let slot = FfiCopySlot { value: move value }
+    ffi_memcpy(p.addr, 0, ffi_copy_slot_addr(slot), 0, size)
+}
+
+/// Copies `count` elements of `T` from `src` to `dst` using an untyped, non-overlapping byte copy.
+///
+/// Both `src` and `dst` must be non-null (even when `count == 0`). Traps if either pointer is
+/// null, if `count * size_of<T>()` overflows or exceeds signed pointer width (`std.i64.MAX`, or
+/// `std.i32.MAX` on wasm32), if either `[base, base + bytes)` range wraps the address space (or
+/// exceeds `std.u32.MAX` on wasm32), or if the two non-empty byte ranges overlap. Adjacent ranges
+/// (`src + bytes == dst` or `dst + bytes == src`), `count == 0`, and zero-sized `T` are accepted.
+/// Neither pointer is required to be aligned to `align_of<T>()`; the caller must ensure `src` is
+/// readable and `dst` is writable for `count * size_of<T>()` bytes with valid `T` bit patterns.
+@inline
+@overflow(trap)
+pub fn copy_nonoverlapping<T: std.Copy + std.Storable>(src: Ptr<T>, dst: MutPtr<T>, count: u64) needs { std.Unsafe } {
+    ffi_ptr_nonnull(src.addr)
+    ffi_ptr_nonnull(dst.addr)
+    let bytes = ffi_checked_byte_len(count, std.mem.size_of<T>())
+    let src_end = ffi_check_span_end(src.addr, bytes)
+    let dst_end = ffi_check_span_end(dst.addr, bytes)
+    if bytes == 0 { return }
+    ffi_ptr_check(src_end <= dst.addr || dst_end <= src.addr)
+    ffi_memcpy(dst.addr, 0, src.addr, 0, bytes)
+}
+
+/// Borrows `len` contiguous elements starting at `p` as a read-only `[T]` for the duration of `f`.
+///
+/// Works for any discardable `T`, including non-`Copy` structs, with zero copying and zero heap
+/// allocation. Because `Ptr<T>` is a `Copy` handle with no owning lifetime, the slice is confined
+/// to `f` (`from { f }` rejects returning a view borrowed from `p`) rather than returned directly.
+/// For a `MutPtr<T>`, convert with `Ptr.as_const(p)`.
+///
+/// When `len == 0`, `p` is not dereferenced and may be null or unaligned; `f` receives an empty
+/// slice. When `len > 0`, traps on a null pointer, misalignment to `align_of<T>()`,
+/// `len >= std.rt.BUF_CAP_LIMIT`, byte length overflowing `u64` or exceeding signed pointer width,
+/// or address-space wraparound.
+///
+/// # Safety
+/// For `len > 0`, `p` must point to `len` valid, initialized, contiguous `T` values that stay live
+/// and are not written (outside `@interior_mut` fields) for the entire call to `f`. Forming `[T]`
+/// over hardware-shared or concurrently-mutated pages (such as a live VMCB, active DMA ring, MMIO
+/// region, or memory written by another CPU, guest, or interrupt handler) is undefined behavior
+/// under LLVM `noalias` and `readonly` assumptions; use atomic or volatile raw-pointer operations
+/// instead.
+pub fn Ptr.with_slice<T, R: ?Discard>(p: Ptr<T>, len: u64, f: [T] -> R from { f }) -> R needs { std.Unsafe } {
+    if len == 0 {
+        let empty: [T; 0] = []
+        return f(empty)
+    }
+    ffi_checked_slice_parts<T>(p.addr, len)
+    let pin = FfiSlicePin { addr: p.addr }
+    let slot = FfiSliceSlot { slice: ffi_slice_from_parts_zst(pin, p.addr, len) }
+    let items = std.rt.rt_slice_mut_at<T>(ffi_slice_slot_addr(slot))
+    let out = f(items)
+    let _ = slot.slice.len()
+    out
+}
+
+/// Inline fallible companion to [[Ptr.with_slice]]: forwards failures raised in `f` (`fails E`) to
+/// the enclosing scope while enforcing the `from { f }` escape ceiling.
+///
+/// Same validation and safety contract as [[Ptr.with_slice]]: never form `[T]` over
+/// hardware-shared or concurrently-mutated pages (such as a live VMCB or active DMA ring), which
+/// is undefined behavior under LLVM `noalias` and `readonly` assumptions. Because this helper is
+/// `@inline` and mints a scoped-cell borrow with `from { f }`, overlapping `with_*_try` calls in
+/// the same frame are rejected at check time; use [[Ptr.with_slice]] (returning `Result`) when nesting.
+@inline
+pub fn Ptr.with_slice_try<T, R: ?Discard>(p: Ptr<T>, len: u64, f: [T] -> R from { f } fails E) -> R needs { std.Unsafe } fails E {
+    let empty: [T; 0] = []
+    let items = if len == 0 {
+        let eslot = FfiEmptySliceSlot<T> { slice: empty }
+        let s = std.rt.rt_slice_mut_at<T>(ffi_empty_slice_slot_addr(eslot))
+        let _ = eslot.slice.len()
+        s
+    } else {
+        ffi_checked_slice_parts<T>(p.addr, len)
+        let pin = FfiSlicePin { addr: p.addr }
+        let slot = FfiSliceSlot { slice: ffi_slice_from_parts_zst(pin, p.addr, len) }
+        let s = std.rt.rt_slice_mut_at<T>(ffi_slice_slot_addr(slot))
+        let _ = slot.slice.len()
+        s
+    }
+    f(items)?
+}
+
+/// Borrows `len` contiguous elements starting at `p` as a mutable `mut [T]` for the duration of `f`.
+///
+/// Works for any discardable `T`, including non-`Copy` structs, mutating elements directly in
+/// place with zero copying and zero heap allocation. The slice is scoped to `f` (`from { f }`
+/// rejects escaping views) because `MutPtr<T>` carries no owning lifetime.
+///
+/// When `len == 0`, `p` is not dereferenced and may be null or unaligned; `f` receives an empty
+/// mutable slice. When `len > 0`, traps on null, misalignment to `align_of<T>()`,
+/// `len >= std.rt.BUF_CAP_LIMIT`, byte-length overflow, or address-space wraparound.
+///
+/// # Safety
+/// For `len > 0`, `p` must point to `len` valid, initialized, contiguous `T` values that stay live
+/// for the entire call to `f`, and no other pointer or reference may read or write those bytes
+/// (including through another nested `with_*` call) while `f` runs. Forming `mut [T]` over
+/// hardware-shared or concurrently-mutated pages (such as a live VMCB, active DMA ring, MMIO
+/// region, or memory accessed by another CPU, guest, or interrupt handler) is undefined behavior
+/// under LLVM `noalias` assumptions; use atomic or volatile raw-pointer operations instead.
+pub fn MutPtr.with_slice_mut<T, R: ?Discard>(p: MutPtr<T>, len: u64, f: (mut [T]) -> R from { f }) -> R needs { std.Unsafe } {
+    if len == 0 {
+        let empty: [T; 0] = []
+        return f(mut empty)
+    }
+    ffi_checked_slice_parts<T>(p.addr, len)
+    let pin = FfiSlicePin { addr: p.addr }
+    let slot = FfiSliceSlot { slice: ffi_slice_from_parts_zst(pin, p.addr, len) }
+    let items = std.rt.rt_slice_mut_at<T>(ffi_slice_slot_addr(slot))
+    let out = f(mut items)
+    let _ = slot.slice.len()
+    out
+}
+
+/// Inline fallible companion to [[MutPtr.with_slice_mut]]: forwards failures raised in `f`
+/// (`fails E`) to the enclosing scope while enforcing the `from { f }` escape ceiling. Mutations
+/// made before a failure remain in place.
+///
+/// Same validation and safety contract as [[MutPtr.with_slice_mut]]: never form `mut [T]` over
+/// hardware-shared or concurrently-mutated pages (such as a live VMCB or active DMA ring), which
+/// is undefined behavior under LLVM `noalias` assumptions. Because this helper is `@inline` and
+/// mints a scoped-cell borrow with `from { f }`, overlapping `with_*_try` calls in the same frame
+/// are rejected at check time; use [[MutPtr.with_slice_mut]] when nesting.
+@inline
+pub fn MutPtr.with_slice_mut_try<T, R: ?Discard>(p: MutPtr<T>, len: u64, f: (mut [T]) -> R from { f } fails E) -> R needs { std.Unsafe } fails E {
+    let empty: [T; 0] = []
+    let items = if len == 0 {
+        let eslot = FfiEmptySliceSlot<T> { slice: empty }
+        let s = std.rt.rt_slice_mut_at<T>(ffi_empty_slice_slot_addr(eslot))
+        let _ = eslot.slice.len()
+        s
+    } else {
+        ffi_checked_slice_parts<T>(p.addr, len)
+        let pin = FfiSlicePin { addr: p.addr }
+        let slot = FfiSliceSlot { slice: ffi_slice_from_parts_zst(pin, p.addr, len) }
+        let s = std.rt.rt_slice_mut_at<T>(ffi_slice_slot_addr(slot))
+        let _ = slot.slice.len()
+        s
+    }
+    f(mut items)?
+}
+
+/// Borrows the single `T` at `p` in place as a read-only `T` for the duration of `f`.
+///
+/// Works for any discardable `T`, including non-`Copy` structs and structs containing `Atomic`
+/// fields (matching [[std.sync.Shared.with]]), with zero copying (for aggregate `T` passed by
+/// reference; small scalars pass by register) and zero heap allocation, preserving address
+/// identity. `from { f }` rejects returning a view borrowed from `p` or storing it into an outer
+/// local. Traps on null, misalignment to `align_of<T>()`, or address-space wraparound. For a
+/// `MutPtr<T>`, convert with `Ptr.as_const(p)`.
+///
+/// For fallible single-element reads that forward `fails E` directly without copying `T`, use
+/// `p.with_slice_try(1, ...)` (`@inline` block expansion binds a read-only `T` parameter to
+/// a fresh stack slot rather than aliasing the indexed place) or return a `Result` from `with_ref`.
+///
+/// # Safety
+/// `p` must point to a valid, initialized `T` that stays live and is not mutated (outside
+/// `@interior_mut` fields) for the entire call to `f`. Forming a shared borrow over
+/// hardware-shared or concurrently-mutated pages (such as a live VMCB, active DMA ring, MMIO
+/// region, or memory written by another CPU, guest, or interrupt handler) is undefined behavior
+/// under LLVM `noalias` and `readonly` assumptions; use atomic or volatile raw-pointer operations
+/// instead.
+pub fn Ptr.with_ref<T, R: ?Discard>(p: Ptr<T>, f: T -> R from { f }) -> R needs { std.Unsafe } {
+    ffi_checked_slice_parts<T>(p.addr, 1)
+    let pin = FfiSlicePin { addr: p.addr }
+    let slot = FfiSliceSlot { slice: ffi_slice_from_parts_zst(pin, p.addr, 1) }
+    let items = std.rt.rt_slice_mut_at<T>(ffi_slice_slot_addr(slot))
+    let out = f(items[0])
+    let _ = slot.slice.len()
+    out
+}
+
+/// Borrows the single `T` at `p` in place as `mut T` for the duration of `f`.
+///
+/// Works for any discardable `T`, including non-`Copy` `@repr(C)` state structs backed by static
+/// or foreign storage, through a length-1 `rt_slice_mut_at` view so zero copying and zero heap
+/// allocation occur and address identity is preserved. `from { f }` rejects escaping views. Traps
+/// on null, misalignment to `align_of<T>()`, or address-space wraparound.
+///
+/// For fallible single-element mutation that forwards `fails E` directly without copying `T`, use
+/// `p.with_slice_mut_try(1, ...)` (indexed `mut` element places are not yet spliceable in
+/// `@inline` block expansion) or return a `Result` from `with_mut`.
+///
+/// # Safety
+/// `p` must point to a valid, initialized `T` that stays live for the entire call to `f`, and no
+/// other pointer or reference may read or write `p` while `f` runs. Forming `mut T` over
+/// hardware-shared or concurrently-mutated pages (such as a live VMCB, active DMA ring, MMIO
+/// region, or memory accessed by another CPU, guest, or interrupt handler) is undefined behavior
+/// under LLVM `noalias` assumptions; use atomic or volatile raw-pointer operations instead.
+pub fn MutPtr.with_mut<T, R: ?Discard>(p: MutPtr<T>, f: (mut T) -> R from { f }) -> R needs { std.Unsafe } {
+    ffi_checked_slice_parts<T>(p.addr, 1)
+    let pin = FfiSlicePin { addr: p.addr }
+    let slot = FfiSliceSlot { slice: ffi_slice_from_parts_zst(pin, p.addr, 1) }
+    let items = std.rt.rt_slice_mut_at<T>(ffi_slice_slot_addr(slot))
+    let out = f(mut items[0])
+    let _ = slot.slice.len()
+    out
+}
+
 /// The pointer `n` elements on, as C's `p + n`: the step is `size_of<T>()` bytes, so a C
 /// array is walked in its own stride. Stepping a null pointer traps.
 pub fn Ptr.add<T>(p: Ptr<T>, n: u64) -> Ptr<T> needs { std.Unsafe } { Ptr { addr: ffi_ptr_step(p.addr, n, std.mem.size_of<T>()) } }
@@ -83,11 +330,74 @@ pub fn Ptr.read_at<T: std.Copy>(p: Ptr<T>, i: u64) -> T needs { std.Unsafe } { p
 pub fn MutPtr.read_at<T: std.Copy>(p: MutPtr<T>, i: u64) -> T needs { std.Unsafe } { p.add(i).read() }
 pub fn MutPtr.write_at<T: std.Copy>(p: MutPtr<T>, i: u64, move value: T) needs { std.Unsafe } { p.add(i).write(move value) }
 
+@derive(Copy)
+priv struct FfiSlicePin { priv addr: u64 }
+
+@interior_mut
+priv struct FfiSliceSlot { priv slice: [[u8; 0]] }
+
+@interior_mut
+priv struct FfiEmptySliceSlot<T> { priv slice: [T] }
+
+@derive(Copy)
+priv enum FfiUninit<T> { Empty, Full { value: T } }
+
+@interior_mut
+priv struct FfiUninitSlot<T> { priv raw: FfiUninit<T> }
+
+@interior_mut
+priv struct FfiCopySlot<T> { priv value: T }
+
+@inline priv fn ffi_slice_from_parts_zst(pin: FfiSlicePin, addr: u64, len: u64) -> [[u8; 0]] = @intrinsic("rt_slice_from_parts");
+@inline priv fn ffi_slice_slot_addr(slot: FfiSliceSlot) -> u64 = @intrinsic("atomic_addr");
+@inline priv fn ffi_empty_slice_slot_addr<T>(slot: FfiEmptySliceSlot<T>) -> u64 = @intrinsic("atomic_addr");
+@inline priv fn ffi_uninit_slot_addr<T>(slot: FfiUninitSlot<T>) -> u64 = @intrinsic("atomic_addr");
+@inline priv fn ffi_copy_slot_addr<T>(slot: FfiCopySlot<T>) -> u64 = @intrinsic("atomic_addr");
+@inline priv fn ffi_memcpy(dst: u64, doff: u64, src: u64, soff: u64, n: u64) = @intrinsic("rt_memcpy");
+
 priv fn ffi_ptr_nonnull(addr: u64) requires addr != 0u64 {}
+priv fn ffi_ptr_check(ok: bool) requires ok {}
 
 /// `addr + n * size`, trapping on a null base or a step that wraps the address space.
 @overflow(trap)
 priv fn ffi_ptr_step(addr: u64, n: u64, size: u64) -> u64 {
     ffi_ptr_nonnull(addr)
     addr + n * size
+}
+
+/// `count * size` checked against `u64` overflow and the signed pointer-width object-size ceiling
+/// (`std.i64.MAX`, or `std.i32.MAX` on wasm32).
+@inline
+@overflow(trap)
+priv fn ffi_checked_byte_len(count: u64, size: u64) -> u64 {
+    let bytes = count * size
+    ffi_ptr_check(bytes <= 9_223_372_036_854_775_807)
+    if std.os.target_os() == 3 {
+        ffi_ptr_check(bytes <= 2_147_483_647)
+    }
+    bytes
+}
+
+/// `addr + bytes` checked against `u64` wraparound (and `<= std.u32.MAX` on wasm32).
+@inline
+@overflow(trap)
+priv fn ffi_check_span_end(addr: u64, bytes: u64) -> u64 {
+    let end = addr + bytes
+    if std.os.target_os() == 3 {
+        ffi_ptr_check(end <= 4_294_967_295)
+    }
+    end
+}
+
+/// Validates a non-empty raw slice `(addr, len)` of `T` against the same invariants as
+/// `rt_slice_from_parts`: non-null, `align_of<T>()`-aligned, `len < std.rt.BUF_CAP_LIMIT`,
+/// byte length within signed pointer-width bounds, and no address-space wraparound.
+@inline
+@overflow(trap)
+priv fn ffi_checked_slice_parts<T>(addr: u64, len: u64) {
+    ffi_ptr_nonnull(addr)
+    ffi_ptr_check(len < std.rt.BUF_CAP_LIMIT)
+    let align = std.mem.align_of<T>()
+    if align > 1 { ffi_ptr_check((addr & (align - 1)) == 0) }
+    let _ = ffi_check_span_end(addr, ffi_checked_byte_len(len, std.mem.size_of<T>()))
 }

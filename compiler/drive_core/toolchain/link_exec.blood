@@ -813,18 +813,15 @@ priv fn link_objects_staged(
     } else { [] }
     let non_lld_override = ld_flags_linker_non_lld(inputs.ld_flags) is .Some(true)
     let lto = plan.knobs.lto
-    // Reuse caller-probed `lld` / `lld_tlsdesc` when supplied (e.g. `link_package` after taking a
-    // shared ThinLTO partition lock) so a re-probe across a blocking `flock` wait cannot diverge.
-    let lld: LinkLld = if !elf || !is_clang || non_lld_override {
-        .Absent
+    // Reuse caller-probed `probed_target` / `probed_lld` / `probed_tlsdesc` (from `link_package`
+    // across a shared ThinLTO `flock` or fallback) so a re-probe cannot diverge. Non-runtime links
+    // stay on canonical `target.triple()` without spawning `-dumpmachine`.
+    let ElfLinkChoice { target_triple: driver_triple, lld, lld_tlsdesc } = if elf {
+        link_resolve_elf_choice(
+            plan, inputs.ld_flags, raw_cc, cc_prog, physical_host_target(),
+        )
     } else {
-        match plan.knobs.probed_lld {
-            .Some(p) => p.clone()
-            .None => link_elf_lld(ElfLldRequest {
-                target, cc_path: cc_prog.clone(), raw_cc: .Some(raw_cc.clone()),
-                ld_flags: inputs.ld_flags.clone(),
-            })
-        }
+        ElfLinkChoice { target_triple: target.triple(), lld: .Absent, lld_tlsdesc: false }
     }
     if elf && is_clang && plan.purpose is .Release && !(lto is .Off) && lld is .Absent {
         let may_diverge = non_lld_override || inputs.ld_flags.len() > 0 || plan.knobs.probed_lld is .Some(_)
@@ -845,18 +842,6 @@ priv fn link_objects_staged(
             }
         }
     }
-    // Only a gnu2 LTO link asks the linker it runs for its version; every other link spawns nothing
-    // and keeps the default dialect. The cache dir, the direct recipe and the argv all read `linked`.
-    let gnu2_lto = elf && is_clang && plan.purpose is EmitPurpose.Release && !(lto is LtoMode.Off) && !(lld is LinkLld.Absent)
-        && plan.knobs.tls_gnu2 && link_tls_gnu2_needed(plan.kind, target)
-    let lld_tlsdesc = if !gnu2_lto {
-        false
-    } else {
-        match plan.knobs.probed_tlsdesc {
-            Option.Some(v) => v
-            Option.None => link_lld_tlsdesc_for(toolchain_cache_dir(), cc_prog, target, lld, inputs.ld_flags)
-        }
-    }
     let linked_objs = plan.objects.clone()
     if elf_rosetta_data_anchor_needed(target, plan.kind) {
         let anchor_path = "${scratch.tmp}.rosetta.o"
@@ -870,7 +855,10 @@ priv fn link_objects_staged(
         ..plan.clone()
     }
     let elf_has_linker_override = elf && ld_flags_have_linker_override(inputs.ld_flags)
-    let elf_can_direct = elf && is_clang && musl.len() == 0 && !target.is_android() && !elf_has_linker_override
+    let elf_rt_or_vendor = elf && (driver_triple != target.triple()
+        || link_needs_clang_rt(linked.kind, linked.purpose, linked.knobs))
+    let elf_can_direct = elf && is_clang && musl.len() == 0 && !target.is_android()
+        && !elf_has_linker_override && !elf_rt_or_vendor
         && direct_ld_enabled() && link_can_use_direct_ld(target, cc_prog, lld)
     let want_mold = elf_can_direct && elf_mold_eligible(
         elf_mold_mode(), std.os.linux(), target == physical_host_target(), target, linked.kind, linked.purpose, linked.knobs,
@@ -951,9 +939,11 @@ priv fn link_objects_staged(
             Option.None
         }
         let outcome: LinkRunOutcome = {
-            // The direct ELF recipe uses the host's dynamic PIE CRT, never musl's static CRT or Android NDK's.
+            // The direct ELF recipe uses the host's dynamic PIE CRT, never musl's static CRT,
+            // Android NDK's, a vendor-triple link, or a `compiler-rt` link (skipping a wasted
+            // `clang -###` and `elf-lld.v2-<canon>.cache` write before driver fallback).
             let can_direct_cmd = !wasm && is_clang && musl.len() == 0
-                && !target.is_android() && !elf_has_linker_override
+                && !target.is_android() && !elf_has_linker_override && !elf_rt_or_vendor
             let direct: Option<(std.sys.Command, bool)> = if can_direct_cmd {
                 let paths = DirectLinkPaths { rsp: scratch.rsp.clone(), ver_path: scratch.ver.clone(), link_out: link_out.clone(), cc_prog: cc_prog.clone() }
                 direct_link_command(linked, eff_inputs, paths, lld, mold_spec)
@@ -966,6 +956,11 @@ priv fn link_objects_staged(
                     } else { Option.None }
                     let argv = if wasm { link_wasm_argv(linked, eff_inputs, scratch.rsp, link_out) }
                         else { link_argv_with_android_sysroot(linked, eff_inputs, scratch.rsp, link_out, lld, linked.knobs, scratch.ver, android_sysroot) }
+                    if elf && is_clang && driver_triple != target.triple() {
+                        link_argv_replace_target(
+                            mut argv, link_effective_target_flag(target), "--target=$driver_triple",
+                        )
+                    }
                     if musl.len() > 0 {
                         musl.append_move(move argv)
                         argv = musl
@@ -1027,6 +1022,194 @@ priv fn link_objects_staged(
     })?
     let native_count = if plan.kind is LinkKind.Dylib { 0u64 } else { inputs.native_objs.len() }
     LinkReceipt { bin_path: plan.out_path.clone(), objects: plan.objects.len() + native_count, link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000 }
+}
+
+/// Environment variables that can alter Clang's target or target-scoped config lookup when the
+/// driver link runs with the inherited environment (`cmd.env = .None`): `CCC_OVERRIDE_OPTIONS` is
+/// stripped from `-dumpmachine` by [[cc_scrubbed_env]], and the others steer config discovery.
+priv const LINK_TARGET_OVERRIDE_ENV: [str; 5] = [
+    "CCC_OVERRIDE_OPTIONS", "CLANG_CONFIG_PATH", "CLANG_NO_DEFAULT_CONFIG",
+    "CLANG_CONFIG_FILE_USER_DIR", "CLANG_CONFIG_FILE_SYSTEM_DIR",
+]
+
+/// Resolved ELF driver target triple, `ld.lld` selection, and TLSDESC flag shared across
+/// `link_package` (through shared ThinLTO `flock` and fallback) and `link_objects_staged`.
+pub struct ElfLinkChoice {
+    pub target_triple: str
+    pub lld: LinkLld
+    pub lld_tlsdesc: bool
+}
+
+/// Whether `flags` must keep canonical `--target=<triple>`: any `@<file>` response file in any
+/// slot (Clang expands `@file` before option parsing, including operands and after `--`), or in
+/// option position (skipping operands of [[cc_driver_flag_takes_next_arg]] and stopping at `--`)
+/// a target switch (valid `--target=<triple>`, legacy `-target <triple>`, plus conservatively
+/// `--target <triple>`, `-target=<triple>`, and empty/blank/dangling forms) or Clang config switch
+/// (`--config <file>`, `--config=<file>`, `--config-system-dir=<dir>`, `--config-user-dir=<dir>`,
+/// `--no-default-config`, plus bare/empty/dangling forms).
+priv fn link_flags_preserve_target(flags: Vec<str>) -> bool {
+    let skip_next = false
+    let after_double_dash = false
+    for f in flags {
+        if f.starts_with("@") { return true }
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if after_double_dash { continue }
+        if f == "--" {
+            after_double_dash = true
+            continue
+        }
+        let hit = f == "-target" || f == "--target"
+            || f.starts_with("--target=") || f.starts_with("-target=")
+            || f == "--config" || f.starts_with("--config=") || f == "--no-default-config"
+            || f == "--config-system-dir" || f.starts_with("--config-system-dir=")
+            || f == "--config-user-dir" || f.starts_with("--config-user-dir=")
+        if hit { return true }
+        skip_next = cc_driver_flag_takes_next_arg(f)
+    }
+    false
+}
+
+/// Replace the first option-position `from` flag in `argv` with `to` in place, preserving order
+/// while skipping operands of two-argument driver flags and stopping at `--`.
+priv fn link_argv_replace_target(mut argv: Vec<str>, from: str, to: str) {
+    if from == "" || from == to { return }
+    let skip_next = false
+    for i in 0..argv.len() {
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if argv[i] == "--" { break }
+        if argv[i] == from {
+            argv[i] = to.clone()
+            break
+        }
+        skip_next = cc_driver_flag_takes_next_arg(argv[i])
+    }
+}
+
+priv fn link_env_has_target_override() -> bool needs { std.os.Libc } {
+    provide { std.sys.SystemEnv } {
+        let found = false
+        for name in LINK_TARGET_OVERRIDE_ENV {
+            if std.sys.Env.var_bytes(name) is .Some(_) {
+                found = true
+                break
+            }
+        }
+        found
+    }
+}
+
+priv fn link_triple_matches_target(target: Target, raw_triple: Option<str>) -> Option<str> {
+    let .Some(raw) = raw_triple else { return .None }
+    if link_parse_linux_driver_triple(raw) is .Some((trimmed, parsed)) && parsed == target {
+        .Some(trimmed)
+    } else {
+        .None
+    }
+}
+
+
+/// Verified non-canonical vendor triple for a native Linux Clang runtime link, queried from
+/// `cc_prog -dumpmachine` via [[probe_clang_dumpmachine_cached]] (never trusting requested
+/// `CcIdentity.target`). Returns `.None` to keep canonical `target.triple()`.
+priv fn link_elf_driver_triple_for(
+    cache_dir: str, target: Target, host: Target, cc_prog: str,
+    ld_flags: Vec<str>, timeout_ns: u64,
+) -> Option<str> needs { std.os.Libc } {
+    if !link_is_native_linux_clang(target, host, cc_prog) { return .None }
+    if link_flags_preserve_target(ld_flags) || link_env_has_target_override() { return .None }
+    let probed = probe_clang_dumpmachine_cached(cache_dir, cc_prog, timeout_ns)
+    if link_triple_matches_target(target, probed) is .Some(v) && v != target.triple() {
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+/// Resolve the effective ELF driver triple, [[LinkLld]] (via [[link_elf_lld]]), and TLSDESC
+/// capability once. Non-runtime links (`!link_needs_clang_rt`) never spawn `-dumpmachine`. When a
+/// vendor triple is chosen and LTO requires `ld.lld`, falls back to canonical `target.triple()` if
+/// only the canonical prefix resolves a usable `ld.lld`. Non-LTO links keep the vendor triple
+/// (linking via default `ld` with `.deplibs` expansion when `.Absent`) so a canonical-only `ld.lld`
+/// does not re-break `libclang_rt.*` lookup.
+pub fn link_resolve_elf_choice(
+    plan: LinkPlan, ld_flags: Vec<str>, raw_cc: str, cc_prog: str, host: Target,
+) -> ElfLinkChoice needs { std.os.Libc } {
+    link_resolve_elf_choice_with(plan, ld_flags, raw_cc, cc_prog, host, .None)
+}
+
+/// [[link_resolve_elf_choice]] with optional injected [[ElfLldEnv]] forwarded to
+/// [[link_elf_lld_with]] (`.None` reads host search directories unchanged).
+priv fn link_resolve_elf_choice_with(
+    plan: LinkPlan, ld_flags: Vec<str>, raw_cc: str, cc_prog: str, host: Target,
+    lld_env: Option<ElfLldEnv>,
+) -> ElfLinkChoice needs { std.os.Libc } {
+    let target = plan.target
+    let canon = target.triple()
+    let is_elf = target.is_elf()
+    let is_clang = link_cc_is_clang(cc_prog)
+    let non_lld = ld_flags_linker_non_lld(ld_flags) is .Some(true)
+    let lto_needs_lld = (plan.purpose is .Release) && !(plan.knobs.lto is .Off) && !non_lld
+    let needs_rt = is_clang && link_needs_clang_rt(plan.kind, plan.purpose, plan.knobs)
+    // Never switch caller-preprobed `probed_lld`/`probed_tlsdesc` onto an unprobed vendor triple.
+    let triple = match plan.knobs.probed_target {
+        .Some(t) => if t != "" { t.clone() } else { canon.clone() }
+        .None => if needs_rt && plan.knobs.probed_lld is .None
+            && plan.knobs.probed_tlsdesc is .None
+        {
+            link_elf_driver_triple_for(
+                toolchain_cache_dir(), target, host, cc_prog, ld_flags, CLANG_PROBE_TIMEOUT_NS,
+            ) ?? canon.clone()
+        } else {
+            canon.clone()
+        }
+    }
+    let lld: LinkLld = if !is_elf || !is_clang || non_lld {
+        .Absent
+    } else {
+        match plan.knobs.probed_lld {
+            .Some(p) => p.clone()
+            .None => {
+                let picked = link_elf_lld_with(ElfLldRequest {
+                    target, cc_path: cc_prog.clone(), raw_cc: .Some(raw_cc.clone()),
+                    ld_flags: ld_flags.clone(), target_triple: .Some(triple.clone()),
+                }, lld_env)
+                if picked is .Absent && lto_needs_lld && triple != canon {
+                    let fallback = link_elf_lld_with(ElfLldRequest {
+                        target, cc_path: cc_prog.clone(), raw_cc: .Some(raw_cc.clone()),
+                        ld_flags: ld_flags.clone(),
+                    }, lld_env)
+                    if !(fallback is .Absent) {
+                        triple = canon.clone()
+                        fallback
+                    } else {
+                        picked
+                    }
+                } else {
+                    picked
+                }
+            }
+        }
+    }
+    let gnu2_lto = is_elf && is_clang && (plan.purpose is .Release)
+        && !(plan.knobs.lto is .Off) && !(lld is .Absent)
+        && plan.knobs.tls_gnu2 && link_tls_gnu2_needed(plan.kind, target)
+    let lld_tlsdesc = if !gnu2_lto {
+        false
+    } else {
+        match plan.knobs.probed_tlsdesc {
+            .Some(v) => v
+            .None => link_lld_tlsdesc_for_target(
+                toolchain_cache_dir(), cc_prog, "--target=$triple", lld, ld_flags,
+            )
+        }
+    }
+    ElfLinkChoice { target_triple: triple, lld, lld_tlsdesc }
 }
 
 /// Build the `std.sys.Command` for spawning the linker/compiler. Leaves `cmd.env` as `Option.None`

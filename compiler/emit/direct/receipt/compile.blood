@@ -113,6 +113,21 @@ priv fn emit_compile_partitioned(
     (move out_plan, emit_merge_compile_runs(move san_run, plain_run))
 }
 
+/// Ensure `receipts` exists, publish each built shard's content-addressed glue bundle, and drop
+/// `built` and `verified_glue` before returning so hoisted glue is freed ahead of native
+/// compilation.
+priv fn emit_receipt_publish_built_glue(
+    receipts: ObjectReceipts,
+    move built: Vec<DirectBuiltShard>,
+    move verified_glue: Map<blood.Hash, str>,
+    workers: u64,
+) -> (Vec<Option<blood.Hash>>, Set<blood.Hash>) needs { std.os.Libc } {
+    let _ = receipts.ensure_dir()
+    let written_glue = Set.new<blood.Hash>()
+    let glue_keys = emit_receipt_publish_glue(receipts, mut built, mut written_glue, mut verified_glue, workers)
+    (glue_keys, written_glue)
+}
+
 priv fn emit_receipt_finish_partial(
     move work: ReceiptPartialWork,
     receipts: ObjectReceipts,
@@ -136,6 +151,10 @@ priv fn emit_receipt_finish_partial(
     // receipt, a fence refusal or the ordinary answer all leave no multi-MB `.o` set inside
     // `$db`.
     defer { std.os.remove_all(scratch) ?? () }
+    // Glue bundles and objects both land before any receipt that names them: a crash or compile
+    // fault between them costs one recompile, never a link against bytes or glue no receipt
+    // describes. One `mkdir_all` covers every receipt and bundle; each distinct bundle lands once.
+    let (glue_keys, written_glue) = emit_receipt_publish_built_glue(receipts, move built, move verified_glue, workers)
     let partial = EmitPlan { target: target.clone(), units: move missed_units, hits: hits_count, renders }
     if emit_trim_before_compile(n_missed, cfg, plain_cc, sanitized) { let _ = std.rt.trim_heap() }
     let (partial_out, run) = emit_compile_partitioned(move partial, missed_kinds, cfg, plain_cc, sanitized, scratch, backing_objs)?
@@ -143,13 +162,7 @@ priv fn emit_receipt_finish_partial(
     let released_ir = emit_receipt_release_ir(mut plan_units, keep_ir, workers)
     bd.ir_bytes += released_ir
     emit_maybe_trim_after_release(n_missed, keep_ir, released_ir)
-    // Publish the objects and their glue bundles first, then their receipts: a crash between them
-    // costs one recompile, never a link against bytes or glue no receipt describes. One `mkdir_all`
-    // covers every receipt and bundle, each distinct bundle is written once, and each receipt binds
-    // the digest the compile computed or one hash of the moved bytes.
-    let _ = receipts.ensure_dir()
-    let written_glue = Set.new<blood.Hash>()
-    let glue_keys = emit_receipt_publish_glue(receipts, mut built, mut written_glue, mut verified_glue, workers)
+    // Each receipt binds the digest the compile computed or one hash of the moved bytes.
     let specs: Vec<Option<blood.Hash>> = [Option.Some { value: d } for d in missed_digests]
     let host_pub_dir: str = if !cfg.remarks && !cc_is_profile(cc) && cfg.host_cache_access is HostCacheAccess.ReadWrite {
         match std.mem.replace<Option<str>>(mut host_pub_cache, Option<str>.None) {
@@ -202,6 +215,21 @@ priv fn emit_receipt_cold_spec(kind: ShardKind, spec_digest: blood.Hash, glue_sp
     Option.Some { value: glue.0 }
 }
 
+/// Key every cold shard's receipt spec from `cold_glue` and drop `cold_glue` plus the temporary
+/// bucket-spec map before returning, so pooled glue does not stay live across glue sealing or
+/// native compilation.
+priv fn emit_receipt_cold_specs(
+    folded: ShardPlan,
+    move cold_glue: DirectColdGlue,
+    emitter: compiler.UnitEmitterId,
+    locate: compiler.LocateMode,
+) -> Vec<Option<blood.Hash>> {
+    // `emit_direct_cold_plan` already pooled every built shard's glue (keyed by `ParGlueRef.def`,
+    // first key per symbol in `built` order), so the buckets are keyed from that one pool.
+    let glue_specs = emit_receipt_glue_specs(folded.shards, cold_glue.refs, cold_glue.pool.defs, cold_glue.pool.types, cold_glue.pool.decls, cold_glue.pool.attrs, folded.target, emitter, locate)
+    [emit_receipt_cold_spec(s.kind, s.spec_digest, glue_specs) for s in folded.shards]
+}
+
 /// Cold half of `emit_closed_shards`: assemble every shard in a private scratch directory (reusing
 /// `inp.host_cache` only when `keep_evidence` is true so oracle/remarks/profile runs stay isolated),
 /// compile it, publish each object into the CAS object directory (allowing Windows receipt fallback
@@ -250,31 +278,23 @@ priv fn emit_receipt_cold(folded: ShardPlan, mut inp: DirectEmitInput, receipts:
         fail EmitFault.BodyGap { item: "shards", reason: "cold plan rendered $n units for $n_shards shards" }
     }
     let kinds: Vec<ShardKind> = [s.kind for s in folded.shards]
+    let workers = inp.workers
+    let spec_of = emit_receipt_cold_specs(folded, move cold_glue, emitter, locate)
+    let built_at = Map.with_capacity<ShardBucket, u64>(n_built)
+    for i in 0..n_built { built_at.insert(built[i].bucket, i) }
+    // Every distinct glue bundle lands once before any receipt that names it; profile/remarks runs
+    // keep no ordinary evidence, so they write no bundle.
+    let (glue_keys, written_glue) = if keep_evidence {
+        emit_receipt_publish_built_glue(receipts, move built, Map.new(), workers)
+    } else {
+        let _dead = move built
+        (Vec.filled<Option<blood.Hash>>(n_built, .None), Set.new<blood.Hash>())
+    }
     if emit_trim_before_compile(n, cfg, rt_cc, sanitized) { let _ = std.rt.trim_heap() }
     let (rendered_out, run) = emit_compile_partitioned(move rendered, kinds, cfg, rt_cc, sanitized, scratch, cold_backing)?
     // Linking and receipt publishing read objects, never IR: tally and release IR right after compile.
-    let workers = inp.workers
     let ir_bytes = emit_receipt_release_ir(mut rendered_out.units, keep_ir, workers)
     emit_maybe_trim_after_release(n, keep_ir, ir_bytes)
-    // `emit_direct_cold_plan` already pooled every built shard's glue (keyed by `ParGlueRef.def`,
-    // first key per symbol in `built` order), so the buckets are keyed from that one pool.
-    let built_at = Map.with_capacity<ShardBucket, u64>(n_built)
-    for i: u64 in 0..n_built { built_at.insert(built[i].bucket, i) }
-    let glue_specs = emit_receipt_glue_specs(folded.shards, cold_glue.refs, cold_glue.pool.defs, cold_glue.pool.types, cold_glue.pool.decls, cold_glue.pool.attrs, folded.target, emitter, locate)
-    // Every distinct glue bundle lands once, before any receipt that names it. Profile/remarks
-    // runs keep no ordinary evidence, so they write no bundle.
-    let written_glue = Set.new<blood.Hash>()
-    let verified_glue = Map.new<blood.Hash, str>()
-    let glue_keys: Vec<Option<blood.Hash>> = if keep_evidence {
-        let _ = receipts.ensure_dir()
-        emit_receipt_publish_glue(receipts, mut built, mut written_glue, mut verified_glue, workers)
-    } else {
-        Vec.filled<Option<blood.Hash>>(n_built, Option<blood.Hash>.None)
-    }
-    let spec_of: Vec<Option<blood.Hash>> = [
-        emit_receipt_cold_spec(folded.shards[i].kind, folded.shards[i].spec_digest, glue_specs)
-        for i: u64 in 0..n
-    ]
     let host_pub_dir: str = match std.mem.replace<Option<str>>(mut cold_host_pub, Option<str>.None) {
         Option.Some { value: d } => d
         Option.None => ""

@@ -568,36 +568,46 @@ priv fn fast_int_cmp(op: u8, v: i64, rhs: i64) -> bool {
     else if op == 3 { v <= rhs } else if op == 4 { v > rhs } else { v >= rhs }
 }
 
+/// 8-slot direct-mapped cache of proven short (`hdr_len <= 8`, `total < 128`)
+/// record header shapes shared across leaves of one `fast_agg_collect_with_key`
+/// scan. Callers keep `need` constant for the lifetime of one cache.
+priv struct FastAggHdrCache {
+    priv keys: [u64; 8] = [0; 8],
+    priv types: [u64; 8] = [0; 8],
+    priv offs: [u64; 8] = [0; 8],
+    priv total: [u64; 8] = [0; 8],
+}
+
 @cold @overflow(wrap)
 priv fn fast_agg_hdr_miss(page: [u8], body: u64, total: u64, need: u64,
-                    mut hc_keys: [u64; 8], mut hc_types: [u64; 8],
-                    mut hc_offs: [u64; 8], mut hc_total: [u64; 8],
-                    mut types: u64, mut offs: u64) -> bool {
+                    mut hc: FastAggHdrCache) -> Option<(u64, u64)> {
     let hdr = PackedHdr8 {}
-    if !fast_pack_hdr8(page, body, total, need, mut hdr) { return false }
-    if hdr.fcount < need { return false }
-    types = hdr.types
-    offs = hdr.offs
+    if !fast_pack_hdr8(page, body, total, need, mut hdr) { return .None }
+    if hdr.fcount < need { return .None }
+    let types = hdr.types
+    let offs = hdr.offs
     if hdr.hdr_len <= 8 && total < 128 && page.len() - body >= 8 &&
         hdr_tail_matches(page, body, total, hdr.hdr_len, hdr.at, hdr.boff) {
         let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
         if key != 0 {
             let ci = hdr_cache_slot(key)
-            hc_keys[ci] = key
-            hc_types[ci] = types
-            hc_offs[ci] = offs
-            hc_total[ci] = total
+            hc.keys[ci] = key
+            hc.types[ci] = types
+            hc.offs[ci] = offs
+            hc.total[ci] = total
         }
     }
-    true
+    .Some((types, offs))
 }
 
 /// Decode and fold cells `start..` of one table leaf directly, stopping at the
 /// first row the general loop must handle (keeping `has_last`/`last_id` and
-/// `regs` untouched for it) or at the end of the leaf.
+/// `regs` untouched for it) or at the end of the leaf. Caller keeps `ft.need`
+/// constant across calls sharing `hc`.
 @overflow(wrap)
 priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end: u64, bounded: bool,
                   lo: i64, hi: i64, ung_ready: bool, fp: FastAggPreds, ft: FastAggTerms,
+                  mut hc: FastAggHdrCache,
                   mut has_last: bool, mut last_id: i64, mut regs: [IntAcc; 8]) -> u64 {
     let u = page.len
     if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u || content > u ||
@@ -605,14 +615,12 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
     let need = ft.need.to_u64()
     let n_preds = fp.len.to_u64()
     let n_terms = ft.len.to_u64()
+    if n_preds > fp.slot.len() || n_terms > ft.slot.len() { return start }
     let ptr = first + (start << 1)
-    let hc_keys = [0u64; 8]
-    let hc_types = [0u64; 8]
-    let hc_offs = [0u64; 8]
-    let hc_total = [0u64; 8]
+    let staged = [0i64; 8]
     let i = start
     while i < end {
-        let off = (page[ptr].to_u64() << 8) | page[ptr + 1].to_u64()
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
         if off < content { break }
         let total = 0u64
         let raw_id = 0u64
@@ -635,15 +643,17 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
                 let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
                 if key != 0 {
                     let ci = hdr_cache_slot(key)
-                    if hc_keys[ci] == key && hc_total[ci] == total {
-                        types = hc_types[ci]
-                        offs = hc_offs[ci]
+                    if hc.keys[ci] == key && hc.total[ci] == total {
+                        types = hc.types[ci]
+                        offs = hc.offs[ci]
                         hit = true
                     }
                 }
             }
             if !hit {
-                if !fast_agg_hdr_miss(page, body, total, need, mut hc_keys, mut hc_types, mut hc_offs, mut hc_total, mut types, mut offs) { break }
+                let .Some((mt, mo)) = fast_agg_hdr_miss(page, body, total, need, mut hc) else { break }
+                types = mt
+                offs = mo
             }
         }
         let matched = true
@@ -674,7 +684,7 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
                     if st == 0 { matched = false; break }
                     if st == 7 || st > 9 { bail = true; break }
                     let foff = (offs >> sh) & 0xff
-                    let v = drain_read_int(page, u, body, total, foff, st)
+                    let v = fast_page_int_short(page, u, body + foff, st)
                     let rhs = fp.rhs[pi]
                     if !fast_int_cmp(op, v, rhs) { matched = false; break }
                 }
@@ -690,9 +700,7 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
             continue
         }
         if !ung_ready { break }
-        let t_val = [0i64; 8]
-        let t_next = [0i64; 8]
-        let t_skip = [false; 8]
+        let skip_mask = 0u64
         let t_bail = false
         let ti = 0u64
         while ti < n_terms {
@@ -707,7 +715,7 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
                 let sh = (sl.to_u64() & 7) << 3
                 let st = ((types >> sh) & 0xff).to_u8()
                 if st == 0 {
-                    t_skip[ti] = true
+                    skip_mask = skip_mask | (1u64 << ti)
                     ti += 1
                     continue
                 }
@@ -715,33 +723,41 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
                     t_bail = true
                     break
                 }
+                if op == 1 {
+                    ti += 1
+                    continue
+                }
                 let foff = (offs >> sh) & 0xff
-                v = drain_read_int(page, u, body, total, foff, st)
+                v = fast_page_int_short(page, u, body + foff, st)
+            } else if op == 1 {
+                ti += 1
+                continue
             }
-            t_val[ti] = v
-            if op >= 2 && op <= 4 {
+            if op <= 4 {
                 let cur = regs[ti].isum
                 let nxt = cur + v
                 if ((cur ^ nxt) & (v ^ nxt)) < 0i64 {
                     t_bail = true
                     break
                 }
-                t_next[ti] = nxt
+                staged[ti] = nxt
+            } else {
+                staged[ti] = v
             }
             ti += 1
         }
         if t_bail { break }
         ti = 0
         while ti < n_terms {
-            if !t_skip[ti] {
+            if (skip_mask & (1u64 << ti)) == 0 {
                 let op = ft.op[ti]
                 if op <= 1 {
                     regs[ti].count += 1
                 } else if op <= 4 {
-                    regs[ti].isum = t_next[ti]
+                    regs[ti].isum = staged[ti]
                     regs[ti].count += 1
                 } else {
-                    let v = t_val[ti]
+                    let v = staged[ti]
                     if op == 5 {
                         match regs[ti].best {
                             .Some(b) => if v < b { regs[ti].best = .Some(v) },
@@ -826,6 +842,7 @@ priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: Fas
     } else {
         (false, FastAggPreds {}, FastAggTerms {})
     }
+    let f_hc = FastAggHdrCache {}
     while next_leaf(mut c, mut p)? is .Some(leaf) {
         // A pooled leaf's proven layout has checked every cell's order and
         // extent, so a bounded walk reads only the cells inside its range.
@@ -848,7 +865,7 @@ priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: Fas
             if fast_int && held {
                 let (hl, li) = match c.last { .Some(v) => (true, v), .None => (false, 0i64) }
                 let ni = fast_agg_leaf_int(page, leaf.layout.first, leaf.layout.content, i, end, bounded,
-                    c.range.lo, c.range.hi, ung_ready, f_preds, f_terms, mut hl, mut li, mut regs)
+                    c.range.lo, c.range.hi, ung_ready, f_preds, f_terms, mut f_hc, mut hl, mut li, mut regs)
                 if hl { c.last = .Some(li) }
                 i = ni
                 if i >= end { break }

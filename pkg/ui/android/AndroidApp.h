@@ -52,6 +52,7 @@ extern "C" {
 #define BLOOD_ANDROID_REQ_BACK           32u
 // A DOWN reply can claim both axes from the first movement.
 #define BLOOD_ANDROID_REQ_CAPTURE        64u
+#define BLOOD_ANDROID_REQ_BACK_PREVIEW   128u
 #define BLOOD_ANDROID_EDITOR_BYTES_SHIFT 8u
 #define BLOOD_ANDROID_MAX_EDITOR_BYTES   0x00FFFFFFu
 

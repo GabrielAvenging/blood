@@ -12,8 +12,8 @@
 #     (dir/foo.blood -> dir/<basename>_{tests,test,spec}.blood and dir/tests.blood), plus
 #     folded prefix-family suites along plain-subfolder ancestors (stopping before a nested
 #     `package.blood`/`workspace.blood` manifest or a non-package root `pkg`/`apps`).
-#   - Full-package expansion for any .blood edit under std/crypto/, pkg/tls/, or
-#     pkg/http/tls/.
+#   - Full-package expansion for any .blood edit under std/crypto/, pkg/tls/,
+#     pkg/http/tls/, compiler/own/, or compiler/prove/.
 #   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood) and std/sys/*tls_roots*
 #     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood).
 #   - Host-input manifest entries from `tools/ci-host-test-inputs.tsv` (read from HEAD, format
@@ -466,6 +466,8 @@ while IFS= read -r f; do
     std/sys/*tls_roots*) pick "std/sys/tls_roots_tests.blood"; pick "std/sys/pal/win/tls_roots_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
     pkg/http/tls/*) printf 'pkg/http/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
+    compiler/own/*) printf 'compiler/own/\n' >> "$tmp/prefixes"; expanded=1 ;;
+    compiler/prove/*) printf 'compiler/prove/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
     compiler/drive/session/execute.blood) pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
     compiler/query/stage/entry_needs.blood|compiler/drive/profile/query_prove.blood)

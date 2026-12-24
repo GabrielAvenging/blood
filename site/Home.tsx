@@ -106,7 +106,9 @@ function Header(){
 }
 
 type Suite = "grep" | "tools" | "json" | "compression" | "numbers" | "images" | "size"
+type Row = (typeof results)[Suite]["rows"][number]
 type Value = {n:number, d:number, suffix:string}
+const isWin = (r: Row) => !r.tie && r.blood < r.rival
 const time = (ms: number): Value => ms<10 ? {n:ms,d:2,suffix:" ms"} : ms<1000 ? {n:ms,d:1,suffix:" ms"} : {n:ms/1000,d:2,suffix:" s"}
 const bytes = (n: number): Value => n<1e6 ? {n:n/1000,d:0,suffix:" kB"} : {n:n/1e6,d:1,suffix:" MB"}
 const suites: {id:Suite, tab:string, rival:string, rows:string, headline:number, text:string}[] = [
@@ -117,7 +119,7 @@ const suites: {id:Suite, tab:string, rival:string, rows:string, headline:number,
   {id:"json", tab:"JSON", rival:"simdjson", rows:"file", headline:0,
     text:"faster than simdjson on the gsoc JSON stream."},
   {id:"compression", tab:"zlib", rival:"libdeflate", rows:"level, file size", headline:1,
-    text:"faster than libdeflate at level 6. the file is 1.1% smaller."},
+    text:`faster than libdeflate at level 6. the file is ${results.compression.l6Size}.`},
   {id:"numbers", tab:"floats", rival:"fast_float", rows:"file", headline:0,
     text:"faster than fast_float at parsing map coordinates with identical results."},
   {id:"images", tab:"images", rival:"library", rows:"4K image, library", headline:0,
@@ -126,6 +128,7 @@ const suites: {id:Suite, tab:string, rival:string, rows:string, headline:number,
     text:"smaller than Rust. one WebAssembly module with six workloads, after gzip."},
 ]
 const suiteTabs = suites.map(({id,tab}) => [id,tab] as const)
+const maxRows = Math.max(1, ...suites.map(s => results[s.id].rows.filter(isWin).length))
 const word = (n: number, size: boolean) => ({n, d:n>=10?0:2, suffix:size?"× smaller":"× faster"})
 
 function Benchmarks(){
@@ -135,8 +138,12 @@ function Benchmarks(){
   const size = tab === "size", show = size ? bytes : time
   const resultsHref = size ? `${repo}/blob/HEAD/bench/wasm/README.md#size` : `${repo}-benchmarks`
   // Rows Blood wins. The benchmarks repository has every row, including ties and losses.
-  const rows = results[tab].rows.filter(r=>!r.tie && r.blood<r.rival)
-  const lead = (s: typeof suite) => { const r=results[s.id].rows[s.headline]!; return r.rival/r.blood }
+  const rows = results[tab].rows.filter(isWin)
+  const lead = (s: typeof suite) => {
+    const r = results[s.id].rows[s.headline]
+    if (!r || !isWin(r)) throw new Error(`Headline is not a win: ${s.id}`)
+    return r.rival/r.blood
+  }
   const bars = rows.map(({label,blood,rival})=>({
     label, frac:blood/rival, gain:word(rival/blood,size), bloodVal:show(blood), rivalVal:show(rival),
   }))
@@ -150,7 +157,7 @@ function Benchmarks(){
       <a className="bs-rail-link" href={resultsHref}>full results <OutArrow /></a>
     </div>
     <div className="bs-body tool-charts">
-      <ChartDeck bloodName="Blood" maxRows={4} tabs={suiteTabs} tab={tab}
+      <ChartDeck bloodName="Blood" maxRows={maxRows} tabs={suiteTabs} tab={tab}
         active={{rows:bars,workloadCol:suite.rows,gainCol:"",bloodCol:"Blood",rivalCol:suite.rival,rivalTitle:"",
           footLeft:"",detailLabel:"full results",detailHref:resultsHref}}
         onSelect={choose} onStep={step} ariaLabel="Benchmarks"/>

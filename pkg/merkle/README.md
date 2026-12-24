@@ -93,7 +93,9 @@ pub fn expected_proof_len(leaf_index: u64, tree_size: u64) -> u64 fails { Error 
 ### Streaming Root Computation (`O(log n)` stack space, zero heap allocations)
 
 ```blood
-pub struct RootHasher { /* private 64-slot power-of-two frontier */ }
+pub struct RootHasher {
+    // private: a 64-slot power-of-two frontier
+}
 
 pub fn RootHasher.new(alg: HashAlg) -> RootHasher
 pub fn RootHasher.alg(h: RootHasher) -> HashAlg
@@ -112,7 +114,9 @@ pub fn root_from_strs(alg: HashAlg, leaves: [str]) -> Digest
 ### Tree Construction & Inclusion Proof Generation
 
 ```blood
-pub struct Builder { /* private flat leaf/node buffer */ }
+pub struct Builder {
+    // private: a flat leaf/node buffer
+}
 
 pub fn Builder.new(alg: HashAlg) -> Builder
 pub fn Builder.with_capacity(alg: HashAlg, leaf_cap: u64) -> Builder
@@ -123,7 +127,9 @@ pub fn Builder.push_leaf(mut b: Builder, data: [u8])
 pub fn Builder.push_leaf_hash(mut b: Builder, leaf_hash: Digest)
 pub fn Builder.finish(move b: Builder) -> Tree
 
-pub struct Tree { /* private single-allocation flat-level digest storage */ }
+pub struct Tree {
+    // private: all levels' digests in a single allocation
+}
 
 pub fn Tree.new(alg: HashAlg) -> Tree
 pub fn Tree.from_leaf_hashes(alg: HashAlg, leaves: [Digest]) -> Tree

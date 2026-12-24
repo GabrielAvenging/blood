@@ -2823,5 +2823,44 @@ EOF
   fi
 fi
 
+# 44. Full-prefix expansion for compiler/own/ and compiler/prove/ (excluding covered strict_tests.blood).
+init_repo r44
+put_file r44 compiler/own/sig/foo.blood "fn f() -> u32 { 1 }"
+put_file r44 compiler/own/strict_tests.blood 'test "strict" {}'
+put_file r44 compiler/own/own_fuzz_tests.blood 'test "fuzz" {}'
+put_file r44 compiler/own/flow/bar_tests.blood 'test "bar" {}'
+put_file r44 compiler/own/README.md "doc 1"
+put_file r44 compiler/prove/kernel/step.blood "fn k() -> u32 { 1 }"
+put_file r44 compiler/prove/domain_tests.blood 'test "dom" {}'
+put_file r44 compiler/prove/bir/verify_tests.blood 'test "ver" {}'
+put_file r44 compiler/check/other_tests.blood 'test "other" {}'
+commit_all r44 base
+
+put_file r44 compiler/own/sig/foo.blood "fn f() -> u32 { 2 }"
+commit_all r44 edit-own
+check_select r44 "compiler/own/ edit expands all uncovered compiler/own/ tests only" HEAD~1 HEAD 0 <<'EOF'
+compiler/own/flow/bar_tests.blood
+compiler/own/own_fuzz_tests.blood
+EOF
+
+put_file r44 compiler/prove/kernel/step.blood "fn k() -> u32 { 2 }"
+commit_all r44 edit-prove
+check_select r44 "compiler/prove/ edit expands all compiler/prove/ tests only" HEAD~1 HEAD 0 <<'EOF'
+compiler/prove/bir/verify_tests.blood
+compiler/prove/domain_tests.blood
+EOF
+
+put_file r44 compiler/own/README.md "doc 2"
+commit_all r44 edit-own-doc
+check_select r44 "non-.blood edit under compiler/own/ selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+put_file r44 compiler/prove/domain_tests.blood 'test "dom2" {}'
+commit_all r44 edit-prove-test
+check_select r44 "compiler/prove/ test-file edit expands full prefix (matching std/crypto/)" HEAD~1 HEAD 0 <<'EOF'
+compiler/prove/bir/verify_tests.blood
+compiler/prove/domain_tests.blood
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

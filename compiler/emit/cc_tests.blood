@@ -7966,3 +7966,120 @@ test "x86-64 -mno-aes, -mno-sha, and -mno-pclmul propagate through emit_target_c
     assert !cc_emit_all_crypto_ir_for(wasm, ["-msimd128", "-mno-simd128"])?.contains("@__blood_sha256_wasm_v128")
     assert !cc_emit_all_crypto_ir_for(wasm, ["-Xclang", "-target-feature", "-Xclang", "+simd128,-simd128"])?.contains("@__blood_sha256_wasm_v128")
 }
+
+test "link_package_with_host shares cached vendor triple across shared ThinLTO flock and fallback" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let env_keys: Vec<str> = [
+            "PATH", "HOME", "COMPILER_PATH", "BLOOD_DIRECT_LD", "BLOOD_USE_MOLD", "BLOOD_VERIFY",
+            "CCC_OVERRIDE_OPTIONS", "CLANG_CONFIG_PATH", "CLANG_NO_DEFAULT_CONFIG",
+            "CLANG_CONFIG_FILE_USER_DIR", "CLANG_CONFIG_FILE_SYSTEM_DIR",
+        ]
+        let saved = [provide { std.sys.SystemEnv } { std.sys.Env.var(k) } for k in env_keys]
+        defer {
+            for i in 0..env_keys.len() { cc_test_restore_env(env_keys[i], saved[i]) }
+        }
+        for k in env_keys {
+            if k != "PATH" && k != "HOME" { blood.drive_core.host_unsetenv(k) }
+        }
+        let dir = blood.drive_core.scratch_work_dir("emit-cc-pgo-vendor")?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/bin")?
+        std.os.mkdir_all("$dir/home")?
+        blood.drive_core.host_setenv("HOME", "$dir/home")
+        blood.drive_core.host_setenv("BLOOD_DIRECT_LD", "0")
+        blood.drive_core.host_setenv("BLOOD_USE_MOLD", "0")
+        let dm_log = "$dir/dm.log"
+        let argv_log = "$dir/argv.log"
+        let clang = "$dir/bin/clang-25"
+        let script = "#!/bin/sh\nif [ \"$$1\" = '-dumpmachine' ]; then\n"
+        script.push("  echo DM >> '$dm_log'; echo 'x86_64-redhat-linux-gnu'; exit 0\nfi\n")
+        script.push("printf '%s\\n' \"$$*\" >> '$argv_log'\nout=\"\"; prev=\"\"\n")
+        script.push("for a in \"$$@\"; do\n  if [ \"$$prev\" = '-o' ]; then out=\"$$a\"; fi\n")
+        script.push("  prev=\"$$a\"\ndone\nif [ -n \"$$out\" ]; then : > \"$$out\"; fi\n")
+        cc_test_write_script(clang, script, true)?
+        let v_lld = "$dir/bin/x86_64-redhat-linux-gnu-ld.lld"
+        cc_test_write_script(v_lld, "#!/bin/sh\nexit 0\n", true)?
+        blood.drive_core.host_setenv("PATH", "$dir/bin")
+
+        let lx = blood.drive_core.LINUX_X64
+        let rel = blood.drive_core.EmitPurpose.Release
+        let flags: Vec<str> = ["-O3", "-flto=thin", "-fprofile-generate", "-fPIC"]
+        let shared = "$dir/hc/thinlto/0123456789abcdef"
+        let disk = blood.drive_core.system_disk()
+        let spec = NativeLinkSpec {}
+        let cc_canon = CcIdentity {
+            version: "clang 25", target: "x86_64-unknown-linux-gnu", flags: flags.clone(),
+        }
+
+        // 1. Cold canonical cc.target probes once, keeps canonical partition digest, and passes
+        //    explicit `--target=x86_64-redhat-linux-gnu` in synthesized position.
+        let plan = blood.drive_core.LinkPlan {
+            objects: [], out_path: "$dir/app1", purpose: rel, target: lx,
+            thinlto_cache_dir: .Some(shared.clone()),
+            knobs: blood.drive_core.LinkKnobs { thinlto_cache_shared: true },
+        }
+        let _ = link_package_with_host(
+            plan, spec.clone(), "$dir/o1", clang, cc_canon.clone(), lx, mut disk,
+        )?
+        assert cc_test_read_log_lines(dm_log)?.len() == 1
+        let lines1 = cc_test_read_log_lines(argv_log)?
+        assert lines1.len() == 1 && lines1[0].contains(" --target=x86_64-redhat-linux-gnu -")
+        assert lines1[0].contains("-fprofile-generate")
+        assert lines1[0].contains("prune_interval=87600h")
+        let dig_buf = std.bytes.Bytes.new()
+        std.os.read_file("$shared/.partition-digest", mut dig_buf)?
+        let eff_p = link_plan_for(
+            blood.drive_core.LinkPlan {
+                objects: [], out_path: "$dir/app1", purpose: rel, target: lx,
+            },
+            cc_canon.clone(), "$dir/o1", blood.drive_core.link_emit_relocs(),
+        )
+        let want_dig = emit_thinlto_partition_digest(eff_p, cc_canon.clone(), .Lld, false)
+        assert dig_buf.to_str()?.trim() == want_dig
+
+        // 2. Warm repeat with poisoned shared partition hits stamp cache (0 probes) and keeps the
+        //    exact vendor triple across FallbackPerDb.
+        let bad_hex = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        let bad_bytes = std.bytes.of_str(bad_hex)
+        std.os.replace_file("$shared/.partition-digest", bad_bytes.view_of(), .RenameOnly)?
+        std.os.unlink_quiet(dm_log)
+        std.os.unlink_quiet(argv_log)
+        let fb_plan = blood.drive_core.LinkPlan {
+            objects: [], out_path: "$dir/app2", purpose: rel, target: lx,
+            thinlto_cache_dir: .Some(shared.clone()),
+            knobs: blood.drive_core.LinkKnobs { thinlto_cache_shared: true },
+        }
+        let _ = link_package_with_host(
+            fb_plan.clone(), spec.clone(), "$dir/o2", clang, cc_canon.clone(), lx, mut disk,
+        )?
+        assert !std.os.exists(dm_log)?
+        let lines2 = cc_test_read_log_lines(argv_log)?
+        assert lines2.len() == 1 && lines2[0].contains("--target=x86_64-redhat-linux-gnu")
+        assert lines2[0].contains("prune_interval=1200s")
+
+        // 3. Under BLOOD_VERIFY=1, poisoned fallback probes once (no re-probe on fallback).
+        std.os.unlink_quiet(argv_log)
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "1")
+        let _ = link_package_with_host(
+            fb_plan, spec.clone(), "$dir/o2b", clang, cc_canon, lx, mut disk,
+        )?
+        assert cc_test_read_log_lines(dm_log)?.len() == 1
+        blood.drive_core.host_unsetenv("BLOOD_VERIFY")
+
+        // 4. Requested non-canonical cc.target is never trusted as a hint; driver triple wins.
+        std.os.unlink_quiet(dm_log)
+        std.os.unlink_quiet(argv_log)
+        let cc_req = CcIdentity { version: "clang 25", target: "x86_64-rocky-linux-gnu", flags }
+        let req_plan = blood.drive_core.LinkPlan {
+            objects: [], out_path: "$dir/app3", purpose: rel, target: lx,
+            thinlto_cache_dir: .Some("$dir/hc2/thinlto/0123456789abcdef"),
+            knobs: blood.drive_core.LinkKnobs { thinlto_cache_shared: true },
+        }
+        let _ = link_package_with_host(req_plan, spec, "$dir/o3", clang, cc_req, lx, mut disk)?
+        assert !std.os.exists(dm_log)?
+        let lines3 = cc_test_read_log_lines(argv_log)?
+        assert lines3.len() == 1 && lines3[0].contains("--target=x86_64-redhat-linux-gnu")
+        assert !lines3[0].contains("--target=x86_64-rocky-linux-gnu")
+    }
+}

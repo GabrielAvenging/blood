@@ -610,15 +610,17 @@ restart:
         }
         if (st != LOOKUP_OK) continue;
 
-        float density = plane->scale;
+        // Keep the atlas key and font metrics at the declared point size.
+        float zoom = ui_run_scale(tr);
+        float density = plane->scale / zoom;
         float fm[4];
         float asc_dp;
         float desc_dp;
         float cap_dp;
         if (atlas_font_metrics(a, face_slot, size_milli, fm)) {
-            asc_dp = fm[0];
-            desc_dp = fm[1];
-            cap_dp = fm[3];
+            asc_dp = fm[0] * zoom;
+            desc_dp = fm[1] * zoom;
+            cap_dp = fm[3] * zoom;
         } else {
             asc_dp = (float)entry->baseline_y / density;
             desc_dp = (float)((int64_t)entry->h - (int64_t)entry->baseline_y) / density;
@@ -628,18 +630,20 @@ restart:
         // Snap resting baseline/origin in device pixels before applying shift, blending the
         // rounding residual by TextRun.loose (matching pkg/ui/linux/text_linux.c:416-423).
         float loose = isfinite(tr->loose) ? fminf(fmaxf(tr->loose, 0.0f), 1.0f) : 0.0f;
+        if (zoom != 1.0f) loose = 1.0f;
         float rest_base_px = ((tr->align & UI_RUN_TRIM_CAP) != 0u && cap_dp > 0.0f)
             ? (rect[1] * sc + (rh * sc + cap_dp * sc) * 0.5f)
             : (rect[1] * sc + (rh * sc + (asc_dp - desc_dp) * sc) * 0.5f);
         float snap_base_px = roundf(rest_base_px);
         float base_px = snap_base_px + shift_y * sc + loose * (rest_base_px - snap_base_px);
 
+        float advance = entry->advance_dp * zoom;
         float rest_ox_dp = rect[0];
         uint8_t al = tr->align & 3u;
-        if (al == 1u && entry->advance_dp < rw) {
-            rest_ox_dp += (rw - entry->advance_dp) * 0.5f;
-        } else if (al == 2u && entry->advance_dp < rw) {
-            rest_ox_dp += rw - entry->advance_dp;
+        if (al == 1u && advance < rw) {
+            rest_ox_dp += (rw - advance) * 0.5f;
+        } else if (al == 2u && advance < rw) {
+            rest_ox_dp += rw - advance;
         }
         float rest_ox_px = rest_ox_dp * sc;
         float snap_ox_px = floorf(rest_ox_px);

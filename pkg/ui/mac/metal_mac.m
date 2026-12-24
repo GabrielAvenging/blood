@@ -3686,6 +3686,15 @@ static bool shape_runs_to_glyphs(
         }
         CTFontRef font = cur_font;
         uint32_t g_start = *out_glyph_count;
+        float zoom = ui_run_scale(tr);
+        TextRun natural;
+        if (zoom != 1.0f) {
+            natural = ui_natural_run(tr, zoom);
+            tr = &natural;
+            loose = 1.0f;
+            shift_px[0] /= zoom;
+            shift_px[1] /= zoom;
+        }
         if (__builtin_expect(m->trace.enabled, 0)) {
             if (want_overlay) m->trace.cur.ov_runs++; else m->trace.cur.base_runs++;
         }
@@ -3803,6 +3812,13 @@ static bool shape_runs_to_glyphs(
         uint32_t g_end = *out_glyph_count;
         if (g_end > g_start) {
             GlyphInst *g_items = (GlyphInst *)out_glyphs->items;
+            if (zoom != 1.0f) {
+                tr = &runs[i];
+                for (uint32_t j = g_start; j < g_end; j++) {
+                    g_items[j].pos *= zoom;
+                    g_items[j].size *= (_Float16)zoom;
+                }
+            }
             ClipRect run_box = {
                 .rect = { tr->rect[0] + shift_x, tr->rect[1] + shift_y, reach_w, tr->rect[3] },
                 .radii = { 0.0f, 0.0f, 0.0f, 0.0f },

@@ -510,6 +510,197 @@ priv layer BsedRecordChmodHost: SedHost, BsedChmodLog {
     fn take_modes() -> Vec<u32> { modes.with_mutex { mut st => std.mem.take(mut st) } }
 }
 
+priv enum SyncProbeFault {
+    None,
+    Write,
+    Sync,
+    Close,
+    RenameAt { target_call: u64 },
+    RenameFrom { first_call: u64 },
+    SyncDir { target: str },
+}
+
+priv struct SyncProbeState {
+    priv tmp_fd: Option<i32> = .None,
+    priv renames: u64 = 0,
+    priv events: Vec<str> = [],
+}
+
+/// Allocates a fresh shared event log for `SyncProbeFs`.
+priv fn new_sync_log() -> std.sync.Shared<std.sync.Mutex<SyncProbeState>> {
+    std.sync.Shared.new_mutex<SyncProbeState>(SyncProbeState {})
+}
+
+/// Drains recorded events from `log`, collapsing consecutive `"write"` entries into one.
+priv fn take_sync_events(
+    log: std.sync.Shared<std.sync.Mutex<SyncProbeState>>,
+) -> Vec<str> {
+    let raw = log.with_mutex { mut st => std.mem.take(mut st.events) }
+    let out: Vec<str> = []
+    for ev in raw.view_of() {
+        if ev == "write" && out.len() > 0 && out[out.len() - 1] == "write" {
+            continue
+        }
+        out.push(ev.clone())
+    }
+    out
+}
+
+priv layer SyncProbeFs(
+    state: std.sync.Shared<std.sync.Mutex<SyncProbeState>>,
+    fault: SyncProbeFault,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(
+        path: std.path.OsPath,
+        how: std.sys.OpenHow,
+        mode: u32,
+    ) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        if path.display_safe().contains(".blood-tmp-") {
+            let raw = fd.borrow().raw_fd()
+            state.with_mutex { mut st => st.tmp_fd = .Some(raw) }
+        }
+        fd
+    }
+    fn write_all(fd: std.os.Fd, data: [u8]) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let is_tmp = state.with_mutex { mut st =>
+            if st.tmp_fd is .Some(t) && t == raw {
+                st.events.push("write")
+                true
+            } else {
+                false
+            }
+        }
+        if is_tmp && (fault is .Write) {
+            fail std.sys.io_of(std.os.EIO, "")
+        }
+        std.sys.Fs.write_all(fd, data)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let label = match how {
+            .Stable => "sync:stable",
+            .Ordered => "sync:ordered",
+        }
+        let is_tmp = state.with_mutex { mut st =>
+            if st.tmp_fd is .Some(t) && t == raw {
+                st.events.push(label.clone())
+                true
+            } else {
+                false
+            }
+        }
+        if is_tmp && (fault is .Sync) {
+            fail std.sys.io_of(std.os.EIO, "")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let is_tmp = state.with_mutex { mut st =>
+            if st.tmp_fd is .Some(t) && t == raw {
+                st.events.push("close")
+                st.tmp_fd = .None
+                true
+            } else {
+                false
+            }
+        }
+        std.sys.Fs.close(move fd)?
+        if is_tmp && (fault is .Close) {
+            fail std.sys.io_of(std.os.EIO, "")
+        }
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let call = state.with_mutex { mut st =>
+            st.renames += 1
+            st.events.push("rename")
+            st.renames
+        }
+        let fail_rename = match fault {
+            .RenameAt { target_call } => call == target_call,
+            .RenameFrom { first_call } => call >= first_call,
+            .None | .Write | .Sync | .Close | .SyncDir { .. } => false,
+        }
+        if fail_rename {
+            fail std.sys.io_of(std.os.EIO, from)
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let shown = dir.display_safe()
+        state.with_mutex { mut st => st.events.push("sync_dir:$shown") }
+        if fault is .SyncDir { target } && target == shown {
+            fail std.sys.io_of(std.os.EIO, shown)
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+/// Runs `exec_in_fs(words, "")` under `SyncProbeFs(fault)` and returns `(code, err, events)`.
+priv fn run_sync_probe(
+    fault: SyncProbeFault,
+    words: [str],
+) -> (u8, str, Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    let log = new_sync_log()
+    defer std.sync.Shared.release_mutex(move log)
+    let (code, _, err) = provide { SyncProbeFs(log, fault) } {
+        exec_in_fs(words, "")?
+    }
+    (code, err, take_sync_events(log))
+}
+
+priv layer CutTarget(
+    flag: str,
+    script: str,
+    before: str,
+    after: str,
+    backup_path: Option<str>,
+): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/work")?
+        if backup_path is .Some(bp) && bp.starts_with("/bak/") {
+            std.sys.Fs.make_dir_all("/bak/work")?
+        }
+        std.sys.Fs.write("/work/n.txt", std.bytes.of_str(before))?
+    }
+    fn run() fails { std.sys.IoError } {
+        let code = provide { std.sys.Env.Test } {
+            try {
+                let (c, _, _) = exec_in_fs(
+                    [flag.clone(), script.clone(), "/work/n.txt"],
+                    "",
+                )?
+                c
+            } catch {
+                std.Malformed { .. } => 2,
+            }
+        }
+        if code != 0 {
+            fail std.sys.io_of(std.os.EIO, "/work/n.txt")
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let want_before = std.bytes.of_str(before)
+        if std.sys.Fs.exists("/work/n.txt")? {
+            let got = std.sys.Fs.read("/work/n.txt")?
+            if got == want_before { return true }
+            if got == std.bytes.of_str(after) {
+                let .Some(bp) = backup_path else { return true }
+                return std.sys.Fs.exists(bp)?
+                    && std.sys.Fs.read(bp)? == want_before
+            }
+            return false
+        }
+        if backup_path is .Some(bp) && std.sys.Fs.exists(bp)? {
+            return std.sys.Fs.read(bp)? == want_before
+        }
+        false
+    }
+}
+
 priv fn exec_bytes_full(raw_args: Vec<std.bytes.Bytes>, stdin_bytes: [u8], chunk_lens: [u64]) -> ExecBytes needs { std.sys.Fs, std.sys.Env } {
     provide { TestStdioTapeMem, TestStdio, TestSedHost } {
         if chunk_lens.len() > 0 {
@@ -3227,6 +3418,251 @@ test "in-place editing respects host permissions, symlinks, read-only dirs, and 
             assert !has_temp_files(ro_dir)?
             assert !has_temp_files(td_ro.path())?
         }
+    }
+}
+
+test "in-place editing syncs temp file before rename and survives power-loss cuts" {
+    assert is_fast_script("s/old/new/")?
+    assert !is_fast_script("G")?
+
+    let cases: Vec<(str, str, str, str, Option<str>)> = [
+        ("-i", "s/old/new/", "old\n", "new\n", .None),
+        ("-i", "G", "a1\na2\n", "a1\n\na2\n\n", .None),
+        ("-i.bak", "s/old/new/", "old\n", "new\n", .Some("/work/n.txt.bak")),
+        ("-i/bak*", "s/old/new/", "old\n", "new\n", .Some("/bak/work/n.txt")),
+    ]
+    for (flag, script, before, after, bak) in cases {
+        let sweep = provide {
+            std.sim.SimDisk,
+            std.sys.SimFs,
+            CutTarget(flag, script, before, after, bak),
+        } {
+            std.sim.sim_fs_cut_sweep()?
+        }
+        assert sweep.baseline()
+        assert sweep.passed()
+        assert sweep.edges() >= 3
+        let (bad_at, bad_before) = sweep.first_bad()
+        assert bad_at == 0
+        assert !bad_before
+    }
+
+    let big = make_big_text()
+    assert big.len() > IO_BUF_CAP
+    let want_big = provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        run_vm_str("s/a/b/g", big, CliConfig {})?
+    }
+    for seed in 0..8 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Env.Test } {
+            std.sys.Fs.make_dir_all("/work")?
+            std.sys.Fs.write("/work/big.txt", std.bytes.of_str(big))?
+            assert_exec_in_fs_ok(["-i", "s/a/b/g", "/work/big.txt"], "", "")?
+            std.sim.Disk.crash(seed)
+            assert std.sys.Fs.read_text("/work/big.txt")? == want_big
+            assert !has_temp_files("/work")?
+        }
+    }
+}
+
+test "in-place editing orders sync before close and rename and handles sync faults" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/bak/work")?
+
+        let want_written = ["write", "sync:stable", "close", "rename", "sync_dir:/work"]
+        let want_empty = ["sync:stable", "close", "rename", "sync_dir:/work"]
+        for (script, input, want) in [
+            ("s/old/new/", "old\n", "new\n"),
+            ("G", "a1\na2\n", "a1\n\na2\n\n"),
+            ("d", "drop\n", ""),
+        ] {
+            std.sys.write_text("/work/ok.txt", input)?
+            let (code, err, got) = run_sync_probe(.None, ["-i", script.clone(), "/work/ok.txt"])?
+            assert code == 0
+            assert err == ""
+            if want.len() == 0 {
+                assert_str_slice_eq(got.view_of(), want_empty)
+            } else {
+                assert_str_slice_eq(got.view_of(), want_written)
+            }
+            assert std.sys.Fs.read_text("/work/ok.txt")? == want
+            assert !has_temp_files("/work")?
+        }
+
+        // Direct `pub` InPlaceTarget lifecycle syncs on `OutWriter.close` too.
+        std.sys.write_text("/work/direct.txt", "old\n")?
+        let direct_log = new_sync_log()
+        defer std.sync.Shared.release_mutex(move direct_log)
+        provide { SyncProbeFs(direct_log, .None), std.sys.Stdio.Null, NullSedHost } {
+            let opened = InPlaceTarget.begin("/work/direct.txt", "", .Buffered)?
+            let InPlaceOpen { target, out } = move opened
+            let wrote = try {
+                match out.write_bytes(b"new\n")? { .Ok => true, .BrokenPipe => false }
+            } catch {
+                SedError { .. } => false,
+            }
+            out.close()?
+            assert wrote
+            target.commit()?
+        }
+        assert_str_slice_eq(take_sync_events(direct_log).view_of(), want_written)
+        assert std.sys.Fs.read_text("/work/direct.txt")? == "new\n"
+
+        // Flush failure on a synced writer skips `Fs.sync` and still closes the descriptor.
+        let flush_log = new_sync_log()
+        defer std.sync.Shared.release_mutex(move flush_log)
+        provide { SyncProbeFs(flush_log, .Write), std.sys.Stdio.Null, NullSedHost } {
+            let opened = InPlaceTarget.begin("/work/direct.txt", "", .Buffered)?
+            let InPlaceOpen { target, out } = move opened
+            let wrote = try {
+                match out.write_bytes(b"hi\n")? { .Ok => true, .BrokenPipe => false }
+            } catch {
+                SedError { .. } => false,
+            }
+            let (fc, fm) = close_writer_result(move out)
+            target.abort()
+            assert wrote
+            assert fc == 4
+            assert fm == "write error"
+        }
+        assert_str_slice_eq(take_sync_events(flush_log).view_of(), ["write", "close"])
+
+        // Bare relative filename syncs the working directory (`""` maps to `.`).
+        std.sys.write_text("rel.txt", "old\n")?
+        let (rc, re, r_ev) = run_sync_probe(.None, ["-i", "s/old/new/", "rel.txt"])?
+        assert rc == 0
+        assert re == ""
+        let want_rel = ["write", "sync:stable", "close", "rename", "sync_dir:"]
+        assert_str_slice_eq(r_ev.view_of(), want_rel)
+        assert std.sys.Fs.read_text("rel.txt")? == "new\n"
+
+        for script in ["s/old/new/", "G"] {
+            std.sys.write_text("/work/sf.txt", "old\n")?
+            let (sc, se, s_ev) = run_sync_probe(.Sync, ["-i.bak", script.clone(), "/work/sf.txt"])?
+            assert sc == 4
+            assert se.contains("sync error")
+            assert_str_slice_eq(s_ev.view_of(), ["write", "sync:stable", "close"])
+            assert std.sys.Fs.read_text("/work/sf.txt")? == "old\n"
+            assert !std.sys.Fs.exists("/work/sf.txt.bak")?
+            assert !has_temp_files("/work")?
+
+            std.sys.write_text("/work/cf.txt", "old\n")?
+            let (cc, ce, c_ev) = run_sync_probe(.Close, ["-i.bak", script.clone(), "/work/cf.txt"])?
+            assert cc == 4
+            assert ce.contains("close error")
+            assert_str_slice_eq(c_ev.view_of(), ["write", "sync:stable", "close"])
+            assert std.sys.Fs.read_text("/work/cf.txt")? == "old\n"
+            assert !std.sys.Fs.exists("/work/cf.txt.bak")?
+            assert !has_temp_files("/work")?
+        }
+
+        std.sys.write_text("/work/df.txt", "old\n")?
+        let (dc, de, _) = run_sync_probe(
+            .SyncDir { target: "/work" },
+            ["-i", "s/old/new/", "/work/df.txt"],
+        )?
+        assert dc == 4
+        assert de.contains("cannot sync directory")
+        assert std.sys.Fs.read_text("/work/df.txt")? == "new\n"
+        assert !has_temp_files("/work")?
+
+        std.sys.write_text("/work/sb.txt", "old\n")?
+        let (bc, be, b_ev) = run_sync_probe(.None, ["-i.bak", "s/old/new/", "/work/sb.txt"])?
+        assert bc == 0
+        assert be == ""
+        let want_sb = ["write", "sync:stable", "close", "rename", "rename", "sync_dir:/work"]
+        assert_str_slice_eq(b_ev.view_of(), want_sb)
+
+        // Cross-dir backup syncs backup_dir between renames; failing it restores the original.
+        std.sys.write_text("/work/xb.txt", "old\n")?
+        let (xbc, xbe, xb_ev) = run_sync_probe(
+            .SyncDir { target: "/bak/work" },
+            ["-i/bak*", "s/old/new/", "/work/xb.txt"],
+        )?
+        assert xbc == 4
+        assert xbe.contains("cannot sync directory")
+        let want_xb_bak_fail = [
+            "write", "sync:stable", "close", "rename",
+            "sync_dir:/bak/work", "rename", "sync_dir:/work", "sync_dir:/bak/work",
+        ]
+        assert_str_slice_eq(xb_ev.view_of(), want_xb_bak_fail)
+        assert std.sys.Fs.read_text("/work/xb.txt")? == "old\n"
+        assert !std.sys.Fs.exists("/bak/work/xb.txt")?
+        assert !has_temp_files("/work")?
+
+        // Failing orig_dir sync after replacement leaves both published file and backup intact.
+        std.sys.write_text("/work/xb.txt", "old\n")?
+        let (xoc, xoe, xo_ev) = run_sync_probe(
+            .SyncDir { target: "/work" },
+            ["-i/bak*", "s/old/new/", "/work/xb.txt"],
+        )?
+        assert xoc == 4
+        assert xoe.contains("cannot sync directory")
+        let want_xb_orig_fail = [
+            "write", "sync:stable", "close", "rename",
+            "sync_dir:/bak/work", "rename", "sync_dir:/work",
+        ]
+        assert_str_slice_eq(xo_ev.view_of(), want_xb_orig_fail)
+        assert std.sys.Fs.read_text("/work/xb.txt")? == "new\n"
+        assert std.sys.Fs.read_text("/bak/work/xb.txt")? == "old\n"
+        assert !has_temp_files("/work")?
+        assert !has_temp_files("/bak/work")?
+
+        // Second-rename failure restores original, removes temp, and syncs orig_dir first.
+        std.sys.write_text("/work/rr.txt", "old\n")?
+        let (rrc, rre, rr_ev) = run_sync_probe(
+            .RenameAt { target_call: 2 },
+            ["-i/bak*", "s/old/new/", "/work/rr.txt"],
+        )?
+        assert rrc == 4
+        assert rre.contains("cannot rename file")
+        let want_rr = [
+            "write", "sync:stable", "close", "rename", "sync_dir:/bak/work",
+            "rename", "rename", "sync_dir:/work", "sync_dir:/bak/work",
+        ]
+        assert_str_slice_eq(rr_ev.view_of(), want_rr)
+        assert std.sys.Fs.read_text("/work/rr.txt")? == "old\n"
+        assert !std.sys.Fs.exists("/bak/work/rr.txt")?
+        assert !has_temp_files("/work")?
+
+        // Failing both replacement and restore reports the backup path and leaves it intact.
+        std.sys.write_text("/work/rf.txt", "old\n")?
+        let (rfc, rfe, rf_ev) = run_sync_probe(
+            .RenameFrom { first_call: 2 },
+            ["-i/bak*", "s/old/new/", "/work/rf.txt"],
+        )?
+        assert rfc == 4
+        assert rfe.contains("cannot rename file")
+        assert rfe.contains("failed to restore backup /bak/work/rf.txt")
+        let want_rf = [
+            "write", "sync:stable", "close", "rename", "sync_dir:/bak/work",
+            "rename", "rename", "sync_dir:/bak/work",
+        ]
+        assert_str_slice_eq(rf_ev.view_of(), want_rf)
+        assert !std.sys.Fs.exists("/work/rf.txt")?
+        assert std.sys.Fs.read_text("/bak/work/rf.txt")? == "old\n"
+        assert !has_temp_files("/work")?
+    }
+
+    if std.os.windows() || (std.os.target() is .Wasm) { return }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.os.Libc,
+    } {
+        let td = std.r#test.TempDir.with_prefix("bsed-ro444")?
+        defer td.close_quiet()
+        let path = std.path.join(td.path(), "ro.txt")
+        std.sys.write_text(path, "old\n")?
+        assert run_tool("chmod", ["444", path.clone()])
+        defer { let _ = run_tool("chmod", ["600", path.clone()]) }
+        assert exec_raw_words(raw_words(["-i", "s/old/new/", path.clone()])) == 0
+        assert std.sys.Fs.read_text(path)? == "new\n"
+        let mode = std.sys.stat_mode(std.os.lstat(path)?) & PERM_BITS
+        assert mode == 0o444
+        assert !has_temp_files(td.path())?
     }
 }
 

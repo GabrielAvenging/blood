@@ -430,7 +430,7 @@ test "dst regress 3c: guard_take_slot restores prev_mark when upgrading a kept s
             let idx = guard_read_index(fd, none.view_linear(), mut before)?
             assert idx.published.end >= 2
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 1 })
-            let got = try guard_take_slot(fd, none.view_linear(), before.view_of(), idx.published.end, true, .Some(1u32))
+            let got = try guard_take_slot(fd, none.view_linear(), before.view_of(), idx.published.end, true, .Some(1u32), .None)
             std.sim.Disk.faults(dr_clear())
             assert got is .Err(.Io)
             let after_shm = std.sys.Fs.read("/db-shm")?
@@ -973,11 +973,13 @@ test "dst regress 6: refresh_writer_locked_in rejects -wal hard-linked to main o
             let _ = try std.sys.Fs.remove(wal_path)
             let target = if case_i == 0 { path } else { shm_path }
             let before = std.sys.Fs.read(target)?
-            std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(wal_path))?
             acquire_wal_write_lock(mut w.session.pager)?
             let cur = sample_published(mut w.session.pager)?
             assert cur is .Some(pub_cur) && pub_cur.end == 0
             assert w.session.pager.wal_token != cur
+            // Linking after the grant reaches refresh; a linked -shm would
+            // already be refused by the missing-WAL writer name proof.
+            std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(wal_path))?
             let none = no_shm_maps()
             defer drop_shm_maps(move none)
             let r: Result<bool, Error> = try refresh_writer_locked_in(mut w.session.pager, none.view_linear())
@@ -993,10 +995,10 @@ test "dst regress 6: refresh_writer_locked_in rejects -wal hard-linked to main o
 priv enum SwapWhen { OnStat, OnOpen, OnCreate, OnParentSync, OnStatMain }
 
 @derive(Copy, Eq)
-priv enum SwapMode { KeepSwapped, RestoreOnMainStat }
+priv enum SwapMode { KeepSwapped, RestoreOnMainStat, LinkWalThenSwap }
 
 @derive(Copy, Eq)
-priv enum SwapAction { None, Swap, Restore }
+priv enum SwapAction { None, Swap, LinkWalAndSwap, Restore }
 
 @derive(Copy)
 priv enum SwapPhase {
@@ -1059,7 +1061,7 @@ priv layer SwapCtrlMem(): SwapCtrl {
             match phase {
                 .Armed(target, mode) if target == when => {
                     phase = if mode is .RestoreOnMainStat { .AwaitingRestore } else { .Swapped }
-                    act = .Swap
+                    act = if mode is .LinkWalThenSwap { .LinkWalAndSwap } else { .Swap }
                 },
                 .AwaitingRestore if when is .OnStatMain => {
                     phase = .Restored
@@ -1120,7 +1122,10 @@ priv layer SwapDisk: std.sim.Disk needs { std.sim.Disk, SwapCtrl } {
         let act: SwapAction = if hit is .Some(w) { SwapCtrl.step(w) } else { .None }
         match act {
             .None => (),
-            .Swap => {
+            .Swap | .LinkWalAndSwap => {
+                if act is .LinkWalAndSwap {
+                    let _ = std.sim.Disk.run(.Link { from: "/a/db-wal", to: "/b/db-wal" })?
+                }
                 let _ = std.sim.Disk.run(.Rename { from: "/a", to: "/old" })?
                 let _ = std.sim.Disk.run(.Rename { from: "/b", to: "/a" })?
             },
@@ -1154,7 +1159,7 @@ priv fn run_refresh_case(mut w: Database, kind: RefreshKind) -> Result<bool, Err
     }
 }
 
-test "dst regress 7: changed-token refresh rejects cross-database directory swap with Busy without poisoning" {
+test "dst regress 7: changed-token refresh refuses linked mutable WALs and rejects cross-database swaps without poisoning" {
     if !shared_wal_supported() { return }
     let kinds: [RefreshKind; 2] = [.WriterLocked, .Pager]
     let cases: [SwapCase; 6] = [
@@ -1189,7 +1194,11 @@ test "dst regress 7: changed-token refresh rejects cross-database directory swap
                             } else {
                                 wr_seed_wal_without_sidecars("/b/db")?
                             }
-                            let w = Database.open_writer("/a/db", "/")?
+                            let w = if is_hard_linked && kind is .Pager {
+                                Database.open("/a/db")?
+                            } else {
+                                Database.open_writer("/a/db", "/")?
+                            }
                             defer Database.close(move w)
                             assert w.session.pager.files.wal is .None
                             let peer = Database.open_writer("/a/db", "/")?
@@ -1224,27 +1233,37 @@ test "dst regress 7: changed-token refresh rejects cross-database directory swap
                                 }
                                 assert w.session.pager.wal_token != cur
                             }
-                            let when: SwapWhen = if is_on_open { .OnOpen } else { .OnStat }
-                            SwapCtrl.arm(when, .KeepSwapped)
-                            let r = run_refresh_case(mut w, kind)
-                            assert SwapCtrl.fired()
-                            assert r is .Err(.Busy)
-                            assert w.session.pager.files.wal is .None
-                            assert !(w.session.pager.phase is .Poisoned)
-                            if other_has_wal || is_hard_linked {
-                                assert std.sys.Fs.read("/a/db-wal")? == other_wal_before
-                            } else {
-                                assert (try std.sys.Fs.stat("/a/db-wal")) is .Err(_)
+                            let linked_writer = is_hard_linked && kind is .WriterLocked
+                            if !linked_writer {
+                                let when: SwapWhen = if is_on_open { .OnOpen } else { .OnStat }
+                                SwapCtrl.arm(when, .KeepSwapped)
                             }
-                            if !other_has_wal {
-                                // Restoring the original names lets refresh succeed without reopening.
-                                std.sys.Fs.rename("/a", "/b")?
-                                std.sys.Fs.rename("/old", "/a")?
-                                let retry = run_refresh_case(mut w, kind)
-                                assert retry is .Ok(true)
+                            let r = run_refresh_case(mut w, kind)
+                            assert w.session.pager.files.wal is .None
+                            if linked_writer {
+                                // A pre-existing alias is refused before opening the WAL.
+                                assert r is .Err(.Io) && w.session.pager.phase is .Poisoned
+                                assert std.sys.Fs.read("/a/db-wal")? == other_wal_before
+                                assert std.sys.Fs.read("/b/db-wal")? == other_wal_before
+                            } else {
+                                assert SwapCtrl.fired()
+                                assert r is .Err(.Busy)
                                 assert !(w.session.pager.phase is .Poisoned)
-                                if is_nonzero_end || is_hard_linked {
-                                    assert w.session.pager.files.wal is .Some(_)
+                                if other_has_wal || is_hard_linked {
+                                    assert std.sys.Fs.read("/a/db-wal")? == other_wal_before
+                                } else {
+                                    assert (try std.sys.Fs.stat("/a/db-wal")) is .Err(_)
+                                }
+                                if !other_has_wal {
+                                    // Restoring the names lets the original lease retry, including a reader of a linked WAL.
+                                    std.sys.Fs.rename("/a", "/b")?
+                                    std.sys.Fs.rename("/old", "/a")?
+                                    let retry = run_refresh_case(mut w, kind)
+                                    assert retry is .Ok(true)
+                                    assert !(w.session.pager.phase is .Poisoned)
+                                    if is_nonzero_end || is_hard_linked {
+                                        assert w.session.pager.files.wal is .Some(_)
+                                    }
                                 }
                             }
                         }
@@ -1298,7 +1317,7 @@ test "dst regress 8: exclusive WAL creation rejects directory swap and swap-and-
                             assert res is .Err(.Busy)
                             assert w.session.pager.files.wal is .None
                             let other_db = match mode {
-                                .KeepSwapped => "/a/db",
+                                .KeepSwapped | .LinkWalThenSwap => "/a/db",
                                 .RestoreOnMainStat => {
                                     assert SwapCtrl.restored()
                                     assert (try std.sys.Fs.stat("/a/db-wal")) is .Err(_)
@@ -1350,13 +1369,11 @@ test "dst regress 9: parent-dir sync rejects directory swap (including hard-link
                                 let .Some(dir_b) = std.sys.Fs.stat("/b")?.file_id() else { fail Error.Io }
                                 assert dir_a != dir_b
                                 touch_empty_wal("/a/db-wal")?
-                                if link_mode is .HardLinked {
-                                    std.sys.Fs.link_os(std.path.OsPath.from_str("/a/db-wal"), std.path.OsPath.from_str("/b/db-wal"))?
-                                    assert std.sys.Fs.stat("/a/db-wal")?.file_id() == std.sys.Fs.stat("/b/db-wal")?.file_id()
-                                    assert std.sys.Fs.stat("/a/db")?.file_id() != std.sys.Fs.stat("/b/db")?.file_id()
-                                }
                                 SwapCtrl.watch_dir(dir_a)
-                                SwapCtrl.arm(.OnParentSync, .KeepSwapped)
+                                // Pre-existing mutable aliases are rejected at admission. Add the alias
+                                // at the directory swap to keep testing the independent parent-drain proof.
+                                let mode: SwapMode = if link_mode is .HardLinked { .LinkWalThenSwap } else { .KeepSwapped }
+                                SwapCtrl.arm(.OnParentSync, mode)
                                 let res = run_parent_sync_path(mut w, path)
                                 assert SwapCtrl.fired()
                                 assert res is .Err(.Busy)
@@ -1365,6 +1382,8 @@ test "dst regress 9: parent-dir sync rejects directory swap (including hard-link
                                 let log0 = ww_log(w.session.pager)?
                                 assert log0.handoff is .Inherited && log0.stable is .Unknown
                                 if link_mode is .HardLinked {
+                                    assert std.sys.Fs.stat("/a/db-wal")?.file_id() == std.sys.Fs.stat("/old/db-wal")?.file_id()
+                                    assert std.sys.Fs.stat("/a/db")?.file_id() != std.sys.Fs.stat("/old/db")?.file_id()
                                     // Retrying while still swapped (now descriptor-pinned) still rejects via -shm.
                                     let again = run_parent_sync_path(mut w, path)
                                     assert again is .Err(.Busy)
@@ -1374,6 +1393,7 @@ test "dst regress 9: parent-dir sync rejects directory swap (including hard-link
                                 }
                                 std.sys.Fs.rename("/a", "/b")?
                                 std.sys.Fs.rename("/old", "/a")?
+                                if link_mode is .HardLinked { std.sys.Fs.remove("/b/db-wal")? }
                                 match recovery {
                                     .CrashImmediately => {
                                         dr_crash_drop_all()

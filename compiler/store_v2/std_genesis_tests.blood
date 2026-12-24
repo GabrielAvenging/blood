@@ -1652,3 +1652,273 @@ test "backing_genesis_delta and verify_backing_genesis_table scope tables, load 
         }
     }
 }
+
+/// Build a pinned `StdGenesis` fixture at `cache_dir` with `body` and `tag`.
+priv fn genesis_fixture_at(
+    seed_dir: str,
+    cache_dir: str,
+    body: [u8],
+    tag: [u8],
+) -> (blood_core.ContentDigest, blood_core.Snapshot)
+needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    let cuts = Cuts {}
+    initialize(seed_dir, 11, "other", mut cuts)?
+    let s = recover_tip(seed_dir)?
+    let shared: Set<blood_core.DraftId> = []
+    let _ = shared.insert(blood_core.DraftId { index: 0 })
+    let lib_def = k2_create(0, "library", body.to_vec(), [])
+    let .Ok(tree) = s.prepare_layers([move lib_def], shared, 29)? else { fail DiskFault.Corrupt }
+    let key = blood_core.digest("test.seal", tag)
+    std.sys.Fs.make_dir_all(cache_dir)?
+    s.save_genesis(cache_dir, key, 29, tree.id().root)?
+    (key, tree)
+}
+
+test "reset_stale_backing rotates mismatched backing to genesis and keeps others" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let (key1, base1) = genesis_fixture()?
+            let (key2, base2) = genesis_fixture_at("/seed2", "/cache2", b"body-v2", b"v2")?
+            let cuts = Cuts {}
+            initialize("/app-rst", 7, "main", mut cuts)?
+            let s = recover_tip("/app-rst")?
+
+            // Generation 0 and uncommitted sessions stay untouched.
+            assert s.reset_stale_backing(key2, 7, "main", mut cuts)? is .Kept
+            let target = blood_core.DefId { hi: 29, lo: 1 }
+            let g1 = open_fixture(key1, 29)?
+            let app = k2_create(0, "main", [1], [.Bound(target)])
+            let .Ok(tip) = s.prepare_genesis(move g1, [app])? else { fail damaged() }
+            assert s.reset_stale_backing(key2, 7, "main", mut cuts)? is .Kept
+            s.publish(mut cuts)?
+            assert std.sys.Fs.exists("/app-rst/backing")?
+
+            let owner_id = std.sys.Fs.lstat("/app-rst/owner")?.file_id()
+            let zero = blood_core.ContentDigest.zero()
+            assert s.reset_stale_backing(zero, 7, "main", mut cuts)? is .Kept
+            assert s.reset_stale_backing(key2, 8, "main", mut cuts)? is .Kept
+            assert s.reset_stale_backing(key2, 7, "other", mut cuts)? is .Kept
+            assert s.reset_stale_backing(key1, 7, "main", mut cuts)? is .Kept
+
+            // Corrupt backing (seal/footer flip, truncation) fails closed without moving HEAD.
+            let before = disk_anchor("/app-rst")?
+            let saved_pack = std.sys.Fs.read("/app-rst/backing")?
+            let bad_seal = saved_pack.clone()
+            bad_seal[0] ^= 1
+            let bad_footer = saved_pack.clone()
+            let last_idx = bad_footer.len() - 1
+            bad_footer[last_idx] ^= 1
+            let bad_short: Vec<u8> = [0, 1, 2, 3, 4]
+            for bad in [move bad_seal, move bad_footer, move bad_short] {
+                std.sys.Fs.write("/app-rst/backing", bad)?
+                let corrupt = try {
+                    let _ = s.reset_stale_backing(key2, 7, "main", mut cuts)?
+                    false
+                } catch {
+                    DiskFault.Corrupt => true
+                    _ => ?
+                }
+                assert corrupt
+                assert disk_anchor("/app-rst")? == before
+            }
+            // Same-toolchain seal bit-flip also fails closed rather than resetting.
+            let same_bad = saved_pack.clone()
+            same_bad[0] ^= 1
+            std.sys.Fs.write("/app-rst/backing", same_bad)?
+            let same_corrupt = try {
+                let _ = s.reset_stale_backing(key1, 7, "main", mut cuts)?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            assert same_corrupt
+            assert disk_anchor("/app-rst")? == before
+            // Non-regular backing (directory) fails closed without moving HEAD.
+            std.sys.Fs.remove("/app-rst/backing")?
+            std.sys.Fs.create_dir("/app-rst/backing")?
+            let dir_corrupt = try {
+                let _ = s.reset_stale_backing(key2, 7, "main", mut cuts)?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            assert dir_corrupt
+            assert disk_anchor("/app-rst")? == before
+            std.sys.Fs.remove_tree("/app-rst/backing")?
+            std.sys.Fs.write("/app-rst/backing", saved_pack)?
+
+            // Concurrent HEAD advance yields .Superseded without resetting.
+            let rival = recover_tip("/app-rst")?
+            let upd = k2_update(blood_core.DefId { hi: 7, lo: 1 }, b"v2")
+            let .Ok(_) = rival.prepare(tip, [upd])? else { fail damaged() }
+            rival.publish(mut cuts)?
+            assert s.reset_stale_backing(key2, 7, "main", mut cuts)? is .Superseded
+            assert disk_anchor("/app-rst")?.fence.generation.value == 2
+
+            // Hold a pre-reset reader (with an open objects fd) to verify Superseded after reset.
+            let stale_reader = recover_tip("/app-rst")?
+            let stale_audit = recover_tip("/app-rst")?
+            stale_audit.admit_history()?
+            let saved_objects = std.sys.Fs.read("/app-rst/objects")?
+            let stale_fd = read_part("/app-rst", WAL_FORMAT, "objects")?
+            defer std.sys.close_quiet(move stale_fd)
+
+            // Stale seal resets into a fresh incarnation while preserving owner.
+            let live = recover_tip("/app-rst")?
+            let res = live.reset_stale_backing(key2, 7, "main", mut cuts)?
+            assert res is .Reset
+            assert live.owner().generation.value == 0
+            assert live.current() == genesis()
+            assert live.anchor().format == BASE_FORMAT + 1
+            assert !std.sys.Fs.exists("/app-rst/backing")?
+            assert !std.sys.Fs.exists("/app-rst/backing.idx")?
+            assert !std.sys.Fs.exists("/app-rst/objects")?
+            assert !std.sys.Fs.exists("/app-rst/journal")?
+            assert std.sys.Fs.lstat("/app-rst/owner")?.file_id() == owner_id
+            live.audit()?
+            let bfd_none: Option<std.os.Fd> = .None
+            defer close_backing_fd(move bfd_none)
+            let missing_hash = blood_core.input_digest(b"not-in-objects")
+            let load_sup = try {
+                stale_reader.load_page(stale_fd, mut bfd_none, missing_hash)?
+                false
+            } catch {
+                DiskFault.Superseded => true
+                _ => ?
+            }
+            assert load_sup
+            // Keep old objects readable so audit reaches scrub_snapshot's corrupt_or_superseded.
+            std.sys.Fs.write("/app-rst/objects", saved_objects)?
+            let audit_sup = try {
+                stale_audit.audit()?
+                false
+            } catch {
+                DiskFault.Superseded => true
+                _ => ?
+            }
+            assert audit_sup
+            std.sys.Fs.remove("/app-rst/objects")?
+            // Fast path returns .Superseded after a concurrent reset discards backing.
+            assert stale_audit.reset_stale_backing(key2, 7, "main", mut cuts)? is .Superseded
+
+            // Reopening, mounting the new genesis, and publishing pins key2 cleanly.
+            let reopened = recover_tip("/app-rst")?
+            assert reopened.owner().generation.value == 0
+            reopened.audit()?
+            let g2 = StdGenesis.open("/cache2", key2, 29)?
+            let app2 = k2_create(0, "main", [2], [.Bound(target)])
+            let .Ok(_) = reopened.prepare_genesis(move g2, [app2])? else { fail damaged() }
+            reopened.publish(mut cuts)?
+            let after = recover_tip("/app-rst")?
+            assert after.owner().generation.value == 1
+            assert after.anchor().format == BASE_FORMAT + 1
+            assert after.backing_genesis_delta(key2, 29, "/cache2", base2.id()) is .Some((t, _))
+                && t == base2
+            assert after.backing_genesis_delta(key1, 29, "/cache", base1.id()) is .None
+            after.audit()?
+
+            // Stale reader with open objects fd fails Superseded when fallback sees key2.
+            std.sys.Fs.remove("/app-rst/backing.idx") ?? ()
+            let bfd_fb: Option<std.os.Fd> = .None
+            defer close_backing_fd(move bfd_fb)
+            let fb_sup = try {
+                stale_reader.load_page(stale_fd, mut bfd_fb, missing_hash)?
+                false
+            } catch {
+                DiskFault.Superseded => true
+                _ => ?
+            }
+            assert fb_sup
+            assert !std.sys.Fs.exists("/app-rst/backing.idx")?
+            assert !stale_reader.store.pages.mounted()
+            assert stale_audit.reset_stale_backing(key2, 7, "main", mut cuts)? is .Superseded
+
+            // Maxed incarnation format stays untouched even with a mismatched backing on disk.
+            let maxed = after.clone()
+            maxed.anchor.format = BASE_FORMAT + std.u32.MAX.to_u64()
+            assert maxed.reset_stale_backing(key1, 7, "main", mut cuts)? is .Kept
+            assert std.sys.Fs.exists("/app-rst/backing")?
+
+            // Repeated reset rotates BASE_FORMAT + 1 -> BASE_FORMAT + 2.
+            let res2 = after.reset_stale_backing(key1, 7, "main", mut cuts)?
+            assert res2 is .Reset
+            assert after.anchor().format == BASE_FORMAT + 2
+            assert !std.sys.Fs.exists("/app-rst/objects.1")?
+            assert !std.sys.Fs.exists("/app-rst/journal.1")?
+            after.audit()?
+
+            // Unbacked published stores stay untouched.
+            initialize("/app-plain", 7, "main", mut cuts)?
+            let plain = recover_tip("/app-plain")?
+            let .Ok(_) = plain.prepare(genesis(), [k2_create(0, "main", [3], [])])? else {
+                fail damaged()
+            }
+            plain.publish(mut cuts)?
+            assert plain.reset_stale_backing(key2, 7, "main", mut cuts)? is .Kept
+            assert plain.owner().generation.value == 1
+
+
+        }
+    }
+}
+
+test "reset_stale_backing stays recoverable across every crash cut" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let (key1, base1) = genesis_fixture()?
+            let key2 = blood_core.digest("test.seal", b"v2")
+            let target = blood_core.DefId { hi: 29, lo: 1 }
+            let probe_cuts = Cuts {}
+            initialize("/app-cut-probe", 7, "main", mut probe_cuts)?
+            let ps = recover_tip("/app-cut-probe")?
+            let pg = open_fixture(key1, 29)?
+            let .Ok(_) = ps.prepare_genesis(move pg, [k2_create(0, "main", [1], [.Bound(target)])])?
+                else { fail damaged() }
+            ps.publish(mut probe_cuts)?
+            let measure = Cuts {}
+            let _ = ps.reset_stale_backing(key2, 7, "main", mut measure)?
+            assert measure.steps > 0
+
+            for stop in 1..measure.steps + 1 {
+                let dir = "/app-cut-$stop"
+                let setup = Cuts {}
+                initialize(dir, 7, "main", mut setup)?
+                let s = recover_tip(dir)?
+                let g = open_fixture(key1, 29)?
+                let edit = k2_create(0, "main", [1], [.Bound(target)])
+                let .Ok(_) = s.prepare_genesis(move g, [edit])? else { fail damaged() }
+                s.publish(mut setup)?
+                let before = disk_anchor(dir)?
+                let cut = Cuts { stop }
+                let _: Option<BackingReset> = try {
+                    .Some(s.reset_stale_backing(key2, 7, "main", mut cut)?)
+                } catch {
+                    DiskFault.Interrupted => .None
+                    _ => ?
+                }
+                let rec = recover_tip(dir)?
+                rec.audit()?
+                let now = rec.anchor()
+                if now == before {
+                    assert rec.backing_genesis_delta(key1, 29, "/cache", base1.id())
+                        is .Some((t, _)) && t == base1
+                } else {
+                    assert now.fence.generation.value == 0
+                    assert now.format == BASE_FORMAT + 1
+                    let cdir = "/cut-c2-$stop"
+                    let (k2, base2) = genesis_fixture_at("/cut-s2-$stop", cdir, b"v2", b"c2")?
+                    let g2 = StdGenesis.open(cdir, k2, 29)?
+                    let e2 = k2_create(0, "main", [2], [.Bound(target)])
+                    let .Ok(_) = rec.prepare_genesis(move g2, [e2])? else { fail damaged() }
+                    let fin = Cuts {}
+                    rec.publish(mut fin)?
+                    let chk = recover_tip(dir)?
+                    assert chk.backing_genesis_delta(k2, 29, cdir, base2.id())
+                        is .Some((t, _)) && t == base2
+                }
+            }
+        }
+    }
+}

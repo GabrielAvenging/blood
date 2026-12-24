@@ -588,3 +588,172 @@ pub fn Session.compact(mut s: Session, mut cuts: Cuts) needs { std.sys.Fs, std.s
     if s.view().fence() != s.owner() { fail DiskFault.Superseded }
     retry_on_superseded(mut s, .None, mut cuts, true)?
 }
+
+/// Outcome of [[Session.reset_stale_backing]].
+@derive(Copy, Eq)
+pub enum BackingReset {
+    Kept,
+    Reset,
+    Superseded,
+}
+
+/// Read the seal from `$dir/backing`'s header and footer without following
+/// symlinks, blocking on FIFOs, or hashing the frame region (fast path for
+/// matching seals). Returns `.None` when no pin exists.
+priv fn read_backing_seal(
+    dir: str,
+) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some((fd, st)) = open_backing_if_present("$dir/backing")? else { return .None }
+    defer std.sys.close_quiet(move fd)
+    let meta = read_backing_meta(fd, st.len)?
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
+    .Some(meta.seal)
+}
+
+/// Re-read `$dir/backing` through a single pinned descriptor under the owner
+/// lock and verify its full pack digest and framing whenever the header seal
+/// differs from `want_seal`, so a bit-flipped or truncated pin fails closed
+/// instead of triggering a reset of a damaged store.
+priv fn verify_backing_seal_for_reset(
+    dir: str,
+    want_seal: blood_core.ContentDigest,
+) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some((fd, st)) = open_backing_if_present("$dir/backing")? else { return .None }
+    let meta = {
+        errdefer std.sys.close_quiet(move fd)
+        let m = read_backing_meta(fd, st.len)?
+        if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
+        m
+    }
+    if meta.seal == want_seal {
+        std.sys.close_quiet(move fd)
+        return .Some(meta.seal)
+    }
+    let (bytes, _) = read_backing_pack_fd(move fd, .Some(st))?
+    let verified = pack_meta(bytes.view_of()) ?? fail DiskFault.Corrupt
+    if verified.seal != meta.seal || verified.pack_digest != meta.pack_digest {
+        fail DiskFault.Corrupt
+    }
+    .Some(verified.seal)
+}
+
+/// Stage an empty genesis checkpoint in `obj_path` and commit its `HEAD`
+/// rotation while keeping `$dir/backing` intact until `replace_anchor` lands.
+priv fn write_genesis_checkpoint(
+    dir: str,
+    old: u64,
+    fresh: Store,
+    seed: Anchor,
+    mut cuts: Cuts,
+) -> Replacement needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    let next_format = if old == WAL_FORMAT { BASE_FORMAT + 1 } else { old + 1 }
+    let obj_path = part_path(dir, next_format, "objects")
+    let wal_path = part_path(dir, next_format, "journal")
+    let (fd, tmp_obj) = open_exclusive_temp(obj_path)?
+    let next = {
+        errdefer { let _ = try std.sys.Fs.remove(tmp_obj) }
+        let ledger = std.bytes.Bytes.new()
+        let meta = {
+            errdefer std.sys.close_quiet(move fd)
+            cuts.edge()?
+            let (rep, _) = stream_replacement(fresh, seed, ledger, fd, mut cuts)?
+            std.sys.Fs.sync(fd, cuts.mode)?
+            cuts.edge()?
+            rep
+        }
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.rename(tmp_obj, obj_path)?
+        move meta
+    }
+    commit_checkpoint_parts(
+        dir, old, false, next.anchor, next.header.view_of(), obj_path, wal_path, mut cuts,
+    )?
+    move next
+}
+
+/// Atomically reset a published store (`generation >= 1`) back to an empty
+/// genesis checkpoint in a fresh incarnation when `$dir/backing` is a valid
+/// regular pack whose seal differs from `want_seal`. Keeps `$dir/owner` and
+/// leaves absent, matching, uncommitted, wrong-scope, or maxed-format stores
+/// untouched; fails closed without modifying `HEAD` on corrupt or non-regular
+/// pins. Returns `.Superseded` when `HEAD` moved before acquiring `$dir/owner`.
+pub fn Session.reset_stale_backing(
+    mut s: Session,
+    want_seal: blood_core.ContentDigest,
+    writer: u64,
+    branch: str,
+    mut cuts: Cuts,
+) -> BackingReset needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    if want_seal.is_zero() || s.dir == "" || s.anchor.fence.generation.value == 0 {
+        return .Kept
+    }
+    if s.anchor.fence.scope != branch_scope(writer, branch) || s.store.writer != writer {
+        return .Kept
+    }
+    if s.store.fence() != s.anchor.fence || s.store.pages.staged().len() != 0 {
+        return .Kept
+    }
+    let max_format = BASE_FORMAT + std.u32.MAX.to_u64()
+    if s.anchor.format == max_format { return .Kept }
+    let fast_mismatch = try {
+        match read_backing_seal(s.dir)? {
+            .Some(seen) => seen != want_seal
+            .None => false
+        }
+    } catch {
+        DiskFault.Corrupt => {
+            if disk_anchor(s.dir)?.format != s.anchor.format { return .Superseded }
+            fail DiskFault.Corrupt
+        }
+        _ => ?
+    }
+    if !fast_mismatch {
+        if disk_anchor(s.dir)?.format != s.anchor.format { return .Superseded }
+        return .Kept
+    }
+    let lock = lock_owner(s.dir, .Exclusive, .None)?
+    defer std.sys.close_quiet(move lock)
+    let prior = disk_anchor(s.dir)?
+    if prior != s.anchor { return .Superseded }
+    let .Some(live_seal) = verify_backing_seal_for_reset(s.dir, want_seal)? else {
+        return .Kept
+    }
+    if live_seal == want_seal { return .Kept }
+    let old = prior.format
+    if old == max_format { return .Kept }
+    let fresh = Store.new(writer, branch)
+    let seed = Anchor {
+        format: old,
+        serial: 1,
+        fence: fresh.fence(),
+        journal: 0,
+        extent: 0,
+        checksum: blood_core.ContentDigest.zero(),
+    }
+    let next = write_genesis_checkpoint(s.dir, old, fresh, seed, mut cuts)?
+    let _ = stamp_owner(s.dir, s.owner_label)
+    // HEAD and its fresh genesis incarnation are durable; update `s` before
+    // best-effort retirement so cleanup failures cannot report failure on a
+    // committed reset.
+    s.store = move fresh
+    s.anchor = next.anchor
+    s.history_len = 1
+    s.base = .Some(next.base)
+    s.directory.pages.clear()
+    s.frames.clear()
+    s.durable_count = 1
+    s.prefix = 0
+    s.seal = .None
+    s.share = .None
+    s.sparse = false
+    s.latest = true
+    s.blocks.clear()
+    s.backing_index = .None
+    s.backing_index_disabled = false
+    s.backing_admitted.clear()
+    s.verified_backing_at = .None
+    discard_backing(s.dir) ?? ()
+    retire(s.dir, old, mut cuts) ?? ()
+    sync_directory(s.dir, mut cuts) ?? ()
+    .Reset
+}

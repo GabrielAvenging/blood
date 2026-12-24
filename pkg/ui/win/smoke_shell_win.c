@@ -461,6 +461,7 @@ static bool test_keys_and_surrogates(void) {
               && (ui_win_vk_to_key(VK_DOWN) == UI_KEY_DOWN)
               && (ui_win_vk_to_key(VK_LEFT) == UI_KEY_LEFT)
               && (ui_win_vk_to_key(VK_RIGHT) == UI_KEY_RIGHT)
+              && (ui_win_vk_to_key(VK_INSERT) == UI_KEY_INSERT)
               && (ui_win_vk_to_key(VK_DELETE) == UI_KEY_DELETE)
               && (ui_win_vk_to_key(VK_HOME) == UI_KEY_HOME)
               && (ui_win_vk_to_key(VK_END) == UI_KEY_END)

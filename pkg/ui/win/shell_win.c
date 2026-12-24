@@ -606,6 +606,7 @@ int32_t ui_win_vk_to_key(uint32_t vk) {
         case VK_F10:    return UI_KEY_F10;
         case VK_F11:    return UI_KEY_F11;
         case VK_F12:    return UI_KEY_F12;
+        case VK_INSERT: return UI_KEY_INSERT;
         case VK_DELETE: return UI_KEY_DELETE;
         case VK_HOME:   return UI_KEY_HOME;
         case VK_END:    return UI_KEY_END;

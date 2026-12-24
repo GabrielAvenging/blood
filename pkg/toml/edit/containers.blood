@@ -454,6 +454,300 @@ priv fn collect_key_names(segs: [PathSeg], path: str) -> Vec<str> fails { EditEr
     names
 }
 
+/// Target slot for `EditOp.Insert` and `EditOp.Append`.
+@derive(Copy)
+priv enum InsertPosition {
+    At(u64),
+    End,
+}
+
+/// Whether appending to a multiline container always writes a trailing comma or matches the
+/// existing final element.
+@derive(Copy)
+priv enum TrailingComma {
+    Always,
+    Preserve,
+}
+
+priv fn resolve_insert_index(position: InsertPosition, len: u64, path: str) -> u64 fails { EditError } {
+    match position {
+        .End => len,
+        .At(index) => {
+            if index > len {
+                fail EditError.Conflict {
+                    path: path.clone(),
+                    msg: "array index $index out of bounds (length $len)",
+                }
+            }
+            index
+        },
+    }
+}
+
+/// Insert `item_bytes` into an empty multiline array or inline table (preserving any interior
+/// comments) right before the closing delimiter's line, indented two spaces past the opening line.
+priv fn insert_into_empty_multiline_container(
+    src: [u8],
+    container_span: Span,
+    item_bytes: [u8],
+    eol: [u8],
+) -> std.bytes.Bytes {
+    let open_line_start: u64 = line_start_of(src, container_span.start)
+    let open_indent_len: u64 = line_indent_len(src, container_span.start)
+    let close_line_start: u64 = line_start_of(src, container_span.end - 1)
+    let line = std.bytes.Bytes.with_capacity(item_bytes.len() + open_indent_len + eol.len() + 3)
+    if open_indent_len > 0 {
+        line.push_bytes(src[open_line_start..open_line_start + open_indent_len])
+    }
+    line.push_str("  ")
+    line.push_bytes(item_bytes)
+    line.push_byte(',')
+    line.push_bytes(eol)
+    splice_one(src, close_line_start, close_line_start, line.view_of())
+}
+
+/// Append `item_bytes` to a non-empty single-line array or inline table, preserving a trailing comma.
+priv fn append_to_single_line_container(
+    src: [u8],
+    last_value_end: u64,
+    last_comma: Option<Span>,
+    item_bytes: [u8],
+) -> std.bytes.Bytes {
+    let replacement = std.bytes.Bytes.with_capacity(item_bytes.len() + 2)
+    match last_comma {
+        .Some(comma_span) => {
+            replacement.push_byte(' ')
+            replacement.push_bytes(item_bytes)
+            replacement.push_byte(',')
+            splice_one(src, comma_span.end, comma_span.end, replacement.view_of())
+        },
+        .None => {
+            replacement.push_str(", ")
+            replacement.push_bytes(item_bytes)
+            splice_one(src, last_value_end, last_value_end, replacement.view_of())
+        },
+    }
+}
+
+/// Append `item_bytes` on a new line after the final element of a multiline array or inline table,
+/// adding a missing comma right after `last_value_end` (before any same-line comment) and leaving
+/// trailing container comments intact.
+priv fn append_to_multiline_container(
+    src: [u8],
+    container_span: Span,
+    last_start: u64,
+    last_value_end: u64,
+    last_comma: Option<Span>,
+    last_inline: Option<Span>,
+    item_bytes: [u8],
+    eol: [u8],
+    trailing_comma: TrailingComma,
+) -> std.bytes.Bytes {
+    let last_line_start: u64 = line_start_of(src, last_start)
+    let open_line_start: u64 = line_start_of(src, container_span.start)
+    let open_indent_end: u64 = open_line_start + line_indent_len(src, container_span.start)
+    let indent_end: u64 = last_line_start
+    while indent_end < last_start && (src[indent_end] == ' ' || src[indent_end] == '\t') {
+        indent_end += 1
+    }
+    let entry_line = std.bytes.Bytes.with_capacity(item_bytes.len() + 16)
+    if last_line_start == open_line_start {
+        // The last element shares the opening delimiter's line: indent one level past that line.
+        if open_indent_end > open_line_start {
+            entry_line.push_bytes(src[open_line_start..open_indent_end])
+        }
+        entry_line.push_str("  ")
+    } else if indent_end > last_line_start {
+        entry_line.push_bytes(src[last_line_start..indent_end])
+    }
+    entry_line.push_bytes(item_bytes)
+    let emit_comma: bool = match trailing_comma {
+        .Always => true,
+        .Preserve => last_comma is .Some(_),
+    }
+    if emit_comma { entry_line.push_byte(',') }
+
+    let close_pos: u64 = container_span.end - 1
+    let insert_at: u64 = container_item_line_end(src, last_value_end, last_comma, last_inline)
+    let out = std.bytes.Bytes.with_capacity(src.len() + entry_line.len() + 16)
+    out.push_bytes(src[0..last_value_end])
+    if last_comma is .None { out.push_byte(',') }
+    if insert_at > close_pos {
+        // The closing delimiter shares the last element's line: splicing after that line would land
+        // outside the container. Put the new element on its own line and move the closing delimiter
+        // onto its own line at the indentation of the opening delimiter's line.
+        let ws: u64 = close_pos
+        while ws > last_value_end && (src[ws - 1] == ' ' || src[ws - 1] == '\t') { ws -= 1 }
+        if ws > last_value_end { out.push_bytes(src[last_value_end..ws]) }
+        out.push_bytes(eol)
+        out.push_bytes(entry_line.view_of())
+        out.push_bytes(eol)
+        if open_indent_end > open_line_start {
+            out.push_bytes(src[open_line_start..open_indent_end])
+        }
+        out.push_bytes(src[close_pos..src.len()])
+        return out
+    }
+    if insert_at > last_value_end { out.push_bytes(src[last_value_end..insert_at]) }
+    out.push_bytes(entry_line.view_of())
+    out.push_bytes(eol)
+    if insert_at < src.len() { out.push_bytes(src[insert_at..src.len()]) }
+    out
+}
+
+/// Start of the contiguous standalone comment run immediately above `item` (stopping at any blank
+/// line or any comment sharing a line with `[`), or `item_line_start` when none is attached.
+priv fn attached_array_item_start(src: [u8], item: CstArrayItem, item_line_start: u64) -> u64 {
+    let insert_at: u64 = item_line_start
+    let i: u64 = item.leading.len()
+    while i > 0 {
+        i -= 1
+        match item.leading[i] {
+            .Comment(comment_span) => {
+                let comment_line_start: u64 = line_start_of(src, comment_span.start)
+                if !only_hws(src, comment_line_start, comment_span.start) { break }
+                insert_at = comment_line_start
+            },
+            .Blank => break,
+        }
+    }
+    insert_at
+}
+
+priv fn insert_inline_before(src: [u8], at: u64, value_bytes: [u8]) -> std.bytes.Bytes {
+    let replacement = std.bytes.Bytes.with_capacity(value_bytes.len() + 2)
+    replacement.push_bytes(value_bytes)
+    replacement.push_str(", ")
+    splice_one(src, at, at, replacement.view_of())
+}
+
+/// Insert `value_bytes` into a value array at `position`, preserving layout, indentation, line
+/// endings, trailing-comma style, and every existing comment byte-for-byte.
+priv fn insert_into_array(
+    src: [u8],
+    array: CstArray,
+    position: InsertPosition,
+    value_bytes: [u8],
+    eol: [u8],
+    path: str,
+) -> std.bytes.Bytes fails { EditError } {
+    let count: u64 = array.items.len()
+    let index: u64 = resolve_insert_index(position, count, path)?
+    if count == 0 {
+        if !array.multiline {
+            return splice_one(src, array.span.start + 1, array.span.end - 1, value_bytes)
+        }
+        return insert_into_empty_multiline_container(src, array.span, value_bytes, eol)
+    }
+    if !array.multiline {
+        if index < count {
+            return insert_inline_before(src, array.items[index].value_span.start, value_bytes)
+        }
+        let last_index: u64 = count - 1
+        return append_to_single_line_container(
+            src,
+            array.items[last_index].value_span.end,
+            array.items[last_index].comma_span,
+            value_bytes,
+        )
+    }
+    if index < count {
+        let anchor_start: u64 = array.items[index].value_span.start
+        let anchor_line_start: u64 = line_start_of(src, anchor_start)
+        if !only_hws(src, anchor_line_start, anchor_start) {
+            return insert_inline_before(src, anchor_start, value_bytes)
+        }
+        let insert_at: u64 = attached_array_item_start(src, array.items[index], anchor_line_start)
+        let indent_len: u64 = anchor_start - anchor_line_start
+        let line = std.bytes.Bytes.with_capacity(indent_len + value_bytes.len() + eol.len() + 1)
+        if indent_len > 0 { line.push_bytes(src[anchor_line_start..anchor_start]) }
+        line.push_bytes(value_bytes)
+        line.push_byte(',')
+        line.push_bytes(eol)
+        return splice_one(src, insert_at, insert_at, line.view_of())
+    }
+    let last_index: u64 = count - 1
+    append_to_multiline_container(
+        src,
+        array.span,
+        array.items[last_index].value_span.start,
+        array.items[last_index].value_span.end,
+        array.items[last_index].comma_span,
+        array.items[last_index].inline_comment,
+        value_bytes,
+        eol,
+        .Preserve,
+    )
+}
+
+priv fn insert_in_value(
+    src: [u8],
+    value: CstValue,
+    remaining: [PathSeg],
+    position: InsertPosition,
+    value_bytes: [u8],
+    eol: [u8],
+    path: str,
+) -> std.bytes.Bytes fails { EditError } {
+    if remaining.len() == 0 {
+        return match value {
+            .Array(array) => insert_into_array(src, array, position, value_bytes, eol, path)?,
+            .Scalar => fail EditError.Conflict {
+                path: path.clone(),
+                msg: "path '$path' is a scalar value, not an array",
+            },
+            .InlineTable => fail EditError.Conflict {
+                path: path.clone(),
+                msg: "path '$path' is an inline table, not an array",
+            },
+        }
+    }
+    match value {
+        .Scalar => fail EditError.Conflict {
+            path: path.clone(),
+            msg: "cannot traverse through scalar value",
+        },
+        .Array(array) => {
+            let index: u64 = seg_as_array_index(remaining[0], array.items.len(), path)?
+            insert_in_value(
+                src,
+                array.items[index].value,
+                remaining[1..remaining.len()],
+                position,
+                value_bytes,
+                eol,
+                path,
+            )?
+        },
+        .InlineTable(table) => {
+            if remaining[0] is .Index { .. } {
+                fail EditError.Conflict { path: path.clone(), msg: "cannot index inline table as an array" }
+            }
+            for i in 0..table.entries.len() {
+                let entry_keys: [KeySegment] = table.entries[i].keys.view_of()
+                if entry_keys.len() <= remaining.len() && keys_match_prefix(entry_keys, remaining) {
+                    return insert_in_value(
+                        src,
+                        table.entries[i].value,
+                        remaining[entry_keys.len()..remaining.len()],
+                        position,
+                        value_bytes,
+                        eol,
+                        path,
+                    )?
+                }
+                if remaining.len() < entry_keys.len() && segs_match_key_prefix(remaining, entry_keys) {
+                    fail EditError.Conflict {
+                        path: path.clone(),
+                        msg: "path '$path' is an existing table, not an array",
+                    }
+                }
+            }
+            fail EditError.NotFound { path: path.clone() }
+        },
+    }
+}
+
 priv fn insert_into_inline_table(
     src: [u8],
     tbl: CstInlineTable,
@@ -463,7 +757,7 @@ priv fn insert_into_inline_table(
     path: str,
 ) -> std.bytes.Bytes fails { EditError } {
     let names: Vec<str> = collect_key_names(rem, path)?
-    let kv = std.bytes.Bytes.with_capacity(val_bytes.len + 32)
+    let kv = std.bytes.Bytes.with_capacity(val_bytes.len() + 32)
     write_toml_key_path(mut kv, names.view_of())
     kv.push_str(" = ")
     kv.push_bytes(val_bytes)
@@ -477,85 +771,26 @@ priv fn insert_into_inline_table(
             repl.push_byte(' ')
             return splice_one(src, tbl.span.start + 1, tbl.span.end - 1, repl.view_of())
         }
-        // Multiline empty inline table (may contain comments): insert line right before closing '}' line,
-        // indented one level past the line holding `{` (matching the non-empty branch below).
-        let open_ls: u64 = line_start_of(src, tbl.span.start)
-        let open_indent_len: u64 = line_indent_len(src, tbl.span.start)
-        let close_ls: u64 = line_start_of(src, tbl.span.end - 1)
-        let line = std.bytes.Bytes.with_capacity(kv.len() + open_indent_len + 8)
-        if open_indent_len > 0 { line.push_bytes(src[open_ls..open_ls + open_indent_len]) }
-        line.push_str("  ")
-        line.push_bytes(kv.view_of())
-        line.push_byte(',')
-        line.push_bytes(eol)
-        return splice_one(src, close_ls, close_ls, line.view_of())
+        return insert_into_empty_multiline_container(src, tbl.span, kv.view_of(), eol)
     }
 
     let last_idx: u64 = tbl.entries.len() - 1
     let last_val_end: u64 = tbl.entries[last_idx].value_span.end
     let last_comma: Option<Span> = tbl.entries[last_idx].comma_span
-    let last_inline: Option<Span> = tbl.entries[last_idx].inline_comment
     if !tbl.multiline {
-        match last_comma {
-            .Some(csp) => {
-                let repl = std.bytes.Bytes.with_capacity(kv.len() + 2)
-                repl.push_byte(' ')
-                repl.push_bytes(kv.view_of())
-                repl.push_byte(',')
-                return splice_one(src, csp.end, csp.end, repl.view_of())
-            },
-            .None => {
-                let repl = std.bytes.Bytes.with_capacity(kv.len() + 2)
-                repl.push_str(", ")
-                repl.push_bytes(kv.view_of())
-                return splice_one(src, last_val_end, last_val_end, repl.view_of())
-            },
-        }
+        return append_to_single_line_container(src, last_val_end, last_comma, kv.view_of())
     }
-    // Multiline TOML 1.1 inline table: match previous entry's indent, add comma if missing.
-    let last_kstart: u64 = tbl.entries[last_idx].key_span.start
-    let last_ls: u64 = line_start_of(src, last_kstart)
-    let open_ls: u64 = line_start_of(src, tbl.span.start)
-    let open_indent_end: u64 = open_ls + line_indent_len(src, tbl.span.start)
-    let indent_end: u64 = last_ls
-    while indent_end < last_kstart && (src[indent_end] == ' ' || src[indent_end] == '\t') { indent_end += 1 }
-    let entry_line = std.bytes.Bytes.with_capacity(kv.len() + 16)
-    if last_ls == open_ls {
-        // The last entry shares the `{` line: indent one level past that line.
-        entry_line.push_bytes(src[open_ls..open_indent_end])
-        entry_line.push_str("  ")
-    } else if indent_end > last_ls {
-        entry_line.push_bytes(src[last_ls..indent_end])
-    } else {
-        entry_line.push_str("  ")
-    }
-    entry_line.push_bytes(kv.view_of())
-    entry_line.push_byte(',')
-
-    let close_brace: u64 = tbl.span.end - 1
-    let insert_at: u64 = container_item_line_end(src, last_val_end, last_comma, last_inline)
-    let out = std.bytes.Bytes.with_capacity(src.len() + entry_line.len() + 16)
-    out.push_bytes(src[0..last_val_end])
-    if last_comma is .None { out.push_byte(',') }
-    if insert_at > close_brace {
-        // `}` shares the last entry's line (`  a = 1 }`): splicing after that line would land
-        // outside the table. Put the new entry on its own line before `}`, and move `}` onto
-        // its own line at the indentation of the line holding `{`.
-        let ws: u64 = close_brace
-        while ws > last_val_end && (src[ws - 1] == ' ' || src[ws - 1] == '\t') { ws -= 1 }
-        out.push_bytes(src[last_val_end..ws])
-        out.push_bytes(eol)
-        out.push_bytes(entry_line.view_of())
-        out.push_bytes(eol)
-        out.push_bytes(src[open_ls..open_indent_end])
-        out.push_bytes(src[close_brace..src.len()])
-        return out
-    }
-    out.push_bytes(src[last_val_end..insert_at])
-    out.push_bytes(entry_line.view_of())
-    out.push_bytes(eol)
-    if insert_at < src.len() { out.push_bytes(src[insert_at..src.len()]) }
-    out
+    append_to_multiline_container(
+        src,
+        tbl.span,
+        tbl.entries[last_idx].key_span.start,
+        last_val_end,
+        last_comma,
+        tbl.entries[last_idx].inline_comment,
+        kv.view_of(),
+        eol,
+        .Always,
+    )
 }
 
 /// How an individual edit op is resolved against the currently parsed CST.

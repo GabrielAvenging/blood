@@ -73,8 +73,30 @@ and negative bracket indices (`[-1]`).
 - `toml.delete_path(text, path)` / `toml.delete_path_with(text, path, if_exists, spec)` removes
   a key, `[table]` section (and its subtables), `[[array_of_tables]]` item, inline-table entry,
   or array element while fixing commas and preserving comments on untouched entries.
+- `toml.insert_value(text, path, index, value, spec = .V1_1)` and
+  `toml.append_value(text, path, value, spec = .V1_1)` (plus `EditOp.Insert` and `EditOp.Append`)
+  insert at `0..=len` or append at `len` using `EditOp.Value`:
+  - `EditOp.Value.Raw(literal)` and `EditOp.Value.String(text)` target an existing value array
+    (`[...]`), preserving single-line or multiline layout, indentation, line endings,
+    trailing-comma style, and every comment. Missing paths fail with `EditError.NotFound`;
+    non-array targets, `[[array_of_tables]]`, and `index > len` fail with `EditError.Conflict`.
+  - `EditOp.Value.Table(body)` inserts a `[[path]]` block (creating the first block when `path` is
+    absent and `index == 0` or on `Append`, inside any owning `[[parent]][k]` group). `body` may
+    be empty or contain `key = value` lines, comments, blank lines, and subtable headers strictly
+    beneath the inserted element; headers escaping the element fail with `EditError.Conflict`,
+    invalid TOML fails with `EditError.Parse` with coordinates relative to `body`, and `body` line
+    endings are normalized to match the document.
+  - **Attached vs. detached comments:** a contiguous comment run immediately above a header (or
+    multiline array item) with no blank line between them is attached to that element, so inserts
+    land before it and section deletes remove it with the section. Comments immediately after a
+    section's last entry or header with no blank line also stay with that section. Comments
+    separated by at least one blank line are detached (file headers, group banners, inter-item
+    notes, and footers): inserts at `index` stay after detached comments above the anchor, appends
+    land before trailing detached comments, and section deletes keep trailing detached comments
+    with single-blank-line separation.
 - `toml.edit(text, ops)` / `toml.edit_bytes_with(bytes, ops, spec)` applies a sequence of
-  `EditOp`s and re-validates the final output against `spec` so invalid TOML is never emitted.
+  `EditOp`s (`Set`, `Del`, `Insert`, `Append`) and re-validates the final output against `spec` so
+  invalid TOML is never emitted.
 
 ## Comment-preserving canonical formatting (`fmt.blood`)
 

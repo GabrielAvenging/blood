@@ -311,7 +311,63 @@ static bool test_offscreen_shell_and_43_symbols(void) {
     bool text_ok = isfinite(w_txt) && w_txt > 50.0f && w_txt < 400.0f;
 
     static const uint8_t font_spec[] = "Segoe UI";
-    bool font_ok = blood_ui_font(host, UI_FACE_USER, font_spec, sizeof(font_spec) - 1u, 0uLL) == 1uLL;
+    static const uint8_t font_reg_spec[] = "Consolas";
+    static const uint8_t font_ps_spec[] = "Consolas-Italic";
+    static const uint8_t font_ps_bi_spec[] = "Consolas-BoldItalic";
+    static const uint8_t font_miss[] = "BloodNoSuchFont-Italic";
+    bool font_ok = (blood_ui_font(host, UI_FACE_USER, font_spec, sizeof(font_spec) - 1u, 0uLL) == 1uLL)
+                && (blood_ui_font(host, UI_FACE_USER + 1u, font_ps_spec, sizeof(font_ps_spec) - 1u, 0uLL) == 1uLL)
+                && (blood_ui_font(host, UI_FACE_USER + 2u, font_miss, sizeof(font_miss) - 1u, 0uLL) == 0uLL);
+    {
+        // Confirm Consolas-Italic resolves to DWRITE_FONT_STYLE_ITALIC (2) and shapes a distinct
+        // italic glyph bitmap (verifying MapCharacters receives slot->style rather than upright).
+        UiText *t_reg = ui_text_create(1.0f);
+        UiText *t_ital = ui_text_create(1.0f);
+        bool italic_ok = false;
+        if (t_reg && t_ital) {
+            bool reg_ok = ui_text_register_face(t_reg, UI_FACE_USER, font_reg_spec, sizeof(font_reg_spec) - 1u, 0u)
+                       && (ui_text_face_style(t_reg, UI_FACE_USER) == 0u)
+                       && ui_text_register_face(t_reg, UI_FACE_USER + 1u, font_ps_bi_spec, sizeof(font_ps_bi_spec) - 1u, 0u)
+                       && (ui_text_face_style(t_reg, UI_FACE_USER + 1u) == 2u)
+                       && !ui_text_register_face(t_reg, UI_FACE_USER + 2u, font_miss, sizeof(font_miss) - 1u, 0u)
+                       && (ui_text_face_style(t_reg, UI_FACE_USER + 2u) == UINT32_MAX);
+            bool it_ok = ui_text_register_face(t_ital, UI_FACE_USER, font_ps_spec, sizeof(font_ps_spec) - 1u, 0u)
+                      && (ui_text_face_style(t_ital, UI_FACE_USER) == 2u);
+            if (reg_ok && it_ok) {
+                ui_text_begin_frame(t_reg);
+                ui_text_begin_frame(t_ital);
+                static const uint8_t probe_ch[] = "f";
+                TextRun tr;
+                memset(&tr, 0, sizeof(tr));
+                tr.rect = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 32.0f };
+                tr.byte_len = 1u;
+                tr.size_milli = (uint16_t)(20u * 16u);
+                tr.face = (uint8_t)UI_FACE_USER;
+                tr.rgba[0] = 255u; tr.rgba[1] = 255u; tr.rgba[2] = 255u; tr.rgba[3] = 255u;
+                GlyphInst g_reg[4], g_ital[4];
+                ClipRect c_reg[4], c_ital[4];
+                memset(c_reg, 0, sizeof(c_reg));
+                memset(c_ital, 0, sizeof(c_ital));
+                uint32_t cn_reg = 0u, cn_ital = 0u;
+                uint32_t n_reg = ui_text_shape(t_reg, &tr, 1u, probe_ch, 1u, false, g_reg, 0u, 4u, c_reg, &cn_reg, 4u, 0u);
+                uint32_t n_ital = ui_text_shape(t_ital, &tr, 1u, probe_ch, 1u, false, g_ital, 0u, 4u, c_ital, &cn_ital, 4u, 0u);
+                const uint8_t *a_reg = ui_text_atlas(t_reg);
+                const uint8_t *a_ital = ui_text_atlas(t_ital);
+                size_t span = (size_t)UI_ATLAS_DIM * 64u;
+                bool ital_nonzero = false;
+                if (a_ital) {
+                    for (size_t bi = 0u; bi < span; bi++) {
+                        if (a_ital[bi] != 0u) { ital_nonzero = true; break; }
+                    }
+                }
+                italic_ok = (n_reg == 1u && n_ital == 1u && a_reg && a_ital && ital_nonzero
+                          && memcmp(a_reg, a_ital, span) != 0);
+            }
+        }
+        if (t_reg) ui_text_destroy(t_reg);
+        if (t_ital) ui_text_destroy(t_ital);
+        font_ok = font_ok && italic_ok;
+    }
 
     uint8_t px4[16] = { 255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u, 0u, 0u, 255u, 255u, 255u, 255u, 255u, 255u };
     uint64_t img_id = blood_ui_image(host, 0uLL, px4, sizeof(px4), 2uLL, 2uLL);

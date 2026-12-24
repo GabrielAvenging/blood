@@ -440,3 +440,162 @@ test "the pool lends one token more than it has stalled holders, and only for on
         })?
     }
 }
+
+test "hog loan and combined loan merge within bounded cap and without overflow" {
+    assert pool_hog_lent_due(0, 4, 4, 0) == 0
+    assert pool_hog_lent_due(1, 1, 1, 0) == 1
+    assert pool_hog_lent_due(4, 3, 3, 0) == 0
+    assert pool_hog_lent_due(4, 4, 0, 0) == 0
+    assert pool_hog_lent_due(4, 4, 1, 0) == 1
+    assert pool_hog_lent_due(4, 4, 2, 0) == 2
+    assert pool_hog_lent_due(4, 4, 4, 0) == 2
+    assert pool_hog_lent_due(4, 8, 8, 0) == 2
+    // 4 sleepers (sleep_lent = 1) + 0 hogs: overdue includes the 4 sleepers, capped at target / 2.
+    let h4 = pool_hog_lent_due(4, 4, 4, 1)
+    assert h4 == 2
+    assert pool_lent_total(4, 64, 1, h4) == 3
+    // 8 sleepers (sleep_lent = 5 or 6) + 1 hog (overdue = 9): still lends past sleep_lent.
+    let h8a = pool_hog_lent_due(4, 9, 9, 5)
+    assert h8a == 2
+    assert pool_lent_total(4, 64, 5, h8a) == 7
+    let h8b = pool_hog_lent_due(4, 9, 9, 6)
+    assert h8b == 2
+    assert pool_lent_total(4, 64, 6, h8b) == 8
+    // Overdue already covered by sleep_lent (or 0 when !queued) preserves sleep_lent.
+    assert pool_hog_lent_due(4, 6, 2, 3) == 0
+    assert pool_hog_lent_due(4, 6, 4, 3) == 1
+    assert pool_lent_total(4, 64, 3, 0) == 3
+    // Cap and zero-target clamping plus saturation.
+    assert pool_lent_total(0, 64, 1, 1) == 0
+    assert pool_lent_total(4, 4, 1, 2) == 0
+    assert pool_lent_total(4, 2, 1, 2) == 0
+    assert pool_lent_total(4, 6, 1, 2) == 2
+    assert pool_hog_lent_due(std.u64.MAX, std.u64.MAX, std.u64.MAX, 0) == std.u64.MAX / 2
+    assert pool_lent_total(4, std.u64.MAX, std.u64.MAX, std.u64.MAX) == std.u64.MAX - 4
+}
+
+test "loan cap preserves EAGAIN recovery demand after transient width shrink" {
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    pool_st(page + POOL_WIDTH_OFF, 8)
+    pool_st(page + POOL_BASE_TARGET_OFF, 2)
+    pool_st(page + POOL_TARGET_OFF, 2)
+    pool_st(page + POOL_SPAWNED_OFF, 2)
+    // Synthetic page with unset POOL_BASE_CAP_OFF uses POOL_WIDTH_OFF.
+    assert pool_lent_cap_on(page) == 8
+    assert pool_p_take(page, 0)
+    assert pool_p_take(page, 1)
+
+    // Transient EAGAIN shrinks POOL_WIDTH_OFF to 2 while saving POOL_BASE_CAP_OFF = 8.
+    let (lock, owner) = (page + POOL_SPAWN_LOCK_OFF, page + POOL_SPAWN_OWNER_OFF)
+    assert std.rt.mutex_try_lock_at(lock, owner)
+    pool_cap_shrink_locked(page, 2)
+    std.rt.mutex_unlock_at(lock, owner)
+    assert std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, .Acquire) == 2
+    assert pool_lent_cap_on(page) == 8
+
+    // Both sleep and hog loans stay visible so a recovery probe sees spawn room once backoff ends.
+    let sleep_total = pool_lent_total(2, pool_lent_cap_on(page), 1, 0)
+    assert sleep_total == 1
+    let hog_total = pool_lent_total(2, pool_lent_cap_on(page), 0, pool_hog_lent_due(2, 2, 2, 0))
+    assert hog_total == 1
+    pool_st(page + POOL_LENT_OFF, sleep_total)
+    let eff_target = std.num.max(2, pool_p_limit_on(page))
+    assert eff_target == 3
+    assert pool_spawn_room_on(page, eff_target, 2, 2) == 1
+
+    // A fixed pool sets both POOL_WIDTH_OFF and POOL_BASE_CAP_OFF to width, so no loan is issued.
+    pool_st(page + POOL_BASE_CAP_OFF, 2)
+    assert pool_lent_cap_on(page) == 2
+    assert pool_lent_total(2, pool_lent_cap_on(page), 1, 1) == 0
+
+    // Never exceed POOL_MAX_SLOTS.
+    pool_st(page + POOL_BASE_CAP_OFF, POOL_MAX_SLOTS + 10)
+    assert pool_lent_cap_on(page) == POOL_MAX_SLOTS
+}
+
+priv fn lent_host_mem_pressure() -> bool {
+    let snap = provide { std.os.Libc, std.sys.HostTelemetry.Live } {
+        std.sys.HostTelemetry.sample()
+    }
+    snap.mem_pressure_high
+}
+
+/// Runs in a forked child with a fresh width-2 pool so only two CPU spinners run regardless of
+/// host core count. Skips when the host lacks carrier budget, hits spawn backoff, or reports high
+/// memory pressure (which intentionally suppresses hog loans).
+priv fn lent_hog_probe_child() -> bool {
+    if sync02_fresh_pool(2) != 2 { return true }
+    let page = pool_at(0)
+    if !pool_rescue_budget_ok(page) || shared_budget_room_on(page) < 3 { return true }
+    if lent_host_mem_pressure() { return true }
+    if !pool_ensure_first_worker_on(page) { return true }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !lent_threads_ok() { return true }
+        let n = std.tasks.Tasks.width()
+        let owner = pool_tid()
+        let inlined = std.sync.Atomic.new(false)
+        let started = std.sync.Atomic.new(0u64)
+        let release = std.sync.Atomic.new(false)
+        let probe_ran = std.sync.Atomic.new(false)
+        let all_started = std.sync.WaitFlag.new()
+        defer all_started.close()
+        let probe_done = std.sync.WaitFlag.new()
+        defer probe_done.close()
+        let (ready, woke, hogs_ok, backoff, ran_inline) = scope {
+            let hogs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..n {
+                let t = fork {
+                    if pool_tid() == owner {
+                        inlined.store(true, .Release)
+                        true
+                    } else {
+                        if started.fetch_add(1, .AcqRel) + 1 == n { all_started.notify_all() }
+                        // 10 s outlasts both 4 s owner waits and stays under the 15 s child alarm.
+                        let t0 = std.perf.now_ns()
+                        loop {
+                            if release.load(.Acquire) { break true }
+                            if std.perf.now_ns().saturating_sub(t0) > 10_000_000_000 { break false }
+                            std.rt.spin_loop_hint()
+                        }
+                    }
+                }
+                hogs.push_linear(move t)
+            }
+            // Wait off-P so all `n` detached carriers acquire `P` and hold it in CPU spin.
+            let r = if inlined.load(.Acquire) {
+                false
+            } else {
+                all_started.wait_timeout(4_000_000_000)
+            }
+            let probe = fork {
+                if pool_tid() == owner { inlined.store(true, .Release) }
+                probe_ran.store(true, .Release)
+                release.store(true, .Release)
+                probe_done.notify_all()
+            }
+            // Snapshot before wait/join so owner-side stealing in join_ok cannot mask a timeout.
+            let inl = inlined.load(.Acquire)
+            let w = if r && !inl { probe_done.wait_timeout(4_000_000_000) } else { false }
+            let bo = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, .Acquire) != 0
+                || std.rt.atomic_load_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, .Acquire) != 0
+            release.store(true, .Release)
+            let ok = true
+            for t in move hogs {
+                if !t.join_ok() { ok = false }
+            }
+            probe.join_ok()
+            (r, w, ok, bo, inl)
+        }
+        if ran_inline { return true }
+        if !woke && (backoff || lent_host_mem_pressure()) { return true }
+        ready && woke && hogs_ok && probe_ran.load(.Acquire)
+            && std.tasks.Tasks.width() == n && lent_all_back()
+    }
+}
+
+@timeout(ms: 30000)
+test "a queued probe runs while every slot spins on CPU and the loan returns" {
+    if std.os.target_os() >= 2 { return }
+    assert lent_in_child(lent_hog_probe_child)?
+}

@@ -11,10 +11,11 @@
 /// out of its own work) gives its token back and a carrier takes it, so a parked caller never strands a
 /// forked job. Slot 0 holds a token like any carrier, not a reserved seat.
 ///
-/// More than [[pool_width]] may be held at times. A thread back from a block takes its token without
-/// waiting. And a holder that sleeps in a call the runtime was not told about keeps its token, for which the
-/// pool lends another while that holds up the queue ([[pool_lent_due]]). What is over the limit once a loan
-/// ends goes back at the end of a job.
+/// More than [[pool_width]] may be held at times. A thread back from a block takes its token
+/// without waiting. A holder that sleeps in a call the runtime was not told about, or stays on one
+/// job past [[POOL_PREEMPT_QUANTUM_NS]], keeps its token too; the pool lends bounded extra tokens
+/// while either holds up the queue ([[pool_lent_due]], [[pool_hog_lent_due]]). What is over the
+/// limit once a loan ends goes back at the end of a job.
 namespace std.rt;
 
 @derive(Copy)
@@ -199,8 +200,9 @@ pub const POOL_DEEP_PARKED_OFF: u64 = 37504;
 /// `@export` traps mid-transition). Shares its 128-byte cache line (`37632..37760`) with nothing but
 /// `POOL_LENT_OFF`.
 pub const POOL_P_MASK_OFF: u64 = 37632;
-/// Tokens on loan beyond `POOL_TARGET_OFF` ([[pool_lent_due]]). Written only by the rescue thread. It
-/// shares the token mask's line because whoever reads it reads the mask too.
+/// Tokens on loan beyond `POOL_TARGET_OFF` ([[pool_lent_due]], [[pool_hog_lent_due]]). Written
+/// only by the rescue thread. It shares the token mask's line because whoever reads it reads the
+/// mask too.
 priv const POOL_LENT_OFF: u64 = 37640;
 /// Active detached workers (`slot >= 1`) currently scanning for work (never incremented by slot 0).
 /// Throttled by `2 * searching < target`; isolated on its own 128-byte cache line (`37760..37888`).
@@ -313,8 +315,9 @@ priv const ST_MOVES: u64 = 40;
 priv const ST_CPU_NS: u64 = 48;
 /// The CPU clock of the slot's thread ([[thread_cpu_clock]]), or `0` while the rescue thread looks by it.
 priv const ST_CPU_CLOCK: u64 = 56;
-/// How long the rescue thread lets pass between two samples of the token holders ([[pool_lend]]). It may be
-/// a little over twice that while no job is queued, when nobody takes a token that is on loan.
+/// How long the rescue thread lets pass between two samples of the token holders
+/// ([[pool_lent_due]]). It may be a little over twice that while no job is queued, when nobody
+/// takes a token that is on loan.
 priv const POOL_LEND_EVERY_NS: u64 = 200_000_000;
 /// The CPU time from which a token holder counts as awake between two samples. A thread that computes
 /// stays below it only when a busy machine gives it no turn, and then it is ready to run
@@ -3294,15 +3297,18 @@ priv fn pool_preempt_unbind() {
 }
 
 /// Scans `0..min(spawned, POOL_MAX_SLOTS)` from the single rescue/Clotmon thread: when `queued` is
-/// true, flags any runnable `P`-holding slot whose `ST_COMPLETED` has not moved for at least
-/// [[POOL_PREEMPT_QUANTUM_NS]]. Clears tracking timestamps and any stale pending `ST_PREEMPT` flag
-/// (without dirtying already-zero lines) when backlog drains, a slot loses `P` or blocks (odd
-/// `DQ_BLK_GEN`), or `ST_COMPLETED` advances before the previous request was consumed.
+/// true, flags any runnable `P`-holding slot whose `ST_COMPLETED + ST_TAKEN` has not moved for at
+/// least [[POOL_PREEMPT_QUANTUM_NS]] and returns the count of overdue slots. Counting an
+/// already-set `ST_PREEMPT` keeps the overdue count from flickering on early re-scans after the
+/// timestamp resets. Clears tracking timestamps and any stale pending `ST_PREEMPT` flag (without
+/// dirtying already-zero lines) when backlog drains, a slot loses `P` or blocks (odd
+/// `DQ_BLK_GEN`), or `ST_COMPLETED + ST_TAKEN` advances before the previous request was consumed.
 @overflow(wrap)
-priv fn pool_preempt_scan(page: u64, now_ns: u64, queued: bool) {
-    if page == 0u64 || now_ns == 0u64 { return () }
+priv fn pool_preempt_scan(page: u64, now_ns: u64, queued: bool) -> u64 {
+    if page == 0 || now_ns == 0 { return 0 }
     let sp_raw: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.Acquire);
     let sp: u64 = if sp_raw > POOL_MAX_SLOTS { POOL_MAX_SLOTS } else { sp_raw };
+    let overdue: u64 = 0
     for s: u64 in 0u64..sp {
         let st_a: u64 = pool_slot_stats_addr(page, s);
         if st_a == 0u64 { continue }
@@ -3317,7 +3323,8 @@ priv fn pool_preempt_scan(page: u64, now_ns: u64, queued: bool) {
             pool_preempt_clear_slot(st_a);
             continue
         }
-        let done: u64 = std.rt.atomic_load_at<u64>(st_a + ST_COMPLETED, std.sync.Ordering.Relaxed);
+        let done = std.rt.atomic_load_at<u64>(st_a + ST_COMPLETED, .Relaxed)
+            + std.rt.atomic_load_at<u64>(st_a + ST_TAKEN, .Relaxed)
         let prev_done: u64 = pool_ld(st_a + ST_PREEMPT_LAST_DONE);
         let since: u64 = pool_ld(st_a + ST_PREEMPT_SINCE_NS);
         if done != prev_done {
@@ -3326,11 +3333,16 @@ priv fn pool_preempt_scan(page: u64, now_ns: u64, queued: bool) {
             pool_preempt_clear_slot(st_a)
         } else if since == 0u64 || now_ns < since {
             pool_st(st_a + ST_PREEMPT_SINCE_NS, now_ns)
+            pool_preempt_clear_slot(st_a)
         } else if (now_ns - since) >= POOL_PREEMPT_QUANTUM_NS {
-            pool_st(st_a + ST_PREEMPT_SINCE_NS, now_ns);
-            std.rt.atomic_store_at<u64>(st_a + ST_PREEMPT, 1u64, std.sync.Ordering.Release)
+            pool_st(st_a + ST_PREEMPT_SINCE_NS, now_ns)
+            std.rt.atomic_store_at<u64>(st_a + ST_PREEMPT, 1, .Release)
+            overdue += 1
+        } else if std.rt.atomic_load_at<u64>(st_a + ST_PREEMPT, .Relaxed) != 0 {
+            overdue += 1
         }
     }
+    overdue
 }
 
 /// Bare-runtime cooperative preemption slow path called from compiler-emitted loop-backedge
@@ -3550,13 +3562,41 @@ priv fn pool_lent_due(page: u64, target: u64, lent: u64, starved: bool) -> u64 {
     if starved || due < lent { due } else { lent }
 }
 
-/// Puts on loan what [[pool_lent_due]] says. The rescue thread's next pass, asked for here, puts a new
-/// token to use; one that is no longer on loan goes back at a job boundary ([[pool_p_over]]).
-priv fn pool_lend(page: u64, target: u64, lent: u64, starved: bool) {
-    let due: u64 = pool_lent_due(page, target, lent, starved);
-    if due == lent { return () }
-    std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, due, .SeqCst);
-    if due > lent { std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1, .SeqCst) }
+/// Extra runnable tokens to lend for overdue `P`-holding slots ([[pool_preempt_scan]]) while
+/// queued work waits and all `target` tokens are held. Deducts `sleep_lent` (tokens already lent
+/// by [[pool_lent_due]]) before capping at `max(1, target / 2)`. After a starved 200 ms sleep
+/// sample, `pool_lent_due` lends at most `stalled + 1 - target`, so up to `target - 1`
+/// unannounced sleepers remain in `overdue` and can still receive up to
+/// `min(target - 1, max(1, target / 2))` extra tokens while queued (before that first sample,
+/// `sleep_lent == 0`, so up to `max(1, target / 2)` may be lent, including 1 at `target == 1`).
+/// The combined loan stays bounded by `sleep_lent + max(1, target / 2)`, limiting L3 thrashing
+/// on saturated parallel maps while still rescuing `target == 1`.
+@inline
+@overflow(wrap)
+priv fn pool_hog_lent_due(target: u64, p_held: u64, overdue: u64, sleep_lent: u64) -> u64 {
+    if target == 0 || p_held < target || overdue == 0 { return 0 }
+    let limit = std.num.max(1, target / 2)
+    std.num.min(sub_sat_u64(overdue, sleep_lent), limit)
+}
+
+/// Carrier-slot ceiling used to clamp `POOL_LENT_OFF`. Loads `POOL_WIDTH_OFF` before
+/// `POOL_BASE_CAP_OFF` (pairing with [[pool_cap_shrink_locked]]) so a transient `EAGAIN` shrink
+/// keeps loan demand visible for recovery probes once `POOL_SPAWN_RETRY_NS_OFF` expires.
+@inline
+@overflow(wrap)
+priv fn pool_lent_cap_on(page: u64) -> u64 {
+    let w = std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, .Acquire)
+    let base = std.rt.atomic_load_at<u64>(page + POOL_BASE_CAP_OFF, .Acquire)
+    std.num.min(std.num.max(w, base), POOL_MAX_SLOTS)
+}
+
+/// Combined runnable-token loan (`sleep_lent` plus `hog_lent`), clamped to the carrier-slot
+/// headroom `sub_sat_u64(cap, target)`.
+@inline
+@overflow(wrap)
+priv fn pool_lent_total(target: u64, cap: u64, sleep_lent: u64, hog_lent: u64) -> u64 {
+    if target == 0 || cap <= target { return 0 }
+    std.num.min(add_sat_u64(sleep_lent, hog_lent), sub_sat_u64(cap, target))
 }
 
 /// Wakes the rescue thread when Clotmon is explicitly disarmed (`CLOTMON_STATE_DISARMED`) on the
@@ -3768,6 +3808,8 @@ priv fn pool_rescue_loop(page: u64) {
     let idle_probe_ns: u64 = 0
     let idle_probe_until: u64 = 0
     let next_lend_ns: u64 = 0;
+    let sleep_lent: u64 = 0
+    let hog_lent: u64 = 0
     let gen_a: u64 = page + POOL_RESCUE_GEN_OFF;
     if std.os.target_os() != 3 {
         if rt_try_run(rt_job_parts_fn(|| -> () {
@@ -3935,10 +3977,10 @@ priv fn pool_rescue_loop(page: u64) {
             } else {
                 clotmon.tick(now_ns, obs)
             };
-            // `PoolTasks` runs jobs directly on OS carrier stacks with no preemption or safepoint
-            // suspension, so Clotmon never takes `P` from a running carrier: clearing `P` without
-            // suspending it would let `pool_p_handoff` wake/spawn past `pool_width`.
-            // Blocking waits release `P` synchronously via `enter_blocking` / `pool_wait`.
+            // `PoolTasks` runs jobs directly on OS carrier stacks, so Clotmon never clears `P`
+            // from a running carrier (each slot owns its own deque, stats, and allocator cache).
+            // Blocking waits release `P` synchronously via `enter_blocking` / `pool_wait`;
+            // unannounced sleeps and overdue compute quanta get bounded loans via `POOL_LENT_OFF`.
             let ka_enc: u64 = pool_keepalive_encode(tick.keepalive_ns);
             if ka_enc != last_ka_enc {
                 std.rt.atomic_store_at<u64>(page + POOL_KEEPALIVE_NS_OFF, ka_enc, std.sync.Ordering.Release);
@@ -3954,19 +3996,64 @@ priv fn pool_rescue_loop(page: u64) {
                     unwind_recover_self_locks(page, pool_tid())
                 }
             }
-            // A carrier in a call the runtime was not told about keeps its `P`, so the pool lends another.
-            let target: u64 = pool_target_on(page);
-            if p_held < target {
-                if lent != 0 { std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, .SeqCst) }
-            } else if (queued || lent != 0) && now_ns >= next_lend_ns {
-                next_lend_ns = add_sat_u64(now_ns, POOL_LEND_EVERY_NS);
-                let starved: bool = queued && p_held >= target + lent;
-                if rt_try_run(rt_job_parts_fn(|| -> () { pool_lend(page, target, lent, starved) })) != 0 {
+            // Track `sleep_lent` (200 ms unannounced-sleep sample) and `hog_lent` (2 ms overdue
+            // quantum) separately so a transient hog loan never overwrites or feeds back into
+            // [[pool_lent_due]]. This thread is the sole writer of `POOL_LENT_OFF`.
+            let target = pool_target_on(page)
+            let want_preempt = queued && p_held != 0
+            let overdue = pool_preempt_scan(page, now_ns, want_preempt)
+            if p_held < target || target == 0 {
+                sleep_lent = 0
+                hog_lent = 0
+            } else {
+                if (queued || sleep_lent != 0) && now_ns >= next_lend_ns {
+                    next_lend_ns = add_sat_u64(now_ns, POOL_LEND_EVERY_NS)
+                    let starved = queued && p_held >= add_sat_u64(target, sleep_lent)
+                    let due_box = JobEnv {
+                        cell: sleep_lent,
+                        w1: page,
+                        w2: target,
+                        w3: if starved { 1 } else { 0 },
+                        w4: 0,
+                    }
+                    let due_a = job_env_addr(due_box)
+                    if rt_try_run(rt_job_parts_fn({ =>
+                        let p = rt_load_u64(due_a, 8)
+                        let t = rt_load_u64(due_a, 16)
+                        let prev = rt_load_u64(due_a, 0)
+                        let st = rt_load_u64(due_a, 24) != 0
+                        rt_store_u64(due_a, 0, pool_lent_due(p, t, prev, st))
+                    })) != 0 {
+                        unwind_recover_self_locks(page, pool_tid())
+                    } else {
+                        sleep_lent = rt_load_u64(due_a, 0)
+                    }
+                    let _ = std.u64.black_box(due_a)
+                }
+                // Suppress hog loans under high memory pressure: CPU hogs finish on their own,
+                // while extra OS carriers increase OOM risk. Keep `sleep_lent` for deadlock
+                // freedom on unannounced blocking calls.
+                let hog_overdue = if queued && !mem_pressure && std.os.target_os() != 3 {
+                    overdue
+                } else {
+                    0
+                }
+                hog_lent = pool_hog_lent_due(target, p_held, hog_overdue, sleep_lent)
+            }
+            let cap = pool_lent_cap_on(page)
+            let total_lent = pool_lent_total(target, cap, sleep_lent, hog_lent)
+            let grew_lent = total_lent > lent
+            if total_lent != lent {
+                std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, total_lent, .SeqCst)
+            }
+            if grew_lent {
+                if rt_try_run(rt_job_parts_fn({ => pool_rescue_pass(page) })) != 0 {
                     unwind_recover_self_locks(page, pool_tid())
                 }
-            }
-            if tick.starvation_wake && rt_try_run(rt_job_parts_fn(|| -> () { pool_p_handoff(page) })) != 0 {
-                unwind_recover_self_locks(page, pool_tid())
+            } else if tick.starvation_wake {
+                if rt_try_run(rt_job_parts_fn({ => pool_p_handoff(page) })) != 0 {
+                    unwind_recover_self_locks(page, pool_tid())
+                }
             }
             let quiet_watch = !tick.armed && has_prev && snap_box != 0
                 && !width_probe && (taken_moved || now_ns < idle_probe_until)
@@ -4006,8 +4093,6 @@ priv fn pool_rescue_loop(page: u64) {
                 || (cm_can_probe && pool_narrowed_to_one_on(page)
                     && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, .SeqCst) != 0)
             cm_disarmed = !keep_armed;
-            let want_preempt: bool = queued && p_held != 0u64;
-            pool_preempt_scan(page, now_ns, want_preempt);
             if tick.armed {
                 cm_sleep = pool_clotmon_sleep_ns(now_ns, tick);
                 if queued && (cm_sleep == 0u64 || cm_sleep > POOL_PREEMPT_QUANTUM_NS) {

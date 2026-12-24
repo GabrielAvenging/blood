@@ -3,18 +3,19 @@ import { BGREP_LAUNCH } from "./landing/launchMode"
 
 type Role = "k" | "s" | "n" | "t" | "f" | "a" | "c" | "p"
 
-const KEYWORDS = "namespace pub fn struct enum const type where test let loop while if else match continue break return requires ensures view mut move self Self true false for in is as linear trait impl service layer extern needs fails fail try catch provide assert quote suspends defer errdefer scope fork all race bundle default shareable from"
-const SCALARS = "u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool str"
+const KEYWORDS = "namespace pub priv fn struct enum const type where test prop let loop while if else match continue break return requires ensures view mut move self Self true false for in is as linear trait impl service layer extern needs fails fail try catch provide assert quote defer errdefer scope fork all race race_ok with_timeout bundle default shareable from"
+const SCALARS = "u8 u16 u32 u64 i8 i16 i32 i64 f16 f32 f64 bool str"
 
 const RULES: [RegExp, Role | null][] = [
   [/\/\/[^\n]*/y, "c"],
   [/"(?:\\.|[^"\\\n])*"?/y, "s"],
   [/@[a-z_]+/y, "a"],
   [/#[0-9a-f]{6,64}\b/y, "n"],
-  [/-?\b\d[\d_]*(?:\.\d+)?(?:e-?\d+)?(?:[ui](?:8|16|32|64)|f32|f64)?\b|\b0x[\da-f_]+(?:[ui](?:8|16|32|64))?\b/y, "n"],
+  [/-?\b(?:0[xX][0-9a-fA-F](?:[0-9a-fA-F_]*[0-9a-fA-F])?(?:[ui](?:8|16|32|64))?|0[oO][0-7](?:[0-7_]*[0-7])?(?:[ui](?:8|16|32|64))?|0[bB][01](?:[01_]*[01])?(?:[ui](?:8|16|32|64))?|\d(?:[\d_]*\d)?(?:\.\d(?:[\d_]*\d)?)?(?:[eE][+-]?\d(?:[\d_]*\d)?)?_?(?:f32|f64)|\d(?:[\d_]*\d)?(?:\.\d(?:[\d_]*\d)?(?:[eE][+-]?\d(?:[\d_]*\d)?)?|[eE][+-]?\d(?:[\d_]*\d)?|[ui](?:8|16|32|64))?)\b/y, "n"],
   [/\br#[A-Za-z_]\w*/y, null], // a raw identifier such as r#test is a name, never a keyword
   [new RegExp(`\\b(?:${KEYWORDS.split(" ").join("|")})\\b`, "y"), "k"],
   [new RegExp(`\\b(?:${SCALARS.split(" ").join("|")})\\b`, "y"), "t"],
+  [/(?<!\.|\bfn\s+)\b(?:buf|simd)(?=<\s*[A-Za-z_[(])|(?<!\.)\bdyn\b(?=\s+[A-Za-z_])/y, "t"],
   [/[A-Z]\w*/y, "t"],
   [/[a-z_]\w*(?=\s*\()/y, "f"],
   [/[A-Za-z_]\w*/y, null],

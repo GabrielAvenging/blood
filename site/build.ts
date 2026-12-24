@@ -51,7 +51,6 @@ await adapt("sheet.tsx",text=>text.replaceAll('href={t.href}','href={"https://bl
  .replace('rel="noopener">github</a>\n','rel="noopener">github</a> · <a href="https://discord.gg/blood-lang" target="_blank" rel="noopener">discord</a>\n'))
 // Narrow the archived Node readFile declaration for TypeScript 6.
 await adapt("requiemDsp.ts",text=>text.replace("Promise<Uint8Array>","Promise<Uint8Array<ArrayBuffer>>"))
-await adapt("../highlight.ts",text=>text.replace(" race bundle"," race race_ok bundle"))
 function mustReplace(src:string, from:string, to:string, label:string){
  const next=src.replace(from,to)
  if(next===src)throw new Error("adapt failed: "+label)

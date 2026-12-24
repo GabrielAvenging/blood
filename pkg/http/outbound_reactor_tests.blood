@@ -1381,6 +1381,7 @@ priv struct OrcSpyState {
     send_calls: u64 = 0u64,
     recv_cap: u64 = 0u64,
     recv_calls: u64 = 0u64,
+    priv recv_eintr_once: bool = false,
 }
 
 priv shareable service OrcSpyCtrl {
@@ -1391,6 +1392,8 @@ priv shareable service OrcSpyCtrl {
     fn send_calls() -> u64;
     fn recv_calls() -> u64;
     fn reset_calls();
+    fn arm_recv_eintr()
+    fn take_recv_eintr() -> bool
 }
 
 priv layer OrcSpyMem: OrcSpyCtrl {
@@ -1425,6 +1428,16 @@ priv layer OrcSpyMem: OrcSpyCtrl {
             s.recv_calls = 0u64
         })
     }
+    fn arm_recv_eintr() {
+        std.sync.Shared.with_mutex(st) { s => s.recv_eintr_once = true }
+    }
+    fn take_recv_eintr() -> bool {
+        std.sync.Shared.with_mutex(st) { s =>
+            let armed = s.recv_eintr_once
+            s.recv_eintr_once = false
+            armed
+        }
+    }
 }
 
 priv layer OrcSpyNet: std.sys.Net needs { OrcBaseNet, OrcSpyCtrl } {
@@ -1450,6 +1463,7 @@ priv layer OrcSpyNet: std.sys.Net needs { OrcBaseNet, OrcSpyCtrl } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
         let cap: u64 = OrcSpyCtrl.on_recv(spare)
+        if OrcSpyCtrl.take_recv_eintr() { fail std.sys.io_of(std.os.EINTR, "spy") }
         OrcBaseNet.recv_upto(fd, mut into, cap)?
     }
     fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { OrcBaseNet.readable(fd)? }
@@ -3810,6 +3824,231 @@ test "ClientReactorCore restores full open deadline from split attempt deadline 
                 assert core.dials() == 1u64
                 assert core.next_deadline_ns() == Option.Some(t0 + 100_000_000u64)
                 core.shutdown()
+            }
+        }
+    }
+}
+
+priv fn connect_nonblocking_pair(listener: std.os.Fd, port: u16) -> (std.os.Fd, std.os.Fd)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let client_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer orc_close_fd(move client_fd)
+    std.sys.Net.set_nonblocking(client_fd, true)?
+    let server_fd = std.sys.Net.accept_nonblocking(listener)?
+    (client_fd, server_fd)
+}
+
+priv fn open_tls_probe_sessions(server: tls.TlsServer, seed_tag: u8) -> Option<(tls.Session, tls.Session)>
+    fails { tls.CertWriteError, tls.CertRejected, tls.BadServerName, tls.Error } {
+    let roots = orc_make_roots_with(sock_test_root()?)?
+    let server_name = tls.ServerName.parse("127.0.0.1")?
+    let config = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }
+    let now = std.time.Timestamp { ns: 1_750_000_000 * 1_000_000_000 }
+    let client_to_server = std.bytes.Bytes.new()
+    let server_to_client = std.bytes.Bytes.new()
+    let client_hs0 = tls.TlsHandshake.client(move config, sock_test_key(seed_tag), now)
+    let client_hs1 = match client_hs0.step(mut server_to_client, mut client_to_server)? {
+        .NeedMore(next) => next,
+        .Established { session, .. } => {
+            session.abort()
+            return .None
+        },
+    }
+    let server_hs0 = server.handshake(sock_test_key(seed_tag + 1))
+    let server_step = match try server_hs0.step(mut client_to_server, mut server_to_client) {
+        .Ok(progress) => progress,
+        .Err(err) => {
+            let _ = client_hs1.abort()
+            fail err
+        },
+    }
+    let server_hs1 = match server_step {
+        .NeedMore(next) => next,
+        .Established { session, .. } => {
+            session.abort()
+            let _ = client_hs1.abort()
+            return .None
+        },
+    }
+    let client_step = match try client_hs1.step(mut server_to_client, mut client_to_server) {
+        .Ok(progress) => progress,
+        .Err(err) => {
+            let _ = server_hs1.abort()
+            fail err
+        },
+    }
+    let client_session = match client_step {
+        .Established { session, .. } => session,
+        .NeedMore(next) => {
+            let _ = next.abort()
+            let _ = server_hs1.abort()
+            return .None
+        },
+    }
+    let server_done = match try server_hs1.step(mut client_to_server, mut server_to_client) {
+        .Ok(progress) => progress,
+        .Err(err) => {
+            client_session.abort()
+            fail err
+        },
+    }
+    let server_session = match server_done {
+        .Established { session, .. } => session,
+        .NeedMore(next) => {
+            let _ = next.abort()
+            client_session.abort()
+            return .None
+        },
+    }
+    .Some((client_session, server_session))
+}
+
+test "idle pool probe rejects cleartext EINTR and accepts WouldBlock" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, OrcSpyMem } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcSpyNet } {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+                defer orc_close_fd(move listener)
+                let port = std.sys.Net.local_port(listener)?
+
+                let (client_fd, server_fd) = connect_nonblocking_pair(listener, port)?
+                defer orc_close_fd(move server_fd)
+                let (after_quiet, open_quiet) = pool_ask_open(.Clear(move client_fd))
+                assert open_quiet
+                OrcSpyCtrl.arm_recv_eintr()
+                let (after_eintr, open_eintr) = pool_ask_open(move after_quiet)
+                reactor_abort_transport(move after_eintr)
+                assert !open_eintr
+
+                // End-to-end: a closed pooled socket whose probe hits EINTR is dropped, not reused.
+                let config = orc_cfg_local()
+                let core = ClientReactorCore.open(config)?
+                errdefer core.shutdown()
+                let pooled_peer = orc_pool_idle_one(mut core, config, listener, "http://127.0.0.1:${port}/warm")?
+                defer orc_close_fd(move pooled_peer)
+                std.sys.Net.shutdown_write(pooled_peer)?
+                OrcSpyCtrl.arm_recv_eintr()
+                let next_request = ClientRequest.post("http://127.0.0.1:${port}/after-eintr").with_text_body("payload")
+                let _ = core.submit_open(config.prepare_request(move next_request, .None, ["127.0.0.1"])?, std.sys.Clock.now())
+                assert core.reuses() == 0
+                assert core.dials() == 2
+                assert core.idle_count() == 0
+                let fresh_peer = std.sys.Net.accept_nonblocking(listener)?
+                defer orc_close_fd(move fresh_peer)
+                assert orc_str_contains(orc_recv_all_now(fresh_peer), "POST /after-eintr ")
+                assert orc_recv_all_now(pooled_peer).len() == 0
+                core.shutdown()
+            }
+        }
+    }
+}
+
+test "idle pool probe rejects a TLS partial record" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(131)
+        std.sim.ClockCtrl.set_wall_base(1_750_000_000 * 1_000_000_000)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer orc_close_fd(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let server_tls = sock_test_server(["http/1.1"], 53)?
+        defer server_tls.close()
+
+        let .Some((client_session, server_session)) = open_tls_probe_sessions(server_tls, 61)? else {
+            assert false
+            return
+        }
+        server_session.abort()
+        let (client_fd, server_fd) = try { connect_nonblocking_pair(listener, port)? } catch {
+            err => {
+                client_session.abort()
+                fail err
+            },
+        }
+        defer orc_close_fd(move server_fd)
+        let stream = tls.io.Stream.from_session(tls.io.Wire.new(move client_fd), move client_session, .Some("http/1.1"))
+        let (quiet_transport, open_quiet) = pool_ask_open(.Tls(move stream))
+        assert open_quiet
+
+        // Three bytes of a TLS record header stay buffered while Stream.read returns Blocked.
+        let partial_header: [u8; 3] = [0x17, 0x03, 0x03]
+        if (try std.sys.Net.send(server_fd, partial_header)) is .Err(err) {
+            reactor_abort_transport(move quiet_transport)
+            fail err
+        }
+        let (partial_transport, open_partial) = pool_ask_open(move quiet_transport)
+        match move partial_transport {
+            .Tls(next) => {
+                let alive = next.is_alive()
+                let buffered = next.buffered_read()
+                next.close()
+                assert alive
+                assert buffered == 3
+            },
+            .Clear(fd) => {
+                orc_close_fd(move fd)
+                assert false
+            },
+        }
+        assert !open_partial
+    }
+}
+
+test "idle pool probe rejects a TLS backpressured KeyUpdate" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, OrcSpyMem } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcSpyNet } {
+                std.sim.TapeCtrl.seed(137)
+                std.sim.ClockCtrl.set_wall_base(1_750_000_000 * 1_000_000_000)
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+                defer orc_close_fd(move listener)
+                let port = std.sys.Net.local_port(listener)?
+                let server_tls = sock_test_server(["http/1.1"], 59)?
+                defer server_tls.close()
+
+                let .Some((client_session, server_session)) = open_tls_probe_sessions(server_tls, 71)? else {
+                    assert false
+                    return
+                }
+                let key_update = std.bytes.Bytes.new()
+                key_update.reserve(tls.sealed_len(5))
+                let updated = server_session.update_keys(.Requested, mut key_update).is_ok()
+                server_session.abort()
+                if !updated {
+                    client_session.abort()
+                    assert false
+                    return
+                }
+                let (client_fd, server_fd) = try { connect_nonblocking_pair(listener, port)? } catch {
+                    err => {
+                        client_session.abort()
+                        fail err
+                    },
+                }
+                defer orc_close_fd(move server_fd)
+                let stream = tls.io.Stream.from_session(tls.io.Wire.new(move client_fd), move client_session, .Some("http/1.1"))
+                if (try std.sys.Net.send(server_fd, key_update.view_of())) is .Err(err) {
+                    stream.close()
+                    fail err
+                }
+                OrcSpyCtrl.set_block_sends(true)
+                let (after_update, open_after_update) = pool_ask_open(.Tls(move stream))
+                OrcSpyCtrl.set_block_sends(false)
+                match move after_update {
+                    .Tls(next) => {
+                        let alive = next.is_alive()
+                        let wants_write = next.wants_write()
+                        let buffered = next.buffered_read()
+                        next.close()
+                        assert alive
+                        assert wants_write
+                        assert buffered == 0
+                    },
+                    .Clear(fd) => {
+                        orc_close_fd(move fd)
+                        assert false
+                    },
+                }
+                assert !open_after_update
             }
         }
     }

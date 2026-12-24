@@ -199,8 +199,16 @@ pub fn Index.find(ix: Index, oid: git.Oid) -> Option<u64> {
     .None
 }
 
-/// Appends up to `limit` OIDs matching lowercase/uppercase ASCII `hex_prefix` (`len >= 2`).
+/// Appends distinct OIDs matching lowercase/uppercase ASCII `hex_prefix` (`len >= 2`) until
+/// `out` contains `limit` entries.
 pub fn Index.find_prefix(ix: Index, hex_prefix: [u8], limit: u64, mut out: Vec<git.Oid>) {
+    if hex_prefix.len() < 2 || ix.count == 0 || out.len() >= limit { return }
+    let seen: std.BTreeSet<git.Oid> = std.BTreeSet.new()
+    for id in out { let _ = seen.insert(id) }
+    ix.find_prefix_unique(hex_prefix, limit, mut seen, mut out)
+}
+
+priv fn Index.find_prefix_unique(ix: Index, hex_prefix: [u8], limit: u64, mut seen: std.BTreeSet<git.Oid>, mut out: Vec<git.Oid>) {
     if hex_prefix.len < 2u64 || ix.count == 0u32 { return }
     let .Some(h0) = std.enc.hex_nibble(hex_prefix[0u64]) else { return }
     let .Some(h1) = std.enc.hex_nibble(hex_prefix[1u64]) else { return }
@@ -214,7 +222,9 @@ pub fn Index.find_prefix(ix: Index, hex_prefix: [u8], limit: u64, mut out: Vec<g
     while i < hi && out.len() < limit {
         let off: u64 = ix.oid_off + i * w
         if raw_matches_hex_prefix(raw, off, w, hex_prefix) {
-            if ix.oid_at(i) is .Some(id) { out.push(id) }
+            if ix.oid_at(i) is .Some(id) {
+                if seen.insert(id) { out.push(id) }
+            }
         }
         i += 1u64
     }
@@ -422,14 +432,68 @@ priv struct CacheSlot {
     priv data: Vec<u8> = []
 }
 
-/// One loaded pack: its parsed `.idx`, `.pack` path (empty when purely in-memory), pack byte size,
+/// One loaded pack: its `.pack` paths (empty when purely in-memory), pack byte size,
 /// and optional cached pack bytes (populated for in-memory packs and small on-disk packs <= 8 MiB).
 priv struct PackEntry {
-    priv idx: Index
-    priv pack_path: str
+    priv paths: Vec<str>
+    priv current_path: u64 = 0
+    priv identity: Option<DiskKey> = .None
     priv pack_size: u64
     priv mem_pack: Vec<u8>
     priv loaded_mem: bool
+}
+
+/// Distinct files must never merge merely because their unverified Git checksums or OIDs match.
+/// On filesystems without file IDs, resolved paths identify aliases the filesystem can expose.
+@derive(Ord)
+priv enum DiskKey {
+    Physical { id: std.sys.FileId }
+    Path { path: str }
+}
+
+priv fn disk_key(path: str, st: std.sys.Stat) -> DiskKey needs { std.sys.Fs } {
+    if st.file_id() is .Some(id) {
+        return .Physical(id)
+    }
+    .Path(git.resolve_object_path(path))
+}
+
+priv struct DiskRecord {
+    priv row: u64
+    priv source: str
+    priv stat: std.sys.Stat
+}
+
+/// A closed descriptor's ID alone cannot distinguish inode reuse or an in-place rewrite.
+/// Compare the observed version and, for a new physical alias, reopen the previously recorded
+/// source while the candidate descriptor is still open so both names demonstrably share an ID.
+priv fn recorded_row(files: std.BTreeMap<DiskKey, DiskRecord>, key: DiskKey, path: str, st: std.sys.Stat) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(record) = files.get_view(key) else { return .None }
+    if record.stat.len != st.len || record.stat.modified != st.modified || record.stat.changed != st.changed {
+        return .None
+    }
+    if path != record.source && st.file_id() is .Some(id) {
+        let fd = std.sys.Fs.open(record.source, .ReadNonBlockNoFollow) catch {
+            e => {
+                if stale_source(e.kind) { return .None }
+                fail e.with_path(record.source)
+            },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let source = std.sys.Fs.stat_fd(fd) catch { e => fail e.with_path(record.source) }
+        if source.file_id() != .Some(id) { return .None }
+    }
+    .Some(record.row)
+}
+
+/// A removed, replaced, or inaccessible name can be stale; resource and other I/O failures
+/// cannot establish that the candidate is a distinct file.
+priv fn stale_source(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .NotFound | .NotDir | .IsDir | .Denied | .Invalid => true,
+        .Other { code } => code == std.os.ELOOP,
+        _ => false,
+    }
 }
 
 /// A collection of packfiles with shared zlib inflate scratch, a sliding read window for large
@@ -439,6 +503,13 @@ pub struct Set {
     pub max_object_bytes: u64 = DEFAULT_MAX_OBJECT_BYTES
     pub max_delta_depth: u64 = DEFAULT_MAX_DELTA_DEPTH
     priv packs: Vec<PackEntry>
+    priv indexes: Vec<Index>
+    priv pairs: Vec<(u64, u64)>
+    priv seen_pairs: std.BTreeSet<(u64, u64)>
+    priv disk_indexes: std.BTreeMap<DiskKey, DiskRecord>
+    priv disk_packs: std.BTreeMap<DiskKey, DiskRecord>
+    priv pack_aliases: std.BTreeSet<(u64, str)>
+    priv unidentified_index_bytes: u64 = 0
     priv scratch: std.compress.deflate.InflateScratch
     priv cache: Vec<CacheSlot>
     priv win_pack: u64
@@ -455,6 +526,12 @@ pub fn Set.empty(fmt: git.ObjectFormat) -> Set {
     Set {
         format: concrete,
         packs: [],
+        indexes: [],
+        pairs: [],
+        seen_pairs: std.BTreeSet.new(),
+        disk_indexes: std.BTreeMap.new(),
+        disk_packs: std.BTreeMap.new(),
+        pack_aliases: std.BTreeSet.new(),
         scratch: std.compress.deflate.InflateScratch.new(),
         cache: cache,
         win_pack: 0u64,
@@ -470,13 +547,16 @@ pub fn Set.add_memory(mut ps: Set, idx_bytes: [u8], pack_bytes: [u8]) fails { gi
     let _ = validate_pack_header(ps.format, pack_bytes, pack_bytes.len)?
     let mem: Vec<u8> = Vec.with_capacity_u8(pack_bytes.len)
     mem.push_bytes(pack_bytes)
+    let pair = (ps.indexes.len(), ps.packs.len())
+    ps.indexes.push(ix)
     ps.packs.push(PackEntry {
-        idx: ix,
-        pack_path: "",
+        paths: [],
         pack_size: pack_bytes.len,
         mem_pack: mem,
         loaded_mem: true,
     })
+    let _ = ps.seen_pairs.insert(pair)
+    ps.pairs.push(pair)
 }
 
 /// Discovers and opens every `*.idx` + matching `*.pack` in `packs_dir` (e.g. `<common_dir>/objects/pack`).
@@ -487,7 +567,12 @@ pub fn Set.open_dir(fmt: git.ObjectFormat, packs_dir: str) -> Set needs { std.sy
     ps
 }
 
-/// Appends every `*.idx` + matching `*.pack` in `packs_dir` to `ps`. Missing directories are ignored.
+/// Appends new `*.idx` + matching `*.pack` pairs in `packs_dir`; missing directories are ignored.
+/// Reuses physical indexes and pack data independently while length, modification time, and
+/// change time match. A changed version is appended, retaining first-match lookup order.
+/// Reopen to discard stale entries after GC or to observe metadata-indistinguishable rewrites.
+/// There is no snapshot during concurrent mutation. Without file IDs, retains at most
+/// 256 MiB total bytes of indexes to bound alias amplification.
 pub fn Set.append_dir(mut ps: Set, packs_dir: str) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(packs_dir)? } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
@@ -506,39 +591,79 @@ pub fn Set.append_dir(mut ps: Set, packs_dir: str) needs { std.sys.Fs } fails { 
             _ => ?,
         }
         if !(pack_st.kind is std.sys.FileKind.File) { continue }
-        let idx_raw: std.bytes.Bytes = try {
-            std.sys.Fs.read_regular_bounded(idx_path, MAX_IDX_BYTES)?
-        } catch {
-            std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail git.Error.BadPackIndex { at: 0u64 },
-            _ => ?,
-        }
-        // Skip full SHA scan of .idx on open (framing + fanout still verified) for fast startup;
-        // explicit parse_idx() verifies checksums.
-        let ix: Index = parse_idx_options(ps.format, idx_raw.view_of(), false)?
-        // Validate the 12-byte PACK header
-        let hdr_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
-        let fd: std.os.Fd = std.sys.Fs.open(pack_path, std.sys.OpenHow.ReadNonBlock)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let _ = std.sys.Fs.read_at(fd, 0u64, 12u64, mut hdr_buf)?
-        let _ = validate_pack_header(ps.format, hdr_buf.view_of(), pack_st.len)?
-        ps.packs.push(PackEntry {
-            idx: ix,
-            pack_path: pack_path,
-            pack_size: pack_st.len,
-            mem_pack: [],
-            loaded_mem: false,
-        })
+        ps.append_pair(idx_path, pack_path)?
     }
 }
 
-/// Number of loaded packs.
-pub fn Set.pack_count(ps: Set) -> u64 { ps.packs.len() }
+priv fn Set.append_pair(mut ps: Set, idx_path: str, pack_path: str) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(pack_path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) { fail git.Error.BadPack { at: 0 } }
+    let key = disk_key(pack_path, st)
+    let known = recorded_row(ps.disk_packs, key, pack_path, st)?
+    if known.is_none() {
+        let header = std.bytes.Bytes.with_capacity(12)
+        let _ = std.sys.Fs.read_at(fd, 0, 12, mut header)?
+        let _ = validate_pack_header(ps.format, header.view_of(), st.len)?
+    }
+    let index = ps.admit_index(idx_path) catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail git.Error.BadPackIndex { at: 0 },
+        _ => ?,
+    }
+    let pack: u64 = if known is .Some(row) {
+        if ps.packs[row].paths[0] != pack_path && ps.pack_aliases.insert((row, pack_path.clone())) {
+            ps.packs[row].paths.push(pack_path.clone())
+        }
+        row
+    } else {
+        let row = ps.packs.len()
+        ps.packs.push(PackEntry {
+            paths: [pack_path.clone()], identity: .Some(key.clone()),
+            pack_size: st.len, mem_pack: [], loaded_mem: false,
+        })
+        ps.disk_packs.insert(move key, DiskRecord { row, source: pack_path.clone(), stat: st })
+        row
+    }
+    let pair = (index, pack)
+    if ps.seen_pairs.insert(pair) { ps.pairs.push(pair) }
+}
+
+priv fn Set.admit_index(mut ps: Set, path: str) -> u64 needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail e.with_path(path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail e.with_path(path) }
+    if !(st.kind is .File) {
+        if st.kind is .Dir { fail std.sys.io(.IsDir, path) }
+        fail git.Error.BadPackIndex { at: 0 }
+    }
+    let key = disk_key(path, st)
+    if recorded_row(ps.disk_indexes, key, path, st)? is .Some(row) { return row }
+    let unidentified = st.file_id().is_none()
+    let limit = if unidentified { MAX_IDX_BYTES - ps.unidentified_index_bytes } else { MAX_IDX_BYTES }
+    let raw = std.sys.Fs.read_regular_bounded_fd(fd, limit) catch { e => fail e.with_path(path) }
+    // Skip the full SHA scan on open; parse_idx() verifies checksums explicitly.
+    let ix = parse_idx_options(ps.format, raw.view_of(), false)?
+    let row = ps.indexes.len()
+    ps.indexes.push(ix)
+    ps.disk_indexes.insert(move key, DiskRecord { row, source: path.clone(), stat: st })
+    if unidentified { ps.unidentified_index_bytes += raw.len() }
+    row
+}
+
+/// Number of distinct index/pack pairs.
+pub fn Set.pack_count(ps: Set) -> u64 { ps.pairs.len() }
 
 /// Looks up `oid` across all loaded packs, returning `(pack_index, pack_offset)`.
 pub fn Set.locate(ps: Set, oid: git.Oid) -> Option<(u64, u64)> {
-    for i in 0u64..ps.packs.len() {
-        if ps.packs[i].idx.find(oid) is .Some(off) {
-            return .Some((i, off))
+    // Each index is added with its first pair. Later pairs for that row share the same miss.
+    let next_index: u64 = 0
+    for pair in ps.pairs {
+        let (index, pack) = pair
+        if index < next_index { continue }
+        next_index = index + 1
+        if ps.indexes[index].find(oid) is .Some(off) {
+            return .Some((pack, off))
         }
     }
     .None
@@ -546,9 +671,12 @@ pub fn Set.locate(ps: Set, oid: git.Oid) -> Option<(u64, u64)> {
 
 /// Appends OIDs matching `hex_prefix` across all loaded packs (up to `limit`).
 pub fn Set.find_prefix(ps: Set, hex_prefix: [u8], limit: u64, mut out: Vec<git.Oid>) {
-    for i in 0u64..ps.packs.len() {
+    if hex_prefix.len() < 2 || ps.indexes.is_empty() || out.len() >= limit { return }
+    let seen: std.BTreeSet<git.Oid> = std.BTreeSet.new()
+    for id in out { let _ = seen.insert(id) }
+    for ix in ps.indexes {
         if out.len() >= limit { return }
-        ps.packs[i].idx.find_prefix(hex_prefix, limit, mut out)
+        ix.find_prefix_unique(hex_prefix, limit, mut seen, mut out)
     }
 }
 
@@ -556,6 +684,41 @@ pub fn Set.find_prefix(ps: Set, hex_prefix: [u8], limit: u64, mut out: Vec<git.O
 @inline(always)
 priv fn cache_slot_for(pack_idx: u64, offset: u64) -> u64 {
     ((offset >> 4u64) ^ (offset >> 12u64) ^ (pack_idx * 131u64)) & (CACHE_SLOTS - 1u64)
+}
+
+/// Open through a surviving alias of the same file (or resolved path without IDs). Git may
+/// freshen a pack's mtime without changing its contents, so timestamps govern admission only.
+priv fn PackEntry.open_disk(mut pack: PackEntry) -> std.os.Fd needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let io_error = std.sys.io(.NotFound, "")
+    let invalid_at: Option<u64> = .None
+    let count = pack.paths.len()
+    for step in 0..count {
+        let i = (pack.current_path + step) % count
+        let path = pack.paths[i]
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => { io_error = e.with_path(path); continue } }
+        let st = std.sys.Fs.stat_fd(fd) catch { e => {
+            std.sys.Fs.close_quiet(move fd)
+            io_error = e.with_path(path)
+            continue
+        } }
+        let same_file = if pack.identity is .Some(identity) {
+            match identity {
+                .Physical(id) => st.file_id() == .Some(id),
+                .Path(resolved) => git.resolve_object_path(path) == resolved,
+            }
+        } else {
+            false
+        }
+        if !(st.kind is .File) || st.len != pack.pack_size || !same_file {
+            invalid_at = .Some(st.len)
+            std.sys.Fs.close_quiet(move fd)
+            continue
+        }
+        pack.current_path = i
+        return fd
+    }
+    if invalid_at is .Some(at) { fail git.Error.BadPack { at } }
+    fail io_error
 }
 
 /// Ensures at least `min_bytes` (capped by EOF) starting at `off` in pack `pack_idx` are readable,
@@ -571,7 +734,11 @@ priv fn Set.ensure_bytes(mut ps: Set, pack_idx: u64, off: u64, min_bytes: u64) -
         return true
     }
     if psize <= IN_MEM_PACK_LIMIT {
-        let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(ps.packs[pack_idx].pack_path, IN_MEM_PACK_LIMIT)?
+        let fd = ps.packs[pack_idx].open_disk()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_fd(fd, IN_MEM_PACK_LIMIT) catch {
+            e => fail e.with_path(ps.packs[pack_idx].paths[ps.packs[pack_idx].current_path]),
+        }
         if raw.len() != psize { fail git.Error.BadPack { at: raw.len() } }
         let v: Vec<u8> = Vec.with_capacity_u8(raw.len())
         v.push_bytes(raw.view_of())
@@ -588,7 +755,7 @@ priv fn Set.ensure_bytes(mut ps: Set, pack_idx: u64, off: u64, min_bytes: u64) -
     if fetch > avail { fetch = avail }
     ps.win_valid = false
     ps.win_buf.clear()
-    let fd: std.os.Fd = std.sys.Fs.open(ps.packs[pack_idx].pack_path, std.sys.OpenHow.ReadNonBlock)?
+    let fd: std.os.Fd = ps.packs[pack_idx].open_disk()?
     defer std.sys.Fs.close_quiet(move fd)
     let got: u64 = std.sys.Fs.read_at(fd, off, fetch, mut ps.win_buf)?
     if got != fetch {

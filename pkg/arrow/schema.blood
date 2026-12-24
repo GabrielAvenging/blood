@@ -186,6 +186,7 @@ priv struct SchemaDictRef {
 priv enum ValidateMode {
     StructureOnly
     CollectDicts
+    FindDict { id: i64 }
 }
 
 priv struct SchemaDictIndex {
@@ -203,6 +204,8 @@ priv struct DictWalk {
     priv cur_node: Option<u64> = .None
     priv nodes: Vec<PathNode> = []
     priv refs: Vec<SchemaDictRef> = []
+    priv index_budget: u64 = 0
+    priv found_delta: Option<bool> = .None
 }
 
 /// Unwind a parent-linked dictionary path into the tail of `buf`, returning its start index.
@@ -415,6 +418,9 @@ priv fn validate_child_field(f: Field, depth: u64, step: u64, mut walk: DictWalk
     if walk.mode is .StructureOnly {
         return validate_data_type(f.data_type, depth, mut walk)?
     }
+    if walk.mode is .FindDict { .. } {
+        return validate_field(f, depth, mut walk)?
+    }
     if walk.cur_depth >= walk.cur_path.len() {
         fail .DepthLimit
     }
@@ -453,10 +459,11 @@ priv fn validate_data_type(dt: DataType, depth: u64, mut walk: DictWalk) -> bool
             false
         }
         .List { item } | .LargeList { item } => {
+            if item.is_empty() { fail .InvalidSchema }
             validate_child_field(item.view(), depth + 1u64, 0u64, mut walk)?
         }
         .FixedSizeList { item, list_size } => {
-            if list_size < 0i32 { fail Error.InvalidSchema }
+            if list_size < 0 || item.is_empty() { fail .InvalidSchema }
             validate_child_field(item.view(), depth + 1u64, 0u64, mut walk)?
         }
         .Struct { fields } => {
@@ -469,6 +476,7 @@ priv fn validate_data_type(dt: DataType, depth: u64, mut walk: DictWalk) -> bool
             has_auto
         }
         .Dictionary { value_type, .. } => {
+            if value_type.is_empty() { fail .InvalidSchema }
             if value_type.view() is .Dictionary { .. } {
                 fail .UnsupportedType
             }
@@ -481,15 +489,25 @@ priv fn validate_data_type(dt: DataType, depth: u64, mut walk: DictWalk) -> bool
 priv fn validate_field(f: Field, depth: u64, mut walk: DictWalk) -> bool fails { Error } {
     let desc_start: u64 = walk.refs.len()
     let child_has_auto: bool = validate_data_type(f.data_type, depth, mut walk)?
-    if f.data_type is .Dictionary { .. } {
+    let dt: view DataType = f.data_type
+    if dt is .Dictionary { value_type, .. } {
         let is_auto: bool = f.dict_id is .None
         let did: i64 = resolve_dict_id(f.dict_id, mut walk.next_auto_id)
+        if walk.mode is .FindDict { id: target } {
+            if did == target && walk.found_delta is .None {
+                let value_box: view Box<DataType> = value_type
+                walk.found_delta = .Some(data_type_supports_delta(value_box.view()))
+            }
+            return is_auto || child_has_auto
+        }
         for k in walk.committed_depth..walk.cur_depth {
             let next_idx: u64 = walk.nodes.len()
+            charge_ipc_budget(mut walk.index_budget, std.mem.size_of<PathNode>())?
             walk.nodes.push(PathNode { parent: walk.cur_node, step: walk.cur_path[k] })
             walk.cur_node = .Some(next_idx)
         }
         walk.committed_depth = walk.cur_depth
+        charge_ipc_budget(mut walk.index_budget, std.mem.size_of<SchemaDictRef>())?
         walk.refs.push(SchemaDictRef {
             id: did,
             col_idx: walk.col_idx,
@@ -520,12 +538,13 @@ priv fn check_dict_ref_compat(s: Schema, nodes: [PathNode], prev: SchemaDictRef,
 /// `desc_start..idx` covering its transitive descendant dictionaries).
 /// Rejects conflicting `value_type`s for fields sharing a resolved `dict_id` and shared `dict_id`s
 /// whose `value_type` contains an auto-assigned nested dictionary (`Error.InvalidSchema`).
-priv fn collect_validated_schema_dicts(s: Schema) -> SchemaDictIndex fails { Error } {
-    let walk = DictWalk { mode: .CollectDicts }
+priv fn collect_validated_schema_dicts(s: Schema, mut index_budget: u64) -> SchemaDictIndex fails { Error } {
+    let walk = DictWalk { mode: .CollectDicts, index_budget }
     for col_idx in 0u64..s.fields.len() {
         walk.col_idx = col_idx
         let _ = validate_field(s.fields[col_idx], 0u64, mut walk)?
     }
+    index_budget = walk.index_budget
     let index: SchemaDictIndex = SchemaDictIndex { nodes: move walk.nodes, refs: move walk.refs }
     let n: u64 = index.refs.len()
     if n <= 1u64 {
@@ -546,11 +565,13 @@ priv fn collect_validated_schema_dicts(s: Schema) -> SchemaDictIndex fails { Err
         }
         return index
     }
+    charge_metadata_copies(mut index_budget, std.mem.size_of<(i64, u64)>(), n)?
     let pairs: Vec<(i64, u64)> = Vec.with_capacity(n)
     for i in 0u64..n {
         pairs.push((index.refs[i].id, i))
     }
-    pairs.sort_by { a, b =>
+    // The original index breaks every tie, so an in-place unstable sort has the same order.
+    pairs.sort_unstable_by { a, b =>
         if a.0 < b.0 { .Less }
         else if a.0 > b.0 { .Greater }
         else if a.1 < b.1 { .Less }
@@ -565,6 +586,16 @@ priv fn collect_validated_schema_dicts(s: Schema) -> SchemaDictIndex fails { Err
     index
 }
 
+/// Resolve a target after the full schema index exceeded its budget. This structural
+/// walk allocates no index and preserves unknown-ID and unsupported-delta diagnostics.
+priv fn schema_dict_delta_support(s: Schema, id: i64) -> Option<bool> fails { Error } {
+    let walk = DictWalk { mode: .FindDict { id } }
+    for i in 0..s.fields.len() {
+        let _ = validate_field(s.fields[i], 0, mut walk)?
+    }
+    walk.found_delta
+}
+
 /// Validate a `DataType`'s structural invariants (precision/scale, unit widths, nesting depth,
 /// and no direct dictionary-of-dictionary).
 pub fn DataType.validate(dt: DataType) fails { Error } {
@@ -576,5 +607,6 @@ pub fn DataType.validate(dt: DataType) fails { Error } {
 /// post-order `dict_id`, as well as shared `dict_id`s whose `value_type` contains an auto-assigned
 /// nested dictionary (`Error.InvalidSchema`).
 pub fn Schema.validate(s: Schema) fails { Error } {
-    let _ = collect_validated_schema_dicts(s)?
+    let index_budget = std.u64.MAX
+    let _ = collect_validated_schema_dicts(s, mut index_budget)?
 }

@@ -108,6 +108,8 @@ pub struct FileReader {
     priv schema: Schema
     priv record_blocks: Vec<FileBlock>
     priv dicts: Vec<DictEntry>
+    priv dict_meta_bytes: u64
+    priv dict_data_bytes: u64
     priv footer_start: u64
     priv options: IpcReadOptions
     priv scratch: IpcDecompressScratch
@@ -174,7 +176,7 @@ pub fn FileReader.with_options(src: [u8], options: IpcReadOptions) -> FileReader
     let ver: i16 = footer_tbl.get_i16(4u64, 0i16)?
     if ver < 0i16 || ver > 4i16 { fail Error.UnsupportedType }
     let .Some(st) = footer_tbl.get_table(6u64)? else { fail Error.InvalidSchema }
-    let schema: Schema = decode_schema_fb_with_limit(st, options.max_message_bytes)?
+    let schema: Schema = decode_schema_fb_bounded(st, options.max_message_bytes, options.max_message_bytes)?
 
     let spans: Vec<(u64, u64)> = []
     let dict_blocks: Vec<FileBlock> = parse_block_vec_into(footer_tbl, 8u64, footer_start, mut spans)?
@@ -182,8 +184,16 @@ pub fn FileReader.with_options(src: [u8], options: IpcReadOptions) -> FileReader
     validate_non_overlapping_spans(.InvalidHeader, mut spans)?
 
     let data_region: [u8] = src[0u64..footer_start]
-    let scratch: IpcDecompressScratch = IpcDecompressScratch.new()
-    let dicts: Vec<DictEntry> = []
+    let reader = FileReader {
+        schema: move schema,
+        record_blocks: move record_blocks,
+        dicts: [],
+        dict_meta_bytes: 0,
+        dict_data_bytes: 0,
+        footer_start,
+        options,
+        scratch: IpcDecompressScratch.new(),
+    }
     let delta_work: u64 = 0u64
     for i in 0u64..dict_blocks.len() {
         let blk: FileBlock = dict_blocks[i]
@@ -197,26 +207,22 @@ pub fn FileReader.with_options(src: [u8], options: IpcReadOptions) -> FileReader
         let root: FbTable = FbTable.root(data_region[msg.fb_start..msg.fb_start + msg.fb_len])?
         let .Some(db) = root.get_table(8u64)? else { fail Error.InvalidBatch }
         let body: [u8] = data_region[msg.body_start..msg.body_start + msg.body_len]
-        apply_dictionary_batch_ipc_with(
-            schema,
+        let retained = apply_dictionary_batch_ipc_with(
+            reader.schema,
             db,
             body,
             options,
-            mut scratch,
-            mut dicts,
-            DictionaryPolicy.ForbidReplacement,
+            mut reader.scratch,
+            mut reader.dicts,
+            .ForbidReplacement,
             mut delta_work,
+            .Some(DictCacheBytes { metadata: reader.dict_meta_bytes, data: reader.dict_data_bytes }),
         )?
+        reader.dict_meta_bytes = retained.metadata
+        reader.dict_data_bytes = retained.data
     }
 
-    FileReader {
-        schema: move schema,
-        record_blocks: move record_blocks,
-        dicts: move dicts,
-        footer_start,
-        options,
-        scratch: move scratch,
-    }
+    move reader
 }
 
 @inline
@@ -229,7 +235,7 @@ priv fn FileReader.read_batch_with_budget(
     mut r: FileReader,
     src: [u8],
     idx: u64,
-    mut budget: u64
+    mut budget: RecordBudget
 ) -> RecordBatch fails { Error } {
     if idx >= r.record_blocks.len() { fail .OutOfBounds }
     if src.len() < r.footer_start { fail .UnexpectedEof }
@@ -245,14 +251,21 @@ priv fn FileReader.read_batch_with_budget(
     let root: FbTable = FbTable.root(data_region[msg.fb_start..msg.fb_start + msg.fb_len])?
     let .Some(rb) = root.get_table(8u64)? else { fail .InvalidBatch }
     let body: [u8] = data_region[msg.body_start..msg.body_start + msg.body_len]
-    decode_record_batch_ipc_with_budget(r.schema, rb, body, mut r.scratch, r.dicts.view_of(), mut budget)?
+    decode_record_batch_ipc_with_budget(
+        r.schema,
+        rb,
+        body,
+        mut r.scratch,
+        r.dicts.view_of(),
+        mut budget,
+        .AlreadyValidated,
+    )?
 }
 
-/// Random-access owned decode of RecordBatch `idx`, enforcing a per-batch
-/// `options.max_decompressed_bytes` budget.
+/// Random-access owned decode of RecordBatch `idx`, enforcing per-batch data and metadata limits.
 pub fn FileReader.read_batch(mut r: FileReader, src: [u8], idx: u64) -> RecordBatch fails { Error } {
-    let batch_budget: u64 = r.options.max_decompressed_bytes
-    r.read_batch_with_budget(src, idx, mut batch_budget)?
+    let budget = record_budget(r.options)
+    r.read_batch_with_budget(src, idx, mut budget)?
 }
 
 /// Random-access zero-copy `BatchLayout` decode of uncompressed flat RecordBatch `idx`.
@@ -278,17 +291,17 @@ pub fn read_file(src: [u8]) -> (Schema, Vec<RecordBatch>) fails { Error } {
     read_file_with(src, IpcReadOptions {})?
 }
 
-/// Convenience helper: read all batches from an Arrow IPC File using explicit `IpcReadOptions`.
-/// Shares one cumulative `options.max_decompressed_bytes` budget across all returned
-/// `RecordBatch`es (separate from `FileReader`'s retained dictionary and delta-work budget).
+/// Convenience helper with explicit `IpcReadOptions`. The complete returned schema and
+/// batches share the logical metadata limit; all records share the materialized limit.
+/// Wire headers and dictionary operations retain their independent limits.
 pub fn read_file_with(src: [u8], options: IpcReadOptions) -> (Schema, Vec<RecordBatch>) fails { Error } {
     let reader: FileReader = FileReader.with_options(src, options)?
-    let schema: Schema = reader.schema().to_owned()
-    let n: u64 = reader.num_batches()
-    let batch_budget: u64 = options.max_decompressed_bytes
-    let batches: Vec<RecordBatch> = Vec.with_capacity(n)
-    for i in 0u64..n {
-        batches.push(reader.read_batch_with_budget(src, i, mut batch_budget)?)
+    let budget = record_budget(options)
+    charge_collection_metadata(mut budget, reader.schema())?
+    // Each record header is admitted by the decoder before its slot is materialized.
+    let batches: Vec<RecordBatch> = []
+    for i in 0..reader.num_batches() {
+        batches.push(reader.read_batch_with_budget(src, i, mut budget)?)
     }
-    (move schema, move batches)
+    (move reader.schema, move batches)
 }

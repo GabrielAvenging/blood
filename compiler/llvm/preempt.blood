@@ -1,42 +1,131 @@
-/// Cooperative preemption safepoint LLVM IR emitters.
+/// Cooperative preemption safepoint types, runtime check helper, and LLVM IR emitters.
 ///
-/// Hoists the worker's `ST_PREEMPT` flag pointer (`TLS_PREEMPT_PTR`, word 43 = `344`) once in the
-/// function prologue (falling back to a private read-only `@blood_preempt_zero` constant when
-/// `TLS_FLAG_EXT_512` is unset or `TLS_PREEMPT_PTR == null`). Each loop-backedge safepoint then
-/// executes a single `load atomic i64 monotonic` + `icmp ne 0` + predicted-not-taken branch
-/// (`!prof !0`) to a cold `@blood_rt_preempt_poll()` call (zero writes and zero cross-core
-/// invalidations until Clotmon sets `ST_PREEMPT = 1`).
+/// Instead of hoisting a TLS lookup into every function prologue, instrumented 64-bit
+/// `RtMode.Program` functions call one strong plain-C-ABI `@__blood_rt_preempt_check()` helper
+/// emitted in the runtime unit ([[push_preempt_check_def]]), and `Direct` (`K = 1`) latches gate
+/// that call behind a monotonic `i32` load of `ROOT_PREEMPT_ARMED` (`@__blood_rt_root + 196`). The
+/// helper re-checks `ROOT_PREEMPT_ARMED` as a frameless leaf and, only when non-zero, tail-calls a
+/// internal cold helper (its own Mach-O atom) that checks
+/// `TLS_FLAG_EXT_512`, reads `TLS_PREEMPT_PTR` (word 43 = 344, without `inbounds`), performs one
+/// monotonic atomic load of `ST_PREEMPT`, and tail-calls `@blood_rt_preempt_poll()` only when
+/// non-zero. Resolving TLS inside the helper avoids Darwin `_tlv_get_addr` in entry blocks, avoids
+/// latching a stale null pointer before `PoolTasks` attaches a thread, and stays safe across
+/// carrier migration.
 ///
-/// All `RtTls` GEPs omit `inbounds` so legacy `RtMode.Shared` `[256 x i8]` declarations stay free
-/// of poison. Skips `wasm32`, step-counted builds (`fe.steps != Off`), `signal_safe`, `@export` /
-/// `@c_fn` (`export_name is Some`), arena-using functions (`f.uses_arena`), runtime-internal
-/// scheduler/sync functions (`is_runtime_internal`), and every function in
-/// `unit_name_is_step_uncounted`.
+/// Plain `ccc` is used everywhere (never `preserve_allcc`) so all 64-bit targets keep standard
+/// unwind info and avoid target-feature ABI mismatches. Loop planning lives in
+/// `compiler/llvm/body/preempt_plan.blood`.
 ///
-/// Callers enabling emission must: (1) root `std.rt.pool_preempt_poll` in reachability (the LLVM
-/// declaration alone does not keep the Blood definition alive), (2) pass `is_runtime_internal = true`
-/// for `std.rt`/`std.sync`/`std.hot` (and any split/migratable continuation function until resume
-/// entries reload `TLS_PREEMPT_PTR` with dominating PHIs, because the hoisted pointer is
-/// carrier-local — functions entered before first slot-0 attachment also stay on
-/// `@blood_preempt_zero` until the next call), and (3) update successor loop-header PHIs for both
-/// predecessor edges (`done_lbl` and `call_lbl`).
-namespace compiler;
+/// Runtime semantics: `@blood_rt_preempt_poll()` performs in-place OS-thread P-lending
+/// (`POOL_PREEMPT_YIELD_NS` sleep), not M:N task switching; once all carrier slots are occupied by
+/// compute hogs, additional queued tasks can still starve.
+namespace compiler
 
 /// Byte offset of `TLS_PREEMPT_PTR` inside `RtTls` (word 43; mirrors `std.rt.TLS_PREEMPT_PTR`).
-pub const PREEMPT_TLS_PTR_OFF: u64 = 344u64
+pub const PREEMPT_TLS_PTR_OFF: u64 = 344
+/// Byte offset of `ROOT_PREEMPT_ARMED` (`u32`, high half of `ROOT_CSTR_STATE`) inside
+/// `@__blood_rt_root` (mirrors `std.rt.ROOT_PREEMPT_ARMED`).
+pub const PREEMPT_ROOT_ARMED_OFF: u64 = 196
 pub const PREEMPT_POLL_SYM: str = "@blood_rt_preempt_poll"
 pub const PREEMPT_DECL_POLL: str = "declare void @blood_rt_preempt_poll() cold noinline nounwind"
-pub const PREEMPT_ZERO_SYM: str = "@blood_preempt_zero"
-pub const PREEMPT_DEF_ZERO: str = "@blood_preempt_zero = internal constant i64 0, align 64"
+pub const PREEMPT_CHECK_SYM: str = "@__blood_rt_preempt_check"
+priv const PREEMPT_CHECK_TLS_SYM: str = "@__blood_rt_preempt_check_tls"
+/// Intentionally omits `cold` on the declaration; guarded slow-path call sites attach `cold` at the
+/// call site directly.
+pub const PREEMPT_DECL_CHECK: str = "declare void @__blood_rt_preempt_check() noinline nounwind"
 
+/// Maximum iterations per strip-mined chunk (126 * 128, divisible by SIMD widths up to 128 lanes)
+/// and initial/refill value of `%__pmp_bgt` (`16128 + 127 + 128 = 16383 <= 16384`).
+pub const PREEMPT_CHUNK: u64 = 16128
+priv const PREEMPT_BUDGET_SLOT: str = "%__pmp_bgt"
+
+/// Whether cooperative preemption is enabled for the enclosing compilation or effect query.
+@derive(Copy, Eq)
+pub enum PreemptMode { Off, On }
+
+/// Whether a function belongs to ordinary user/library code or runtime-internal code.
 @derive(Copy, Eq)
 priv enum PreemptScope { User, RuntimeInternal }
 
+/// Whether a strip-mined loop polls independently or deducts chunks from shared `%__pmp_bgt`.
+@derive(Copy, Eq)
+pub enum PreemptNest { Standalone, Budgeted }
+
+/// Loop-invariant upper bound of a canonical `i < bound` loop.
+@derive(Copy, Eq)
+pub enum PreemptBound {
+    Const { bits: u64 },
+    Slot { slot: u32 },
+    SliceLen { slot: u32 },
+}
+
+/// Safepoint action emitted immediately before a latch block's terminator (or TRE latch).
+@derive(Copy, Eq)
+pub enum PreemptLatch {
+    None,
+    Countdown { cost: u32 },
+    Direct,
+}
+
+/// One canonical counted loop rewritten with `pmp_pre_<header>` and `pmp_out_<header>`.
+@derive(Copy)
+pub struct PreemptStrip {
+    pub header: u32,
+    pub latch: u32,
+    pub exit_bb: u32,
+    pub cmp_flat: u64,
+    pub cmp_dst: u32,
+    pub cmp_lhs: u32,
+    pub iv_slot: u32,
+    pub scalar: BirScalar,
+    pub span: u64,
+    pub bound: PreemptBound,
+    pub nest: PreemptNest,
+}
+
+/// Per-function cooperative preemption plan computed in `prepare_function`.
+pub struct PreemptPlan {
+    /// True when planning ran on an eligible function (enables the post-jump-thread CFG guard).
+    pub checked: bool = false,
+    /// True when at least one `@__blood_rt_preempt_check` call site will be emitted.
+    pub active: bool = false,
+    /// True when `%__pmp_bgt` must be allocated and initialized in `entry_alloca`.
+    pub needs_budget: bool = false,
+    /// True when at least one `Direct` latch loads `@__blood_rt_root + PREEMPT_ROOT_ARMED_OFF`.
+    pub needs_root: bool = false,
+    /// Poll emitted on the checked-add TRE self-recursion latch, if any.
+    pub tre_latch: PreemptLatch = PreemptLatch.None,
+    /// Per-block latch action indexed by `0..f.blocks.len()` (empty when no block latches poll).
+    pub latches: Vec<PreemptLatch> = [],
+    /// Strip-mined counted loops, sorted by ascending `header`.
+    pub strips: Vec<PreemptStrip> = [],
+    /// Headers of provably bounded O(1) loops whose safepoints were skipped.
+    pub skipped_headers: Set<u32> = Set.new(),
+    /// Non-header blocks of skipped loops, guarded against jump-threading entries.
+    pub skipped_inner: Set<u32> = Set.new(),
+    /// Pre-jump-thread DFS backedges.
+    pub edges: Vec<Backedge> = [],
+}
+
+/// Converts a boolean preemption flag to [[PreemptMode]].
+@inline
+pub fn preempt_mode_of(enabled: bool) -> PreemptMode {
+    if enabled { .On } else { .Off }
+}
+
 /// Returns `true` iff `f` may safely emit cooperative preemption safepoints.
-priv fn preempt_fn_eligible(target: LlvmTarget, rt_mode: RtMode, f: BirFunction, fe: FnEmitter, unit_name: str, scope: PreemptScope) -> bool {
+/// Aligned with `target_supports_preempt` (`RtMode.Program`, 64-bit targets only).
+priv fn preempt_fn_eligible_for(
+    target: LlvmTarget,
+    rt_mode: RtMode,
+    f: BirFunction,
+    steps: StepCount,
+    unit_name: str,
+    scope: PreemptScope,
+) -> bool {
     (target_ptr_width(target) is .B64)
-        && !(rt_mode is .Library)
-        && (fe.steps is .Off)
+        && (rt_mode is .Program)
+        && (steps is .Off)
         && !f.signal_safe
         && (f.export_name is .None)
         && !f.uses_arena
@@ -44,67 +133,323 @@ priv fn preempt_fn_eligible(target: LlvmTarget, rt_mode: RtMode, f: BirFunction,
         && !unit_name_is_step_uncounted(unit_name)
 }
 
-priv fn preempt_register_decls(mut fe: FnEmitter, c: FnCtx) {
-    let want: Vec<EmitRow> = [
-        rt_cell_row(c.rt_mode, c.target, .Tls),
-        global_row(PREEMPT_ZERO_SYM, PREEMPT_DEF_ZERO.clone(), true),
-        c_decl(RT_HOOK_PREEMPT_POLL, PREEMPT_DECL_POLL),
-    ]
-    for row in move want {
-        let dup: bool = for i in 0u64..fe.traps.sites.len() {
-            if fe.traps.sites[i].key == row.key { break true }
-        } else { false }
-        if !dup { fe.traps.sites.push(move row) }
-    }
+/// Convenience wrapper over [[preempt_fn_eligible_for]] reading `steps` from `fe`.
+priv fn preempt_fn_eligible(
+    target: LlvmTarget,
+    rt_mode: RtMode,
+    f: BirFunction,
+    fe: FnEmitter,
+    unit_name: str,
+    scope: PreemptScope,
+) -> bool {
+    preempt_fn_eligible_for(target, rt_mode, f, fe.steps, unit_name, scope)
 }
 
-/// Emits the hoisted entry-block load resolving `TLS_PREEMPT_PTR` (`344`, gated on
-/// `TLS_FLAG_EXT_512`) to a guaranteed non-null `ptr` (falling back to `@blood_preempt_zero`).
-/// Returns `(ptr_ssa, done_label)`.
-priv fn preempt_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx, entry_label: str) -> (str, str) fails { BodyGap } {
-    if !(target_ptr_width(c.target) is PtrWidth.B64) {
-        fail BodyGap { reason: "preemption safepoint emission requires a 64-bit target" }
-    }
-    if entry_label.len() == 0u64 { fail BodyGap { reason: "empty entry_label in preempt_emit_entry" } }
-    preempt_register_decls(mut fe, c)
+/// Emits the single strong plain-`ccc` `@__blood_rt_preempt_check()` definition (plus its internal
+/// cold TLS slow path) in the 64-bit `RtMode.Program` runtime unit. Checking `ROOT_PREEMPT_ARMED`
+/// first keeps the unarmed fast path a frameless leaf with zero TLS lookup. Requires
+/// `@__blood_rt_root`, `@__blood_rt_tls`, and `@blood_rt_preempt_poll` to be defined or declared
+/// in the same module (as `llvm_unit_rt` does right before calling this).
+pub fn push_preempt_check_def(mut out: str, link: str, target: LlvmTarget) {
+    if !(target_ptr_width(target) is .B64) { return }
+    ensure_rt_decl(mut out, "@llvm.threadlocal.address.p0", DECL_TLS_ADDR)
+    let root = rt_singleton(RtSingleton.Root)
     let rc = rt_singleton(RtSingleton.Tls)
-    let n: u64 = fresh_tmp(mut fe)
-    let flag_s: str = ir_id("", std.rt.TLS_FLAG_EXT_512)
-    let off_s: str = ir_id("", PREEMPT_TLS_PTR_OFF)
-    let out_ssa: str = "%pmp_ptr_$n"
-    let done_lbl: str = "pmp_done_$n"
-
-    let tp_ssa: str = tls_local(mut out, mut fe, rc.sym[1u64..rc.sym.len()])
-    out.push("  %pmp_fl_"); out.push_u64(n); out.push(" = load i64, ptr "); out.push(tp_ssa); out.push(", align 8"); push_inst_end(mut out, fe)
-    out.push("  %pmp_bm_"); out.push_u64(n); out.push(" = and i64 %pmp_fl_"); out.push_u64(n); out.push(", "); out.push(flag_s); push_inst_end(mut out, fe)
-    out.push("  %pmp_ext_"); out.push_u64(n); out.push(" = icmp ne i64 %pmp_bm_"); out.push_u64(n); out.push(", 0"); push_inst_end(mut out, fe)
-    out.push("  br i1 %pmp_ext_"); out.push_u64(n); out.push(", label %pmp_ld_"); out.push_u64(n); out.push(", label %"); out.push(done_lbl); out.push(", !prof !1"); push_inst_end(mut out, fe)
-
-    out.push("pmp_ld_"); out.push_u64(n); out.push(":\n")
-    out.push("  %pmp_pp_"); out.push_u64(n); out.push(" = getelementptr i8, ptr "); out.push(tp_ssa); out.push(", i64 "); out.push(off_s); push_inst_end(mut out, fe)
-    out.push("  %pmp_raw_"); out.push_u64(n); out.push(" = load ptr, ptr %pmp_pp_"); out.push_u64(n); out.push(", align 8"); push_inst_end(mut out, fe)
-    out.push("  %pmp_nn_"); out.push_u64(n); out.push(" = icmp ne ptr %pmp_raw_"); out.push_u64(n); out.push(", null"); push_inst_end(mut out, fe)
-    out.push("  %pmp_sel_"); out.push_u64(n); out.push(" = select i1 %pmp_nn_"); out.push_u64(n); out.push(", ptr %pmp_raw_"); out.push_u64(n); out.push(", ptr "); out.push(PREEMPT_ZERO_SYM); push_inst_end(mut out, fe)
-    out.push("  br label %"); out.push(done_lbl); push_inst_end(mut out, fe)
-
-    out.push(done_lbl); out.push(":\n")
-    out.push("  "); out.push(out_ssa); out.push(" = phi ptr [ %pmp_sel_"); out.push_u64(n); out.push(", %pmp_ld_"); out.push_u64(n); out.push(" ], [ "); out.push(PREEMPT_ZERO_SYM); out.push(", %"); out.push(entry_label); out.push(" ]"); push_inst_end(mut out, fe)
-    (out_ssa, done_lbl)
+    let flag = std.rt.TLS_FLAG_EXT_512
+    let off = PREEMPT_TLS_PTR_OFF
+    let aoff = PREEMPT_ROOT_ARMED_OFF
+    out.push("define internal void ${PREEMPT_CHECK_TLS_SYM}() cold noinline nounwind #0 {\n")
+    out.push("entry:\n")
+    out.push("  %tp = call ptr @llvm.threadlocal.address.p0(ptr ${rc.sym})\n")
+    out.push("  %fl = load i64, ptr %tp, align 8\n")
+    out.push("  %bm = and i64 %fl, ${flag}\n")
+    out.push("  %ext = icmp ne i64 %bm, 0\n")
+    out.push("  br i1 %ext, label %ld, label %done\n")
+    out.push("ld:\n")
+    out.push("  %pp = getelementptr i8, ptr %tp, i64 ${off}\n")
+    out.push("  %raw = load ptr, ptr %pp, align 8\n")
+    out.push("  %nn = icmp ne ptr %raw, null\n")
+    out.push("  br i1 %nn, label %chk, label %done\n")
+    out.push("chk:\n")
+    out.push("  %v = load atomic i64, ptr %raw monotonic, align 8\n")
+    out.push("  %hit = icmp ne i64 %v, 0\n")
+    out.push("  br i1 %hit, label %fire, label %done\n")
+    out.push("fire:\n")
+    out.push("  tail call void ${PREEMPT_POLL_SYM}() cold\n")
+    out.push("  ret void\n")
+    out.push("done:\n")
+    out.push("  ret void\n")
+    out.push("}\n\n")
+    out.push("define ${link}void ${PREEMPT_CHECK_SYM}() noinline nounwind #0 {\n")
+    out.push("entry:\n")
+    out.push("  %ap = getelementptr i8, ptr ${root.sym}, i64 ${aoff}\n")
+    out.push("  %any = load atomic i32, ptr %ap monotonic, align 4\n")
+    out.push("  %armed = icmp ne i32 %any, 0\n")
+    out.push("  br i1 %armed, label %slow, label %done\n")
+    out.push("slow:\n")
+    out.push("  tail call void ${PREEMPT_CHECK_TLS_SYM}() cold\n")
+    out.push("  ret void\n")
+    out.push("done:\n")
+    out.push("  ret void\n")
+    out.push("}\n\n")
 }
 
-/// Emits a 1-load predicted-not-taken safepoint checking `ptr_ssa` and calling
-/// `@blood_rt_preempt_poll()` before branching to `cont_label`. Returns the cold call-block label.
-priv fn preempt_emit_safepoint(mut out: str, mut fe: FnEmitter, ptr_ssa: str, cont_label: str) -> str fails { BodyGap } {
-    if ptr_ssa.len() == 0u64 || cont_label.len() == 0u64 {
-        fail BodyGap { reason: "empty ptr_ssa or cont_label in preempt_emit_safepoint" }
+/// Registers `@__blood_rt_preempt_check`'s declaration once on `fe.traps.sites`.
+priv fn preempt_register_check_decl(mut fe: FnEmitter) {
+    let row = c_decl(RT_HOOK_PREEMPT_CHECK, PREEMPT_DECL_CHECK)
+    if !trap_has_site_key(mut fe.traps, row.key) { trap_push_site(mut fe.traps, move row) }
+}
+
+/// Finds the strip-mine entry for loop header `header`, if any.
+priv fn find_preempt_strip(strips: Vec<PreemptStrip>, header: u32) -> Option<u64> {
+    for i in 0..strips.len() {
+        if strips[i].header == header { return .Some(i) }
+        if strips[i].header > header { break }
     }
-    let n: u64 = fresh_tmp(mut fe)
-    let call_lbl: str = "pmp_call_$n"
-    out.push("  %pmp_v_"); out.push_u64(n); out.push(" = load atomic i64, ptr "); out.push(ptr_ssa); out.push(" monotonic, align 8"); push_inst_end(mut out, fe)
-    out.push("  %pmp_hit_"); out.push_u64(n); out.push(" = icmp ne i64 %pmp_v_"); out.push_u64(n); out.push(", 0"); push_inst_end(mut out, fe)
-    out.push("  br i1 %pmp_hit_"); out.push_u64(n); out.push(", label %"); out.push(call_lbl); out.push(", label %"); out.push(cont_label); out.push(", !prof !0"); push_inst_end(mut out, fe)
-    out.push(call_lbl); out.push(":\n")
-    out.push("  call void "); out.push(PREEMPT_POLL_SYM); out.push("()"); push_inst_end(mut out, fe)
-    out.push("  br label %"); out.push(cont_label); push_inst_end(mut out, fe)
-    call_lbl
+    .None
+}
+
+/// Finds the strip-mine entry whose header comparison lives at flat op index `at`, if any.
+priv fn find_preempt_strip_cmp(strips: Vec<PreemptStrip>, at: u64) -> Option<PreemptStrip> {
+    for st in strips {
+        if st.cmp_flat == at { return .Some(st) }
+    }
+    .None
+}
+
+/// Emits `dst = icmp <slt|ult> <ty> <lhs>, <rhs>` with the current debug location.
+priv fn preempt_push_lt(
+    mut out: str, fe: FnEmitter, sc: BirScalar, dst: str, lhs: str, rhs: str,
+) {
+    let pred = if is_signed_int(sc) { "slt" } else { "ult" }
+    out.push("  ")
+    out.push(dst)
+    out.push(" = icmp ")
+    out.push(pred)
+    out.push(" ")
+    out.push(llvm_scalar(sc))
+    out.push(" ")
+    out.push(lhs)
+    out.push(", ")
+    out.push(rhs)
+    push_inst_end(mut out, fe)
+}
+
+/// Emits entry-block static `alloca`s (`%__pmp_bgt` and per-strip `%__pmp_lim_<h>`) and registers
+/// `@__blood_rt_preempt_check` (plus `@__blood_rt_root` when any `Direct` latch is present). Keeps
+/// `entry_alloca` a single block for `mem2reg`.
+priv fn preempt_emit_entry_allocas(
+    mut out: str, mut fe: FnEmitter, rt_mode: RtMode, target: LlvmTarget, plan: PreemptPlan,
+) {
+    if !plan.active { return }
+    preempt_register_check_decl(mut fe)
+    if plan.needs_root {
+        let rrow = rt_cell_row(rt_mode, target, .Root)
+        if !trap_has_site_key(mut fe.traps, rrow.key) { trap_push_site(mut fe.traps, move rrow) }
+    }
+    if plan.needs_budget {
+        inst_ir1(mut out, fe, "  ~0 = alloca i32, align 4", PREEMPT_BUDGET_SLOT)
+        push_ir_store(mut out, fe, "i32", ir_id("", PREEMPT_CHUNK), PREEMPT_BUDGET_SLOT, 4)
+    }
+    for st in plan.strips {
+        let ty = llvm_scalar(st.scalar)
+        let al = scalar_layout(st.scalar).align
+        let slot = ir_id("%__pmp_lim_", st.header.to_u64())
+        inst_ir3(mut out, fe, "  ~0 = alloca ~1, align ~2", slot, ty, ir_id("", al))
+    }
+}
+
+/// Emits a `Countdown` or `Direct` safepoint immediately before a latch terminator. `Direct` gates
+/// its cold call behind a single monotonic `i32` load of `ROOT_PREEMPT_ARMED` so unarmed `K = 1`
+/// loops avoid call/return and TLS-lookup overhead while still polling every iteration once armed.
+priv fn preempt_emit_latch(mut out: str, mut fe: FnEmitter, act: PreemptLatch) {
+    match act {
+        .None => ()
+        .Direct => {
+            let n = fresh_tmp(mut fe)
+            let nid = ir_id("", n)
+            let call_lbl = ir_id("pmp_call_", n)
+            let go_lbl = ir_id("pmp_go_", n)
+            let root_sym = rt_singleton(RtSingleton.Root).sym
+            inst_ir3(
+                mut out, fe, "  %pmp_ap_~0 = getelementptr i8, ptr ~1, i64 ~2",
+                nid, root_sym, ir_id("", PREEMPT_ROOT_ARMED_OFF),
+            )
+            inst_ir1(
+                mut out, fe,
+                "  %pmp_av_~0 = load atomic i32, ptr %pmp_ap_~0 monotonic, align 4", nid,
+            )
+            inst_ir1(mut out, fe, "  %pmp_nd_~0 = icmp ne i32 %pmp_av_~0, 0", nid)
+            inst_ir4(
+                mut out, fe, "  br i1 %pmp_nd_~0, label %~1, label %~2~3",
+                nid, call_lbl, go_lbl, cold_branch_prof(ColdEdge.Then),
+            )
+            push_ir_label_id(mut out, "pmp_call_", n)
+            inst_ir1(mut out, fe, "  call void ~0() cold", PREEMPT_CHECK_SYM)
+            push_ir_br(mut out, fe, go_lbl)
+            push_ir_label_id(mut out, "pmp_go_", n)
+        }
+        .Countdown { cost } => {
+            let n = fresh_tmp(mut fe)
+            let nid = ir_id("", n)
+            let b0 = ir_id("%pmp_b0_", n)
+            let b1 = ir_id("%pmp_b1_", n)
+            let call_lbl = ir_id("pmp_call_", n)
+            let go_lbl = ir_id("pmp_go_", n)
+            push_ir_load(mut out, fe, b0, "i32", PREEMPT_BUDGET_SLOT, 4)
+            inst_ir3(mut out, fe, "  ~0 = sub i32 ~1, ~2", b1, b0, ir_id("", cost.to_u64()))
+            push_ir_store(mut out, fe, "i32", b1, PREEMPT_BUDGET_SLOT, 4)
+            inst_ir2(mut out, fe, "  %pmp_nd_~0 = icmp slt i32 ~1, 0", nid, b1)
+            inst_ir4(
+                mut out, fe, "  br i1 %pmp_nd_~0, label %~1, label %~2~3",
+                nid, call_lbl, go_lbl, cold_branch_prof(ColdEdge.Then),
+            )
+            push_ir_label_id(mut out, "pmp_call_", n)
+            inst_ir1(mut out, fe, "  call void ~0() cold", PREEMPT_CHECK_SYM)
+            push_ir_store(mut out, fe, "i32", ir_id("", PREEMPT_CHUNK), PREEMPT_BUDGET_SLOT, 4)
+            push_ir_br(mut out, fe, go_lbl)
+            push_ir_label_id(mut out, "pmp_go_", n)
+        }
+    }
+}
+
+/// Loads or formats a strip-mined loop's invariant upper bound as an LLVM operand string.
+priv fn preempt_load_bound(
+    mut out: str, fe: FnEmitter, st: PreemptStrip, tag: str, n: u64,
+) -> str fails { BodyGap } {
+    match st.bound {
+        .Const { bits } => {
+            let s = ""
+            push_int_literal(mut s, st.scalar, bits)
+            s
+        }
+        .Slot { slot } => {
+            let p = slot_ptr(fe, slot)?
+            let dst = ir_id(tag, n)
+            let al = scalar_layout(st.scalar).align
+            push_ir_load(mut out, fe, dst, llvm_scalar(st.scalar), p, al)
+            dst
+        }
+        .SliceLen { slot } => match fe.frame.slots[slot.to_u64()] {
+            .SsaSlice { len, .. } => len.clone()
+            _ => fail BodyGap { reason: "preempt strip SliceLen expects SsaSlice storage" }
+        }
+    }
+}
+
+/// Emits `pmp_pre_<header>` (and `pmp_poll_<header>` when `Budgeted`) right before `bb_<header>`.
+priv fn preempt_emit_strip_pre(
+    mut out: str, mut fe: FnEmitter, st: PreemptStrip,
+) fails { BodyGap } {
+    let hu = st.header.to_u64()
+    let n = fresh_tmp(mut fe)
+    let nid = ir_id("", n)
+    let ty = llvm_scalar(st.scalar)
+    let al = scalar_layout(st.scalar).align
+    let span_s = ir_id("", st.span)
+    let iv_p = slot_ptr(fe, st.iv_slot)?
+    let lim_p = ir_id("%__pmp_lim_", hu)
+    let hdr_lbl = ir_id("bb_", hu)
+
+    push_ir_label_id(mut out, "pmp_pre_", hu)
+    let cur = ir_id("%pmp_cur_", n)
+    push_ir_load(mut out, fe, cur, ty, iv_p, al)
+    let end = preempt_load_bound(mut out, fe, st, "%pmp_end_", n)?
+    // In two's complement, whenever `cur < end` (signed or unsigned), wrapping `end - cur`
+    // interpreted as unsigned equals the exact mathematical distance in `1..=(2^W - 1)`.
+    preempt_push_lt(mut out, fe, st.scalar, ir_id("%pmp_ok_", n), cur, end)
+    inst_ir4(mut out, fe, "  %pmp_rem_~0 = sub ~1 ~2, ~3", nid, ty, end, cur)
+    inst_ir3(mut out, fe, "  %pmp_mr_~0 = icmp ugt ~1 %pmp_rem_~0, ~2", nid, ty, span_s)
+    inst_ir4(mut out, fe, "  %pmp_add_~0 = add ~1 ~2, ~3", nid, ty, cur, span_s)
+    inst_ir1(mut out, fe, "  %pmp_ua_~0 = and i1 %pmp_ok_~0, %pmp_mr_~0", nid)
+    inst_ir3(
+        mut out, fe, "  %pmp_lim_~0 = select i1 %pmp_ua_~0, ~1 %pmp_add_~0, ~1 ~2", nid, ty, end,
+    )
+    push_ir_store(mut out, fe, ty, ir_id("%pmp_lim_", n), lim_p, al)
+    if st.nest is .Standalone {
+        push_ir_br(mut out, fe, hdr_lbl)
+        return
+    }
+    inst_ir3(
+        mut out, fe, "  %pmp_ri_~0 = select i1 %pmp_mr_~0, ~1 ~2, ~1 %pmp_rem_~0", nid, ty, span_s,
+    )
+    inst_ir2(mut out, fe, "  %pmp_rn_~0 = select i1 %pmp_ok_~0, ~1 %pmp_ri_~0, ~1 0", nid, ty)
+    let bw = bit_width(st.scalar)
+    let ran32 = if bw == 16 {
+        let r = ir_id("%pmp_r32_", n)
+        inst_ir2(mut out, fe, "  ~0 = zext i16 %pmp_rn_~1 to i32", r, nid)
+        r
+    } else if bw == 32 {
+        ir_id("%pmp_rn_", n)
+    } else {
+        let r = ir_id("%pmp_r32_", n)
+        inst_ir2(mut out, fe, "  ~0 = trunc i64 %pmp_rn_~1 to i32", r, nid)
+        r
+    }
+    let b0 = ir_id("%pmp_nb0_", n)
+    let b1 = ir_id("%pmp_nb1_", n)
+    let poll_lbl = ir_id("pmp_poll_", hu)
+    push_ir_load(mut out, fe, b0, "i32", PREEMPT_BUDGET_SLOT, 4)
+    inst_ir3(mut out, fe, "  ~0 = sub i32 ~1, ~2", b1, b0, ran32)
+    push_ir_store(mut out, fe, "i32", b1, PREEMPT_BUDGET_SLOT, 4)
+    inst_ir2(mut out, fe, "  %pmp_nnd_~0 = icmp slt i32 ~1, 0", nid, b1)
+    inst_ir4(
+        mut out, fe, "  br i1 %pmp_nnd_~0, label %~1, label %~2~3",
+        nid, poll_lbl, hdr_lbl, cold_branch_prof(ColdEdge.Then),
+    )
+    push_ir_label_id(mut out, "pmp_poll_", hu)
+    inst_ir1(mut out, fe, "  call void ~0() cold", PREEMPT_CHECK_SYM)
+    let rst = ir_id("%pmp_nr_", n)
+    inst_ir3(mut out, fe, "  ~0 = sub i32 ~1, ~2", rst, ir_id("", PREEMPT_CHUNK), ran32)
+    push_ir_store(mut out, fe, "i32", rst, PREEMPT_BUDGET_SLOT, 4)
+    push_ir_br(mut out, fe, hdr_lbl)
+}
+
+/// Emits the rewritten header comparison `lhs < load(%__pmp_lim_<header>)`.
+priv fn preempt_emit_strip_cmp(
+    mut out: str, mut fe: FnEmitter, st: PreemptStrip, dst: u32, lhs: u32,
+) fails { BodyGap } {
+    if st.cmp_dst != dst || st.cmp_lhs != lhs {
+        fail BodyGap { reason: "PreemptStrip comparison operand mismatch" }
+    }
+    let n = fresh_tmp(mut fe)
+    let lv = ir_id("%pmp_lv_", n)
+    let al = scalar_layout(st.scalar).align
+    let lim_p = ir_id("%__pmp_lim_", st.header.to_u64())
+    push_ir_load(mut out, fe, lv, llvm_scalar(st.scalar), lim_p, al)
+    preempt_push_lt(mut out, fe, st.scalar, reg_ssa(fe, dst), reg_ssa(fe, lhs), lv)
+}
+
+/// Emits `pmp_out_<header>` (and `pmp_poll_<header>` when `Standalone`) after `bb_<header>`.
+priv fn preempt_emit_strip_out(
+    mut out: str, mut fe: FnEmitter, st: PreemptStrip, exit_lbl: str,
+) fails { BodyGap } {
+    let hu = st.header.to_u64()
+    let n = fresh_tmp(mut fe)
+    let nid = ir_id("", n)
+    let ty = llvm_scalar(st.scalar)
+    let al = scalar_layout(st.scalar).align
+    let iv_p = slot_ptr(fe, st.iv_slot)?
+    let pre_lbl = ir_id("pmp_pre_", hu)
+
+    push_ir_label_id(mut out, "pmp_out_", hu)
+    let ocur = ir_id("%pmp_oc_", n)
+    push_ir_load(mut out, fe, ocur, ty, iv_p, al)
+    let oend = preempt_load_bound(mut out, fe, st, "%pmp_oe_", n)?
+    preempt_push_lt(mut out, fe, st.scalar, ir_id("%pmp_og_", n), ocur, oend)
+    if st.nest is .Budgeted {
+        inst_ir4(
+            mut out, fe, "  br i1 %pmp_og_~0, label %~1, label ~2~3",
+            nid, pre_lbl, exit_lbl, cold_branch_prof(ColdEdge.Then),
+        )
+        return
+    }
+    let poll_lbl = ir_id("pmp_poll_", hu)
+    inst_ir4(
+        mut out, fe, "  br i1 %pmp_og_~0, label %~1, label ~2~3",
+        nid, poll_lbl, exit_lbl, cold_branch_prof(ColdEdge.Then),
+    )
+    push_ir_label_id(mut out, "pmp_poll_", hu)
+    inst_ir1(mut out, fe, "  call void ~0() cold", PREEMPT_CHECK_SYM)
+    push_ir_br(mut out, fe, pre_lbl)
 }

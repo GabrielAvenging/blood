@@ -182,16 +182,37 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let blocks = function_debug_blocks(f)
     if e.md.debug { attach_profile_loop_locs(mut blocks, f, run.source) }
     let unroll = unroll_full_headers(f, m, ops, blocks)
-    let latch = loop_attachments(mut e.md, sp, blocks, unroll)
+    let has_cont_req = run.cont_req is .Some(_)
+    let preempt_elig = run.preempt && !has_cont_req
+        && preempt_fn_eligible_for(c.target, c.rt_mode, f, steps, run.unit_name, .User)
+    // Defer `loop_attachments` only when preemption is eligible so non-preempt IR stays
+    // byte-identical while instrumented loops drop `!llvm.loop.unroll.full`.
+    let latch = if preempt_elig {
+        std.buf.new<str>()
+    } else {
+        loop_attachments(mut e.md, sp, blocks, unroll)
+    }
     let prof = if run.linkage is IrLinkage.AvailableExternally { inline_branch_profs(f.blocks) } else { branch_profs(mut e.md, f.blocks) }
     // A `fails` call's error check gets cold error edges unless its BIR already weighs it.
     for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }
     let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
-    let has_cont_req: bool = run.cont_req is Option.Some
-    let has_backedge = for bi in 0..f.blocks.len() { if term_branches_back(f.blocks[bi].term, f.blocks[bi].id) { break true } } else { false }
-    let eff = if has_cont_req { FnEffect {} } else { fn_effect_summary(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps) }
-    let mem = if has_cont_req { "" } else { render_fn_def_effect_attrs(preempt_effect_of(eff, run.preempt), run.linkage) }
-    let decl_attrs = if !has_cont_req && (steps is .Off) && (!run.preempt || eff.willreturn) { run.decl_attrs.clone() } else { "" }
+    let has_backedge = for bi in 0..f.blocks.len() {
+        if term_branches_back(f.blocks[bi].term, f.blocks[bi].id) { break true }
+    } else { false }
+    let pmode = preempt_mode_of(run.preempt)
+    let eff = if has_cont_req {
+        FnEffect {}
+    } else {
+        fn_effect_summary(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps)
+    }
+    let mem = if has_cont_req {
+        ""
+    } else {
+        render_fn_def_effect_attrs(preempt_effect_of(eff, pmode), run.linkage)
+    }
+    let decl_attrs = if !has_cont_req && (steps is .Off) && (!run.preempt || eff.willreturn) {
+        run.decl_attrs.clone()
+    } else { "" }
     let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
     let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
     let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
@@ -277,6 +298,29 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let wide_muls: Vec<WideMulSite> = if cont_on { [] } else { plan_wide_muls(f, m, c.ownership, ops, run.state.frame, homes.slots) }
     let loop_idioms: Vec<LoopIdiom> = if cont_on { [] } else { plan_loop_idioms(c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds) }
     let cow_hoists: Vec<CowHoist> = if cont_on { [] } else { plan_cow_hoists(c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits, steps, e.bounds, loop_idioms, run.state.union_fn_caps.len() != 0u64) }
+    if preempt_elig && has_backedge && (loop_idioms.len() > 0 || cow_hoists.len() > 0) {
+        // A synthesized `loop_pre_`/`cow_pre_` fast exit skips `bb_<header>`'s terminator, so drop
+        // any precheck whose header is itself an outer loop's DFS latch (never bypass its poll).
+        let id_ok = for bi in 0..f.blocks.len() {
+            if f.blocks[bi].id.to_u64() != bi { break false }
+        } else { true }
+        if !id_ok {
+            loop_idioms.clear()
+            cow_hoists.clear()
+        } else {
+            let bedges = backedges(blocks)
+            let kept_idioms: Vec<LoopIdiom> = []
+            for idm in move loop_idioms {
+                if !preempt_header_is_latch(f, bedges, idm.header) { kept_idioms.push(move idm) }
+            }
+            loop_idioms = move kept_idioms
+            let kept_cows: Vec<CowHoist> = []
+            for ch in move cow_hoists {
+                if !preempt_header_is_latch(f, bedges, ch.header) { kept_cows.push(move ch) }
+            }
+            cow_hoists = move kept_cows
+        }
+    }
     if cont_on { homes.lifetimes = [] }
     let has_loop_pre = loop_idioms.len() != 0u64 || cow_hoists.len() != 0u64
     let tre_gates = TreGates {
@@ -290,9 +334,32 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     }
     let tre = plan_checked_add_tre(m, mut e.memo.abi, c, ops, run.state.frame, tre_gates)
     if tre.active { emit_tre_entry(mut e.out, mut run.state, tre, e.memo.abi.ptr) }
-    if run.preempt && !has_cont_req && (has_backedge || tre.active) && preempt_fn_eligible(c.target, c.rt_mode, f, run.state, run.unit_name, .User) {
-        let (pp, _done) = preempt_emit_entry(mut e.out, mut run.state, c, "entry_alloca")?
-        run.preempt_ptr = pp
+    let preempt_plan = if preempt_elig && (has_backedge || tre.active) {
+        plan_preempt(
+            m, mut e.memo.abi, c, run.state, ops, blocks,
+            PreemptPlanInputs {
+                nofull_pushes, loop_idioms, cow_hoists, tri_trims: tri.outer_trims, tre,
+            },
+        )
+    } else {
+        PreemptPlan { checked: preempt_elig }
+    }
+    if preempt_elig {
+        if !unroll.is_empty() {
+            let kept = Set.new<u32>()
+            for uh in unroll.items_view() {
+                if preempt_plan.skipped_headers.contains(uh) { let _ = kept.insert(uh) }
+            }
+            unroll = move kept
+        }
+        latch = loop_attachments(mut e.md, sp, blocks, unroll)
+    }
+    if preempt_plan.active {
+        preempt_emit_entry_allocas(mut e.out, mut run.state, c.rt_mode, c.target, preempt_plan)
+        // Strip all memory/nofree/nosync/willreturn/mustprogress attrs on any actually
+        // instrumented body, even if `fn_returns_in` later proves a bounded loop `willreturn`.
+        head.attrs = attrs.clone()
+        head.decl_attrs = ""
     }
     fn_bind_params(mut e.out, run.state, m, mut e.memo.abi, f, c.abi, slots)
     let scopes: Vec<u64> = if e.md.mode is .Lines && run.source is .Some(src) {
@@ -328,6 +395,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         tri_preheaders: tri.preheaders,
         tri_trims: tri.outer_trims,
         tri_insts: tri.insts,
+        preempt: preempt_plan,
     }
     head
 }
@@ -421,13 +489,6 @@ priv fn emit_vec_lit_step(
     done
 }
 
-priv fn emit_preempt_safepoint_if_active(mut e: Emit, mut run: FnEmit) fails { BodyGap } {
-    if run.preempt_ptr.len() == 0 { return }
-    let pgo = "pmp_go_${fresh_tmp(mut run.state)}"
-    let _ = preempt_emit_safepoint(mut e.out, mut run.state, run.preempt_ptr, pgo)?
-    e.out.push(pgo); e.out.push(":\n")
-}
-
 pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap } {
     let next: u64 = 0
     let marker: u64 = 0
@@ -448,6 +509,8 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         seeded_bb = true
     }
     let has_loop_pre = run.flow.loop_idioms.len() != 0u64 || run.flow.cow_hoists.len() != 0u64
+    let has_strips = run.flow.preempt.strips.len() != 0
+    let has_term_guards = has_loop_pre || has_strips
     let has_tri = run.flow.tri_preheaders.len() != 0u64 || run.flow.tri_trims.len() != 0u64
     let cont_on = run.cont_plan is Option.Some
     let tre_gates = TreGates {
@@ -465,10 +528,14 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let cm = if cont_on { CoercedMerge {} } else { coerced_merge_plan(run, ret) }
     let steps_on = !(run.state.steps is StepCount.Off)
     let batch_steps = steps_on && run.state.monotonic_contracts
-    let tail_fail_disabled = cont_on || tre.active || has_loop_pre || steps_on || batch_steps || run.flow.buf_pushes.len() > 0u64 || run.flow.vec_lits.len() > 0u64 || has_tri
+    let tail_fail_disabled = cont_on || tre.active || has_term_guards || steps_on || batch_steps
+        || run.flow.buf_pushes.len() > 0 || run.flow.vec_lits.len() > 0 || has_tri
     let tail_fail = plan_tail_fail_calls(m, mut e.memo.abi, run.ctx, run.ops, ret, tail_fail_disabled)
-    let jt_gate = if cont_on || tre.active || has_loop_pre || steps_on || batch_steps || tail_fail.active || has_tri { JtGate.Off } else { JtGate.Enabled }
+    let jt_gate = if cont_on || tre.active || has_term_guards || steps_on || batch_steps
+        || tail_fail.active || has_tri
+    { JtGate.Off } else { JtGate.Enabled }
     let jt = plan_jump_thread(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, run.flow.lifetimes, run.flow.buf_pushes, run.flow.vec_lits, run.flow.latch, jt_gate)
+    if !preempt_jt_safe(run.ctx.f, jt, run.flow.preempt) { jt = JumpThreadPlan {} }
     if run.state.cow_active.len() > 0u64 { run.state.cow_active.clear() }
     let cow_local_ok = run.ctx.hoist_buf_grow && !steps_on && (e.bounds is BoundsPolicy.Checked)
         && (run.ctx.f.budget is Option.None) && !run.ctx.recoverable_handles && !run.ctx.f.signal_safe
@@ -507,6 +574,24 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         } else if run.state.cow_active.len() > 0u64 {
             run.state.cow_active.clear()
         }
+        let strip_here: Option<PreemptStrip> = if has_strips {
+            match find_preempt_strip(run.flow.preempt.strips, id) {
+                .Some(si) => .Some(run.flow.preempt.strips[si])
+                .None => .None
+            }
+        } else { .None }
+        if strip_here is .Some(st) {
+            if dbg_on {
+                let (ln, col) = profile_block_end_loc(run.source, run.ctx.f.blocks[b])
+                if ln != last_line || col != last_col {
+                    last_line = ln
+                    last_col = col
+                    last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col)
+                }
+                run.state.debug = DebugInfo.Dwarfd { location: last_loc }
+            }
+            preempt_emit_strip_pre(mut e.out, mut run.state, st)?
+        }
         if seeded_bb { seeded_bb = false } else { e.out.push("bb_") }; e.out.push_u64(id.to_u64()); e.out.push(":\n")
         for k in 0..run.ctx.ownership.blocks[b].dead_on_entry.len() { drop_reg(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].dead_on_entry[k])? }
         while tri_pre_cursor < run.flow.tri_preheaders.len() && run.flow.tri_preheaders[tri_pre_cursor].block_idx < b {
@@ -534,7 +619,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
             }
             if tre.active && b == tre.block_idx && j == tre.call_inst_j {
-                emit_preempt_safepoint_if_active(mut e, mut run)?
+                preempt_emit_latch(mut e.out, mut run.state, run.flow.preempt.tre_latch)
                 emit_tre_latch(mut e.out, mut run.state, tre, e.memo.abi.ptr)
                 next = bstart + run.ctx.f.blocks[b].insts.len()
                 break true
@@ -697,26 +782,44 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         if batch_steps {
             step_charge_n(mut e.out, mut run.state, pending_steps + 1u64, term_origin(run.ctx.f.blocks[b].term))
         } else if steps_on { step_charge(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term)) }
+        if b < run.flow.preempt.latches.len() {
+            preempt_emit_latch(mut e.out, mut run.state, run.flow.preempt.latches[b])
+        }
         if jt.active && jt.edge_start[b] < jt.edge_end[b] {
             let term = jt_rewrite_term(jt, b, run.ctx.f.blocks[b].term)
-            if term_branches_back(term, id) {
-                run.state.looped = true
-                emit_preempt_safepoint_if_active(mut e, mut run)?
-            }
+            if term_branches_back(term, id) { run.state.looped = true }
             push_term(mut e.out, mut run.state, run.ctx, m, mut e.memo, term, run.flow.prof.get(b), run.flow.latch.get(b), "", mut ret, mut cm, Option<u64>.Some(b))?
         } else {
-            if term_branches_back(run.ctx.f.blocks[b].term, id) {
-                run.state.looped = true
-                emit_preempt_safepoint_if_active(mut e, mut run)?
-            }
+            if term_branches_back(run.ctx.f.blocks[b].term, id) { run.state.looped = true }
             let pred: str = if run.ctx.f.blocks[b].term is BirTerminator.Return { if cont_cur_pred.len() > 0u64 { cont_cur_pred.clone() } else { let p: str = "bb_"; p.push_u64(id.to_u64()); p } } else { "" }
-            if has_loop_pre {
-                push_term_with_idioms(mut e.out, mut run.state, mut e.memo, TermEmitCtx { c: run.ctx, m, prof: run.flow.prof.get(b), latch: run.flow.latch.get(b), pred, targets: TermTarget.LoopGuards { from_bb: id, idioms: run.flow.loop_idioms, cow_hoists: run.flow.cow_hoists }, block: Option<u64>.Some(b) }, run.ctx.f.blocks[b].term, mut ret, mut cm)?
+            if has_term_guards {
+                let targets = TermTarget.LoopGuards {
+                    from_bb: id,
+                    idioms: run.flow.loop_idioms,
+                    cow_hoists: run.flow.cow_hoists,
+                    strips: run.flow.preempt.strips,
+                }
+                let tctx = TermEmitCtx {
+                    c: run.ctx, m, prof: run.flow.prof.get(b), latch: run.flow.latch.get(b),
+                    pred, targets, block: .Some(b),
+                }
+                push_term_with_idioms(
+                    mut e.out, mut run.state, mut e.memo, tctx,
+                    run.ctx.f.blocks[b].term, mut ret, mut cm,
+                )?
             } else if tre_ret.active {
                 push_term_tre(mut e.out, mut run.state, mut e.memo, TermEmitCtx { c: run.ctx, m, prof: run.flow.prof.get(b), latch: run.flow.latch.get(b), pred, targets: TermTarget.Plain, block: Option<u64>.Some(b) }, run.ctx.f.blocks[b].term, tre_ret, mut ret, mut cm)?
             } else {
                 push_term(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.f.blocks[b].term, run.flow.prof.get(b), run.flow.latch.get(b), pred, mut ret, mut cm, Option<u64>.Some(b))?
             }
+        }
+        if strip_here is .Some(st) {
+            let exit_lbl = ""
+            push_loop_guard_entry_target(
+                mut exit_lbl, st.header, st.exit_bb,
+                run.flow.loop_idioms, run.flow.cow_hoists, run.flow.preempt.strips,
+            )
+            preempt_emit_strip_out(mut e.out, mut run.state, st, exit_lbl)?
         }
     }
     if buf_cursor != run.flow.buf_pushes.len() { fail BodyGap { reason: "unconsumed DestBuf plan at end of function" } }
@@ -805,8 +908,10 @@ pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails {
         BirOp.Call { dst, callee, args } => push_direct_call(mut e, mut run.state, run.ctx, m, dst, callee, args)?
         BirOp.CallFn { dst, callee, args } => push_call_fn(mut e, mut run.state, run.ctx, m, dst, callee, args)?
         BirOp.BufPush { .. } if is_nofull_push(run.flow.nofull_pushes, at) => push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at], true)?
-        BirOp.Binary { dst, operand_ty: _, op: BirBinOp.Lt, lhs, rhs } if run.flow.tri_trims.len() > 0u64 => {
-            if find_tri_outer_trim(run.flow.tri_trims, at) is Option.Some(tr) {
+        BirOp.Binary { dst, operand_ty: _, op: BirBinOp.Lt, lhs, rhs }
+            if run.flow.tri_trims.len() > 0 || run.flow.preempt.strips.len() > 0 =>
+        {
+            if find_tri_outer_trim(run.flow.tri_trims, at) is .Some(tr) {
                 if tr.dst != dst || tr.lhs != lhs || tr.rhs != rhs {
                     fail BodyGap { reason: "TriOuterTrim operand mismatch" }
                 }
@@ -814,6 +919,8 @@ pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails {
                 let trm = ir_id("%trm_", n)
                 inst_ir2(mut e.out, run.state, "  ~0 = call i64 @llvm.usub.sat.i64(i64 ~1, i64 1)", trm, reg_ssa(run.state, rhs))
                 inst_ir3(mut e.out, run.state, "  ~0 = icmp ult i64 ~1, ~2", reg_ssa(run.state, dst), reg_ssa(run.state, lhs), trm)
+            } else if find_preempt_strip_cmp(run.flow.preempt.strips, at) is .Some(st) {
+                preempt_emit_strip_cmp(mut e.out, mut run.state, st, dst, lhs)?
             } else {
                 push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at])?
             }

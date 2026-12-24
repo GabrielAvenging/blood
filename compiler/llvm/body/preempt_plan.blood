@@ -1,0 +1,1170 @@
+/// BIR-level loop analysis and safepoint placement for cooperative preemption.
+///
+/// Uses DFS backedges ([[backedges]], cutting every reachable cycle including irreducible ones)
+/// plus the checked-add TRE latch:
+/// - Provably constant-bounded, single-entry, innermost, O(1) loops (allowing only proved O(1)
+///   callees with no union post-freeze or COW) are skipped in full when every loop in the function
+///   is top-level and their sum is `<= 16,384`; when any loop remains unskipped, total skipped
+///   iterations across the function are capped at 127. Every enclosing `Countdown` loop charges
+///   each nested skipped loop's trip count plus 1 for each nested unskipped non-strip loop (its
+///   possible unlatched early-exit entry), so with `<= 128` loops total entered O(1) loop-body
+///   iterations between polls stay `<= 16128 + 127 + 128 = 16383 <= 16384` (and
+///   `<= 16128 + 129 = 16257` under TRE, where `tre_latch` charges `1 + n_loops`).
+/// - Canonical single-entry, single-latch, innermost, O(1) counted `i < bound` loops are
+///   strip-mined into chunks of at most [[PREEMPT_CHUNK]] (16,128) iterations so the inner loop
+///   stays poll-free and vectorizable. Nested loops and functions with multiple unskipped loops
+///   deduct each chunk's span from `%__pmp_bgt` before entering the chunk (no loop cloning).
+/// - Other O(1) natural loops (in reducible CFGs) decrement `%__pmp_bgt` on each DFS backedge
+///   (`Countdown`). Oversized functions exceeding the planner ceilings (and non-identity block IDs)
+///   fall back to `Direct` (`K = 1` on every DFS backedge), so no fallback weakens the bound.
+/// - Loops containing any non-O(1) op, `LoopIdiom`, or non-O(1) call (and irreducible CFGs) poll
+///   directly on every DFS backedge (`Direct`, `K = 1`, gated by `ROOT_PREEMPT_ARMED`) to prevent
+///   callee and `memcpy` amplification.
+namespace compiler
+
+/// Cumulative iteration cap when every loop in a function is skipped at top level.
+priv const PREEMPT_MAX_SKIP_ALL: u64 = 16384
+/// Cumulative cap for skipped loops when any loop remains unskipped (`16128 + 127 + 128 <= 16384`).
+priv const PREEMPT_MAX_SKIP_SHARED: u64 = 127
+/// Largest fixed-size value copy treated as O(1) inside a call-free loop.
+priv const PREEMPT_MAX_COPY_BYTES: u64 = 4096
+/// Largest argument, pointee, or return size accepted for a `willreturn` `None`/`ArgRead` callee.
+priv const PREEMPT_MAX_CALLEE_ARG_BYTES: u64 = 256
+/// Largest attached `UnitLeaf` body (in BIR instructions) accepted as a call-free O(1) leaf.
+priv const PREEMPT_MAX_O1_LEAF_INSTS: u64 = 32
+/// Largest loop body (in BIR instructions) eligible for strip-mining.
+priv const PREEMPT_MAX_STRIP_OPS: u64 = 64
+/// Pre-prune weighted-op ceiling when a leaf calls `target_os()` (matches cross-shard
+/// `@inline(always)` `leaf_weight` ceiling).
+priv const PREEMPT_MAX_PRUNE_LEAF_WOPS: u64 = 2048
+/// Function-size and work ceilings keeping loop-body planning fast and bounded in RAM on huge
+/// generated bodies without downgrading large real functions to `Direct`. `PREEMPT_MAX_PLAN_LOOPS`
+/// stays `128` so `PREEMPT_CHUNK + PREEMPT_MAX_SKIP_SHARED + 128 = 16383 <= 16384`.
+priv const PREEMPT_MAX_PLAN_BLOCKS: u64 = 16384
+priv const PREEMPT_MAX_PLAN_LOOPS: u64 = 128
+priv const PREEMPT_MAX_PLAN_WORK: u64 = 2_000_000
+priv const PREEMPT_MAX_PLAN_INST_WORK: u64 = 4_000_000
+
+@derive(Copy, Eq)
+priv enum PreemptStepWrap { NoWrap, Wrap }
+
+@derive(Copy, Eq)
+priv enum PreemptCallPolicy { AllowO1Callees, NoCalls }
+
+@derive(Copy, Eq)
+priv enum PreemptCow { NeverStatic, MaybeStatic }
+
+@derive(Copy, Eq)
+priv enum PreemptPush { NoFull, MayGrow }
+
+@derive(Copy, Eq)
+priv enum PreemptFallback { NonIdentity, Direct }
+
+@derive(Copy, Eq)
+priv enum PreemptTre { Off, On }
+
+/// Shared read-only planning inputs for [[plan_preempt]].
+@derive(Copy)
+priv struct PreemptPlanInputs {
+    priv nofull_pushes: view buf<u64>,
+    priv loop_idioms: view Vec<LoopIdiom>,
+    priv cow_hoists: view Vec<CowHoist>,
+    priv tri_trims: view Vec<TriOuterTrim>,
+    priv tre: view TrePlan,
+}
+
+/// Shared read-only function views threaded through counted-loop matching.
+@derive(Copy)
+priv struct PreemptScanContext {
+    priv m: view BirModule,
+    priv fe: view FnEmitter,
+    priv f: view BirFunction,
+    priv ops: view Vec<BirOp>,
+    priv start: view buf<u64>,
+    priv plain_local: view buf<bool>,
+    priv plain_param: view buf<bool>,
+}
+
+/// Candidate counted-loop facts matched on a single-entry, single-latch, innermost natural loop.
+priv struct PreemptCounted {
+    priv exit_bb: u32,
+    priv cmp_flat: u64,
+    priv cmp_dst: u32,
+    priv cmp_lhs: u32,
+    priv iv_slot: u32,
+    priv scalar: BirScalar,
+    priv step: u64,
+    priv bound: PreemptBound,
+    priv const_trips: Option<u64>,
+}
+
+/// Per-header loop record built during [[plan_preempt]].
+priv struct PreemptLoopInfo {
+    priv header: u32,
+    priv latches: Vec<u32>,
+    priv body: buf<bool>,
+    priv body_ops: u64,
+    priv is_natural: bool,
+    priv o1: bool,
+    priv strip_ops_ok: bool,
+    priv has_early_exit: bool,
+    priv nested: bool,
+    priv counted: Option<PreemptCounted>,
+    priv skipped: bool,
+    priv skipped_work: u64,
+}
+
+/// Joins two latch actions assigned to the same block (for multi-target `Branch`/`Switch` latches).
+@inline
+priv fn preempt_latch_join(a: PreemptLatch, b: PreemptLatch) -> PreemptLatch {
+    match (a, b) {
+        (.Direct, _) | (_, .Direct) => .Direct
+        (.Countdown { cost: ca }, .Countdown { cost: cb }) =>
+            .Countdown { cost: std.num.max(ca, cb) }
+        (.Countdown { .. }, .None) => a
+        (.None, _) => b
+    }
+}
+
+@inline
+priv fn preempt_mask_u(bw: u64) -> u64 {
+    if bw >= 64 { std.u64.MAX } else { (1u64 << bw) - 1 }
+}
+
+@inline
+priv fn preempt_max_s(bw: u64) -> u64 { (1u64 << (bw - 1)) - 1 }
+
+@inline
+priv fn preempt_sext(sc: BirScalar, bits: u64) -> i64 {
+    match sc {
+        .I8 => bits.to_i8().to_i64()
+        .I16 => bits.to_i16().to_i64()
+        .I32 => bits.to_i32().to_i64()
+        _ => bits.to_i64()
+    }
+}
+
+/// Returns the integer `BirScalar` for `ty`, or `None` for non-scalars and floats.
+priv fn preempt_int_scalar(m: BirModule, ty: u32) -> Option<BirScalar> {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return .None }
+    if m.types[tu] is .Scalar { scalar } && !is_float(scalar) { .Some(scalar) } else { .None }
+}
+
+/// Whether `ty` is resolved, does not own any heap buffer, and fits in `max_bytes`.
+priv fn preempt_ty_small_plain(m: BirModule, mut abi: AbiMemo, ty: u32, max_bytes: u64) -> bool {
+    if ty.to_u64() >= m.types.len() || owns_buf_or_unknown(m, ty, mut abi) { return false }
+    type_size_align(m, mut abi, ty).size <= max_bytes
+}
+
+/// Whether `reg` holds a non-owning value of at most [[PREEMPT_MAX_COPY_BYTES]] bytes.
+priv fn preempt_reg_small_plain(
+    m: BirModule, mut abi: AbiMemo, f: BirFunction, reg: u32,
+) -> bool {
+    let ru = reg.to_u64()
+    ru < f.reg_types.len()
+        && preempt_ty_small_plain(m, mut abi, f.reg_types[ru], PREEMPT_MAX_COPY_BYTES)
+}
+
+/// Whether `reg` is either a small non-owning value or a borrowed view/header (no clone/retain).
+priv fn preempt_reg_small_or_borrowed(
+    m: BirModule, mut abi: AbiMemo, f: BirFunction, own: FnOwnership, reg: u32,
+) -> bool {
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() || ru >= own.regs.len() { return false }
+    let ty = f.reg_types[ru]
+    if ty.to_u64() >= m.types.len() { return false }
+    if own.regs[ru].borrowed {
+        return type_size_align(m, mut abi, ty).size <= PREEMPT_MAX_COPY_BYTES
+    }
+    preempt_ty_small_plain(m, mut abi, ty, PREEMPT_MAX_COPY_BYTES)
+}
+
+/// Whether killing `reg` may invoke drop glue or `free`.
+priv fn preempt_reg_may_drop(
+    m: BirModule, mut abi: AbiMemo, f: BirFunction, own: FnOwnership, reg: u32,
+) -> bool {
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() || ru >= own.regs.len() { return true }
+    !own.regs[ru].borrowed && owns_buf_or_unknown(m, f.reg_types[ru], mut abi)
+}
+
+/// Whether `ty` (peeling all `View`/`Mut` wrappers up to depth 16) is small and non-owning.
+priv fn preempt_callee_ty_small(m: BirModule, mut abi: AbiMemo, ty: u32) -> bool {
+    let cur = ty
+    for _ in 0..16 {
+        let tu = cur.to_u64()
+        if tu >= m.types.len() { return false }
+        if !preempt_ty_small_plain(m, mut abi, cur, PREEMPT_MAX_CALLEE_ARG_BYTES) { return false }
+        match m.types[tu] {
+            .View { elem } | .Mut { elem } => cur = elem
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Whether `place` has a valid root slot and may be passed as a read-only `ByPlace` argument to
+/// an O(1) leaf without triggering `buf_cow_copy`, `push_frozen_copy`, or `queue_slice_freeze`.
+priv fn preempt_by_place_read_o1(
+    m: BirModule, mut abi: AbiMemo, c: FnCtx, place: BirPlace,
+) -> bool {
+    let f = c.f
+    if place.root.to_u64() >= f.slots.len() || place_has_union_field(place) { return false }
+    let cow: PreemptCow = if buf_never_static(c, place) { .NeverStatic } else { .MaybeStatic }
+    // Guard against `SharedInteriorMut` (`access.is_writable()`) calling `walk_place(..., true)`.
+    if !preempt_place_write_no_cow(m, f, place, cow) { return false }
+    let cur = place_type(f, place)
+    for _ in 0..16 {
+        let tu = cur.to_u64()
+        if tu >= m.types.len() { return false }
+        if type_size_align(m, mut abi, cur).size > PREEMPT_MAX_COPY_BYTES { return false }
+        match m.types[tu] {
+            .View { elem } | .Mut { elem } => cur = elem
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Whether a direct `BirOp.Call` is provably O(1) and loop-free (cannot amplify loop budgets).
+priv fn preempt_call_is_o1(
+    m: BirModule, mut abi: AbiMemo, c: FnCtx, callee: u32, args: Vec<BirCallArg>, dst: u32,
+) -> bool {
+    let f = c.f
+    if callee == f.def { return false }
+    if c.o1_leaf_defs.contains(callee) {
+        if !preempt_reg_small_or_borrowed(m, mut abi, f, c.ownership, dst) { return false }
+        let .Some(row) = fn_row(abi.functions, callee) else { return false }
+        let cfn = m.functions[row].function
+        if args.len() != cfn.params.len() { return false }
+        for i in 0..args.len() {
+            let pconv = cfn.params[i].convention
+            match args[i] {
+                .ByValue { reg, convention } => {
+                    let ok = if (convention is .Read) && (pconv is .Read) {
+                        preempt_reg_small_or_borrowed(m, mut abi, f, c.ownership, reg)
+                    } else {
+                        preempt_reg_small_plain(m, mut abi, f, reg)
+                    }
+                    if !ok { return false }
+                }
+                .ByPlace { place, convention } => {
+                    if !(convention is .Read) || !(pconv is .Read) { return false }
+                    if !preempt_by_place_read_o1(m, mut abi, c, place) { return false }
+                }
+            }
+        }
+        return true
+    }
+    // `FnMemory.None` and `FnMemory.ArgRead` exclude `StrEq`, `RtMemcmp`, `RtMemcpy`, `BlackBox`
+    // (including `spin_loop_hint`), `MakeArrayRepeat`, `LoadConstDef`, and all allocating/FFI ops;
+    // `body_effect_summary` is single-unit and `willreturn` proves a loop-free, trap-free DAG.
+    let .Some(eff) = m.callee_effects.lookup(callee) else { return false }
+    if !eff.willreturn || !(eff.memory is .None | .ArgRead) { return false }
+    let du = dst.to_u64()
+    if du >= f.reg_types.len() || !preempt_callee_ty_small(m, mut abi, f.reg_types[du]) {
+        return false
+    }
+    let .Some(row) = fn_row(abi.functions, callee) else { return false }
+    let cfn = m.functions[row].function
+    if args.len() != cfn.params.len() { return false }
+    for i in 0..args.len() {
+        if !(cfn.params[i].convention is .Read) { return false }
+        match args[i] {
+            .ByValue { reg, convention } => {
+                let ru = reg.to_u64()
+                if !(convention is .Read) || ru >= f.reg_types.len() { return false }
+                if !preempt_callee_ty_small(m, mut abi, f.reg_types[ru]) { return false }
+            }
+            .ByPlace { place, convention } => {
+                if !(convention is .Read) || place.root.to_u64() >= f.slots.len() { return false }
+                if place_has_union_field(place) { return false }
+                let cow: PreemptCow = if buf_never_static(c, place) {
+                    .NeverStatic
+                } else { .MaybeStatic }
+                // Guard against `SharedInteriorMut` (`RefAccess.is_writable()`) triggering COW.
+                if !preempt_place_write_no_cow(m, f, place, cow) { return false }
+                if !preempt_callee_ty_small(m, mut abi, place_type(f, place)) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Whether writing to `place` cannot trigger a `buf_cow_copy` on a static `buf<T>`.
+priv fn preempt_place_write_no_cow(
+    m: BirModule, f: BirFunction, place: BirPlace, cow: PreemptCow,
+) -> bool {
+    let np = place.projections.len()
+    if np == 0 || (cow is .NeverStatic) { return true }
+    let has_index = for p in place.projections {
+        if p is .Index { .. } { break true }
+    } else { false }
+    if !has_index { return true }
+    let su = place.root.to_u64()
+    if su >= f.slots.len() { return false }
+    let rty = f.slots[su].ty.to_u64()
+    if rty >= m.types.len() { return false }
+    if np == 1 && place.projections[0] is .Index { .. } {
+        return m.types[rty] is .Array { .. } | .Slice { .. }
+    }
+    if np == 2 && place.projections[0] is .Deref { .. } && place.projections[1] is .Index { .. } {
+        match m.types[rty] {
+            .Mut { elem } | .View { elem } => {
+                let eu = elem.to_u64()
+                return eu < m.types.len() && (m.types[eu] is .Array { .. } | .Slice { .. })
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Resolves `PreemptCow` for `place` from an optional `FnCtx`.
+@inline
+priv fn preempt_cow_of(ctx: Option<view FnCtx>, place: BirPlace) -> PreemptCow {
+    match ctx {
+        .Some(c) => if buf_never_static(c, place) { .NeverStatic } else { .MaybeStatic }
+        .None => .MaybeStatic
+    }
+}
+
+/// Whether `inst`'s ownership row and post-instruction kills are guaranteed drop-, clone-, and
+/// COW-free.
+priv fn preempt_own_is_o1(
+    m: BirModule, mut abi: AbiMemo, f: BirFunction, own: FnOwnership,
+    op: BirOp, own_op: Option<OwnershipOp>, own_inst: InstOwnership, ctx: Option<view FnCtx>,
+) -> bool {
+    for r in own_inst.dead_uses {
+        if preempt_reg_may_drop(m, mut abi, f, own, r) { return false }
+    }
+    if own_inst.unused_def is .Some(r) && preempt_reg_may_drop(m, mut abi, f, own, r) {
+        return false
+    }
+    match own_op {
+        .None | .Some(.End { .. }) | .Some(.Lend { .. }) | .Some(.LendValue { .. }) => true
+        .Some(.Read { dst, .. }) => preempt_reg_small_or_borrowed(m, mut abi, f, own, dst)
+        .Some(.Take { dst, .. }) | .Some(.Copy { dst, .. }) | .Some(.CopyReg { dst, .. }) =>
+            preempt_reg_small_plain(m, mut abi, f, dst)
+        .Some(.Fill { access, src }) | .Some(.Replace { access, src }) => {
+            let place = access_place(access)
+            preempt_reg_small_plain(m, mut abi, f, operand_reg(src))
+                && preempt_place_write_no_cow(m, f, place, preempt_cow_of(ctx, place))
+        }
+        .Some(.Drop { .. }) =>
+            op is .DropSlot { slot }
+                && drop_slot_own_ok(slot, own_op)
+                && !slot_owns_buffer(m, mut abi, f, slot)
+        .Some(.ScopeEnd { slots }) => for s in slots {
+            let su = s.to_u64()
+            if su >= own.slots.len() { break false }
+            if !own.slots[su].borrowed && slot_owns_buffer(m, mut abi, f, s) { break false }
+        } else { true }
+        .Some(.DropValue { .. }) | .Some(.BeginEdit { .. }) | .Some(.CommitEdit { .. }) => false
+    }
+}
+
+/// Strict fail-closed allowlist of O(1) BIR ops that cannot invoke unbounded work or loops.
+/// Traps on bounds/overflow failures are `noreturn` and never resume the loop.
+priv fn preempt_core_op_is_o1(
+    m: BirModule, mut abi: AbiMemo, f: BirFunction, own: FnOwnership,
+    op: BirOp, own_op: Option<OwnershipOp>,
+    ctx: Option<view FnCtx>, push: PreemptPush, calls: PreemptCallPolicy,
+) -> bool {
+    match op {
+        .Const { .. } | .Unary { .. } | .Binary { .. } | .Cast { .. } | .MathUnary { .. }
+        | .CarryArith { .. } | .LaneBinary { .. } | .LaneSplat { .. } | .LaneGet { .. }
+        | .LaneOp { .. } | .ContractBegin | .ContractEnd | .TargetLinux { .. } | .TargetOs { .. }
+        | .SiteHere { .. } | .TypeSize { .. } | .RtCellAddr { .. } | .CurrentTid { .. }
+        | .RtSlicePtr { .. } | .CheckBounds { .. } | .StrConst { .. } | .StrLen { .. }
+        | .StrByte { .. } | .LoadLe { .. } | .SliceSub { .. } | .BufLen { .. } | .SliceLen { .. }
+        | .ExtractEnumTag { .. } | .ReadRecTag { .. } | .RtLoadU8 { .. } | .RtLoadU64 { .. }
+        | .RtStoreU8 { .. } | .RtStoreU64 { .. } | .RtStrParts { .. } | .RtJobParts { .. }
+        | .RtSliceFromParts { .. } | .RtBindBorrow { .. } | .LendPlace { .. } | .AtomicAddr { .. }
+        | .AtomicLoad { .. } | .AtomicStore { .. } | .AtomicRmw { .. } | .AtomicCmpXchg { .. }
+        | .AtomicFence { .. } | .RtAtomicLoadU64 { .. } | .RtAtomicStoreU64 { .. }
+        | .RtAtomicAddI64 { .. } | .RtTrap { .. } | .InterruptTake { .. }
+        | .ArenaEmptySlice { .. } => true
+        .BlackBox { ty, .. } => {
+            let is_spin = match ctx { .Some(c) => c.spin_loop_hint, .None => true }
+            !is_spin && preempt_ty_small_plain(m, mut abi, ty, 64)
+        }
+        // `LoadPlace`/`Copy`/`TakeSlot` always lower through `inst.ownership` (checked above).
+        .LoadPlace { dst, .. } => preempt_reg_small_or_borrowed(m, mut abi, f, own, dst)
+        // `BufGet`, `ExtractField`, and `ExtractEnumField` call `retained_load` / `glue_retain`
+        // whenever `owns_buf(dst)` holds, regardless of `borrowed`, so require non-owning `dst`.
+        .Copy { dst, .. } | .TakeSlot { dst, .. } | .ExtractField { dst, .. }
+        | .ExtractEnumField { dst, .. } | .BufGet { dst, .. } | .LoadConstDef { dst, .. }
+        | .MakeStruct { dst, .. } | .MakeTuple { dst, .. } | .MakeEnum { dst, .. }
+        | .CellLoad { dst, .. } => preempt_reg_small_plain(m, mut abi, f, dst)
+        .MakeArrayRepeat { dst, elem_ty, len, elem } => {
+            if !preempt_reg_small_plain(m, mut abi, f, dst)
+                || !preempt_reg_small_plain(m, mut abi, f, elem)
+                || !preempt_ty_small_plain(m, mut abi, elem_ty, PREEMPT_MAX_COPY_BYTES)
+            {
+                return false
+            }
+            let esz = type_size_align(m, mut abi, f.reg_types[elem.to_u64()]).size
+            esz == 0 || len.to_u64() <= PREEMPT_MAX_COPY_BYTES / esz
+        }
+        .StorePlace { place, src } =>
+            preempt_reg_small_plain(m, mut abi, f, src)
+                && preempt_place_write_no_cow(m, f, place, preempt_cow_of(ctx, place))
+        .CellStore { val, .. } => preempt_reg_small_plain(m, mut abi, f, val)
+        .BufSet { place, elem, .. } => ctx is .Some(c)
+            && buf_never_static(c, place) && preempt_reg_small_plain(m, mut abi, f, elem)
+        .BufPush { place, elem } => (push is .NoFull) && ctx is .Some(c)
+            && buf_never_static(c, place) && preempt_reg_small_plain(m, mut abi, f, elem)
+        .BufPop { dst, place, .. } => ctx is .Some(c)
+            && buf_never_static(c, place) && preempt_reg_small_plain(m, mut abi, f, dst)
+        .BufSlice { writable, place, .. } =>
+            !writable || (ctx is .Some(c) && buf_never_static(c, place))
+        .StoreLe { place, .. } => ctx is .Some(c) && buf_never_static(c, place)
+        .DropSlot { slot } =>
+            drop_slot_own_ok(slot, own_op) && !slot_owns_buffer(m, mut abi, f, slot)
+        .Call { dst, callee, args } =>
+            (calls is .AllowO1Callees) && ctx is .Some(c)
+                && preempt_call_is_o1(m, mut abi, c, callee, args, dst)
+        _ => false
+    }
+}
+
+/// Whether `op` blocks strip-mining (atomics/black_box never vectorize; keep countdown instead).
+@inline
+priv fn preempt_op_blocks_strip(op: BirOp) -> bool {
+    op is .AtomicLoad { .. } | .AtomicStore { .. } | .AtomicRmw { .. } | .AtomicCmpXchg { .. }
+        | .AtomicFence { .. } | .RtAtomicLoadU64 { .. } | .RtAtomicStoreU64 { .. }
+        | .RtAtomicAddI64 { .. } | .BlackBox { .. }
+}
+
+/// Cheap syntax-only pre-filter shared by `bucket.blood` and [[unit_input_is_o1_leaf]].
+/// Returns `false` only when [[preempt_leaf_is_o1]] cannot succeed (or a `target_os()`-branching
+/// body exceeds [[PREEMPT_MAX_PRUNE_LEAF_WOPS]] weighted ops prior to pruning).
+pub fn preempt_leaf_maybe_o1(f: BirFunction) -> bool {
+    if f.counted is .None { return false }
+    if needs_target_prune(f) { return leaf_weight(f) <= PREEMPT_MAX_PRUNE_LEAF_WOPS }
+    let total: u64 = 0
+    for b in 0..f.blocks.len() {
+        let blk = f.blocks[b]
+        total += blk.insts.len()
+        if total > PREEMPT_MAX_O1_LEAF_INSTS { return false }
+        if blk.id.to_u64() != b || term_branches_back(blk.term, blk.id) { return false }
+        for inst in blk.insts {
+            if inst.op is .Call { .. } | .CallFn { .. } | .CCall { .. } { return false }
+        }
+    }
+    true
+}
+
+/// Whether a leaf body is a tiny, loop-free, call-free, strictly O(1) helper (such as `Vec.len`,
+/// `Option.unwrap`, or `wrapping_add`) that cannot amplify an enclosing loop's work.
+pub fn preempt_leaf_is_o1(m: BirModule, mut abi: AbiMemo, f: BirFunction) -> bool {
+    let .Some(own) = f.counted else { return false }
+    if own.blocks.len() != f.blocks.len() { return false }
+    if !preempt_ty_small_plain(m, mut abi, f.return_type, PREEMPT_MAX_COPY_BYTES) { return false }
+    // Reject non-borrowed owning slots/regs (implicit `cleanup_slots` drops on `Return` and
+    // entry-block `zero_value` `memset`s) and oversized `needs_zero` cells.
+    for sl in f.slots {
+        let si = sl.id.to_u64()
+        if si >= own.slots.len() || sl.ty.to_u64() >= m.types.len() { return false }
+        if !own.slots[si].borrowed && owns_buf_or_unknown(m, sl.ty, mut abi) { return false }
+        if own.slots[si].needs_zero
+            && type_size_align(m, mut abi, sl.ty).size > PREEMPT_MAX_COPY_BYTES
+        {
+            return false
+        }
+    }
+    for ri in 0..f.reg_types.len() {
+        if ri >= own.regs.len() || f.reg_types[ri].to_u64() >= m.types.len() { return false }
+        if !own.regs[ri].borrowed && owns_buf_or_unknown(m, f.reg_types[ri], mut abi) {
+            return false
+        }
+        if own.regs[ri].needs_zero
+            && type_size_align(m, mut abi, f.reg_types[ri]).size > PREEMPT_MAX_COPY_BYTES
+        {
+            return false
+        }
+    }
+    let total: u64 = 0
+    for b in 0..f.blocks.len() {
+        let blk = f.blocks[b]
+        if blk.id.to_u64() != b || term_branches_back(blk.term, blk.id) { return false }
+        let ni = blk.insts.len()
+        if own.blocks[b].insts.len() != ni { return false }
+        total += ni
+        if total > PREEMPT_MAX_O1_LEAF_INSTS { return false }
+        for r in own.blocks[b].dead_on_entry {
+            if preempt_reg_may_drop(m, mut abi, f, own, r) { return false }
+        }
+        for j in 0..ni {
+            let inst = blk.insts[j]
+            let oi = own.blocks[b].insts[j]
+            if !preempt_own_is_o1(m, mut abi, f, own, inst.op, inst.ownership, oi, .None) {
+                return false
+            }
+            if !preempt_core_op_is_o1(
+                m, mut abi, f, own, inst.op, inst.ownership, .None, .MayGrow, .NoCalls,
+            ) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns the flat index of the instruction defining `reg` inside block `b`, if any.
+priv fn preempt_def_flat_in_block(s: PreemptScanContext, b: u64, reg: u32) -> Option<u64> {
+    let base = s.start.get(b)
+    for j in 0..s.f.blocks[b].insts.len() {
+        let flat = base + j
+        let (d0, d1) = op_defs(s.ops[flat])
+        if (d0 is .Some(r) && r == reg) || (d1 is .Some(t) && t == reg) { return .Some(flat) }
+    }
+    .None
+}
+
+/// Resolves a literal bound to `reg` via `fe.frame.consts` or a `BirOp.Const` in block `b`.
+priv fn preempt_reg_lit(s: PreemptScanContext, b: u64, reg: u32) -> Option<BirLiteral> {
+    if reg_const(s.fe, reg) is .Some(lit) { return .Some(lit) }
+    if def_in_block(s.ops, s.start, s.f, b, reg) is .Some(.Const { value, .. }) {
+        return .Some(value)
+    }
+    .None
+}
+
+/// Extracts a strictly positive integer step matching `sc` (signed-positive when `sc` is signed).
+priv fn preempt_pos_step(sc: BirScalar, lit: BirLiteral) -> Option<u64> {
+    let .Scalar { scalar, bits } = lit else { return .None }
+    if scalar != sc { return .None }
+    let bw = bit_width(sc)
+    let v = bits & preempt_mask_u(bw)
+    let lim = if is_signed_int(sc) { preempt_max_s(bw) } else { preempt_mask_u(bw) }
+    if v >= 1 && v <= lim { .Some(v) } else { .None }
+}
+
+/// Whether `slot` is an unaliased plain scalar slot (`LocalOrTemp` or `Param`) backed by a `Ptr`.
+priv fn preempt_is_plain_ptr_slot(s: PreemptScanContext, slot: u32) -> bool {
+    let su = slot.to_u64()
+    if su >= s.plain_local.len() || su >= s.fe.frame.slots.len() { return false }
+    if !s.plain_local.get(su) && !s.plain_param.get(su) { return false }
+    s.fe.frame.slots[su] is .Ptr { name } && name.len() > 0
+}
+
+/// Whether `place` is an immutable `SsaSlice` parameter length read (`xs` or `*xs`).
+priv fn preempt_is_ssa_slice_place(fe: FnEmitter, place: BirPlace) -> bool {
+    let np = place.projections.len()
+    let su = place.root.to_u64()
+    (np == 0 || (np == 1 && place.projections[0] is .Deref { .. }))
+        && su < fe.frame.slots.len()
+        && fe.frame.slots[su] is .SsaSlice { .. }
+}
+
+/// Returns the single constant stored into a loop-invariant `plain_local` slot across `f`, if any.
+priv fn preempt_parked_uconst(s: PreemptScanContext, sc: BirScalar, slot: u32) -> Option<u64> {
+    let su = slot.to_u64()
+    if su >= s.plain_local.len() || !s.plain_local.get(su) { return .None }
+    let mask = preempt_mask_u(bit_width(sc))
+    let sc_w: Vec<u32> = []
+    let found: Option<u64> = .None
+    for b in 0..s.f.blocks.len() {
+        let base = s.start.get(b)
+        for j in 0..s.f.blocks[b].insts.len() {
+            let flat = base + j
+            tri_push_inst_writes(s.f.blocks[b].insts[j], s.ops[flat], mut sc_w)
+            if !sc_w.contains(slot) { continue }
+            let .StorePlace { place, src } = s.ops[flat] else { return .None }
+            if place.projections.len() != 0 || place.root != slot { return .None }
+            let .Some(.Scalar { scalar, bits }) = preempt_reg_lit(s, b, src) else { return .None }
+            if scalar != sc { return .None }
+            let v = bits & mask
+            match found {
+                .None => found = .Some(v)
+                .Some(prev) => if prev != v { return .None }
+            }
+        }
+    }
+    found
+}
+
+/// Matches `ops[add_flat]` (in block `ab`) as `load(iv_slot) + step` with `step >= 1`.
+priv fn preempt_match_add(
+    s: PreemptScanContext, h: u64, then_b: u64, ab: u64, add_flat: u64,
+    iv_slot: u32, sc: BirScalar,
+) -> Option<(u64, PreemptStepWrap)> {
+    let .Binary { operand_ty, op: bin, lhs, rhs, .. } = s.ops[add_flat] else { return .None }
+    if !(preempt_int_scalar(s.m, operand_ty) is .Some(osc) && osc == sc) { return .None }
+    let wrap = match bin {
+        .IntAddChecked | .IntAddNoWrap => PreemptStepWrap.NoWrap
+        .IntAddWrap => PreemptStepWrap.Wrap
+        _ => return .None
+    }
+    let .Some(lit) = preempt_reg_lit(s, ab, rhs) else { return .None }
+    let .Some(step) = preempt_pos_step(sc, lit) else { return .None }
+    let lhs_ok = match preempt_def_flat_in_block(s, ab, lhs) {
+        .Some(lf) =>
+            lf < add_flat && whole_load(.Some(s.ops[lf].clone())) is .Some(sl) && sl == iv_slot
+        .None => {
+            let in_h = whole_load(def_in_block(s.ops, s.start, s.f, h, lhs)) is .Some(sl)
+                && sl == iv_slot
+            let in_t = ab != then_b
+                && whole_load(def_in_block(s.ops, s.start, s.f, then_b, lhs)) is .Some(sl)
+                && sl == iv_slot
+            in_h || in_t
+        }
+    }
+    if !lhs_ok { return .None }
+    let out_wrap: PreemptStepWrap = if step == 1 { .NoWrap } else { wrap }
+    .Some((step, out_wrap))
+}
+
+/// Matches the sole write to `iv_slot` in `latch` as `iv_slot += step` (directly or via one
+/// `then_bb`-written temp slot, the shape Blood's `for` lowers to).
+priv fn preempt_match_step(
+    s: PreemptScanContext, body: buf<bool>, h: u64, then_b: u64, latch: u64,
+    iv_slot: u32, sc: BirScalar,
+) -> Option<(u64, PreemptStepWrap)> {
+    let writes = tri_slot_writes_in(s.f, s.ops, s.start, body, iv_slot)
+    if writes.len() != 1 || !in_block(s.start, s.f, latch, writes[0]) { return .None }
+    let wf = writes[0]
+    let .StorePlace { place, src } = s.ops[wf] else { return .None }
+    if place.projections.len() != 0 || place.root != iv_slot { return .None }
+    let .Some(sf) = preempt_def_flat_in_block(s, latch, src) else { return .None }
+    if sf >= wf { return .None }
+    if preempt_match_add(s, h, then_b, latch, sf, iv_slot, sc) is .Some(res) { return .Some(res) }
+    let .Some(via) = whole_load(.Some(s.ops[sf].clone())) else { return .None }
+    if via == iv_slot || !preempt_is_plain_ptr_slot(s, via) { return .None }
+    let vw = tri_slot_writes_in(s.f, s.ops, s.start, body, via)
+    if vw.len() != 1 || !in_block(s.start, s.f, then_b, vw[0]) { return .None }
+    if latch == then_b && vw[0] >= sf { return .None }
+    let .StorePlace { place: vp, src: inner } = s.ops[vw[0]] else { return .None }
+    if vp.projections.len() != 0 || vp.root != via { return .None }
+    let .Some(inf) = preempt_def_flat_in_block(s, then_b, inner) else { return .None }
+    if inf >= vw[0] { return .None }
+    preempt_match_add(s, h, then_b, then_b, inf, iv_slot, sc)
+}
+
+/// Resolves a loop-invariant header `rhs` operand to a [[PreemptBound]].
+priv fn preempt_match_bound(
+    s: PreemptScanContext, body: buf<bool>, h: u64, iv_slot: u32, sc: BirScalar, rhs: u32,
+) -> Option<PreemptBound> {
+    if preempt_reg_lit(s, h, rhs) is .Some(.Scalar { scalar, bits }) {
+        if scalar == sc { return .Some(.Const { bits: bits & preempt_mask_u(bit_width(sc)) }) }
+        return .None
+    }
+    let .Some(rop) = def_in_block(s.ops, s.start, s.f, h, rhs) else { return .None }
+    match rop {
+        .LoadPlace { place, .. } if place.projections.len() == 0 => {
+            let bs = place.root
+            if bs == iv_slot || !preempt_is_plain_ptr_slot(s, bs) { return .None }
+            if !(preempt_int_scalar(s.m, s.f.slots[bs.to_u64()].ty) is .Some(bsc) && bsc == sc) {
+                return .None
+            }
+            if tri_slot_writes_in(s.f, s.ops, s.start, body, bs).len() != 0 { return .None }
+            .Some(.Slot { slot: bs })
+        }
+        .SliceLen { place, .. } if (sc is .U64) && preempt_is_ssa_slice_place(s.fe, place) =>
+            .Some(.SliceLen { slot: place.root })
+        _ => .None
+    }
+}
+
+/// Checks whether `step` cannot wrap past `MAX(sc)` before failing `i < bound`.
+priv fn preempt_step_wrap_safe(
+    sc: BirScalar, step: u64, wrap: PreemptStepWrap, bound: PreemptBound,
+) -> bool {
+    if step == 1 || wrap is .NoWrap { return true }
+    match bound {
+        // Every Blood slice length is bounded by `slice_len_max <= i64.MAX` (and `CAP_LIMIT - 1`
+        // for ZSTs), so `i + step` cannot wrap `u64` when `step <= PREEMPT_CHUNK`.
+        .SliceLen { .. } => (sc is .U64) && step <= PREEMPT_CHUNK
+        .Const { bits } => {
+            let bw = bit_width(sc)
+            if is_signed_int(sc) {
+                let hi = preempt_sext(sc, bits)
+                let ms = preempt_max_s(bw)
+                step - 1 <= ms && hi <= ms.to_i64() - (step - 1).to_i64()
+            } else {
+                let mu = preempt_mask_u(bw)
+                step - 1 <= mu && (bits & mu) <= mu - (step - 1)
+            }
+        }
+        .Slot { .. } => false
+    }
+}
+
+/// Whether `oo` reads register `reg` as a value operand.
+priv fn preempt_own_reads_reg(oo: OwnershipOp, reg: u32) -> bool {
+    match oo {
+        .CopyReg { src, .. } | .Fill { src, .. } | .Replace { src, .. }
+        | .DropValue { src } | .CommitEdit { src, .. } => operand_reg(src) == reg
+        .LendValue { src, .. } => src == reg
+        _ => false
+    }
+}
+
+/// Whether `header` contains only pure, non-trapping, side-effect-free ops and `cond` is consumed
+/// solely by `header`'s own `Branch` terminator (safe to re-enter and rewrite `cmp_flat`).
+priv fn preempt_header_strippable(
+    s: PreemptScanContext, mut abi: AbiMemo, own: FnOwnership, h: u64, cmp_flat: u64, cond: u32,
+) -> bool {
+    if own.blocks[h].dead_on_entry.len() != 0 { return false }
+    let base = s.start.get(h)
+    for j in 0..s.f.blocks[h].insts.len() {
+        let flat = base + j
+        let inst = s.f.blocks[h].insts[j]
+        if flat == cmp_flat {
+            if inst.ownership is .Some(_) { return false }
+            continue
+        }
+        match inst.ownership {
+            .None | .Some(.End { .. }) => ()
+            .Some(.Read { access, .. }) | .Some(.Copy { access, .. }) => {
+                let ok_acc = access is .Root { at }
+                    && at.projections.len() == 0
+                    && preempt_is_plain_ptr_slot(s, at.root)
+                if !ok_acc { return false }
+            }
+            _ => return false
+        }
+        let ok = match s.ops[flat] {
+            .Const { .. } | .ContractBegin | .ContractEnd => true
+            .LoadPlace { dst, place } =>
+                place.projections.len() == 0
+                    && preempt_is_plain_ptr_slot(s, place.root)
+                    && preempt_reg_small_plain(s.m, mut abi, s.f, dst)
+            .SliceLen { place, .. } => preempt_is_ssa_slice_place(s.fe, place)
+            .Copy { dst, .. } => preempt_reg_small_plain(s.m, mut abi, s.f, dst)
+            .Binary { op: bo, .. } => is_pure_scalar_binary(bo)
+            _ => false
+        }
+        if !ok { return false }
+    }
+    let defs: Vec<u32> = []
+    let reads: Vec<u32> = []
+    let slots: Vec<u32> = []
+    for oi in 0..s.ops.len() {
+        defs.clear(); reads.clear(); slots.clear()
+        home_push_operands(s.ops[oi], mut defs, mut reads, mut slots)
+        if reads.contains(cond) { return false }
+    }
+    for b in 0..s.f.blocks.len() {
+        for inst in s.f.blocks[b].insts {
+            if inst.ownership is .Some(oo) && preempt_own_reads_reg(oo, cond) { return false }
+        }
+        if b == h { continue }
+        match s.f.blocks[b].term {
+            .Branch { cond: c2, .. } => if c2 == cond { return false }
+            .Switch { discr, .. } => if discr == cond { return false }
+            .Return { value, .. } => if value == cond { return false }
+            _ => ()
+        }
+    }
+    true
+}
+
+/// Matches a canonical strict-`<` counted loop on a verified single-entry, single-latch, innermost
+/// natural loop at `h` (with sole latch `latch`).
+priv fn preempt_match_counted(
+    s: PreemptScanContext, body: buf<bool>, h: u64, latch: u64,
+) -> Option<PreemptCounted> {
+    if latch == h || !(s.f.blocks[latch].term is .Jump { target } && target.to_u64() == h) {
+        return .None
+    }
+    let .Branch { cond, then_bb, else_bb, .. } = s.f.blocks[h].term else { return .None }
+    let tb = then_bb.to_u64()
+    let eb = else_bb.to_u64()
+    if tb >= s.f.blocks.len() || eb >= s.f.blocks.len() || !body.get(tb) || body.get(eb) {
+        return .None
+    }
+    let .Some(cmp_flat) = preempt_def_flat_in_block(s, h, cond) else { return .None }
+    let .Binary { operand_ty, op: .Lt, lhs, rhs, .. } = s.ops[cmp_flat] else { return .None }
+    let .Some(sc) = preempt_int_scalar(s.m, operand_ty) else { return .None }
+    let .Some(lf) = preempt_def_flat_in_block(s, h, lhs) else { return .None }
+    if lf >= cmp_flat { return .None }
+    let .Some(iv_slot) = whole_load(.Some(s.ops[lf].clone())) else { return .None }
+    if !preempt_is_plain_ptr_slot(s, iv_slot) { return .None }
+    if !(preempt_int_scalar(s.m, s.f.slots[iv_slot.to_u64()].ty) is .Some(isc) && isc == sc) {
+        return .None
+    }
+    let .Some(bound) = preempt_match_bound(s, body, h, iv_slot, sc, rhs) else { return .None }
+    let .Some((step, wrap)) = preempt_match_step(s, body, h, tb, latch, iv_slot, sc) else {
+        return .None
+    }
+    let parked: Option<u64> = if !is_signed_int(sc) {
+        match bound {
+            .Const { bits } => .Some(bits & preempt_mask_u(bit_width(sc)))
+            .Slot { slot } => preempt_parked_uconst(s, sc, slot)
+            .SliceLen { .. } => .None
+        }
+    } else { .None }
+    let eff_bound = match parked { .Some(bits) => PreemptBound.Const { bits }, .None => bound }
+    if !preempt_step_wrap_safe(sc, step, wrap, eff_bound) { return .None }
+    let const_trips: Option<u64> = match parked {
+        .Some(b) => .Some(if b == 0 { 0 } else { (b - 1) / step + 1 })
+        .None => if bit_width(sc) == 8 { .Some(255) } else { .None }
+    }
+    .Some(PreemptCounted {
+        exit_bb: else_bb, cmp_flat, cmp_dst: cond, cmp_lhs: lhs,
+        iv_slot, scalar: sc, step, bound: eff_bound, const_trips,
+    })
+}
+
+/// Whether `header` conflicts with an existing `LoopIdiom`, `CowHoist`, or `TriOuterTrim`.
+priv fn preempt_header_claimed(header: u32, cmp_flat: u64, inp: PreemptPlanInputs) -> bool {
+    for i in 0..inp.loop_idioms.len() {
+        let idm = inp.loop_idioms[i]
+        if idm.header == header || idm.exit_bb == header || idm.body.contains(header) {
+            return true
+        }
+    }
+    for i in 0..inp.cow_hoists.len() {
+        let ch = inp.cow_hoists[i]
+        if ch.header == header || ch.exit_bb == header { return true }
+    }
+    find_tri_outer_trim(inp.tri_trims, cmp_flat) is .Some(_)
+}
+
+/// Builds a conservative `K = 1` `Direct` fallback plan for non-identity block IDs or oversized
+/// functions so neither nested early exits nor unchecked irreducible loops bypass the poll bound.
+priv fn preempt_fallback_plan(
+    f: BirFunction, edges: Vec<Backedge>, kind: PreemptFallback, tre: PreemptTre,
+) -> PreemptPlan {
+    let nb = f.blocks.len()
+    let latches: Vec<PreemptLatch> = Vec.filled(nb, PreemptLatch.None)
+    let any = false
+    if kind is .NonIdentity {
+        for b in 0..nb {
+            if term_branches_back(f.blocks[b].term, f.blocks[b].id) {
+                latches[b] = .Direct
+                any = true
+            }
+        }
+    } else {
+        for ed in edges {
+            let lu = ed.latch.to_u64()
+            if lu < nb { latches[lu] = .Direct; any = true }
+        }
+    }
+    let tre_latch = if tre is .On { any = true; PreemptLatch.Direct } else { PreemptLatch.None }
+    PreemptPlan {
+        checked: !(kind is .NonIdentity),
+        active: any,
+        needs_root: any,
+        tre_latch,
+        latches,
+        edges: edges.clone(),
+    }
+}
+
+/// Classifies every block of `c.f` as O(1) and strip-mine-compatible in one linear pass.
+priv fn preempt_scan_blocks(
+    m: BirModule, mut abi: AbiMemo, c: FnCtx, fe: FnEmitter, ops: Vec<BirOp>, start: buf<u64>,
+    inp: PreemptPlanInputs,
+) -> (buf<bool>, buf<bool>, bool) {
+    let f = c.f
+    let nb = f.blocks.len()
+    // Union-derived writable slices and `UnionFnCap` refs can emit runtime-length `PostFreeze`
+    // loops (`fzsl_hdr_`) after even read-only calls; treat calls as non-O(1) when any exist.
+    let has_union_prov = fe.union_fn_caps.len() != 0 || fe.union_fn_reg_caps.len() != 0
+        || fe.union_fn_slot_caps.len() != 0 || fe.union_slice_regs.len() != 0
+        || fe.union_slice_slots.len() != 0
+    let call_policy: PreemptCallPolicy = if has_union_prov { .NoCalls } else { .AllowO1Callees }
+    let block_o1 = std.buf.filled(nb, true)
+    let block_strip_ok = std.buf.filled(nb, true)
+    let all_o1 = true
+    for b in 0..nb {
+        let blk = f.blocks[b]
+        let ni = blk.insts.len()
+        if c.ownership.blocks[b].insts.len() != ni {
+            block_o1.set(b, false); block_strip_ok.set(b, false); all_o1 = false; continue
+        }
+        let ok = for r in c.ownership.blocks[b].dead_on_entry {
+            if preempt_reg_may_drop(m, mut abi, f, c.ownership, r) { break false }
+        } else { true }
+        let sok = !(blk.term is .Switch { .. })
+        let base = start.get(b)
+        for j in 0..ni {
+            if inp.tre.active && b == inp.tre.block_idx && j == inp.tre.call_inst_j { continue }
+            let flat = base + j
+            let op = ops[flat]
+            let inst = blk.insts[j]
+            if ok {
+                let push: PreemptPush = if is_nofull_push(inp.nofull_pushes, flat) { .NoFull }
+                    else { .MayGrow }
+                let oi = c.ownership.blocks[b].insts[j]
+                if !preempt_own_is_o1(m, mut abi, f, c.ownership, op, inst.ownership, oi, .Some(c))
+                    || !preempt_core_op_is_o1(
+                        m, mut abi, f, c.ownership, op, inst.ownership,
+                        .Some(c), push, call_policy,
+                    )
+                {
+                    ok = false
+                }
+            }
+            if sok && preempt_op_blocks_strip(op) { sok = false }
+        }
+        block_o1.set(b, ok)
+        block_strip_ok.set(b, ok && sok)
+        if !ok { all_o1 = false }
+    }
+    // Loop-idiom prechecks replace a loop with a runtime-length `memcpy`/swap fast path that
+    // bypasses the inner latch; mark their headers non-O(1) so enclosing loops poll at `K = 1`.
+    for i in 0..inp.loop_idioms.len() {
+        let hu = inp.loop_idioms[i].header.to_u64()
+        if hu < nb { block_o1.set(hu, false); block_strip_ok.set(hu, false); all_o1 = false }
+    }
+    (block_o1, block_strip_ok, all_o1)
+}
+
+/// Plans cooperative preemption safepoints for an already-eligible function `c.f`.
+priv fn plan_preempt(
+    m: BirModule, mut abi: AbiMemo, c: FnCtx, fe: FnEmitter,
+    ops: Vec<BirOp>, blocks: Vec<DebugBlock>, inp: PreemptPlanInputs,
+) -> PreemptPlan {
+    let f = c.f
+    let nb = f.blocks.len()
+    let tre_mode: PreemptTre = if inp.tre.active { .On } else { .Off }
+    let identity_ids = for b in 0..nb {
+        if f.blocks[b].id.to_u64() != b { break false }
+    } else { true }
+    if !identity_ids || c.ownership.blocks.len() != nb {
+        return preempt_fallback_plan(f, [], .NonIdentity, tre_mode)
+    }
+    let edges = backedges(blocks)
+    if edges.len() == 0 && !inp.tre.active { return PreemptPlan { checked: true } }
+    let (h_counts, h_latches) = group_backedges_by_header(nb, edges)
+    let n_loops: u64 = 0
+    for h in 0..nb { if h_counts.get(h) < h_counts.get(h + 1) { n_loops += 1 } }
+    if nb > PREEMPT_MAX_PLAN_BLOCKS || n_loops > PREEMPT_MAX_PLAN_LOOPS
+        || (n_loops > 0 && (nb > PREEMPT_MAX_PLAN_WORK / n_loops
+            || ops.len() > PREEMPT_MAX_PLAN_INST_WORK / n_loops))
+    {
+        return preempt_fallback_plan(f, edges, .Direct, tre_mode)
+    }
+    let start = block_starts(f)
+    let (block_o1, block_strip_ok, all_o1) =
+        preempt_scan_blocks(m, mut abi, c, fe, ops, start, inp)
+    let (pred_off, pred_from) = build_pred_csr(blocks)
+    let plain_local = plain_scalar_slots(f, ops, .LocalOrTemp)
+    let plain_param = plain_scalar_slots(f, ops, .Param)
+    let sctx = PreemptScanContext { m, fe, f, ops, start, plain_local, plain_param }
+    let loops: Vec<PreemptLoopInfo> = Vec.with_capacity(n_loops)
+    let has_irred = false
+    for h in 0..nb {
+        let e0 = h_counts.get(h)
+        let e1 = h_counts.get(h + 1)
+        if e0 == e1 { continue }
+        let ls: Vec<u32> = [h_latches.get(k) for k in e0..e1]
+        let body = loop_body_with_preds(nb, pred_off, pred_from, h.to_u32(), ls)
+        // `h != 0` dominates every reachable latch iff backward BFS stopping at `h` misses `0`.
+        let is_nat = h == 0 || !body.get(0)
+        if !is_nat { has_irred = true }
+        let bcount: u64 = 0; let bops: u64 = 0
+        let lo1 = true; let lsok = true; let early = false
+        for b in 0..nb {
+            if !body.get(b) { continue }
+            bcount += 1; bops += f.blocks[b].insts.len()
+            if !block_o1.get(b) { lo1 = false }
+            if !block_strip_ok.get(b) { lsok = false }
+            if b != h {
+                match f.blocks[b].term {
+                    .Return { .. } => early = true
+                    .Trap { .. } | .Interrupt { .. } => ()
+                    _ => for dst in blocks[b].edges {
+                        let du = dst.to_u64()
+                        if du >= nb || (!body.get(du)
+                            && !(f.blocks[du].term is .Trap { .. } | .Interrupt { .. }))
+                        { early = true; break }
+                    }
+                }
+            }
+        }
+        let single_inner = is_nat && ls.len() == 1
+            && tri_verify_single_entry_loop(blocks, pred_off, pred_from, h, ls[0].to_u64(), body)
+            && tri_verify_inner_acyclic(blocks, h, body, bcount)
+        let counted: Option<PreemptCounted> = if single_inner && lo1 {
+            preempt_match_counted(sctx, body, h, ls[0].to_u64())
+        } else { .None }
+        loops.push(PreemptLoopInfo {
+            header: h.to_u32(), latches: move ls, body: move body, body_ops: bops,
+            is_natural: is_nat, o1: lo1, strip_ops_ok: lsok, has_early_exit: early,
+            nested: inp.tre.active, counted, skipped: false, skipped_work: 0,
+        })
+    }
+    let nl = loops.len()
+    for i in 0..nl {
+        if loops[i].nested { continue }
+        let hi = loops[i].header.to_u64()
+        for j in 0..nl {
+            if i != j && loops[j].body.get(hi) { loops[i].nested = true; break }
+        }
+    }
+    // Phase 1: skip all loops when every loop is top-level and their sum is `<= 16,384`; otherwise
+    // cap total skipped iterations across the function at 127 (order-independent `<= 16,384`).
+    let skipped_headers = Set.new<u32>()
+    let skipped_inner = Set.new<u32>()
+    if !has_irred && !inp.tre.active {
+        let all_sum: u64 = 0
+        let skip_all = for i in 0..nl {
+            if loops[i].nested { break false }
+            let .Some(cnt) = loops[i].counted else { break false }
+            let .Some(trips) = cnt.const_trips else { break false }
+            if trips > PREEMPT_MAX_SKIP_ALL - all_sum { break false }
+            all_sum += trips
+        } else { true }
+        let shared_skipped: u64 = 0
+        for i in 0..nl {
+            if skip_all {
+                loops[i].skipped = true
+            } else if loops[i].counted is .Some(cnt) && cnt.const_trips is .Some(trips)
+                && trips <= PREEMPT_MAX_SKIP_SHARED - shared_skipped
+            {
+                shared_skipped += trips
+                loops[i].skipped = true
+                if loops[i].nested {
+                    let hi = loops[i].header.to_u64()
+                    for j in 0..nl {
+                        if i != j && loops[j].body.get(hi) { loops[j].skipped_work += trips }
+                    }
+                }
+            }
+            if loops[i].skipped {
+                let h = loops[i].header
+                let _ = skipped_headers.insert(h)
+                for b in 0..nb {
+                    if loops[i].body.get(b) && b != h.to_u64() {
+                        let _ = skipped_inner.insert(b.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    let n_unskipped: u64 = 0
+    for i in 0..nl { if !loops[i].skipped { n_unskipped += 1 } }
+    // Phase 2a: strip-mine canonical O(1) counted loops (innermost, pre-charged when `Budgeted`).
+    let strips: Vec<PreemptStrip> = []
+    let is_strip: Vec<bool> = Vec.filled(nl, false)
+    let latches: Vec<PreemptLatch> = Vec.filled(nb, PreemptLatch.None)
+    let needs_budget = false
+    let needs_root = false
+    let active = false
+    for i in 0..nl {
+        if loops[i].skipped { continue }
+        let h = loops[i].header
+        if !inp.tre.active && !f.cold && !has_irred && loops[i].strip_ops_ok
+            && loops[i].body_ops <= PREEMPT_MAX_STRIP_OPS
+            && (!loops[i].nested || !loops[i].has_early_exit)
+            && loops[i].counted is .Some(cnt)
+        {
+            let bw = bit_width(cnt.scalar)
+            if bw >= 16 && bw <= 64 && cnt.step <= PREEMPT_CHUNK
+                && !preempt_header_claimed(h, cnt.cmp_flat, inp)
+            {
+                let budgeted = loops[i].nested || n_unskipped > 1
+                let k = if budgeted { PREEMPT_CHUNK / cnt.step }
+                    else { std.num.min(PREEMPT_CHUNK, preempt_max_s(bw) / cnt.step) }
+                if k >= 2 && preempt_header_strippable(
+                    sctx, mut abi, c.ownership, h.to_u64(), cnt.cmp_flat, cnt.cmp_dst,
+                ) {
+                    let nest: PreemptNest = if budgeted { .Budgeted } else { .Standalone }
+                    if nest is .Budgeted { needs_budget = true }
+                    strips.push(PreemptStrip {
+                        header: h, latch: loops[i].latches[0], exit_bb: cnt.exit_bb,
+                        cmp_flat: cnt.cmp_flat, cmp_dst: cnt.cmp_dst, cmp_lhs: cnt.cmp_lhs,
+                        iv_slot: cnt.iv_slot, scalar: cnt.scalar, span: k * cnt.step,
+                        bound: cnt.bound, nest,
+                    })
+                    is_strip[i] = true
+                    active = true
+                }
+            }
+        }
+    }
+    // Phase 2b: assign `Countdown` or `Direct` (`K = 1`) to remaining loops. Each `Countdown`
+    // latch also charges 1 per nested unskipped non-strip loop to cover an early-exit iteration
+    // that returns to the enclosing loop without traversing the inner latch.
+    for i in 0..nl {
+        if loops[i].skipped || is_strip[i] { continue }
+        let act = if !has_irred && loops[i].o1 && loops[i].is_natural {
+            let extra: u64 = 0
+            for j in 0..nl {
+                if j != i && !loops[j].skipped && !is_strip[j]
+                    && loops[i].body.get(loops[j].header.to_u64())
+                {
+                    extra += 1
+                }
+            }
+            needs_budget = true
+            PreemptLatch.Countdown { cost: (1 + loops[i].skipped_work + extra).to_u32() }
+        } else {
+            needs_root = true
+            PreemptLatch.Direct
+        }
+        for l in loops[i].latches {
+            let lu = l.to_u64()
+            latches[lu] = preempt_latch_join(latches[lu], act)
+        }
+        active = true
+    }
+    let tre_latch: PreemptLatch = if inp.tre.active {
+        active = true
+        if !has_irred && all_o1 {
+            needs_budget = true
+            .Countdown { cost: (1 + nl).to_u32() }
+        } else {
+            needs_root = true
+            .Direct
+        }
+    } else { .None }
+    PreemptPlan {
+        checked: true, active, needs_budget, needs_root, tre_latch, latches,
+        strips, skipped_headers, skipped_inner, edges,
+    }
+}
+
+/// Whether `header` is the latch of any DFS backedge in `edges` (or, for non-identity block IDs,
+/// branches backward), so a synthesized `loop_pre_`/`cow_pre_` exit must not skip its poll.
+priv fn preempt_header_is_latch(f: BirFunction, edges: Vec<Backedge>, header: u32) -> bool {
+    let hu = header.to_u64()
+    if hu < f.blocks.len() && f.blocks[hu].id == header {
+        for ed in edges { if ed.latch == header { return true } }
+        return false
+    }
+    true
+}
+
+/// Returns `true` iff jump-threading `jt` introduces no new DFS backedge and does not rewrite or
+/// enter the interior of any skipped loop.
+priv fn preempt_jt_safe(f: BirFunction, jt: JumpThreadPlan, plan: PreemptPlan) -> bool {
+    if !jt.active || !plan.checked { return true }
+    let nb = f.blocks.len()
+    let post: Vec<DebugBlock> = Vec.with_capacity(nb)
+    for b in 0..nb {
+        let orig = f.blocks[b].term
+        if jt.edge_start[b] < jt.edge_end[b] {
+            let bu = b.to_u32()
+            if plan.skipped_headers.contains(bu) || plan.skipped_inner.contains(bu) { return false }
+            let rw = jt_rewrite_term(jt, b, orig)
+            let succs = successors(rw)
+            if plan.skipped_inner.len() > 0 {
+                let old_s = successors(orig)
+                for s in succs {
+                    if plan.skipped_inner.contains(s) && !old_s.contains(s) { return false }
+                }
+            }
+            let is_br = rw is .Jump { .. } | .Branch { .. }
+            post.push(DebugBlock { edges: move succs, branch: is_br, loop_line: 0 })
+        } else {
+            let is_br = orig is .Jump { .. } | .Branch { .. }
+            post.push(DebugBlock { edges: successors(orig), branch: is_br, loop_line: 0 })
+        }
+    }
+    for pe in backedges(post) {
+        let known = for oe in plan.edges {
+            if oe.header == pe.header && oe.latch == pe.latch { break true }
+        } else { false }
+        if !known { return false }
+    }
+    true
+}

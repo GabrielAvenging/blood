@@ -3254,12 +3254,28 @@ priv fn pool_slot_stats_addr(page: u64, slot: u64) -> u64 {
     }
 }
 
-/// Clears `slot`'s pending preemption flag without dirtying an already-zero cache line.
+/// Arms the `ST_PREEMPT` word at `flag_a` (`0 -> 1`) and increments [[ROOT_PREEMPT_ARMED]] before
+/// publishing it. The `AcqRel` swap pairs with [[pool_preempt_clear_at]] so the matching decrement
+/// always happens-after this increment and the count can never underflow.
 @inline
-@overflow(wrap)
-priv fn pool_preempt_clear_slot(st_a: u64) {
-    if std.rt.atomic_load_at<u64>(st_a + ST_PREEMPT, std.sync.Ordering.Relaxed) != 0u64 {
-        std.rt.atomic_store_at<u64>(st_a + ST_PREEMPT, 0u64, std.sync.Ordering.Release)
+priv fn pool_preempt_arm_at(flag_a: u64) {
+    if std.rt.atomic_load_at<u64>(flag_a, .Relaxed) == 0u64 {
+        let armed_a: u64 = root_at(ROOT_PREEMPT_ARMED)
+        let _ = std.rt.atomic_fetch_add_at<u32>(armed_a, 1u32, .Relaxed)
+        if std.rt.atomic_swap_at<u64>(flag_a, 1u64, .AcqRel) != 0u64 {
+            let _ = std.rt.atomic_fetch_sub_at<u32>(armed_a, 1u32, .Relaxed)
+        }
+    }
+}
+
+/// Clears the `ST_PREEMPT` word at `flag_a` without dirtying an already-zero cache line,
+/// decrementing [[ROOT_PREEMPT_ARMED]] once on the winning `1 -> 0` transition.
+@inline
+priv fn pool_preempt_clear_at(flag_a: u64) {
+    if std.rt.atomic_load_at<u64>(flag_a, .Relaxed) != 0u64 {
+        if std.rt.atomic_swap_at<u64>(flag_a, 0u64, .AcqRel) != 0u64 {
+            let _ = std.rt.atomic_fetch_sub_at<u32>(root_at(ROOT_PREEMPT_ARMED), 1u32, .Release)
+        }
     }
 }
 
@@ -3274,7 +3290,7 @@ priv fn pool_preempt_bind(page: u64, slot: u64, clear_flag: bool) {
     if pool_page_is_live(page) {
         let st_a: u64 = pool_slot_stats_addr(page, slot);
         if st_a != 0u64 {
-            if clear_flag { pool_preempt_clear_slot(st_a) }
+            if clear_flag { pool_preempt_clear_at(st_a + ST_PREEMPT) }
             tls_set(TLS_PREEMPT_PTR, st_a + ST_PREEMPT);
             return ()
         }
@@ -3290,7 +3306,11 @@ priv fn pool_preempt_unbind() {
     if std.os.target_os() == 3u8 { return () }
     if std.perf.steps() == 0u64 && rt_tls_has_ext512() {
         let pp: u64 = tls_get(TLS_PREEMPT_PTR);
-        if pp != 0u64 { pool_preempt_clear_slot(pp) }
+        if pp != 0u64 {
+            // Pairs with the post-arm `SeqCst` fence in `pool_preempt_scan` on slot retirement.
+            std.sync.fence(.SeqCst)
+            pool_preempt_clear_at(pp)
+        }
         tls_set(TLS_PREEMPT_PTR, 0u64)
     }
     let fl: u64 = tls_get(TLS_FLAGS);
@@ -3314,13 +3334,13 @@ priv fn pool_preempt_scan(page: u64, now_ns: u64, queued: bool) {
         if st_a == 0u64 { continue }
         if !queued || !pool_slot_chunk_ready(page, s) || !pool_slot_holds_p(page, s) {
             if pool_ld(st_a + ST_PREEMPT_SINCE_NS) != 0u64 { pool_st(st_a + ST_PREEMPT_SINCE_NS, 0u64) }
-            pool_preempt_clear_slot(st_a);
+            pool_preempt_clear_at(st_a + ST_PREEMPT)
             continue
         }
         let dq: u64 = page_deque_at(page, s);
         if (std.rt.atomic_load_at<u64>(dq + DQ_BLK_GEN, std.sync.Ordering.Acquire) & 1u64) != 0u64 {
             if pool_ld(st_a + ST_PREEMPT_SINCE_NS) != 0u64 { pool_st(st_a + ST_PREEMPT_SINCE_NS, 0u64) }
-            pool_preempt_clear_slot(st_a);
+            pool_preempt_clear_at(st_a + ST_PREEMPT)
             continue
         }
         let done: u64 = std.rt.atomic_load_at<u64>(st_a + ST_COMPLETED, std.sync.Ordering.Relaxed);
@@ -3329,18 +3349,28 @@ priv fn pool_preempt_scan(page: u64, now_ns: u64, queued: bool) {
         if done != prev_done {
             pool_st(st_a + ST_PREEMPT_LAST_DONE, done);
             pool_st(st_a + ST_PREEMPT_SINCE_NS, now_ns);
-            pool_preempt_clear_slot(st_a)
+            pool_preempt_clear_at(st_a + ST_PREEMPT)
         } else if since == 0u64 || now_ns < since {
             pool_st(st_a + ST_PREEMPT_SINCE_NS, now_ns)
         } else if (now_ns - since) >= POOL_PREEMPT_QUANTUM_NS {
             pool_st(st_a + ST_PREEMPT_SINCE_NS, now_ns);
-            std.rt.atomic_store_at<u64>(st_a + ST_PREEMPT, 1u64, std.sync.Ordering.Release)
+            let flag_a: u64 = st_a + ST_PREEMPT
+            pool_preempt_arm_at(flag_a)
+            // Dekker pair with `pool_carrier_retire_with` / `pool_worker_unregister`: if slot `s`
+            // dropped `P` or retired below `POOL_SPAWNED_OFF` before this arm published, retract it
+            // so `ROOT_PREEMPT_ARMED` cannot stay stranded non-zero on a retired slot.
+            std.sync.fence(.SeqCst)
+            let sp_now: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .SeqCst)
+            if s >= sp_now || !pool_slot_holds_p_seqcst(page, s) {
+                pool_preempt_clear_at(flag_a)
+            }
         }
     }
 }
 
 /// Bare-runtime cooperative preemption slow path called from compiler-emitted loop-backedge
-/// safepoints (`declare void @blood_rt_preempt_poll() cold noinline`).
+/// safepoints via `@__blood_rt_preempt_check` (`declare void @blood_rt_preempt_poll() cold noinline
+/// nounwind`).
 ///
 /// Yields the current OS thread in place via [[enter_blocking]] + `park_u32_timeout` +
 /// [[exit_blocking]] (never migrating the task or interleaving another task onto this stack,
@@ -3354,7 +3384,9 @@ priv fn pool_preempt_scan(page: u64, now_ns: u64, queued: bool) {
 /// up to [[POOL_PREEMPT_YIELD_NS]] of hold latency without writing TLS on the uncontended lock fast
 /// path). Only parks when [[block_token_held]] is true (passive tokens retire immediately). Because
 /// [[exit_blocking]] retakes `P` without blocking, a replacement carrier running another long job
-/// can temporarily run alongside this carrier until the next job boundary.
+/// can temporarily run alongside this carrier until the next job boundary. This is in-place
+/// P-lending bounded by the pool's OS-carrier cap, not fair M:N task switching: once every carrier
+/// slot holds a compute hog, additional queued tasks can still starve.
 @c_fn("blood_rt_preempt_poll")
 @cold
 @overflow(wrap)
@@ -3369,12 +3401,12 @@ pub fn pool_preempt_poll() {
     if !pool_page_is_real(page) || unwind_self_lock_mask(page) != 0u64 { return () }
     if (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) != 0u64 { return () }
     if tls_get(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
-        std.rt.atomic_store_at<u64>(pp, 0u64, std.sync.Ordering.Release);
+        pool_preempt_clear_at(pp)
         return ()
     }
     if tls_get(std.sync.TLS_HELD_MUTEX) != 0u64 { return () }
     if tls_get(264u64) != 0u64 { return () }
-    std.rt.atomic_store_at<u64>(pp, 0u64, std.sync.Ordering.Release);
+    pool_preempt_clear_at(pp)
     let saved_err = rt_platform_err_save()
     tls_set(TLS_FLAGS, fl | TLS_FLAG_PREEMPT_ACTIVE)
     defer {
@@ -5652,6 +5684,13 @@ priv fn pool_worker_unregister(page: u64, slot: u64, me: u64) {
         )
     }
     pool_preempt_unbind();
+    if slot < POOL_MAX_SLOTS && pool_slot_chunk_ready(page, slot) {
+        let st_a: u64 = pool_slot_stats_addr(page, slot)
+        if st_a != 0u64 {
+            std.sync.fence(.SeqCst)
+            pool_preempt_clear_at(st_a + ST_PREEMPT)
+        }
+    }
     tls_set(TLS_POOL_SLOT_PAGE, 0u64);
     tls_set(TLS_POOL_SLOT_HINT, 0u64)
 }
@@ -5749,7 +5788,7 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64) {
         if (pool_ld(self_dq + DQ_BLK_GEN) & 1u64) != 0u64 { blk_gen_invalidate(self_dq) }
         if std.os.target_os() != 3u8 && std.perf.steps() == 0u64 && rt_tls_has_ext512() {
             let pp0: u64 = tls_get(TLS_PREEMPT_PTR);
-            if pp0 != 0u64 { pool_preempt_clear_slot(pp0) }
+            if pp0 != 0u64 { pool_preempt_clear_at(pp0) }
             let fl0: u64 = tls_get(TLS_FLAGS);
             if (fl0 & TLS_FLAG_PREEMPT_ACTIVE) != 0u64 {
                 tls_set(TLS_FLAGS, fl0 & (TLS_FLAG_PREEMPT_ACTIVE ^ 0xFFFF_FFFF_FFFF_FFFFu64))

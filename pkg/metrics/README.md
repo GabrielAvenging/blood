@@ -18,7 +18,7 @@ Thread-safe Prometheus-compatible counters, gauges, histograms, labeled metric f
 
 - Metric names must match `[a-zA-Z_:][a-zA-Z0-9_:]*` (`is_valid_metric_name`, `validate_metric_name`).
 - Label names must match `[a-zA-Z_][a-zA-Z0-9_]*`, must not start with `__`, must be unique across registry constant labels, per-metric constant labels, and dynamic label names, and histograms reject `"le"`.
-- Registry registration rejects duplicate names as well as collisions with implicit histogram sample suffixes (`_bucket`, `_sum`, `_count`) in both registration orders; `unregister` releases those reservations.
+- Registry registration rejects duplicate names, collisions with implicit histogram sample suffixes (`_bucket`, `_sum`, `_count`), and collisions with counter OpenMetrics `_total` counterparts (both `hits` and `hits_total`, with `_total` stripped only when a non-empty base remains so literal `_total` reserves `_total_total`) in both registration orders; `unregister` releases those reservations.
 - Bucket helpers: `default_buckets`, `linear_buckets`, `exponential_buckets`, and `exponential_buckets_range`.
 - Exposition (`CONTENT_TYPE_PROMETHEUS = "text/plain; version=0.0.4; charset=utf-8"`):
   - Emits families sorted by metric name and labeled series sorted lexicographically by label values.

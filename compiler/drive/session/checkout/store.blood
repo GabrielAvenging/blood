@@ -19,6 +19,15 @@ struct CheckoutIndex {
     files: Vec<blood_core.ContentDigest>
 }
 
+/// Whether any upsert in `delta` carries a non-empty `default_ns` override (such as a standalone
+/// `blood run FILE.blood` script). Persisted checkout indexes and content digests do not encode
+/// `default_ns`, so incremental reuse opts out and drift checks fail closed whenever this is true.
+priv fn checkout_delta_has_default_ns(delta: blood.ingest.IngestDelta) -> bool {
+    for op in delta.ops {
+        if op is .Upsert { unit } && unit.default_ns != "" { break true }
+    } else { false }
+}
+
 priv fn checkout_unit_is_test(files: [blood.drive_core.ManifestFile], i: u64, unit: blood.ingest.SourceUnit) -> Option<bool> {
     if i >= files.len() { return .None }
     let file = files[i]
@@ -30,10 +39,11 @@ priv fn checkout_unit_is_test(files: [blood.drive_core.ManifestFile], i: u64, un
 /// authenticates backing, workspace manifest directories, package names/policies
 /// (the root package's name among them), file paths/batches/test flags, and per-file digests
 /// without coupling to `.Selection` vs `.BranchGreen` query-index layouts. It never
-/// reads `program.root`, which a discovery-cache hit leaves undecoded.
+/// reads `program.root`, which a discovery-cache hit leaves undecoded, and returns `.None`
+/// when any unit carries a non-empty `default_ns` override.
 priv fn checkout_content_digest(backing: blood_core.ContentDigest, delta: blood.ingest.IngestDelta, digests: Vec<blood_core.ContentDigest>, program: blood.drive_core.PkgProgram) -> Option<blood_core.ContentDigest> {
     let files = program.files.view_of()
-    if files.len() != delta.ops.len() { return .None }
+    if files.len() != delta.ops.len() || checkout_delta_has_default_ns(delta) { return .None }
     let bytes: Vec<u8> = []
     bind.Pack.pack(backing, mut bytes.items)
     bind.Pack.pack(program.member_dirs, mut bytes.items)
@@ -47,11 +57,13 @@ priv fn checkout_content_digest(backing: blood_core.ContentDigest, delta: blood.
         bind.Pack.pack(is_test, mut bytes.items)
     }
     bind.Pack.pack(digests, mut bytes.items)
-    .Some(blood_core.digest("b2.drive.checkout-content.v5", bytes))
+    .Some(blood_core.digest("b2.drive.checkout-content.v6", bytes))
 }
 
+/// Build the `CheckoutIndex` for `delta`, or `.None` when files mismatch or any unit carries a
+/// non-empty `default_ns` override (not encoded in `CheckoutUnit`).
 priv fn checkout_index(backing: blood_core.ContentDigest, delta: blood.ingest.IngestDelta, digests: Vec<blood_core.ContentDigest>, files: [blood.drive_core.ManifestFile], names: Map<blood.PackageId, str>, request: blood.query.QueryRequest, cmd: Command, root: str) -> Option<CheckoutIndex> {
-    if files.len() != delta.ops.len() { return .None }
+    if files.len() != delta.ops.len() || checkout_delta_has_default_ns(delta) { return .None }
     let bytes: Vec<u8> = []
     if request.index is .Selection {
         let .Build { entry, .. } = cmd else { return .None }
@@ -68,7 +80,7 @@ priv fn checkout_index(backing: blood_core.ContentDigest, delta: blood.ingest.In
     }
     for meta in delta.pkgs { bind.Pack.pack(names.get_cloned(meta.id), mut bytes.items) }
     bind.Pack.pack(delta.pkgs, mut bytes.items)
-    let policy = blood_core.digest("b2.drive.checkout-policy.v2", bytes)
+    let policy = blood_core.digest("b2.drive.checkout-policy.v3", bytes)
     let units: Vec<CheckoutUnit> = Vec.with_capacity<CheckoutUnit>(delta.ops.len())
     for i in 0..delta.ops.len() {
         let .Upsert { unit } = delta.ops[i] else { return .None }
@@ -101,14 +113,14 @@ priv fn checkout_alignment(old: CheckoutIndex, now: CheckoutIndex) -> Option<Vec
     .Some(kept)
 }
 
-priv const SITES_DOMAIN: str = "b2.drive.sites.v5"
+priv const SITES_DOMAIN: str = "b2.drive.sites.v6"
 /// Leading slack before the packed body in `save_checkout_in`: `ContentDigest` (4 varint `u64`s,
 /// <= 40 bytes) plus `body_len` (<= 10 bytes) fits in <= 50 bytes, so the outer `(digest, body)`
 /// envelope is patched in place without copying `body`.
 priv const SITES_ENVELOPE_PAD: u64 = 64u64
 /// Minimum packed wire bytes per `(DefName, UnitSource)` entry: `DefName` has 3 strings (>= 3) and
-/// `UnitSource` has 3 strings, a `u32`, and a `Vec` (>= 5).
-priv const SITES_SOURCE_MIN_WIRE_BYTES: u64 = 8u64
+/// `UnitSource` has 3 strings, two `u32`s, and five vectors (>= 10).
+priv const SITES_SOURCE_MIN_WIRE_BYTES: u64 = 13u64
 /// Absolute initial entry reservation ceiling when unpacking `CheckoutState.sources`: fits a
 /// large checkout (~100k–262k entries, ~46 MiB inline storage) in one allocation while bounding
 /// pre-validation allocation on a digest-valid malformed file (larger valid maps still grow).
@@ -176,7 +188,7 @@ priv fn sites_unpack_sources(body: [u8], mut r: bind.Reader) -> Map<blood_core.D
 }
 
 /// The observed checkout index recorded in the accepted `sites` file, when `held` names it.
-/// Verifies the full-file `b2.drive.sites.v5` digest and exact outer body length via
+/// Verifies the full-file `b2.drive.sites.v6` digest and exact outer body length via
 /// `sites_read_verified`, then decodes only the leading `observed` field without decoding
 /// `request` or the `sources` map.
 priv fn qv2_checkout_observed(dir: str, held: blood_core.ContentDigest) -> Option<CheckoutIndex> needs { std.sys.Fs } {
@@ -236,16 +248,17 @@ fn save_staged_checkout(db: str, pin: blood.query.CacheStamp, digest: blood_core
         return CheckoutWrite { miss: .Some("${f.path}: ${bytes.len()} bytes exceeds ${f.limit}") }
     }
     try { std.sys.Fs.write_durable(f.path, bytes.view_of(), mode)? } catch {
-        err => return CheckoutWrite { miss: .Some("${f.path}: ${err.kind.message()}") }
+        err => return CheckoutWrite { miss: .Some(blood.drive_core.io_error_text(err, f.path)) }
     }
     CheckoutWrite { written: bytes.len() }
 }
 
 priv fn lock_staged_checkout(db: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(staged_checkout_lock_path(db), .ReadWriteCreateNoFollow)?
+    let lock_path = staged_checkout_lock_path(db)
+    let fd = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
     {
         errdefer std.sys.close_quiet(move fd)
-        std.sys.Fs.lock(fd, .Exclusive)?
+        try { std.sys.Fs.lock(fd, .Exclusive)? } catch { err => fail err.with_path(lock_path) }
     }
     move fd
 }
@@ -294,12 +307,12 @@ fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: bloo
         std.sys.Fs.make_dir_all(db)?
         lock_staged_checkout(db)?
     } catch {
-        std.sys.IoError { kind, path } => return .Some("$path: ${kind.message()}")
+        err => return .Some(blood.drive_core.io_error_text(err, db))
     }
     defer std.sys.close_quiet(move lock)
     let lock_path = staged_checkout_lock_path(db)
     let lock_id = try {
-        let st = std.sys.Fs.stat_fd(lock)?
+        let st = try { std.sys.Fs.stat_fd(lock)? } catch { err => fail err.with_path(lock_path) }
         if !(st.kind is std.sys.FileKind.File) {
             fail std.sys.io(std.sys.IoKind.Invalid, lock_path)
         }
@@ -319,12 +332,12 @@ fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: bloo
         }
         fid
     } catch {
-        std.sys.IoError { kind, path } => return .Some("$path: ${kind.message()}")
+        err => return .Some(blood.drive_core.io_error_text(err, lock_path))
     }
     let current = try {
         owner.owner().generation.value == 0 && owner.current_on_disk()?
     } catch {
-        std.sys.IoError { kind, path } => return .Some("$path: ${kind.message()}")
+        std.sys.IoError { kind, path } => return .Some(blood.drive_core.io_error_text(std.sys.io(kind, path), db))
         blood.store_v2.DiskFault.Superseded => false
         blood.store_v2.DiskFault.Corrupt => return .Some(qv2_query_fault_text(.Source(.Corrupt)))
         blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit | blood.store_v2.DiskFault.Unavailable => return .Some(qv2_query_fault_text(.Unavailable))
@@ -345,7 +358,7 @@ fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: bloo
         owner.publish_nested(lock_id, mut cuts)?
         .None
     } catch {
-        std.sys.IoError { kind, path } => .Some(("$path: ${kind.message()}", false))
+        std.sys.IoError { kind, path } => .Some((blood.drive_core.io_error_text(std.sys.io(kind, path), db), false))
         blood.store_v2.DiskFault.Superseded => .Some((qv2_query_fault_text(.Source(.Superseded)), true))
         blood.store_v2.DiskFault.Corrupt => .Some((qv2_query_fault_text(.Source(.Corrupt)), false))
         blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit | blood.store_v2.DiskFault.Unavailable => .Some((qv2_query_fault_text(.Unavailable), false))
@@ -391,6 +404,7 @@ priv fn qv2_read_matching_seal(dir: str, pin: blood.query.CacheStamp) -> Option<
 }
 
 priv fn qv2_seal_checkout_differs(dir: str, seal: blood.query.QueryIndex, lib: QueryStd, capture: QueryCapture, program: blood.drive_core.PkgProgram, request: blood.query.QueryRequest, cmd: Command, root: str) -> bool needs { std.sys.Fs } {
+    if checkout_delta_has_default_ns(capture.delta) { return true }
     let .Some(held) = seal.checkout else { return false }
     let probe = blood.query.QueryRequest { index: .BranchGreen, ..request.clone() }
     probe.parameters.insert(blood.query.close_target_key(), blood_core.packed(blood.query.CloseTarget { triple: blood.drive_core.host_target_triple() }))
@@ -790,12 +804,18 @@ fn save_checkout(dir: str, observed: CheckoutIndex, request: blood.emit.SourceRe
     save_checkout_in(dir, .Accepted, observed, request, image, sites)
 }
 
-/// A verb whose bare workspace scope may skip mounted `.Std` packages: a bare check and a fully
-/// checked load check project packages alone when a standard-library store is mounted upstream,
-/// while a local workspace `std/` stays in the proof. Explicit paths can still select `std/`.
+/// A verb that accepts a bare workspace check or fully checked load without explicit targets.
+/// See `qv2_skips_mounted_std` for the verbs whose `qv2_scope` skips mounted `.Std` packages.
 fn qv2_bare_accept(cmd: Command) -> bool {
     if cmd is .Load { mode, .. } { return mode is .Full }
     cmd is .Check { names, .. } && names.len() == 0
+}
+
+/// A verb whose `qv2_scope` may skip mounted `.Std` packages when a standard-library store is
+/// mounted upstream: `qv2_bare_accept`, plus `bench` (which never accepts or seals a checkout).
+/// A local workspace `std/` stays in the proof, and explicit paths can still select `std/`.
+priv fn qv2_skips_mounted_std(cmd: Command) -> bool {
+    qv2_bare_accept(cmd) || cmd is .Bench { .. }
 }
 
 /// A verb whose accepted head must carry its complete name table and seal the workspace checkout:

@@ -2,7 +2,7 @@
 namespace arrow
 
 /// Maximum nested type depth allowed during schema construction and IPC decoding.
-pub const MAX_NESTING_DEPTH: u64 = 64u64
+pub const MAX_NESTING_DEPTH: u64 = 64
 
 @derive(Copy, Eq, Hash, Show)
 pub enum TimeUnit {
@@ -167,49 +167,414 @@ pub fn DictKeyType.byte_width(k: DictKeyType) -> u64 {
     }
 }
 
-/// Validate a `DataType`'s structural invariants (precision/scale, unit widths, nesting depth).
-pub fn DataType.validate(dt: DataType, depth: u64) fails { Error } {
+@derive(Copy)
+priv struct PathNode {
+    priv parent: Option<u64>
+    priv step: u64
+}
+
+@derive(Copy)
+priv struct SchemaDictRef {
+    priv id: i64
+    priv col_idx: u64
+    priv path_node: Option<u64>
+    priv desc_start: u64
+    priv has_auto_desc: bool
+}
+
+@derive(Copy)
+priv enum ValidateMode {
+    StructureOnly
+    CollectDicts
+}
+
+priv struct SchemaDictIndex {
+    priv nodes: Vec<PathNode>
+    priv refs: Vec<SchemaDictRef>
+}
+
+priv struct DictWalk {
+    priv mode: ValidateMode
+    priv col_idx: u64 = 0
+    priv next_auto_id: i64 = 0
+    priv cur_path: [u64; 64] = [0; 64]
+    priv cur_depth: u64 = 0
+    priv committed_depth: u64 = 0
+    priv cur_node: Option<u64> = .None
+    priv nodes: Vec<PathNode> = []
+    priv refs: Vec<SchemaDictRef> = []
+}
+
+/// Unwind a parent-linked dictionary path into the tail of `buf`, returning its start index.
+priv fn unwind_dict_path(nodes: [PathNode], head: Option<u64>, mut buf: [u64]) -> u64 fails { Error } {
+    let start = buf.len()
+    let cur: Option<u64> = head
+    while cur is .Some(idx) {
+        if start == 0 { fail .DepthLimit }
+        if idx >= nodes.len() { fail .OutOfBounds }
+        start -= 1
+        buf[start] = nodes[idx].step
+        cur = nodes[idx].parent
+    }
+    start
+}
+
+/// Resolve a dictionary field's IPC dictionary ID in post-order (shared by `Schema.validate` and `encode_field_fb`).
+priv fn resolve_dict_id(dict_id: Option<i64>, mut next_auto_id: i64) -> i64 {
+    match dict_id {
+        .Some(explicit) => explicit
+        .None => {
+            let assigned: i64 = next_auto_id
+            next_auto_id += 1i64
+            assigned
+        }
+    }
+}
+
+priv fn DataType.with_field_at<R>(
+    dt: DataType,
+    path: [u64],
+    pos: u64,
+    visit: Field -> R from {},
+) -> R from {} fails { Error } requires pos < path.len() {
+    match dt {
+        .Dictionary { value_type, .. } => value_type.view().with_field_at<R>(path, pos, visit)?
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+            item.view().with_field_at<R>(path, pos + 1u64, visit)?
+        }
+        .Struct { fields } => {
+            let step: u64 = path[pos]
+            if step >= fields.len() { fail .OutOfBounds }
+            fields[step].with_field_at<R>(path, pos + 1u64, visit)?
+        }
+        _ => fail .TypeMismatch
+    }
+}
+
+priv fn Field.with_field_at<R>(
+    f: Field,
+    path: [u64],
+    pos: u64,
+    visit: Field -> R from {},
+) -> R from {} fails { Error } {
+    if pos >= path.len() {
+        return visit(f)
+    }
+    f.data_type.with_field_at<R>(path, pos, visit)?
+}
+
+priv fn with_dict_value_type_at<R>(
+    s: Schema,
+    nodes: [PathNode],
+    dr: SchemaDictRef,
+    visit: DataType -> R from {},
+) -> R from {} fails { Error } {
+    if dr.col_idx >= s.fields.len() { fail .OutOfBounds }
+    let buf: [u64; 64] = [0; 64]
+    let start = unwind_dict_path(nodes, dr.path_node, mut buf)?
+    let path = buf[start..buf.len()]
+    let res: Result<R, Error> = s.fields[dr.col_idx].with_field_at(path, 0) { f =>
+        match f.data_type {
+            .Dictionary { value_type, .. } => .Ok(visit(value_type.view()))
+            _ => .Err(.TypeMismatch)
+        }
+    }?
+    res?
+}
+
+priv fn Field.clone_resolved(f: Field, refs: [SchemaDictRef], mut cursor: u64) -> Field fails { Error } {
+    let dt: DataType = f.data_type.clone_resolved(refs, mut cursor)?
+    let dict_id: Option<i64> = if dt is .Dictionary { .. } {
+        if cursor >= refs.len() { fail .OutOfBounds }
+        let id: i64 = refs[cursor].id
+        cursor += 1u64
+        .Some(id)
+    } else {
+        f.dict_id
+    }
+    Field {
+        name: f.name.clone(),
+        data_type: move dt,
+        nullable: f.nullable,
+        dict_id,
+        metadata: f.metadata.clone(),
+    }
+}
+
+priv fn DataType.clone_resolved(dt: DataType, refs: [SchemaDictRef], mut cursor: u64) -> DataType fails { Error } {
+    match dt {
+        .List { item } => .List { item: Box.new(item.view().clone_resolved(refs, mut cursor)?) }
+        .LargeList { item } => .LargeList { item: Box.new(item.view().clone_resolved(refs, mut cursor)?) }
+        .FixedSizeList { item, list_size } => .FixedSizeList {
+            item: Box.new(item.view().clone_resolved(refs, mut cursor)?),
+            list_size,
+        }
+        .Struct { fields } => {
+            let out: Vec<Field> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                out.push(fields[i].clone_resolved(refs, mut cursor)?)
+            }
+            .Struct { fields: move out }
+        }
+        .Dictionary { key_type, value_type, ordered } => .Dictionary {
+            key_type,
+            value_type: Box.new(value_type.view().clone_resolved(refs, mut cursor)?),
+            ordered,
+        }
+        _ => dt.clone()
+    }
+}
+
+/// Clone the `value_type` of `index.refs[ref_idx]`, filling any auto-assigned descendant
+/// dictionary `dict_id`s from `index.refs[desc_start..ref_idx]` in post-order.
+priv fn clone_resolved_dict_value_type(
+    s: Schema,
+    index: SchemaDictIndex,
+    ref_idx: u64
+) -> DataType fails { Error } requires ref_idx < index.refs.len() {
+    let dr: SchemaDictRef = index.refs[ref_idx]
+    if !dr.has_auto_desc {
+        return with_dict_value_type_at(s, index.nodes.view_of(), dr) { vt => vt.clone() }?
+    }
+    let res: Result<DataType, Error> = with_dict_value_type_at(s, index.nodes.view_of(), dr) { vt =>
+        try {
+            let cursor = dr.desc_start
+            let cloned = vt.clone_resolved(index.refs.view_of(), mut cursor)?
+            if cursor != ref_idx { fail .InvalidSchema }
+            .Ok(move cloned)
+        } catch { e => .Err(e) }
+    }?
+    res?
+}
+
+priv fn Field.eq_resolved(f: Field, expected: Field, refs: [SchemaDictRef], mut cursor: u64) -> bool fails { Error } {
+    if f.name != expected.name || f.nullable != expected.nullable || f.metadata != expected.metadata {
+        return false
+    }
+    if !f.data_type.eq_resolved(expected.data_type, refs, mut cursor)? {
+        return false
+    }
+    if f.data_type is .Dictionary { .. } {
+        if cursor >= refs.len() { fail .OutOfBounds }
+        let did: i64 = refs[cursor].id
+        cursor += 1u64
+        return expected.dict_id == .Some(did)
+    }
+    f.dict_id == expected.dict_id
+}
+
+priv fn DataType.eq_resolved(dt: DataType, expected: DataType, refs: [SchemaDictRef], mut cursor: u64) -> bool fails { Error } {
+    match (dt, expected) {
+        (.List { item: a }, .List { item: b }) => a.view().eq_resolved(b.view(), refs, mut cursor)?
+        (.LargeList { item: a }, .LargeList { item: b }) => a.view().eq_resolved(b.view(), refs, mut cursor)?
+        (.FixedSizeList { item: a, list_size: la }, .FixedSizeList { item: b, list_size: lb }) => {
+            if la != lb { return false }
+            a.view().eq_resolved(b.view(), refs, mut cursor)?
+        }
+        (.Struct { fields: fa }, .Struct { fields: fb }) => {
+            if fa.len() != fb.len() { return false }
+            for i in 0u64..fa.len() {
+                if !fa[i].eq_resolved(fb[i], refs, mut cursor)? { return false }
+            }
+            true
+        }
+        (.Dictionary { key_type: ka, value_type: va, ordered: oa }, .Dictionary { key_type: kb, value_type: vb, ordered: ob }) => {
+            if ka != kb || oa != ob { return false }
+            va.view().eq_resolved(vb.view(), refs, mut cursor)?
+        }
+        (.List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } | .Dictionary { .. }, _) => false
+        (_, .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } | .Dictionary { .. }) => false
+        _ => dt == expected
+    }
+}
+
+/// Return whether the resolved `value_type` of `index.refs[ref_idx]` equals `expected`
+/// (where `expected` already carries resolved explicit descendant `dict_id`s).
+priv fn dict_value_type_eq_resolved(
+    s: Schema,
+    index: SchemaDictIndex,
+    ref_idx: u64,
+    expected: DataType
+) -> bool fails { Error } requires ref_idx < index.refs.len() {
+    let dr: SchemaDictRef = index.refs[ref_idx]
+    if !dr.has_auto_desc {
+        return with_dict_value_type_at(s, index.nodes.view_of(), dr) { vt => vt == expected }?
+    }
+    let res: Result<bool, Error> = with_dict_value_type_at(s, index.nodes.view_of(), dr) { vt =>
+        try {
+            let cursor = dr.desc_start
+            let ok = vt.eq_resolved(expected, index.refs.view_of(), mut cursor)?
+            if ok && cursor != ref_idx { fail .InvalidSchema }
+            .Ok(ok)
+        } catch { e => .Err(e) }
+    }?
+    res?
+}
+
+priv fn validate_child_field(f: Field, depth: u64, step: u64, mut walk: DictWalk) -> bool fails { Error } {
+    if walk.mode is .StructureOnly {
+        return validate_data_type(f.data_type, depth, mut walk)?
+    }
+    if walk.cur_depth >= walk.cur_path.len() {
+        fail .DepthLimit
+    }
+    walk.cur_path[walk.cur_depth] = step
+    walk.cur_depth += 1u64
+    let has_auto: bool = validate_field(f, depth, mut walk)?
+    walk.cur_depth -= 1u64
+    if walk.cur_depth < walk.committed_depth {
+        let .Some(node_idx) = walk.cur_node else { fail .OutOfBounds }
+        if node_idx >= walk.nodes.len() { fail .OutOfBounds }
+        walk.cur_node = walk.nodes[node_idx].parent
+        walk.committed_depth = walk.cur_depth
+    }
+    has_auto
+}
+
+priv fn validate_data_type(dt: DataType, depth: u64, mut walk: DictWalk) -> bool fails { Error } {
     if depth > MAX_NESTING_DEPTH {
         fail Error.DepthLimit
     }
     match dt {
         .FixedSizeBinary { byte_width } => {
             if byte_width < 0i32 { fail Error.InvalidSchema }
+            false
         }
         .Time32 { unit } => {
             if !(unit is .Second | .Millisecond) { fail Error.InvalidSchema }
+            false
         }
         .Time64 { unit } => {
             if !(unit is .Microsecond | .Nanosecond) { fail Error.InvalidSchema }
+            false
         }
         .Decimal128 { precision, .. } => {
             if precision == 0u8 || precision > 38u8 { fail Error.InvalidSchema }
+            false
         }
-        .List { item } => {
-            item.view().data_type.validate(depth + 1u64)?
-        }
-        .LargeList { item } => {
-            item.view().data_type.validate(depth + 1u64)?
+        .List { item } | .LargeList { item } => {
+            validate_child_field(item.view(), depth + 1u64, 0u64, mut walk)?
         }
         .FixedSizeList { item, list_size } => {
             if list_size < 0i32 { fail Error.InvalidSchema }
-            item.view().data_type.validate(depth + 1u64)?
+            validate_child_field(item.view(), depth + 1u64, 0u64, mut walk)?
         }
         .Struct { fields } => {
+            let has_auto: bool = false
             for i in 0u64..fields.len() {
-                fields[i].data_type.validate(depth + 1u64)?
+                if validate_child_field(fields[i], depth + 1u64, i, mut walk)? {
+                    has_auto = true
+                }
             }
+            has_auto
         }
         .Dictionary { value_type, .. } => {
-            value_type.view().validate(depth + 1u64)?
+            if value_type.view() is .Dictionary { .. } {
+                fail .UnsupportedType
+            }
+            validate_data_type(value_type.view(), depth + 1u64, mut walk)?
         }
-        _ => ()
+        _ => false
     }
 }
 
-/// Validate every field in `s`.
-pub fn Schema.validate(s: Schema) fails { Error } {
-    for i in 0u64..s.fields.len() {
-        s.fields[i].data_type.validate(0u64)?
+priv fn validate_field(f: Field, depth: u64, mut walk: DictWalk) -> bool fails { Error } {
+    let desc_start: u64 = walk.refs.len()
+    let child_has_auto: bool = validate_data_type(f.data_type, depth, mut walk)?
+    if f.data_type is .Dictionary { .. } {
+        let is_auto: bool = f.dict_id is .None
+        let did: i64 = resolve_dict_id(f.dict_id, mut walk.next_auto_id)
+        for k in walk.committed_depth..walk.cur_depth {
+            let next_idx: u64 = walk.nodes.len()
+            walk.nodes.push(PathNode { parent: walk.cur_node, step: walk.cur_path[k] })
+            walk.cur_node = .Some(next_idx)
+        }
+        walk.committed_depth = walk.cur_depth
+        walk.refs.push(SchemaDictRef {
+            id: did,
+            col_idx: walk.col_idx,
+            path_node: walk.cur_node,
+            desc_start,
+            has_auto_desc: child_has_auto,
+        })
+        return is_auto || child_has_auto
     }
+    child_has_auto
+}
+
+priv fn check_dict_ref_compat(s: Schema, nodes: [PathNode], prev: SchemaDictRef, cur: SchemaDictRef) fails { Error } {
+    if prev.has_auto_desc || cur.has_auto_desc {
+        fail .InvalidSchema
+    }
+    let eq_res: Result<bool, Error> = with_dict_value_type_at(s, nodes, prev) { pvt =>
+        try {
+            .Ok(with_dict_value_type_at(s, nodes, cur) { cvt => pvt == cvt }?)
+        } catch { e => .Err(e) }
+    }?
+    if !eq_res? {
+        fail .InvalidSchema
+    }
+}
+
+/// Validate `s` in a single post-order walk and return resolved dictionary references (each with
+/// `desc_start..idx` covering its transitive descendant dictionaries).
+/// Rejects conflicting `value_type`s for fields sharing a resolved `dict_id` and shared `dict_id`s
+/// whose `value_type` contains an auto-assigned nested dictionary (`Error.InvalidSchema`).
+priv fn collect_validated_schema_dicts(s: Schema) -> SchemaDictIndex fails { Error } {
+    let walk = DictWalk { mode: .CollectDicts }
+    for col_idx in 0u64..s.fields.len() {
+        walk.col_idx = col_idx
+        let _ = validate_field(s.fields[col_idx], 0u64, mut walk)?
+    }
+    let index: SchemaDictIndex = SchemaDictIndex { nodes: move walk.nodes, refs: move walk.refs }
+    let n: u64 = index.refs.len()
+    if n <= 1u64 {
+        return index
+    }
+    let sorted: bool = for i in 1u64..n {
+        if index.refs[i].id < index.refs[i - 1u64].id {
+            break false
+        }
+    } else {
+        true
+    }
+    if sorted {
+        for i in 1u64..n {
+            if index.refs[i].id == index.refs[i - 1u64].id {
+                check_dict_ref_compat(s, index.nodes.view_of(), index.refs[i - 1u64], index.refs[i])?
+            }
+        }
+        return index
+    }
+    let pairs: Vec<(i64, u64)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        pairs.push((index.refs[i].id, i))
+    }
+    pairs.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
+    for i in 1u64..n {
+        if pairs[i].0 == pairs[i - 1u64].0 {
+            check_dict_ref_compat(s, index.nodes.view_of(), index.refs[pairs[i - 1u64].1], index.refs[pairs[i].1])?
+        }
+    }
+    index
+}
+
+/// Validate a `DataType`'s structural invariants (precision/scale, unit widths, nesting depth,
+/// and no direct dictionary-of-dictionary).
+pub fn DataType.validate(dt: DataType) fails { Error } {
+    let walk = DictWalk { mode: .StructureOnly }
+    let _ = validate_data_type(dt, 0, mut walk)?
+}
+
+/// Validate every field in `s` and reject conflicting `value_type`s for fields sharing a resolved
+/// post-order `dict_id`, as well as shared `dict_id`s whose `value_type` contains an auto-assigned
+/// nested dictionary (`Error.InvalidSchema`).
+pub fn Schema.validate(s: Schema) fails { Error } {
+    let _ = collect_validated_schema_dicts(s)?
 }

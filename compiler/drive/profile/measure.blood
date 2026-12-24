@@ -422,9 +422,148 @@ priv fn prof_refresh_linux_rss(
     if next_duel is Option.Some { duel_opt = next_duel }
     backend is ProfLinuxRssBackend.Unavailable
 }
-priv fn prof_run_core_one(bin: str, args: Vec<str>, io: ProfStdio, custom_env: Vec<str>) -> (u64, std.perf.RusageDelta, std.perf.HwExtended, std.sys.Exit) needs { std.os.Libc } fails { std.os.Errno } {
-    if std.os.target_os() == 2u8 { return prof_spawn_win(bin, args, io, custom_env)? }
-    let hw = provide { std.sys.SystemProcess } { std.perf.HwCounters.open_profile_core() }; let res = try prof_spawn_env(bin, args, io, custom_env, hw); std.perf.HwCounters.close(move hw); match res { Result.Ok(value) => value, Result.Err(error) => fail error }
+/// Execution phase rendered when a profiled run loop fails.
+@derive(Copy, Eq)
+priv enum ProfRunPhase {
+    Run,
+    Duel,
+    ThreadSweep,
+}
+
+/// Captured child stream whose byte cap was exceeded while collecting a checksum.
+@derive(Copy, Eq)
+priv enum ProfCaptureStream {
+    Stdout,
+    RivalStdout,
+}
+
+/// Failure returned while spawning a profiled child or reading its captured stdout.
+@derive(Copy, Eq)
+priv enum ProfRunError {
+    /// OS or filesystem error (`errno`), kept distinct from stdout-capture cap overflow.
+    Os { code: i32 },
+    /// Captured `stream` exceeded `limit` bytes while collecting a checksum.
+    OutputTooLarge { stream: ProfCaptureStream, limit: u64 },
+}
+
+priv fn prof_fmt_capture_limit(limit: u64) -> str {
+    let mib = limit / 1_048_576u64
+    if limit >= 1_048_576u64 && limit % 1_048_576u64 == 0u64 {
+        "$mib MiB ($limit bytes)"
+    } else {
+        "$limit bytes"
+    }
+}
+
+/// Renders a measurement loop or duel failure for [[prof_k2_error]], preserving `run_failed` for
+/// OS errors and naming stream, cap, and an optional `--no-checksum` hint on cap overflow.
+priv fn prof_run_error_rendered(
+    phase: ProfRunPhase,
+    error: ProfRunError,
+    allow_no_checksum_hint: bool,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
+    match error {
+        ProfRunError.Os { code } => {
+            let phase_name = match phase {
+                ProfRunPhase.Run => "run"
+                ProfRunPhase.Duel => "duel"
+                ProfRunPhase.ThreadSweep => "thread sweep"
+            }
+            prof_k2_error("run_failed", "$phase_name failed (errno $code)", fmt)
+        }
+        ProfRunError.OutputTooLarge { stream, limit } => {
+            let phase_prefix = match phase {
+                ProfRunPhase.Run => ""
+                ProfRunPhase.Duel => "duel "
+                ProfRunPhase.ThreadSweep => "thread sweep "
+            }
+            let stream_name = match stream {
+                ProfCaptureStream.Stdout => "stdout"
+                ProfCaptureStream.RivalStdout => "rival stdout"
+            }
+            let cap = prof_fmt_capture_limit(limit)
+            let hint = if allow_no_checksum_hint { "; pass --no-checksum to skip capturing stdout" } else { "" }
+            prof_k2_error("output_too_large", "${phase_prefix}${stream_name} exceeded capture limit of ${cap}${hint}", fmt)
+        }
+    }
+}
+
+/// Reads the regular child-stdout capture at `path` up to `max_bytes` from one open descriptor,
+/// keeping overflow distinct from unrelated `EINVAL` failures (such as a non-regular entry, an
+/// embedded NUL path, or an OS `open`/`stat_fd`/`read_at` error).
+priv fn prof_read_child_stdout(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { ProfRunError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)? } catch {
+        std.sys.IoError { kind, .. } => fail .Os { code: blood.drive_core.fs_code(kind) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { kind, .. } => fail .Os { code: blood.drive_core.fs_code(kind) }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        let code = if st.kind is std.sys.FileKind.Dir { std.os.EISDIR } else { std.os.EINVAL }
+        fail ProfRunError.Os { code }
+    }
+    if st.len > max_bytes {
+        fail ProfRunError.OutputTooLarge { stream: ProfCaptureStream.Stdout, limit: max_bytes }
+    }
+    let stream_chunk: u64 = 65_536u64
+    let hint = if st.len > PROFILE_TEXT_MAX_BYTES { PROFILE_TEXT_MAX_BYTES } else { st.len }
+    let init_cap: u64 = if hint == 0u64 {
+        0u64
+    } else if hint < max_bytes && hint < PROFILE_TEXT_MAX_BYTES {
+        hint + 1u64
+    } else {
+        hint
+    }
+    let out = if init_cap == 0u64 { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(init_cap) }
+    let total: u64 = 0u64
+    while total < max_bytes && total < std.sys.MAX_FILE_LEN {
+        let rem_allow = max_bytes - total
+        let spare = out.cap() - out.len()
+        let want: u64 = if total < hint {
+            hint - total
+        } else if spare > 0u64 && spare <= rem_allow {
+            spare
+        } else if rem_allow < stream_chunk {
+            rem_allow
+        } else {
+            stream_chunk
+        }
+        let rem_file = std.sys.MAX_FILE_LEN - total
+        let step = if want > rem_file { rem_file } else { want }
+        let n = try { std.sys.Fs.read_at(fd, total, step, mut out)? } catch {
+            std.sys.IoError { kind, .. } => fail .Os { code: blood.drive_core.fs_code(kind) }
+        }
+        if n == 0u64 { return out }
+        if n > rem_allow || out.len() > max_bytes {
+            fail ProfRunError.OutputTooLarge { stream: ProfCaptureStream.Stdout, limit: max_bytes }
+        }
+        total += n
+    }
+    if total == max_bytes && total < std.sys.MAX_FILE_LEN {
+        let probe = std.bytes.Bytes.with_capacity(1u64)
+        let extra = try { std.sys.Fs.read_at(fd, total, 1u64, mut probe)? } catch {
+            std.sys.IoError { kind, .. } => fail .Os { code: blood.drive_core.fs_code(kind) }
+        }
+        if extra > 0u64 {
+            fail ProfRunError.OutputTooLarge { stream: ProfCaptureStream.Stdout, limit: max_bytes }
+        }
+    }
+    out
+}
+
+priv fn prof_run_core_one(bin: str, args: Vec<str>, io: ProfStdio, custom_env: Vec<str>) -> (u64, std.perf.RusageDelta, std.perf.HwExtended, std.sys.Exit) needs { std.os.Libc } fails { ProfRunError } {
+    if std.os.target_os() == 2u8 {
+        return try { prof_spawn_win(bin, args, io, custom_env)? } catch { std.os.Errno { code } => fail ProfRunError.Os { code } }
+    }
+    let hw = provide { std.sys.SystemProcess } { std.perf.HwCounters.open_profile_core() }
+    let res = try prof_spawn_env(bin, args, io, custom_env, hw)
+    std.perf.HwCounters.close(move hw)
+    match res {
+        Result.Ok(value) => value
+        Result.Err(std.os.Errno { code }) => fail ProfRunError.Os { code }
+    }
 }
 priv fn prof_run_extra_banks(bin: str, args: Vec<str>, allow_exit: Vec<u8>) -> (std.perf.HwExtended, std.perf.HwExtended) needs { std.os.Libc } {
     let mem_ext = std.perf.HwExtended.empty(); let aux_ext = std.perf.HwExtended.empty()
@@ -441,15 +580,21 @@ priv struct ProfRunAcc {
 priv fn prof_run_acc() -> ProfRunAcc { ProfRunAcc { first: ProfChildMeta { checksum: .None, heap_allocs: .None, heap_bytes: .None, buffer_copies: .None } } }
 priv fn prof_acc_push(mut a: ProfRunAcc, w: u64, ru: std.perf.RusageDelta, ext: std.perf.HwExtended) { a.walls.push(w); a.users.push(ru.user_ns); a.syss.push(ru.sys_ns); a.minf.push(ru.minor_faults); a.majf.push(ru.major_faults); a.vcsw.push(ru.voluntary_csw); a.icsw.push(ru.involuntary_csw); if ru.peak_rss_bytes is Option.Some(value) { a.rsss.push(value) }; if ext.instructions is Option.Some(value) { a.ins_v.push(value) }; if ext.cycles is Option.Some(value) { a.cyc_v.push(value) }; if ext.branch_misses is Option.Some(value) { a.br_v.push(value) } }
 /// Parse outside the timed interval, before the next child truncates this file.
-fn prof_measure(mut acc: ProfRunAcc, bin: str, args: Vec<str>, io: ProfStdio, env: Vec<str>, entry: str, no_checksum: bool) needs { std.os.Libc } fails { std.os.Errno } {
-    let (w, ru, ext, status) = prof_run_core_one(bin, args, io, env)?
-    let buf = try {
-        provide { std.sys.SystemFs } { std.sys.Fs.read_regular_bounded(io.stdout_path, PROFILE_TEXT_MAX_BYTES)? }
-    } catch {
-        std.sys.IoError { kind, .. } => fail std.os.Errno { code: prof_io_errno(kind) }
+/// When `no_checksum` is `true`, stdout is discarded directly (preserving `io.stderr_path`) and
+/// neither buffered nor capped at [[PROFILE_TEXT_MAX_BYTES]].
+fn prof_measure(mut acc: ProfRunAcc, bin: str, args: Vec<str>, io: ProfStdio, env: Vec<str>, entry: str, no_checksum: bool) needs { std.os.Libc } fails { ProfRunError } {
+    let (w, ru, ext, status) = if no_checksum {
+        prof_run_core_one(bin, args, ProfStdio { stdout_path: "/dev/null", stderr_path: io.stderr_path.clone() }, env)?
+    } else {
+        prof_run_core_one(bin, args, io, env)?
     }
-    let meta = try { prof_parse_child_stdout_opt(buf.to_str()?, entry, !no_checksum) } catch {
-        std.Malformed { .. } => ProfChildMeta { checksum: if no_checksum { .None } else { .Some(std.hash.fnv1a(buf.view_of())) }, heap_allocs: .None, heap_bytes: .None, buffer_copies: .None }
+    let meta = if no_checksum {
+        ProfChildMeta { checksum: .None, heap_allocs: .None, heap_bytes: .None, buffer_copies: .None }
+    } else {
+        let buf = provide { std.sys.SystemFs } { prof_read_child_stdout(io.stdout_path, PROFILE_TEXT_MAX_BYTES)? }
+        try { prof_parse_child_stdout_opt(buf.to_str()?, entry, true) } catch {
+            std.Malformed { .. } => ProfChildMeta { checksum: .Some(std.hash.fnv1a(buf.view_of())), heap_allocs: .None, heap_bytes: .None, buffer_copies: .None }
+        }
     }
     let (exit_code, signal): (Option<u8>, Option<u8>) = match status {
         std.sys.Exit.Code { code } => (Option<u8>.Some(code), Option<u8>.None)
@@ -475,7 +620,7 @@ priv fn prof_build_summary(n: u64, warmup: u64, bytes: u64, sizes: ProfBinSizes,
     let cpb: Option<f64> = match cycles { Option.Some(cv) if bytes > 0 => Option.Some(cv.to_f64() / bytes.to_f64()), _ => Option.None }
     ProfileSummary { runs: n, run_results: a.run_results.clone(), bytes, wall_ns, wall_ms, rss_bytes: prof_median_u64(a.rsss), binary_bytes: sizes.binary_bytes, stripped_bytes: sizes.stripped_bytes, text_bytes: sizes.text_bytes, insns, cycles, ipc, branch_misses: br, cache_misses: aux_ext.cache_misses, l1d_misses: mem_ext.l1d_misses, dtlb_misses: mem_ext.dtlb_misses, llc_misses: aux_ext.llc_misses, fe_stall_pct: fe_pct, be_stall_pct: be_pct, stlf: aux_ext.stlf_stalls, minor_faults: prof_median_u64(a.minf) ?? 0, major_faults: prof_median_u64(a.majf) ?? 0, voluntary_csw: prof_median_u64(a.vcsw) ?? 0, involuntary_csw: prof_median_u64(a.icsw) ?? 0, heap_allocs: meta.heap_allocs, heap_bytes: meta.heap_bytes, buffer_copies: meta.buffer_copies, regime: profile_classify_regime(ipc, fe_pct, be_pct, insns, br, meta.heap_allocs, ipb, bw_g), mb_per_s: mb_s, bw_gbs: bw_g, insns_per_byte: ipb, cycles_per_byte: cpb, warmup, wall_samples: a.walls.clone(), user_ns: prof_median_u64(a.users) ?? 0, sys_ns: prof_median_u64(a.syss) ?? 0, mad_pct, iqr_pct, loadavg_1m, cpu_count, load_elevated }
 }
-priv fn prof_run_suite(bin: str, args: Vec<str>, entry: str, runs_req: u64, warmup: u64, bytes: u64, sizes: ProfBinSizes, rdir: str, allow_exit: Vec<u8>, no_checksum: bool) -> (ProfileSummary, Option<u64>) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn prof_run_suite(bin: str, args: Vec<str>, entry: str, runs_req: u64, warmup: u64, bytes: u64, sizes: ProfBinSizes, rdir: str, allow_exit: Vec<u8>, no_checksum: bool) -> (ProfileSummary, Option<u64>) needs { std.os.Libc } fails { ProfRunError } {
     let n = if runs_req == 0 { 1u64 } else { runs_req }; let acc = prof_run_acc(); let out_file = "$rdir/stdout.txt"
     for _ in 0..warmup { let _ = prof_run_core_one(bin, args, prof_stdio_null(), [])? }
     for _ in 0..n { prof_measure(mut acc, bin, args, prof_stdio_out(out_file), [], entry, no_checksum)? }
@@ -483,7 +628,7 @@ priv fn prof_run_suite(bin: str, args: Vec<str>, entry: str, runs_req: u64, warm
     let (mem_ext, aux_ext) = prof_run_extra_banks(bin, args, allow_exit)
     (prof_build_summary(n, warmup, bytes, sizes, acc, mem_ext, aux_ext, acc.first, load1, cpus), acc.first.checksum)
 }
-priv fn prof_run_threads(bin: str, args: Vec<str>, counts: Vec<u64>, runs_req: u64, warmup: u64, bytes: u64, sizes: ProfBinSizes, entry: str, rdir: str, no_checksum: bool) -> (ProfileThreadSweep, Option<ProfileSummary>, Option<u64>) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn prof_run_threads(bin: str, args: Vec<str>, counts: Vec<u64>, runs_req: u64, warmup: u64, bytes: u64, sizes: ProfBinSizes, entry: str, rdir: str, no_checksum: bool) -> (ProfileThreadSweep, Option<ProfileSummary>, Option<u64>) needs { std.os.Libc } fails { ProfRunError } {
     let n = if runs_req == 0 { 1u64 } else { runs_req }
     let base_env = provide { std.sys.ProcSys } { std.sys.inherited_env() }
     let rows: Vec<ProfileThreadRow> = []

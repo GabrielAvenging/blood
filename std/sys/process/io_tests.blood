@@ -878,6 +878,194 @@ test "IoChild abort kills surviving process-group grandchild after leader is rea
     assert io_test_fd_count()? == fds_before
 }
 
+test "IoChild io_exit_poll_step backs off exponentially without overflow or busy-spin" {
+    let want: [u64; 10] = [
+        50_000u64,
+        100_000u64,
+        200_000u64,
+        400_000u64,
+        800_000u64,
+        1_600_000u64,
+        3_200_000u64,
+        6_400_000u64,
+        RUN_EXIT_POLL_NS,
+        RUN_EXIT_POLL_NS,
+    ]
+    let nap: u64 = IO_EXIT_POLL_INIT_NS
+    for expected in want {
+        let (sleep_ns, next_nap): (u64, u64) = io_exit_poll_step(RUN_EXIT_POLL_NS, nap)
+        assert sleep_ns == expected
+        assert next_nap >= IO_EXIT_POLL_INIT_NS && next_nap <= RUN_EXIT_POLL_NS
+        nap = next_nap
+    }
+    assert nap == RUN_EXIT_POLL_NS
+    // Zero and smaller remaining slices are preserved instead of overshooting deadline/budget.
+    assert io_exit_poll_step(0u64, IO_EXIT_POLL_INIT_NS) == (0u64, 100_000u64)
+    assert io_exit_poll_step(12_345u64, IO_EXIT_POLL_INIT_NS) == (12_345u64, 100_000u64)
+    assert io_exit_poll_step(500_000u64, 1_600_000u64) == (500_000u64, 3_200_000u64)
+    // Out-of-range nap values clamp safely: never 0-ns busy-spin and never overflow on doubling.
+    assert io_exit_poll_step(RUN_EXIT_POLL_NS, 0u64) == (IO_EXIT_POLL_INIT_NS, 100_000u64)
+    assert io_exit_poll_step(RUN_EXIT_POLL_NS, std.u64.MAX) == (RUN_EXIT_POLL_NS, RUN_EXIT_POLL_NS)
+}
+
+priv fn io_test_check_wait_zero_blocking() -> i32 {
+    provide { std.sys.SystemProcess } {
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.spawn_io(io_test_sh("sleep 30"), opts)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match move spawned {
+            .Err { .. } => 1i32,
+            .Ok { value: c } => {
+                defer std.sys.IoChild.abort(move c)
+                let before: std.rt.BlockToken = io_test_probe_block_token()
+                let polled_none: bool = try {
+                    (c.wait_within(0u64)?) is .None
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let after: std.rt.BlockToken = io_test_probe_block_token()
+                if !polled_none { return 2i32 }
+                if !std.rt.block_token_held(before) { return 100i32 }
+                if after.slot != before.slot || after.gen != before.gen + 2u64 { return 3i32 }
+                0i32
+            },
+        }
+    }
+}
+
+test "IoChild wait_within handles post-EOF exit, still-live child, zero timeout, and budget" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let lowest_before: i32 = provide { std.os.Libc } { io_test_lowest_fd()? }
+    let fds_before: u64 = io_test_fd_count()?
+
+    provide { std.sys.SystemProcess } {
+        // 1. Exiting child after draining stdout to EOF (issue #709 path), plus cached zero-timeout wait.
+        let echo_cmd: std.sys.Command = std.sys.command("/bin/echo")
+        std.sys.arg(mut echo_cmd, "hi")
+        let echo_child: std.sys.IoChild = std.sys.spawn_io(echo_cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .MergeStdout,
+            own_group: false,
+            reset_sigpipe: true,
+        })?
+        let echo_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let echo_exit: Option<std.sys.Exit> = .None
+        let echo_zero: Option<std.sys.Exit> = .None
+        let echo_err: Option<std.sys.IoError> = try {
+            loop {
+                if echo_child.read_stdout_some(mut echo_buf)? == 0u64 { break }
+            }
+            echo_exit = echo_child.wait_within(5_000_000_000u64)?
+            echo_zero = echo_child.wait_within(0u64)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if echo_err is .Some(err) {
+            echo_child.abort()
+            fail err
+        }
+        assert echo_buf.view_of().eq(b"hi\n")
+        assert echo_exit == .Some(std.sys.Exit.Code { code: 0u8 })
+        assert echo_zero == .Some(std.sys.Exit.Code { code: 0u8 })
+        assert echo_child.close_exit()? == std.sys.Exit.Code { code: 0u8 }
+
+        // 2. Still-live child that closes stdout/stderr early: stays None across zero timeout and
+        // past the full backoff ramp, then returns its exit status once released via stdin.
+        let live_script: str = "printf 'ready\\n'; exec 1>&- 2>&-; IFS= read -r _; exit 11"
+        let live: std.sys.IoChild = std.sys.spawn_io(io_test_sh(live_script), std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .MergeStdout,
+            own_group: true,
+            reset_sigpipe: true,
+        })?
+        let live_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let live_zero: Option<std.sys.Exit> = .Some(std.sys.Exit.Unknown)
+        let live_early: Option<std.sys.Exit> = .Some(std.sys.Exit.Unknown)
+        let live_pid: u32 = 0u32
+        let live_done: Option<std.sys.Exit> = .None
+        let live_err: Option<std.sys.IoError> = try {
+            loop {
+                if live.read_stdout_some(mut live_buf)? == 0u64 { break }
+            }
+            live_zero = live.wait_within(0u64)?
+            live_early = live.wait_within(25_000_000u64)?
+            live_pid = live.pid()
+            live.write_all("go\n")?
+            live_done = live.wait_within(5_000_000_000u64)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if live_err is .Some(err) {
+            live.abort()
+            fail err
+        }
+        assert live_buf.view_of().eq(b"ready\n")
+        assert live_zero is .None
+        assert live_early is .None
+        assert live_pid != 0u32
+        assert live_done == .Some(std.sys.Exit.Code { code: 11u8 })
+        assert live.close_exit()? == std.sys.Exit.Code { code: 11u8 }
+
+        // 3. Still-live child with no open pipes still fails TimedOut when cmd.timeout_ns expires,
+        // including on a subsequent zero-timeout wait.
+        let budgeted: std.sys.Command = io_test_sh("sleep 30")
+        std.sys.timeout(mut budgeted, 25_000_000u64)
+        let bc: std.sys.IoChild = std.sys.spawn_io(budgeted, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move bc)
+        let timed_out: bool = try {
+            let _ = bc.wait_within(5_000_000_000u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+        }
+        let zero_after_budget: bool = try {
+            let _ = bc.wait_within(0u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+        }
+        assert timed_out && zero_after_budget
+    }
+
+    // 4. Zero-timeout wait_within on a live child with no open pipes does not enter blocking.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rc: i32 = scope {
+            let t = fork { io_test_check_wait_zero_blocking() }
+            match std.tasks.Task.join(move t) {
+                .Ok { value: code } => code,
+                .Err { .. } => -1i32,
+            }
+        }
+        if std.rt.pool_width() >= 2u64 {
+            assert rc == 0i32
+        } else {
+            assert rc == 0i32 || rc == 100i32
+        }
+    }
+
+    assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
+    assert io_test_fd_count()? == fds_before
+}
+
 test "IoChild wait_within caps wait slice by remaining command budget and fails TimedOut" {
     assert io_wait_step_ns(.Some(2_000_000u64), .Some(100_000_000u64), 10_000_000u64) == 2_000_000u64
     assert io_wait_step_ns(.Some(5_000_000u64), .Some(3_000_000u64), 10_000_000u64) == 3_000_000u64

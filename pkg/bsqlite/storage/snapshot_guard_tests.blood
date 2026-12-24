@@ -53,7 +53,7 @@ priv fn published_three() -> std.bytes.Bytes {
     hdr
 }
 
-test "guard live index headers require two matching copies, native checksum and bounded marks" {
+test "guard live index headers require two matching copies, native checksum and zero slot 0 mark" {
     let b = published_three()
     let h = inspect_index(b.view_of())?
     assert h.end == 3 && h.pages == 2 && h.size == 4096 && h.change == 7 && !h.big
@@ -64,8 +64,18 @@ test "guard live index headers require two matching copies, native checksum and 
     assert try { let _ = inspect_index(b.view_of())?; false } catch { e => e is .Busy }
     b.set(8, 7)
     b.set(56, 7)
-    b.put_u32_le(104, 4)
+    // Slot 0 must remain zero; positive slots past mxFrame are ignored like SQLite.
+    b.put_u32_le(GUARD_SHM_MARKS, 1)
     assert try { let _ = inspect_index(b.view_of())?; false } catch { e => e is .Busy }
+    b.put_u32_le(GUARD_SHM_MARKS, 0)
+    b.put_u32_le(GUARD_SHM_MARKS + 4, 4)
+    b.put_u32_le(GUARD_SHM_MARKS + 8, 0xffff)
+    b.put_u32_le(GUARD_SHM_MARKS + 12, 0xffff_fffe)
+    b.put_u32_le(GUARD_SHM_MARKS + 16, GUARD_MARK_UNUSED)
+    assert inspect_index(b.view_of())?.end == 3
+    let z = published_zero()
+    z.put_u32_le(GUARD_SHM_MARKS + 4, 0xffff)
+    assert inspect_index(z.view_of())?.end == 0
 }
 
 test "guard read-only pin uses the existing mark and cannot invent one on an unmarked index" {
@@ -675,5 +685,233 @@ test "guard reset_index_for_generation poisons pager and clears wal_token on mid
         assert db.session.pager.phase is .Snapshot && !db.session.pager.read_lock_held
         let .Some(after) = db.session.pager.wal_token else { fail Error.Corrupt }
         assert after.end == 0 && after.change == before.change.wrapping_add(1)
+    }
+}
+
+priv fn published_zero() -> std.bytes.Bytes {
+    let one = std.bytes.Bytes.with_capacity(48)
+    write_wal_index_hdr(1, false, 0, EMPTY_FRONTIER, 0, 0, mut one)
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_bytes(one.view_of())
+    hdr.push_bytes(one.view_of())
+    hdr.resize(104, 0)
+    hdr.resize(120, 255)
+    hdr.resize(32768, 0)
+    hdr
+}
+
+test "guard pin_live ignores out-of-range aReadMark slots past mxFrame and respects locked slots" {
+    provide { std.sys.MemFs } {
+        // Unlocked stale marks (> mxFrame) are ignored during matching and overwritten on claim.
+        let b = published_three()
+        b.put_u32_le(GUARD_SHM_MARKS + 4, 4)
+        b.put_u32_le(GUARD_SHM_MARKS + 8, 0xffff)
+        b.put_u32_le(GUARD_SHM_MARKS + 12, 0xffff_fffe)
+        b.put_u32_le(GUARD_SHM_MARKS + 16, GUARD_MARK_UNUSED)
+        std.sys.Fs.write("/stale-all", test_bytes(b.view_of()))?
+        {
+            let fd = std.sys.Fs.open("/stale-all", .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            let pin = pin_live(fd, .ReadWrite)?
+            assert pin.slot == .Positive(1, 3) && pin.published.end == 3
+            let after = std.sys.Fs.read("/stale-all")?
+            assert le32(after.view_of(), GUARD_SHM_MARKS + 4)? == 3
+            assert le32(after.view_of(), GUARD_SHM_MARKS + 8)? == 0xffff
+            std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+        }
+
+        // Read-only pin skips out-of-range slot 1: fails Busy when no valid match exists,
+        // and shares a valid matching slot when one exists.
+        let ro_miss = published_three()
+        ro_miss.put_u32_le(GUARD_SHM_MARKS + 4, 0xffff)
+        std.sys.Fs.write("/stale-ro-miss", test_bytes(ro_miss.view_of()))?
+        {
+            let fd = std.sys.Fs.open("/stale-ro-miss", .Read)?
+            defer std.sys.close_quiet(move fd)
+            assert (try pin_live(fd, .ReadOnly)) is .Err(.Busy)
+        }
+        ro_miss.put_u32_le(GUARD_SHM_MARKS + 8, 3)
+        std.sys.Fs.write("/stale-ro-hit", test_bytes(ro_miss.view_of()))?
+        {
+            let fd = std.sys.Fs.open("/stale-ro-hit", .Read)?
+            defer std.sys.close_quiet(move fd)
+            let pin = pin_live(fd, .ReadOnly)?
+            assert pin.slot == .Positive(2, 3) && pin.published.end == 3
+        }
+
+        // Locked slot 1 with a stale mark (> mxFrame) is left untouched while slot 2 is claimed.
+        let locked_one = published_three()
+        locked_one.put_u32_le(GUARD_SHM_MARKS + 4, 0xffff)
+        locked_one.put_u32_le(GUARD_SHM_MARKS + 8, 0xffff)
+        std.sys.Fs.write("/stale-locked1", test_bytes(locked_one.view_of()))?
+        {
+            let peer = std.sys.Fs.open("/stale-locked1", .ReadWrite)?
+            defer std.sys.close_quiet(move peer)
+            assert guard_try_lock(peer, .RangeShared { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+            let fd = std.sys.Fs.open("/stale-locked1", .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            let pin = pin_live(fd, .ReadWrite)?
+            assert pin.slot == .Positive(2, 3) && pin.published.end == 3
+            let after = std.sys.Fs.read("/stale-locked1")?
+            assert le32(after.view_of(), GUARD_SHM_MARKS + 4)? == 0xffff
+            assert le32(after.view_of(), GUARD_SHM_MARKS + 8)? == 3
+            std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 2, len: 1 })?
+        }
+
+        // When all four positive slots are locked, stale slots (> mxFrame) are ignored:
+        // a valid older mark (<= mxFrame) is shared, while all-stale locked slots stay Busy.
+        let all_locked = published_three()
+        all_locked.put_u32_le(GUARD_SHM_MARKS + 4, 0xffff)
+        all_locked.put_u32_le(GUARD_SHM_MARKS + 8, 2)
+        all_locked.put_u32_le(GUARD_SHM_MARKS + 12, 4)
+        all_locked.put_u32_le(GUARD_SHM_MARKS + 16, GUARD_MARK_UNUSED)
+        std.sys.Fs.write("/stale-all-locked", test_bytes(all_locked.view_of()))?
+        {
+            let peer = std.sys.Fs.open("/stale-all-locked", .ReadWrite)?
+            defer std.sys.close_quiet(move peer)
+            assert guard_try_lock(peer, .RangeShared { start: GUARD_WAL_READ_LOCK + 1, len: 4 })?
+            let fd = std.sys.Fs.open("/stale-all-locked", .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            let pin = pin_live(fd, .ReadWrite)?
+            assert pin.slot == .Positive(2, 2) && pin.published.end == 3
+            std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 2, len: 1 })?
+
+            // Replacing slot 2 with an out-of-range mark leaves no usable slot while all are locked.
+            guard_write_u32(peer, GUARD_SHM_MARKS + 8, 5)?
+            assert (try pin_live(fd, .ReadWrite)) is .Err(.Busy)
+        }
+
+        // mxFrame == 0 pins slot 0 even when aReadMark[1..4] hold values past 0.
+        let zero = published_zero()
+        zero.put_u32_le(GUARD_SHM_MARKS + 4, 0xffff)
+        zero.put_u32_le(GUARD_SHM_MARKS + 8, 1)
+        std.sys.Fs.write("/stale-zero", test_bytes(zero.view_of()))?
+        {
+            let fd = std.sys.Fs.open("/stale-zero", .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            let pin = pin_live(fd, .ReadWrite)?
+            assert pin.slot == .Zero && pin.published.end == 0
+            let after = std.sys.Fs.read("/stale-zero")?
+            assert le32(after.view_of(), GUARD_SHM_MARKS + 4)? == 0xffff
+            std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK, len: 1 })?
+        }
+    }
+}
+
+test "guard WAL read, write, and checkpoint recover from aReadMark past mxFrame" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let path = "/stale-wal.db"
+        let keeper = Database.open_writer(path, "/")?
+        defer Database.close(move keeper)
+        let _ = keeper.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+        let _ = keeper.exec("CREATE TABLE t(n INT); INSERT INTO t VALUES(1), (2)")?
+        release_read_lock(mut keeper.session.pager)
+
+        let shm_path = "${path}-shm"
+        let mx1 = le32(std.sys.Fs.read(shm_path)?.view_of(), 16)?
+        assert mx1 >= 2
+
+        // Poke aReadMark[1] past mxFrame while keeper keeps the -shm live.
+        {
+            let raw_shm = std.sys.Fs.open(shm_path, .ReadWrite)?
+            defer std.sys.close_quiet(move raw_shm)
+            guard_write_u32(raw_shm, GUARD_SHM_MARKS + 4, 0xffff)?
+        }
+
+        // A reader succeeds instead of returning Busy and overwrites slot 1 with mxFrame.
+        {
+            let reader = Database.open(path)?
+            defer Database.close(move reader)
+            assert wr_int(mut reader, "SELECT count(*) FROM t")? == 2
+        }
+        assert le32(std.sys.Fs.read(shm_path)?.view_of(), GUARD_SHM_MARKS + 4)? == mx1
+
+        // Poke aReadMark[1] past mxFrame again; a writer succeeds and commits a new frame.
+        {
+            let raw_shm = std.sys.Fs.open(shm_path, .ReadWrite)?
+            defer std.sys.close_quiet(move raw_shm)
+            guard_write_u32(raw_shm, GUARD_SHM_MARKS + 4, 0xffff)?
+        }
+        let _ = keeper.exec("INSERT INTO t VALUES(3)")?
+        assert wr_int(mut keeper, "SELECT count(*) FROM t")? == 3
+        release_read_lock(mut keeper.session.pager)
+
+        // With a stale slot (> mxFrame) and an active reader holding an older mark on another
+        // slot, PASSIVE checkpoint leaves the stale slot untouched yet respects the reader.
+        let mx_after = 0u32
+        {
+            let holder = Database.open(path)?
+            defer Database.close(move holder)
+            let _ = holder.exec("BEGIN")?
+            assert wr_int(mut holder, "SELECT count(*) FROM t")? == 3
+            let _ = keeper.exec("INSERT INTO t VALUES(4)")?
+            release_read_lock(mut keeper.session.pager)
+            mx_after = le32(std.sys.Fs.read(shm_path)?.view_of(), 16)?
+            assert mx_after > mx1
+            let .Live(hpin) = holder.session.pager.lease.guard else { fail Error.Busy }
+            let .Positive(hslot, hmark) = hpin.slot else { fail Error.Busy }
+            assert hmark < mx_after
+            let stale_slot: u64 = if hslot == 1 { 2 } else { 1 }
+            let stale_off = GUARD_SHM_MARKS + stale_slot * 4
+            {
+                let raw_shm = std.sys.Fs.open(shm_path, .ReadWrite)?
+                defer std.sys.close_quiet(move raw_shm)
+                guard_write_u32(raw_shm, stale_off, 0xffff)?
+            }
+            let p_res = checkpoint(mut keeper.session.pager, .Passive)?
+            assert p_res.log == mx_after.to_u64().to_i64()
+            assert p_res.installed == hmark.to_u64().to_i64()
+            assert le32(std.sys.Fs.read(shm_path)?.view_of(), stale_off)? == 0xffff
+        }
+
+        // Once the active reader closes, FULL checkpoint leaves a stale mark untouched and
+        // finishes backfilling.
+        {
+            let raw_shm = std.sys.Fs.open(shm_path, .ReadWrite)?
+            defer std.sys.close_quiet(move raw_shm)
+            guard_write_u32(raw_shm, GUARD_SHM_MARKS + 4, 0xffff)?
+        }
+        let f_res = checkpoint(mut keeper.session.pager, .Full)?
+        assert f_res.log == mx_after.to_u64().to_i64() && f_res.installed == f_res.log
+        assert le32(std.sys.Fs.read(shm_path)?.view_of(), GUARD_SHM_MARKS + 4)? == 0xffff
+
+        // Commit another frame so PASSIVE advances backfill past a locked stale slot
+        // (> mxFrame): FULL still fails Busy on the read lock, while PASSIVE skips it and
+        // completes backfill without rewriting the slot.
+        let _ = keeper.exec("PRAGMA user_version = 1")?
+        release_read_lock(mut keeper.session.pager)
+        let before_locked = std.sys.Fs.read(shm_path)?
+        let mx_locked = le32(before_locked.view_of(), 16)?
+        let bf_locked = le32(before_locked.view_of(), GUARD_SHM_BACKFILL)?
+        assert mx_locked > 0 && bf_locked < mx_locked
+        {
+            let peer = std.sys.Fs.open(shm_path, .ReadWrite)?
+            defer std.sys.close_quiet(move peer)
+            assert guard_try_lock(peer, .RangeShared { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+            guard_write_u32(peer, GUARD_SHM_MARKS + 4, 0xffff)?
+            assert (try checkpoint(mut keeper.session.pager, .Full)) is .Err(.Busy)
+            assert le32(std.sys.Fs.read(shm_path)?.view_of(), GUARD_SHM_MARKS + 4)? == 0xffff
+            let lp_res = checkpoint(mut keeper.session.pager, .Passive)?
+            assert lp_res.log == mx_locked.to_u64().to_i64() && lp_res.installed == lp_res.log
+            assert le32(std.sys.Fs.read(shm_path)?.view_of(), GUARD_SHM_MARKS + 4)? == 0xffff
+            std.sys.Fs.lock(peer, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+        }
+
+        // TRUNCATE resets mxFrame to 0 and clears aReadMark[1]; poking aReadMark[1] > 0 still
+        // allows reads and writes.
+        let t_res = checkpoint(mut keeper.session.pager, .Truncate)?
+        assert t_res.log == 0 && t_res.installed == 0
+        let after_trunc = std.sys.Fs.read(shm_path)?
+        assert le32(after_trunc.view_of(), 16)? == 0
+        assert le32(after_trunc.view_of(), GUARD_SHM_MARKS + 4)? == GUARD_MARK_UNUSED
+        {
+            let raw_shm = std.sys.Fs.open(shm_path, .ReadWrite)?
+            defer std.sys.close_quiet(move raw_shm)
+            guard_write_u32(raw_shm, GUARD_SHM_MARKS + 4, 0xffff)?
+        }
+        assert wr_int(mut keeper, "SELECT count(*) FROM t")? == 4
+        let _ = keeper.exec("INSERT INTO t VALUES(5)")?
+        assert wr_int(mut keeper, "SELECT count(*) FROM t")? == 5
     }
 }

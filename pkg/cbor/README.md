@@ -14,7 +14,7 @@ rules:
   `Event`s via `next` or a block-expanded callback loop (`for_each`), plus typed readers (`u64`,
   `neg`, `i64`, `bool`, `null`, `f64`, `bytes_slice`, `bytes`, `str_slice`, `text`, `array`,
   `map`, `tag`, `break_code`, `peek_kind`, `skip`, `expect_end`) and single-pass
-  `validate(data, options)` with zero heap allocations (verified via `@budget(max_heap_allocs: 0)`).
+  `validate(data, options)` with zero heap allocations for depth `<= 64` unless unsorted duplicate-key tracking (`reject_duplicate_keys` without both `require_sorted_keys` and unique wire keys via `require_canonical && !allow_indefinite`) is enabled (verified for deterministic depth-1 input via `@budget(max_heap_allocs: 0)`).
 - **Flat-Arena Tape DOM (`doc.blood`):** `Doc` parses one complete CBOR item into a flat
   16-byte `TapeNode` buffer with zero-copy `(offset, len)` spans for definite byte/text strings,
   lazy `scratch` concatenation only when indefinite-length strings occur, `O(1)` container
@@ -40,11 +40,11 @@ rules:
 
 ## Bounded Decoding & RFC 8949 Compliance
 
-`Options` governs every decoder entry point:
+`Options` governs decoding and validation policy (`Decoder.new` checks `max_bytes`, `expect_end` checks `allow_trailing`, and `Decoder` `next`/`for_each`/typed readers enforce `max_items`, `max_string_bytes` including assembled indefinite strings in `bytes`/`text`, `allow_indefinite`, and `require_canonical`, omitting `max_depth`, map-key ordering/uniqueness, and container framing; `bytes_slice`/`str_slice` reject indefinite strings even when `allow_indefinite` is true; `Decoder.skip` enforces container and map-key policy on one item; `validate`, `Doc`, `decode_with`, and `StreamDecoder` enforce the full policy):
 
 | Field | Default (`Options.standard()`) | `Options.deterministic()` |
 | --- | --- | --- |
-| `max_bytes` | `16_777_216` (16 MiB) | `16_777_216` |
+| `max_bytes` (slice cap; cumulative decoded cap in `StreamDecoder` and default `try_push` `max_buffer_bytes`, while `push` does not cap buffered bytes) | `16_777_216` (16 MiB) | `16_777_216` |
 | `max_depth` | `64` | `64` |
 | `max_items` | `1_048_576` | `1_048_576` |
 | `max_string_bytes` | `16_777_216` (16 MiB) | `16_777_216` |

@@ -872,6 +872,51 @@ try {
     }
     Assert-True $emptyReleaseThrewExpected "Resolve-BloodReleaseDownloadUrls emits clean diagnostic (no StrictMode PropertyNotFoundException) on empty GitHub releases"
 
+    Assert-True ($null -eq (Select-BloodReleaseTag -Releases @([pscustomobject]@{ prerelease = $true; tag_name = "v0.0.4" }))) "Select-BloodReleaseTag returns null when only prerelease releases exist"
+    Assert-True ((Select-BloodReleaseTag -Releases @([pscustomobject]@{ prerelease = $true; tag_name = "v0.0.4" }, [pscustomobject]@{ tag_name = "v0.0.3" })) -eq "v0.0.3") "Select-BloodReleaseTag skips prerelease and accepts stable release"
+    $winCandidates = @(
+        [pscustomobject]@{ tag_name = "v0.0.18"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.18-linux-x86_64.tar.gz" }) },
+        [pscustomobject]@{ tag_name = "v0.0.17"; draft = $false; prerelease = $true;  assets = @([pscustomobject]@{ name = "blood-0.0.17-windows-x86_64.zip" }) },
+        [pscustomobject]@{ tag_name = "v0.0.16"; draft = $true;  prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.16-windows-x86_64.zip" }) },
+        [pscustomobject]@{ tag_name = "v0.0.15"; draft = $false; prerelease = $false },
+        [pscustomobject]@{ tag_name = "v0.0.12"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.12-windows-x86_64.zip" }) }
+    )
+    Assert-True ((Select-BloodReleaseTag -Releases $winCandidates -WindowsArch "x86_64") -eq "v0.0.12") "Select-BloodReleaseTag -WindowsArch skips missing-zip, prerelease, draft, and assetless releases"
+    Assert-True ($null -eq (Select-BloodReleaseTag -Releases $winCandidates -WindowsArch "aarch64")) "Select-BloodReleaseTag -WindowsArch returns null when no release matches arch"
+    $script:seenFallback = $false
+    $script:fallbackUri = $null
+    $fallbackResolved = & {
+        function Invoke-RestMethod {
+            param($Uri, $Headers, [switch]$UseBasicParsing)
+            if ($Uri -like '*/releases/latest') {
+                return [pscustomobject]@{ tag_name = "v0.0.18"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.18-linux-x86_64.tar.gz" }) }
+            }
+            $script:seenFallback = $true
+            $script:fallbackUri = $Uri
+            return @(
+                [pscustomobject]@{ tag_name = "v0.0.18"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.18-linux-x86_64.tar.gz" }) },
+                [pscustomobject]@{ tag_name = "v0.0.13"; draft = $false; prerelease = $true;  assets = @([pscustomobject]@{ name = "blood-0.0.13-windows-x86_64.zip" }) },
+                [pscustomobject]@{ tag_name = "v0.0.12"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.12-windows-x86_64.zip" }) }
+            )
+        }
+        Resolve-BloodReleaseDownloadUrls -Version "latest" -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "" -ChecksumsUrl ""
+    }
+    Assert-True ($script:seenFallback -and $script:fallbackUri -eq 'https://api.github.com/repos/anomalyco/blood/releases?per_page=100' -and $fallbackResolved.Version -eq "0.0.12" -and $fallbackResolved.ArchiveName -eq "blood-0.0.12-windows-x86_64.zip") "Resolve-BloodReleaseDownloadUrls falls back past latest without Windows ZIP to latest stable with ZIP"
+    $smartSample = "C:\Users\O'Brien" + [char]0x2019 + "s\Blood\bin"
+    $smartEscaped = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($smartSample)
+    $smartParsed = [scriptblock]::Create("'$smartEscaped'").Invoke()[0]
+    Assert-True ($smartParsed -eq $smartSample) "EscapeSingleQuotedStringContent preserves ASCII and Unicode smart single quotes"
+    $unitRegSubKey = "Software\BloodInstallerUnitTest-$([guid]::NewGuid().ToString('N'))"
+    try {
+        $prevProcPath = $env:Path
+        $unitBin = Join-Path $WorkDir "unit-path-bin"
+        $u1 = Update-BloodUserPathRegistry -PathToken $unitBin -ExpandedBinDir $unitBin -RegistrySubKey $unitRegSubKey
+        $u2 = Update-BloodUserPathRegistry -PathToken $unitBin -ExpandedBinDir $unitBin -RegistrySubKey $unitRegSubKey
+        Assert-True ($u1.Changed -eq $true -and $u1.ProcessChanged -eq $false -and $u2.Changed -eq $false -and $u2.ProcessChanged -eq $false -and $env:Path -eq $prevProcPath) "Update-BloodUserPathRegistry reports ProcessChanged=$false on isolated subkey without mutating process PATH"
+    } finally {
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($unitRegSubKey, $false)
+    }
+
     Assert-True (Test-BloodShouldRemoveUserPath -Manifest ([pscustomobject]@{ path_updated = $true })) "PATH removal enabled when path_updated=true"
     Assert-True (-not (Test-BloodShouldRemoveUserPath -Manifest ([pscustomobject]@{ path_updated = $false }))) "PATH removal skipped when path_updated=false"
     Assert-True (Test-BloodShouldRemoveUserPath -Manifest ([pscustomobject]@{ product = "blood" })) "PATH removal enabled for legacy manifest lacking path_updated"
@@ -1235,6 +1280,10 @@ try {
     )
     if ($v1Run.ExitCode -ne 0) { Write-Host "V1 STDOUT: $($v1Run.Stdout)"; Write-Host "V1 STDERR: $($v1Run.Stderr)" }
     Assert-True ($v1Run.ExitCode -eq 0) "Clean v1 install into bracketed/spaced/Unicode root exits 0"
+    $v1NormOut = ConvertTo-NormalizedProcessOutput $v1Run.Stdout
+    $v1HasRefresh = ($v1NormOut -match '\$env:Path = ''[^'']*install \[live\] [^'']*\\bin;'' \+ \$env:Path')
+    if (-not $v1HasRefresh) { Write-Host "V1 STDOUT: $($v1Run.Stdout)" }
+    Assert-True $v1HasRefresh "Clean v1 install prints current-session PATH refresh command"
     $liveBlood = Join-Path $installRoot "bin\blood.exe"
     $liveLegacy = Join-Path $installRoot "bin\legacy.exe"
     $currentPtr = Join-Path $installRoot "share\blood\std-store.current"

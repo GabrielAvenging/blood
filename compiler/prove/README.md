@@ -24,7 +24,7 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   `compiler/emit/dev/projection.blood` skips `verify_direct_unit` only for `.ClosureChecked` units with
   no leaves or services, still calling `verify_module_types`.
 - **Zero-search witness replay.** The trusted core in `compiler/prove/witness.blood`
-  (`replay_diff_witness_scoped`, `replay_diff_witness`, `replay_neg_cycle_i64`) performs no search,
+  (`replay_diff_witness_scoped`, `replay_neg_cycle_i64`) performs no search,
   recursion, allocation, or calls into `compiler/prove/kernel.blood` or
   `compiler/prove/kernel/sssp.blood`. Under `DiffScratch.shadow_verify` (off by default), every newly
   reconstructed path or cycle passes that core, while cached certificates skip replay; fallback

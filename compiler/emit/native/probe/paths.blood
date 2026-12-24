@@ -151,12 +151,15 @@ priv fn np_last_seg(path: str) -> str {
 /// Lexical `clean_abs` normalization preserving BOTH symlink spelling and exact case (never
 /// collapsing `a/unit.c` and `b/unit.c` via `realpath`, and never altering `__FILE__` casing on
 /// Windows so `"shim.c"` and `"C:/Work/shim.c"` compile identical object bytes).
-priv fn np_lexical_abs_preserve_case(path: str) -> str {
+priv fn np_lexical_abs_preserve_case_in(flavor: std.path.PathFlavor, path: str) -> str {
     if path == "" { return "" }
-    let flavor = std.path.host_flavor()
     let joined = np_abs_path_in(flavor, path)
     let norm = std.path.normalize_in(flavor, joined)
-    np_clean_dir_slashes(norm)
+    np_clean_resolved_path_in(flavor, norm)
+}
+
+priv fn np_lexical_abs_preserve_case(path: str) -> str {
+    np_lexical_abs_preserve_case_in(std.path.host_flavor(), path)
 }
 
 priv fn np_lexical_abs_cmp_key(path: str) -> str {
@@ -196,7 +199,262 @@ priv fn np_path_has_dotdot_seg(path: str) -> bool {
     np_path_has_dotdot_seg_in(std.path.host_flavor(), path)
 }
 
+priv fn np_path_has_newline(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+priv const NP_EMBED_DIR_EQ: str = "--embed-dir="
+
+/// One Clang preprocessor/cc1 forwarder decoded at `flags[i]`, shared across embed-dir watching,
+/// module detection, and external pre-spawn confinement.
+priv enum NpFwdFlag {
+    None
+    /// Separate forwarder (`-Xclang <arg>`, `-Xpreprocessor <arg>`, `-Xarch_* <arg>`): 2 tokens.
+    Separate { fwd: str, arg: str }
+    /// Trailing separate forwarder with no following argument: 1 token.
+    MissingArg { fwd: str }
+    /// Joined `-Xclang=<arg>`: 1 token.
+    JoinedEq { arg: str }
+    /// Comma-separated `-Wp,<segs...>`: 1 token.
+    Wp { raw: str }
+}
+
+priv fn np_is_cc_forwarder(f: str) -> bool {
+    f == "-Xclang" || f == "-Xpreprocessor" || f.starts_with("-Xarch_")
+}
+
+priv fn np_decode_fwd_at(flags: Vec<str>, i: u64) -> NpFwdFlag {
+    if i >= flags.len() { return .None }
+    let f = flags[i]
+    if f.starts_with("-Wp,") {
+        return .Wp { raw: f.clone() }
+    }
+    if f.starts_with("-Xclang=") {
+        return .JoinedEq { arg: f[8..f.len()].clone() }
+    }
+    if np_is_cc_forwarder(f) {
+        if i + 1 >= flags.len() {
+            return .MissingArg { fwd: f.clone() }
+        }
+        return .Separate { fwd: f.clone(), arg: flags[i + 1].clone() }
+    }
+    .None
+}
+
+/// Decoded `--embed-dir=<dir>` match at `flags[i]`.
+priv enum NpEmbedDirMatch {
+    None
+    Direct(str)
+    Forwarded { dirs: Vec<str>, step: u64 }
+}
+
+priv fn np_wp_embed_dirs(wp_flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in wp_flag[4..wp_flag.len()].clone().split(",") {
+        if seg.starts_with(NP_EMBED_DIR_EQ) {
+            out.push(seg[NP_EMBED_DIR_EQ.len()..seg.len()].clone())
+        }
+    }
+    out
+}
+
+/// Decode Clang's `--embed-dir=<dir>` operand(s) at `flags[i]` across all accepted spellings
+/// (direct, `-Xclang`, `-Xclang=`, `-Xpreprocessor`, `-Xarch_*`, and `-Wp,`). Shared SSOT across
+/// flag normalization and watched-root discovery (programmatic `NativePlan` only; `c_flag_allowed`
+/// rejects these for manifests).
+priv fn np_embed_dirs_at(flags: Vec<str>, i: u64) -> NpEmbedDirMatch {
+    if i >= flags.len() { return .None }
+    let f = flags[i]
+    if f.starts_with(NP_EMBED_DIR_EQ) {
+        return .Direct(f[NP_EMBED_DIR_EQ.len()..f.len()].clone())
+    }
+    match np_decode_fwd_at(flags, i) {
+        .Separate { arg, .. } => {
+            if arg.starts_with(NP_EMBED_DIR_EQ) {
+                return .Forwarded { dirs: [arg[NP_EMBED_DIR_EQ.len()..arg.len()].clone()], step: 2 }
+            }
+            if arg.starts_with("-Wp,") {
+                let out = np_wp_embed_dirs(arg)
+                if out.len() > 0 { return .Forwarded { dirs: out, step: 2 } }
+            }
+        }
+        .JoinedEq { arg } => {
+            if arg.starts_with(NP_EMBED_DIR_EQ) {
+                return .Forwarded { dirs: [arg[NP_EMBED_DIR_EQ.len()..arg.len()].clone()], step: 1 }
+            }
+            if arg.starts_with("-Wp,") {
+                let out = np_wp_embed_dirs(arg)
+                if out.len() > 0 { return .Forwarded { dirs: out, step: 1 } }
+            }
+        }
+        .Wp { raw } => {
+            let out = np_wp_embed_dirs(raw)
+            if out.len() > 0 { return .Forwarded { dirs: out, step: 1 } }
+        }
+        .MissingArg { .. } | .None => ()
+    }
+    .None
+}
+
+priv fn np_embed_dir_uncacheable_in(flavor: std.path.PathFlavor, d: str) -> bool {
+    let slashed = blood.drive_core.path_to_slashes(d)
+    if np_path_has_dotdot_seg_in(flavor, slashed) { return true }
+    let abs = np_lexical_abs_preserve_case_in(flavor, if slashed == "" { "." } else { slashed })
+    !np_is_abs_sys_path_in(flavor, abs)
+}
+
+priv fn np_embed_dir_uncacheable(d: str) -> bool {
+    np_embed_dir_uncacheable_in(std.path.host_flavor(), d)
+}
+
+/// Whether `flags` carries any `--embed-dir=<dir>` that cannot be cached soundly: any `..`
+/// segment (Clang resolves symlink-climbing embed roots through the kernel rather than lexically),
+/// any root that cannot be anchored to an absolute path (e.g. `cwd()` failure or Windows
+/// drive-relative rooted path), or any forwarded relative embed root (which `native_normalize_search_flags`
+/// leaves verbatim so switching CWDs with identical flags would collide without binding CWD).
+priv fn np_flags_have_uncacheable_embed_dir(flags: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < flags.len() {
+        match np_embed_dirs_at(flags, i) {
+            .None => ()
+            .Direct(d) => {
+                if np_embed_dir_uncacheable(d) { return true }
+                i += 1
+                continue
+            }
+            .Forwarded { dirs, step } => {
+                for d in dirs {
+                    let slashed = blood.drive_core.path_to_slashes(d)
+                    if !np_is_abs_sys_path_in(std.path.host_flavor(), slashed) || np_embed_dir_uncacheable(d) { return true }
+                }
+                i += step
+                continue
+            }
+        }
+        i += if np_flag_takes_next_arg(flags[i]) && i + 1 < flags.len() { 2 } else { 1 }
+    }
+    false
+}
+
+priv fn np_is_module_flag(f: str) -> bool {
+    f == "-fmodules"
+        || f == "-fcxx-modules"
+        || f == "-fmodules-ts"
+        || f == "-fimplicit-module-maps"
+        || f.starts_with("-fmodules=")
+        || f.starts_with("-fmodule-map-file=")
+        || f.starts_with("-fmodule-file=")
+        || f.starts_with("-fprebuilt-module-path=")
+}
+
+priv fn np_is_pch_flag(f: str) -> bool {
+    f.starts_with("-include-pch") || f.starts_with("--include-pch")
+}
+
+priv fn np_has_sibling_pch(path: str) -> bool needs { std.os.Libc } {
+    path != "" && (np_stat_follow("$path.pch") is .Some(_) || np_stat_follow("$path.gch") is .Some(_))
+}
+
+priv fn np_joined_include_has_pch(f: str) -> bool needs { std.os.Libc } {
+    if f.starts_with("--include=") {
+        return np_has_sibling_pch(f[10..f.len()].clone())
+    }
+    if f.starts_with("--include") && f.len() > 9 && !f.starts_with("--include-pch") {
+        return np_has_sibling_pch(f[9..f.len()].clone())
+    }
+    if f.starts_with("-include") && f.len() > 8 && !f.starts_with("-include-pch") {
+        return np_has_sibling_pch(f[8..f.len()].clone())
+    }
+    false
+}
+
+priv fn np_flag_skips_inc_log(f: str) -> bool needs { std.os.Libc } {
+    np_is_module_flag(f) || np_is_pch_flag(f) || np_joined_include_has_pch(f)
+}
+
+priv fn np_wp_skips_inc_log(wp_flag: str) -> bool needs { std.os.Libc } {
+    let segs = wp_flag[4..wp_flag.len()].clone().split(",")
+    let si: u64 = 0
+    while si < segs.len() {
+        let seg = segs[si]
+        if np_flag_skips_inc_log(seg) {
+            return true
+        }
+        if (seg == "-include" || seg == "--include") && si + 1 < segs.len() {
+            if np_has_sibling_pch(segs[si + 1]) { return true }
+            si += 2
+            continue
+        }
+        si += 1
+    }
+    false
+}
+
+/// Whether `flags` enables Clang modules or precompiled headers (directly or through a
+/// preprocessor/cc1 forwarder): Clang emits module/PCH-imported headers in `-MD -MF` depfiles
+/// while omitting them from `-header-include-file` (especially on `-c` PCH loads), so callers must
+/// fail closed (`pure_embeds = .None`) rather than treating omitted entries as raw `#embed`
+/// payloads or tripping post-compile key verification.
+priv fn np_flags_enable_modules(flags: Vec<str>) -> bool needs { std.os.Libc } {
+    let i: u64 = 0
+    while i < flags.len() {
+        let f = flags[i]
+        if np_flag_skips_inc_log(f) { return true }
+        if (f == "-include" || f == "--include") && i + 1 < flags.len() {
+            if np_has_sibling_pch(flags[i + 1]) { return true }
+            i += 2
+            continue
+        }
+        match np_decode_fwd_at(flags, i) {
+            .Separate { fwd, arg } => {
+                if np_flag_skips_inc_log(arg) || (arg.starts_with("-Wp,") && np_wp_skips_inc_log(arg)) {
+                    return true
+                }
+                if (arg == "-include" || arg == "--include") && i + 3 < flags.len() && flags[i + 2] == fwd {
+                    if np_has_sibling_pch(flags[i + 3]) { return true }
+                    i += 4
+                    continue
+                }
+                i += 2
+                continue
+            }
+            .JoinedEq { arg } => {
+                if np_flag_skips_inc_log(arg) || (arg.starts_with("-Wp,") && np_wp_skips_inc_log(arg)) {
+                    return true
+                }
+                if (arg == "-include" || arg == "--include") && i + 1 < flags.len() && flags[i + 1].starts_with("-Xclang=") {
+                    if np_has_sibling_pch(flags[i + 1][8..flags[i + 1].len()].clone()) { return true }
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            .Wp { raw } => {
+                if np_wp_skips_inc_log(raw) { return true }
+                i += 1
+                continue
+            }
+            .MissingArg { .. } => {
+                i += 1
+                continue
+            }
+            .None => ()
+        }
+        i += if np_flag_takes_next_arg(f) && i + 1 < flags.len() { 2 } else { 1 }
+    }
+    false
+}
+
 fn np_resolve_dep_dotdot_path(path: str) -> Option<str> needs { std.os.Libc } {
+    if path == "." {
+        let cwd_abs = np_lexical_abs_preserve_case(".")
+        return if np_is_abs_sys_path_in(std.path.host_flavor(), cwd_abs) { .Some(cwd_abs) } else { .None }
+    }
     if std.os.target() == std.os.Os.Windows {
         // On Windows, Win32 `CreateFileW` / `clang -E` folds `..` lexically BEFORE walking NTFS
         // junctions (`mklink /J E\link E\real\sub` + `E\link\..\value.h` opens `E\value.h`, while
@@ -279,31 +537,53 @@ fn np_resolve_dep_dotdot_path(path: str) -> Option<str> needs { std.os.Libc } {
     // link keeps the directory Clang opened it from, which is where its own quoted operands
     // (`#include "../x.h"`) start. The kept path must land on the exact same `FileId`.
     let .Some(raw_id) = np_file_id_follow(path) else { return .None }
-    let slashed = np_clean_dir_slashes(path)
-    let leaf = np_last_seg(slashed)
-    let parent = blood.drive_core.path_parent_dir(slashed)
+    let clean = np_clean_resolved_path_in(.Posix, path)
+    let leaf = np_last_seg(clean)
+    let parent = (try std.path.parent_in(.Posix, clean)).ok()
+        ?? (if clean.starts_with("/") { "/" } else { "" })
     if leaf == "" || leaf == "." || leaf == ".." || parent == "" { return .None }
     let real_parent = try {
         provide { std.sys.SystemFs } { std.sys.Fs.resolve(parent)? }
     } catch {
         std.sys.IoError { .. } => return .None
     }
-    let rp = np_clean_dir_slashes(real_parent)
+    let rp = np_clean_resolved_path_in(.Posix, real_parent)
     let kept = if rp.ends_with("/") { "$rp$leaf" } else { "$rp/$leaf" }
     let .Some(res_id) = np_file_id_follow(kept) else { return .None }
     if !(raw_id == res_id) { return .None }
     .Some(kept)
 }
 
+/// Strip redundant trailing separators under `flavor`, converting `\` to `/` only on Windows so
+/// distinct POSIX paths containing literal `\` never collapse.
+priv fn np_clean_resolved_path_in(flavor: std.path.PathFlavor, r: str) -> str {
+    match flavor {
+        .Windows => np_clean_dir_slashes(r)
+        .Posix => std.path.trim_dir_in(.Posix, r)
+    }
+}
+
+/// Strip redundant trailing separators from a live-host `Fs.resolve` result using host flavor.
+priv fn np_clean_resolved_path(r: str) -> str {
+    np_clean_resolved_path_in(std.path.host_flavor(), r)
+}
+
 /// Canonicalize `path` with `Fs.resolve` (following every symlink component, including the leaf),
-/// slash-cleaned, and memoized in `memo`. `None` when resolution fails (`ELOOP`, `ENOTDIR`, empty).
+/// host-flavor-cleaned. `None` when resolution fails (`ELOOP`, `ENOTDIR`, empty).
+priv fn np_resolve_canon(path: str) -> Option<str> needs { std.os.Libc } {
+    if path == "" { return .None }
+    match (try { provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? } }).ok() {
+        .Some(r) => if r == "" { .None } else { .Some(np_clean_resolved_path(r)) }
+        .None => .None
+    }
+}
+
+/// Canonicalize `path` with `Fs.resolve` (following every symlink component, including the leaf),
+/// host-flavor-cleaned, and memoized in `memo`. `None` when resolution fails (`ELOOP`, `ENOTDIR`, empty).
 priv fn np_canon_path(mut memo: NativeProbeMemo, path: str) -> Option<str> needs { std.os.Libc } {
     if path == "" { return .None }
     if memo.resolved.get_cloned(path) is .Some(hit) { return hit }
-    let res: Option<str> = match (try { provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? } }).ok() {
-        .Some(r) => if r == "" { .None } else { .Some(np_clean_dir_slashes(r)) }
-        .None => .None
-    }
+    let res = np_resolve_canon(path)
     memo.resolved.insert(path.clone(), res.clone())
     res
 }
@@ -351,6 +631,16 @@ priv fn np_push_sys_root(mut out: Vec<str>, mut memo: NativeProbeMemo, raw: str)
     let .Some(canon) = np_canon_path(mut memo, trimmed) else { return }
     if np_is_fs_root(canon) { return }
     let key = np_cmp_key(canon)
+    if !out.contains(key) { out.push(key) }
+}
+
+/// Register an already-canonicalized directory path verbatim (without `.trim()` or re-resolution)
+/// so trailing spaces in validated POSIX directory names (e.g. `safe `) cannot shift to a sibling.
+priv fn np_push_validated_sys_root(mut out: Vec<str>, canon_dir: str) {
+    if canon_dir == "" { return }
+    let clean = np_clean_resolved_path(canon_dir)
+    if np_is_fs_root(clean) { return }
+    let key = np_cmp_key(clean)
     if !out.contains(key) { out.push(key) }
 }
 
@@ -406,11 +696,139 @@ priv fn np_push_apple_dev_headers(mut out: Vec<str>, mut files: Vec<str>, mut me
     }
 }
 
+priv fn np_extract_target_flag(flag: str) -> Option<str> {
+    let raw = if flag.starts_with("--target=") {
+        flag[9..flag.len()].trim()
+    } else if flag.starts_with("-target=") {
+        flag[8..flag.len()].trim()
+    } else {
+        return .None
+    }
+    if raw == "" { .None } else { .Some(raw) }
+}
+
+/// Effective target triple for `plan`, honoring `plan.target_flag`, the last non-blank
+/// `--target`/`-target` option in `plan.cc.flags` (skipping operands of unrelated two-argument
+/// driver flags), and `plan.cc.target`.
+priv fn np_plan_target_triple(plan: NativePlan) -> str {
+    if np_extract_target_flag(plan.target_flag.trim()) is .Some(t) {
+        return t
+    }
+    let cc_flag_t = ""
+    let i: u64 = 0
+    while i < plan.cc.flags.len() {
+        let f = plan.cc.flags[i].trim()
+        if np_extract_target_flag(f) is .Some(t) {
+            cc_flag_t = t
+        } else if (f == "--target" || f == "-target") && i + 1 < plan.cc.flags.len() {
+            let v = plan.cc.flags[i + 1].trim()
+            if v != "" { cc_flag_t = v }
+            i += 2
+            continue
+        } else if np_flag_takes_next_arg(f) && i + 1 < plan.cc.flags.len() {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if cc_flag_t != "" { return cc_flag_t }
+    plan.cc.target.trim()
+}
+
+/// Whether `triple` resolves to a supported Windows MSVC target (blank selects the host target;
+/// unrecognized and non-MSVC triples fail closed to `false`).
+priv fn np_is_windows_target_triple(triple: str) -> bool {
+    cc_target_resolved(triple.trim()) is .Some(t) && t.is_windows() && t.env() is .Msvc
+}
+
+/// Whether `plan` compiles for a Windows MSVC target (native or cross-compiled from Unix).
+priv fn np_is_windows_target(plan: NativePlan) -> bool {
+    np_is_windows_target_triple(np_plan_target_triple(plan))
+}
+
+/// Whether `path` is absolute under `flavor` (POSIX leading `/`; fully qualified on Windows:
+/// drive-rooted `C:\...`/`C:/...`, UNC `\\server\share...`, or verbatim `\\?\...`, rejecting
+/// drive-relative `\foo`, `/foo`, `C:foo`, and relative paths such as `..`).
+priv fn np_is_abs_sys_path_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    match flavor {
+        .Posix => std.path.is_abs_in(.Posix, path)
+        .Windows => std.path.is_fully_qualified_win(path)
+    }
+}
+
+/// Whether canonical `child_key` sits strictly below canonical non-root `parent_key` on a
+/// segment boundary (never admitting `child_key == parent_key`).
+priv fn np_path_strictly_within(parent_key: str, child_key: str) -> bool {
+    child_key != parent_key && np_path_within(parent_key, child_key)
+}
+
+priv fn np_is_existing_dir(path: str) -> bool needs { std.os.Libc } {
+    np_stat_follow(path) is .Some(st) && st.kind is .Dir
+}
+
+/// Canonicalize `raw` when it is an absolute path under the host flavor resolving to an existing
+/// non-root directory (rejecting relative paths, drive-relative paths, regular files, and
+/// filesystem roots).
+priv fn np_canon_existing_abs_dir(mut memo: NativeProbeMemo, raw: str) -> Option<str> needs { std.os.Libc } {
+    let trimmed = raw.trim()
+    if trimmed == "" || !np_is_abs_sys_path_in(std.path.host_flavor(), trimmed) { return .None }
+    let .Some(canon) = np_canon_path(mut memo, trimmed) else { return .None }
+    if np_is_fs_root(canon) || !np_is_existing_dir(canon) { return .None }
+    .Some(canon)
+}
+
+/// Push `raw` when it resolves through [[np_canon_existing_abs_dir]].
+priv fn np_push_abs_sys_dir(mut out: Vec<str>, mut memo: NativeProbeMemo, raw: str) needs { std.os.Libc } {
+    let .Some(canon) = np_canon_existing_abs_dir(mut memo, raw) else { return }
+    let key = np_cmp_key(canon)
+    if !out.contains(key) { out.push(key) }
+}
+
+/// Push canonical existing `Include` / `include` subdirectories strictly contained beneath
+/// absolute non-root directory `raw_base` (blocking symlinks escaping `raw_base` or pointing
+/// back to `raw_base` itself).
+priv fn np_push_env_sdk_include_dirs(mut out: Vec<str>, mut memo: NativeProbeMemo, raw_base: str) needs { std.os.Libc } {
+    let .Some(canon_base) = np_canon_existing_abs_dir(mut memo, raw_base) else { return }
+    let base_key = np_cmp_key(canon_base)
+    for sub in ["Include", "include"] {
+        let .Some(canon) = np_canon_path(mut memo, "$canon_base/$sub") else { continue }
+        if !np_is_existing_dir(canon) { continue }
+        let key = np_cmp_key(canon)
+        if np_path_strictly_within(base_key, key) && !out.contains(key) { out.push(key) }
+    }
+}
+
+/// Windows MSVC SDK and CRT header roots admitted strictly when compiling for a Windows MSVC
+/// target (native Windows or Unix-to-Windows cross-compile): absolute existing directories from
+/// `;`-separated `INCLUDE` (matching Clang's `MSVCToolChain` on all hosts), strict `Include` /
+/// `include` child directories of `WindowsSdkDir` / `UniversalCRTSdkDir` / `VCToolsInstallDir`,
+/// and standard Windows Kits paths on Windows hosts.
+priv fn np_push_windows_target_headers(mut out: Vec<str>, mut memo: NativeProbeMemo) needs { std.os.Libc } {
+    for d in blood.drive_core.split_path_list(blood.drive_core.env_text("INCLUDE"), .Windows) {
+        np_push_abs_sys_dir(mut out, mut memo, d)
+    }
+    for name in ["WindowsSdkDir", "UniversalCRTSdkDir", "VCToolsInstallDir"] {
+        np_push_env_sdk_include_dirs(mut out, mut memo, blood.drive_core.env_text(name))
+    }
+    if std.os.windows() {
+        for d in [
+            "C:/Program Files (x86)/Windows Kits/10/Include",
+            "C:/Program Files/Windows Kits/10/Include",
+        ] {
+            np_push_abs_sys_dir(mut out, mut memo, d)
+        }
+    }
+}
+
 /// Canonical system header roots an external `allow_ffi` package may read from (computed once per
-/// `NativeProbeMemo`, zero `clang` spawns): OS/SDK include and framework trees, Clang's own
-/// resolved installation prefix (`<prefix>/lib/clang`, `<prefix>/include`), compiler-emitted
-/// `-isysroot`/`--sysroot` from `plan.cc.flags` (never package `c_flags`), and platform SDK env
-/// vars (`BLOOD_MUSL_SYSROOT`, macOS `SDKROOT`/`DEVELOPER_DIR`, Windows `INCLUDE` and VS/SDK vars).
+/// `NativeProbeMemo`, zero `clang` spawns): host OS/toolchain include and framework trees, Clang's
+/// own resolved installation prefix (`<prefix>/lib/clang`, `<prefix>/include`), compiler-emitted
+/// `-isysroot`/`--sysroot` from `plan.cc.flags` on non-musl targets, macOS SDK env vars
+/// (`SDKROOT`/`DEVELOPER_DIR`), strictly when targeting Linux musl—validated musl confinement
+/// dirs from `musl_validate_sysroot_override` (reading effective `--sysroot` from `plan.c_flags`
+/// then `plan.cc.flags`) or `musl_resolve_layout` on all hosts (skipping generic sysroot header
+/// expansion), and strictly when targeting Windows MSVC—Windows SDK/CRT roots (`INCLUDE` and
+/// VS/SDK env vars).
 /// Optional OS-level compile-time sandboxing (`sandbox-exec`, Landlock, `bwrap`) is left as a
 /// future defense-in-depth layer outside this portable post-check.
 priv fn np_system_header_roots(plan: NativePlan, mut memo: NativeProbeMemo) -> (Vec<str>, Vec<str>) needs { std.os.Libc } {
@@ -418,20 +836,9 @@ priv fn np_system_header_roots(plan: NativePlan, mut memo: NativeProbeMemo) -> (
     let out: Vec<str> = []
     let files: Vec<str> = []
     if std.os.windows() {
-        for d in blood.drive_core.split_path_list(blood.drive_core.env_text("INCLUDE"), blood.drive_core.PathStyle.Windows) {
-            np_push_sys_root(mut out, mut memo, d)
-        }
-        for name in ["WindowsSdkDir", "UniversalCRTSdkDir"] {
-            let v = blood.drive_core.env_text(name).trim()
-            if v != "" { np_push_sys_root(mut out, mut memo, "$v/Include") }
-        }
-        let vc = blood.drive_core.env_text("VCToolsInstallDir").trim()
-        if vc != "" { np_push_sys_root(mut out, mut memo, "$vc/include") }
         for d in [
             "C:/Program Files/LLVM/lib/clang",
             "C:/Program Files (x86)/LLVM/lib/clang",
-            "C:/Program Files (x86)/Windows Kits/10/Include",
-            "C:/Program Files/Windows Kits/10/Include",
         ] {
             np_push_sys_root(mut out, mut memo, d)
         }
@@ -452,8 +859,6 @@ priv fn np_system_header_roots(plan: NativePlan, mut memo: NativeProbeMemo) -> (
         ] {
             np_push_sys_root(mut out, mut memo, d)
         }
-        let musl = blood.drive_core.env_text("BLOOD_MUSL_SYSROOT").trim()
-        if musl != "" { np_push_sysroot_headers(mut out, mut memo, musl) }
         if std.os.macos() {
             let sdk = blood.drive_core.env_text("SDKROOT").trim()
             if sdk != "" {
@@ -475,11 +880,38 @@ priv fn np_system_header_roots(plan: NativePlan, mut memo: NativeProbeMemo) -> (
             }
         }
     }
+    let is_musl_target = false
+    if cc_target_resolved(np_plan_target_triple(plan)) is .Some(pt) && pt.is_musl() {
+        is_musl_target = true
+        // Use the effective validated `--sysroot` override when present (untrimmed, never falling
+        // through to generic `np_push_sysroot_headers`), otherwise the `BLOOD_MUSL_SYSROOT` / host layout.
+        let eff_sr_opt: Option<str> = match native_last_sysroot_value(plan.c_flags) {
+            .Some(sr) => .Some(sr)
+            .None => native_last_sysroot_value(plan.cc.flags)
+        }
+        let layout_opt = match eff_sr_opt {
+            .Some(sr) => blood.drive_core.musl_validate_sysroot_override(pt, sr)
+            .None => blood.drive_core.musl_resolve_layout(pt)
+        }
+        if layout_opt is .Some(layout) {
+            for d in layout.trusted_confinement_dirs() {
+                np_push_validated_sys_root(mut out, d)
+            }
+            if layout.uapi_include_dir() is .Some(uapi) {
+                if np_canon_path(mut memo, uapi) is .Some(cu) {
+                    memo.musl_uapi_key = .Some(np_cmp_key(cu))
+                }
+            }
+        }
+    }
+    if np_is_windows_target(plan) {
+        np_push_windows_target_headers(mut out, mut memo)
+    }
     if np_resolve_cc_no_xcrun(plan.cc_path) is .Some(cc_bin) {
         let cc_dir = blood.drive_core.path_parent_dir(np_clean_dir_slashes(cc_bin))
         np_push_cc_prefix_headers(mut out, mut memo, cc_dir)
     }
-    if np_last_link_sysroot_in(plan.cc.flags) is .Some(sr) {
+    if !is_musl_target && np_last_link_sysroot_in(plan.cc.flags) is .Some(sr) {
         np_push_sysroot_headers(mut out, mut memo, sr)
         if std.os.macos() || np_clean_dir_slashes(sr.trim()).ends_with(".sdk") {
             np_push_apple_sdk_settings(mut files, mut memo, sr)

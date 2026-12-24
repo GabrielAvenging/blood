@@ -1,8 +1,8 @@
 # math
 
 Pure-Blood 2D/3D vectors, column-major matrices, Hamilton quaternions, affine transforms, and 3D geometry primitives.
-`caps: []`, zero dependencies beyond `std`, zero FFI, zero `unsafe`, and every function carries
-`@budget(max_heap_allocs: 0)`.
+`caps: []`, zero dependencies beyond `std`, zero FFI, zero `unsafe`, and allocation-free
+(verified with `@budget(max_heap_allocs: 0)` test wrappers in `math_tests.blood` and `geom_tests.blood`).
 
 ## Conventions
 

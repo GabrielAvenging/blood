@@ -89,11 +89,11 @@ pub fn fn_may_sink(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) ->
 }
 
 /// The parameters of `lu` a move twin could take by `Move` (bit `i` is parameter `i`).
-priv fn sink_mask_of(lu: LinkUnit, skip: Set<blood.Hash>, nominals: Map<LayoutId, NominalLayout>, mut probe: Vec<compiler.BirRef>) -> u64 {
+priv fn sink_mask_of(lu: LinkUnit, skip: Set<blood.Hash>, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>, mut probe: Vec<compiler.BirRef>) -> u64 {
     if skip.contains(lu.id) || lu.origin is LinkOrigin.Lifted || lu.unit.group is Option.Some || !sink_has_pkg(lu.symbol) || !sink_any_owning(lu.unit.types) { return 0 }
     let .Some(d) = sink_decode_with(lu, mut probe) else { return 0 }
     if !fn_may_sink(d.function, lu.unit.types) { return 0 }
-    let flows = sink_flows(lu, d, nominals)
+    let flows = sink_flows(lu, d, nominals, deep_im)
     let m: u64 = 0
     for i in 0..flows.len() { if flows[i] is Option.Some { m = m | (1u64 << i) } }
     m
@@ -112,42 +112,37 @@ priv fn sink_ref_target(units: Vec<LinkUnit>, lu: LinkUnit, r: u64, masks: Vec<u
     Option.Some(k)
 }
 
+/// Whether `def` names a deep interior-mutable nominal, failing closed on an out-of-range def,
+/// an unresolved ref, or a missing `NominalLayout`.
+priv fn sink_layout_is_im(defs: Vec<Option<blood.Hash>>, def: u32, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>) -> bool {
+    let du = def.to_u64()
+    if du >= defs.len() { return true }
+    let .Some(h) = defs[du] else { return true }
+    let lid = layout_id_content(h)
+    deep_im.contains(lid) || nominals.get_view(lid) is Option.None
+}
+
 /// Whether any type in `roots` (over `types`, nominal refs through `defs`) reaches a
 /// `RuntimeCell`, an `@interior_mut` struct, or an unresolved/out-of-range nominal, matching
 /// `compiler.interior_mut` (including zero-length arrays and `View`/`Mut`/`Slice`/`Buf`).
 /// `self_fail` walks a function's own `ResultOf` enum through its inline variants instead of
 /// `nominals`.
-priv fn sink_tys_interior_mut(types: Vec<compiler.BirTypeNode>, defs: Vec<Option<blood.Hash>>, self_fail: Option<compiler.BirEnumDef>, move roots: Vec<u32>, mut todo: Vec<LayoutId>) -> bool {
+priv fn sink_tys_interior_mut(types: Vec<compiler.BirTypeNode>, defs: Vec<Option<blood.Hash>>, self_fail: Option<compiler.BirEnumDef>, move roots: Vec<u32>, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>) -> bool {
     let stack = move roots
     if stack.len() == 0 { return false }
     let seen: Vec<bool> = Vec.filled(types.len(), false)
     while stack.len() > 0 {
         let ti = (stack.pop() ?? break).to_u64()
         if ti >= types.len() { return true }
-        if seen[ti] { continue }; seen[ti] = true
-        match types[ti] {
-            compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
-            | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Str | compiler.BirTypeNode.Fn
-            | compiler.BirTypeNode.Closure => ()
-            compiler.BirTypeNode.RuntimeCell => return true
-            compiler.BirTypeNode.Array { elem, .. } | compiler.BirTypeNode.View { elem }
-            | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.Buf { elem }
-            | compiler.BirTypeNode.Mut { elem } => stack.push(elem)
-            compiler.BirTypeNode.Tuple { items } => { for x in items { stack.push(x) } }
-            compiler.BirTypeNode.Struct { def } => {
-                if def.to_u64() >= defs.len() { return true }
-                let .Some(h) = defs[def.to_u64()] else { return true }
-                todo.push(layout_id_content(h))
-            }
-            compiler.BirTypeNode.Enum { def } => {
-                if self_fail is Option.Some(fen) && def == fen.def {
-                    for v in fen.variants { for x in v.fields { stack.push(x.ty) } }
-                } else {
-                    if def.to_u64() >= defs.len() { return true }
-                    let .Some(h) = defs[def.to_u64()] else { return true }
-                    todo.push(layout_id_content(h))
-                }
-            }
+        if seen[ti] { continue }
+        seen[ti] = true
+        match nom_im_step(types[ti], InteriorMutDepth.Deep, mut stack) {
+            ImNodeStep.Hit => return true
+            ImNodeStep.Clean => ()
+            ImNodeStep.Struct { def } => if sink_layout_is_im(defs, def, nominals, deep_im) { return true }
+            ImNodeStep.Enum { def } => if self_fail is Option.Some(fen) && def == fen.def {
+                for v in fen.variants { for x in v.fields { stack.push(x.ty) } }
+            } else if sink_layout_is_im(defs, def, nominals, deep_im) { return true }
         }
     }
     false
@@ -158,31 +153,13 @@ priv fn sink_tys_interior_mut(types: Vec<compiler.BirTypeNode>, defs: Vec<Option
 /// nominal). Under that flag, turning a `LoadPlace`+`Copy` into `TakeSlot`+`Take` or inserting
 /// `TakeSlot` before a `Call` triggers an `addr_write` that bumps `field_epoch` and havocs
 /// exposed/scalar slots, which can invalidate proofs already upgraded by `Mode.Infer`.
-priv fn sink_fn_has_field_alias_hazard(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, refs: Vec<Option<blood.Hash>>, nominals: Map<LayoutId, NominalLayout>) -> bool {
+priv fn sink_fn_has_field_alias_hazard(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, refs: Vec<Option<blood.Hash>>, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>) -> bool {
     for b in f.blocks {
         for inst in b.insts {
             if blood.prove.bir_op_field_alias_hazard(inst.op) { return true }
         }
     }
-    let todo: Vec<LayoutId> = []
-    if sink_tys_interior_mut(types, refs, f.fails, [sl.ty for sl in f.slots], mut todo) { return true }
-    let done: Set<LayoutId> = Set.new()
-    while todo.len() > 0 {
-        let lid = todo.pop() ?? break
-        if !done.insert(lid) { continue }
-        let .Some(nl) = nominals.get_view(lid) else { return true }
-        let hit = match nl {
-            NominalLayout.Struct { interior_mut, fields, types: nt, defs: nd, .. } =>
-                interior_mut || sink_tys_interior_mut(nt, [Option.Some(d.hash) for d in nd], Option<compiler.BirEnumDef>.None, [x.ty for x in fields], mut todo)
-            NominalLayout.Enum { variants, types: nt, defs: nd, .. } => {
-                let tys: Vec<u32> = []
-                for v in variants { for x in v.fields { tys.push(x.ty) } }
-                sink_tys_interior_mut(nt, [Option.Some(d.hash) for d in nd], Option<compiler.BirEnumDef>.None, move tys, mut todo)
-            }
-        }
-        if hit { return true }
-    }
-    false
+    sink_tys_interior_mut(types, refs, f.fails, [sl.ty for sl in f.slots], nominals, deep_im)
 }
 
 /// Whether any sibling `ByPlace` argument (other than `skip`) carries a `BirProj.Index`.
@@ -201,7 +178,7 @@ priv fn sink_call_has_index_place(args: Vec<compiler.BirCallArg>, skip: u64) -> 
 
 /// Every call in unit `at` to a same-package candidate, with the arguments it can move. A call
 /// ending its block drops nothing after it (`sink_drop_after`), so it moves nothing.
-priv fn sink_sites(units: Vec<LinkUnit>, at: u64, masks: Vec<u64>, by_id: Map<blood.Hash, u64>, nominals: Map<LayoutId, NominalLayout>, mut probe: Vec<compiler.BirRef>, mut lo: compiler.LocalOperands) -> Vec<SinkSite> {
+priv fn sink_sites(units: Vec<LinkUnit>, at: u64, masks: Vec<u64>, by_id: Map<blood.Hash, u64>, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>, mut probe: Vec<compiler.BirRef>, mut lo: compiler.LocalOperands) -> Vec<SinkSite> {
     let lu = units[at]
     let out: Vec<SinkSite> = []
     if !sink_has_pkg(lu.symbol) { return out }
@@ -224,7 +201,7 @@ priv fn sink_sites(units: Vec<LinkUnit>, at: u64, masks: Vec<u64>, by_id: Map<bl
                     let skip = match proof_haz {
                         Option.Some(v) => v
                         Option.None => {
-                            let v = blood.prove.bir_fn_has_proof_sites(f) && sink_fn_has_field_alias_hazard(f, lu.unit.types, lu.refs, nominals)
+                            let v = blood.prove.bir_fn_has_proof_sites(f) && sink_fn_has_field_alias_hazard(f, lu.unit.types, lu.refs, nominals, deep_im)
                             proof_haz = Option.Some(v)
                             v
                         }
@@ -247,29 +224,29 @@ priv fn sink_spans(n: u64) -> Vec<(u64, u64)> { sink_spans_by(n, SINK_CHUNK) }
 
 /// Masks of units `lo..hi`, through one reused probe row. A unit `candidates` rules out (when it
 /// covers every unit) is `0` without a decode.
-priv fn sink_masks_in(units: Vec<LinkUnit>, skip: Set<blood.Hash>, nominals: Map<LayoutId, NominalLayout>, candidates: Vec<bool>, lo: u64, hi: u64) -> Vec<u64> {
+priv fn sink_masks_in(units: Vec<LinkUnit>, skip: Set<blood.Hash>, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>, candidates: Vec<bool>, lo: u64, hi: u64) -> Vec<u64> {
     let probe: Vec<compiler.BirRef> = []
     let all = candidates.len() != units.len()
     let out: Vec<u64> = Vec.with_capacity(hi - lo)
-    for i in lo..hi { out.push(if all || candidates[i] { sink_mask_of(units[i], skip, nominals, mut probe) } else { 0 }) }
+    for i in lo..hi { out.push(if all || candidates[i] { sink_mask_of(units[i], skip, nominals, deep_im, mut probe) } else { 0 }) }
     out
 }
 
 /// Units `lo..hi` with call sites, ascending, each with its sites, through one reused probe row
 /// and operand row.
-priv fn sink_sites_in(units: Vec<LinkUnit>, masks: Vec<u64>, by_id: Map<blood.Hash, u64>, nominals: Map<LayoutId, NominalLayout>, lo: u64, hi: u64) -> Vec<(u64, Vec<SinkSite>)> {
+priv fn sink_sites_in(units: Vec<LinkUnit>, masks: Vec<u64>, by_id: Map<blood.Hash, u64>, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>, lo: u64, hi: u64) -> Vec<(u64, Vec<SinkSite>)> {
     let probe: Vec<compiler.BirRef> = []
     let ops = sink_no_locals()
     let out: Vec<(u64, Vec<SinkSite>)> = []
-    for i in lo..hi { let row = sink_sites(units, i, masks, by_id, nominals, mut probe, mut ops); if row.len() > 0 { out.push((i, move row)) } }
+    for i in lo..hi { let row = sink_sites(units, i, masks, by_id, nominals, deep_im, mut probe, mut ops); if row.len() > 0 { out.push((i, move row)) } }
     out
 }
 
-priv fn sink_scan_masks(units: Vec<LinkUnit>, skip: Set<blood.Hash>, nominals: Map<LayoutId, NominalLayout>, candidates: Vec<bool>) -> Vec<u64> {
+priv fn sink_scan_masks(units: Vec<LinkUnit>, skip: Set<blood.Hash>, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>, candidates: Vec<bool>) -> Vec<u64> {
     let spans = sink_spans(units.len())
-    if spans.len() <= 1 { return sink_masks_in(units, skip, nominals, candidates, 0, units.len()) }
+    if spans.len() <= 1 { return sink_masks_in(units, skip, nominals, deep_im, candidates, 0, units.len()) }
     let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        std.tasks.par_map(spans.view_of(), |sp: (u64, u64)| -> Vec<u64> { sink_masks_in(units, skip, nominals, candidates, sp.0, sp.1) })
+        std.tasks.par_map(spans.view_of(), |sp: (u64, u64)| -> Vec<u64> { sink_masks_in(units, skip, nominals, deep_im, candidates, sp.0, sp.1) })
     }
     // Copy into the reserved row: `append_move` would adopt the first span's buffer and drop it.
     let out: Vec<u64> = Vec.with_capacity(units.len())
@@ -277,11 +254,11 @@ priv fn sink_scan_masks(units: Vec<LinkUnit>, skip: Set<blood.Hash>, nominals: M
     out
 }
 
-priv fn sink_scan_sites(units: Vec<LinkUnit>, masks: Vec<u64>, by_id: Map<blood.Hash, u64>, nominals: Map<LayoutId, NominalLayout>) -> Vec<(u64, Vec<SinkSite>)> {
+priv fn sink_scan_sites(units: Vec<LinkUnit>, masks: Vec<u64>, by_id: Map<blood.Hash, u64>, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>) -> Vec<(u64, Vec<SinkSite>)> {
     let spans = sink_spans(units.len())
-    if spans.len() <= 1 { return sink_sites_in(units, masks, by_id, nominals, 0, units.len()) }
+    if spans.len() <= 1 { return sink_sites_in(units, masks, by_id, nominals, deep_im, 0, units.len()) }
     let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        std.tasks.par_map(spans.view_of(), |sp: (u64, u64)| -> Vec<(u64, Vec<SinkSite>)> { sink_sites_in(units, masks, by_id, nominals, sp.0, sp.1) })
+        std.tasks.par_map(spans.view_of(), |sp: (u64, u64)| -> Vec<(u64, Vec<SinkSite>)> { sink_sites_in(units, masks, by_id, nominals, deep_im, sp.0, sp.1) })
     }
     let out: Vec<(u64, Vec<SinkSite>)> = []
     for part in move parts { out.append_move(move part) }
@@ -291,8 +268,11 @@ priv fn sink_scan_sites(units: Vec<LinkUnit>, masks: Vec<u64>, by_id: Map<blood.
 /// Shared by the parallel edits. Only the headers a candidate needs are decoded.
 priv struct SinkInputs {
     priv units: view Vec<LinkUnit>
+    priv twins: Option<view Vec<SinkSpec>> = .None
     priv nominals: view Map<LayoutId, NominalLayout>
+    priv deep_im: view Set<LayoutId>
     priv by_id: Map<blood.Hash, u64> = Map.new()
+    priv twin_by_id: Map<blood.Hash, u64> = Map.new()
     priv scalars: Map<blood.Hash, UnitConstSlice> = Map.new()
 }
 
@@ -352,10 +332,18 @@ priv fn sink_reloc(lu: LinkUnit, added: Vec<(u32, blood.Hash, u32)>, mut m: comp
     Reloc.of([.Some(t) for t in types], move defs, intern_hash(mut hashes, lu.id))
 }
 
-/// Only result owners and C callback targets need a header from another unit.
+/// Build a relocated `UnitCallee` header for a called unit, C callback target, or result owner.
 priv fn sink_header(inputs: SinkInputs, h: blood.Hash, mut m: compiler.BirModule, mut hashes: HashTable) -> compiler.UnitCallee fails { blood.Unsupported, std.Malformed, compiler.BodyGap } {
-    let i = inputs.by_id.get_cloned(h) ?? fail link_stop(.UnknownDef)
-    let lu = inputs.units[i]
+    if inputs.by_id.get_cloned(h) is .Some(i) {
+        sink_header_of(inputs.units[i], h, mut m, mut hashes)?
+    } else if inputs.twins is .Some(twins) && inputs.twin_by_id.get_cloned(h) is .Some(i) {
+        sink_header_of(twins[i].unit, h, mut m, mut hashes)?
+    } else {
+        fail link_stop(.UnknownDef)
+    }
+}
+
+priv fn sink_header_of(lu: LinkUnit, h: blood.Hash, mut m: compiler.BirModule, mut hashes: HashTable) -> compiler.UnitCallee fails { blood.Unsupported, std.Malformed, compiler.BodyGap } {
     let f = decode_unit_body(lu)?
     // Both projections below read only the nominal refs named by header types.
     let refs: Vec<Option<DefRef>> = [match r {
@@ -379,22 +367,30 @@ priv fn sink_header(inputs: SinkInputs, h: blood.Hash, mut m: compiler.BirModule
     compiler.UnitCallee { def: intern_hash(mut hashes, h), syms: unit_fn_syms(id, result)?, params, return_type: child(tm, abi.return_type)?, fails: fails_row, caller_site: abi.caller_site }
 }
 
+priv fn sink_push_header(t: u32, self_def: u32, inputs: SinkInputs, mut targets: Set<u32>, mut seen: Set<u32>, mut m: compiler.BirModule, mut hashes: HashTable, mut out: Vec<compiler.UnitCallee>) fails { blood.Unsupported, std.Malformed, compiler.BodyGap } {
+    if t == self_def || !targets.insert(t) || t.to_u64() >= hashes.hashes.len() { return }
+    let h = hashes.hashes[t.to_u64()]
+    if hashes.index.lookup(h) != .Some(t) { return }
+    let cc = sink_header(inputs, h, mut m, mut hashes)?
+    if cc.fails is .Some(row) && seen.insert(row.def) { m.enums.push(row.clone()) }
+    out.push(move cc)
+}
+
 /// Materialize synthetic rows before closing the nominal graph. A callee's ResultOf
 /// comes from its own failure declaration, even when a rewritten call names its twin.
 priv fn sink_layouts(lu: LinkUnit, f: compiler.BirFunction, r: Reloc, inputs: SinkInputs, mut m: compiler.BirModule, mut hashes: HashTable) -> Vec<compiler.UnitCallee> fails { blood.Unsupported, std.Malformed, compiler.BodyGap } {
     let seen = Set.new<u32>()
     if f.fails is .Some(row) { let _ = seen.insert(row.def); m.enums.push(row.clone()) }
-    let callbacks: Vec<compiler.UnitCallee> = []
+    let callees: Vec<compiler.UnitCallee> = []
     let targets = Set.new<u32>()
     for b in f.blocks {
         for inst in b.insts {
-            let .CCall { sig, .. } = inst.op else { continue }
-            for cb in sig.callbacks {
-                let .Some(t) = cb.target else { continue }
-                if t == f.def || !targets.insert(t) { continue }
-                let cc = sink_header(inputs, hashes.hashes[t.to_u64()], mut m, mut hashes)?
-                if cc.fails is .Some(row) && seen.insert(row.def) { m.enums.push(row.clone()) }
-                callbacks.push(move cc)
+            match inst.op {
+                .Call { callee, .. } => sink_push_header(callee, f.def, inputs, mut targets, mut seen, mut m, mut hashes, mut callees)?
+                .CCall { sig, .. } => for cb in sig.callbacks {
+                    if cb.target is .Some(t) { sink_push_header(t, f.def, inputs, mut targets, mut seen, mut m, mut hashes, mut callees)? }
+                }
+                _ => ()
             }
         }
     }
@@ -436,7 +432,7 @@ priv fn sink_layouts(lu: LinkUnit, f: compiler.BirFunction, r: Reloc, inputs: Si
         complete_nominal_layouts(mut m, n)?
         stamp_layout_refs(mut m)?
     }
-    callbacks
+    callees
 }
 
 /// Populate headers only for scalars this unit names. Quotes have their own def
@@ -453,8 +449,8 @@ priv fn sink_check_body(lu: LinkUnit, body: compiler.BirFunction, r: Reloc, inpu
         }
     }
     compiler.push_unit_const_headers(mut m, consts)
-    let callbacks = sink_layouts(lu, body, r, inputs, mut m, mut hashes)?
-    blood.prove.check_direct_bodies(mut m, body, [], callbacks, consts)?
+    let callees = sink_layouts(lu, body, r, inputs, mut m, mut hashes)?
+    blood.prove.check_direct_bodies(mut m, body, [], callees, consts)?
 }
 
 /// Check the finished body before packing. A rejected twin never enters the pick table;

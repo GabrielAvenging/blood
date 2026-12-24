@@ -116,37 +116,216 @@ priv fn reject_txn_control(stmt: str, syn: SpanSyntax) fails { Error } {
     }
 }
 
+@derive(Copy)
+priv enum SplitMode {
+    Normal,
+    StmtStart,
+    AfterCreate,
+    AfterCreateTemp,
+    TriggerHeader {
+        saw_on: bool,
+        saw_on_target: bool,
+        paren: u64,
+        case_depth: u64,
+        after_dot: bool,
+    },
+    TriggerBody {
+        stmt_boundary: bool,
+    },
+}
+
+priv fn initial_split_mode(dialect: Dialect) -> SplitMode {
+    if dialect is .Sqlite { .StmtStart } else { .Normal }
+}
+
+priv fn trigger_header_start() -> SplitMode {
+    .TriggerHeader {
+        saw_on: false,
+        saw_on_target: false,
+        paren: 0u64,
+        case_depth: 0u64,
+        after_dot: false,
+    }
+}
+
+priv fn skip_sqlite_ident_tail(script: str, bs: [u8], start: u64, n: u64) -> u64 {
+    let i: u64 = start
+    while i < n
+        && (is_sql_ident_continue(bs[i]) || bs[i] == 36u8)
+        && !(bs[i] == 239u8 && is_utf8_bom_at(script, i))
+    {
+        i += 1u64
+    }
+    i
+}
+
+/// Advance past a SQLite numeric literal starting at `start` (hex `0x...` or decimal/float,
+/// including underscores, trailing `.`, leading `.digits`, and optional scientific exponent).
+priv fn skip_sqlite_number(bs: [u8], start: u64, n: u64) -> u64 {
+    let i: u64 = start
+    if bs[i] == 48u8 && i + 1u64 < n && (bs[i + 1u64] == 120u8 || bs[i + 1u64] == 88u8) {
+        i += 2u64
+        while i < n && (std.text.is_ascii_hexdigit(bs[i]) || bs[i] == 95u8) {
+            i += 1u64
+        }
+        return i
+    }
+    while i < n && (std.text.is_ascii_digit(bs[i]) || bs[i] == 95u8) {
+        i += 1u64
+    }
+    if i < n && bs[i] == 46u8 {
+        i += 1u64
+        while i < n && (std.text.is_ascii_digit(bs[i]) || bs[i] == 95u8) {
+            i += 1u64
+        }
+    }
+    if i < n && (bs[i] == 101u8 || bs[i] == 69u8) {
+        let exp: u64 = i + 1u64
+        if exp < n && (bs[exp] == 43u8 || bs[exp] == 45u8) {
+            exp += 1u64
+        }
+        if exp < n && std.text.is_ascii_digit(bs[exp]) {
+            i = exp + 1u64
+            while i < n && (std.text.is_ascii_digit(bs[i]) || bs[i] == 95u8) {
+                i += 1u64
+            }
+        }
+    }
+    i
+}
+
+priv fn advance_trigger_word(mode: SplitMode, word: view str) -> SplitMode {
+    match mode {
+        .Normal => .Normal,
+        .StmtStart => if std.text.eq_ignore_ascii_case(word, "CREATE") {
+            .AfterCreate
+        } else {
+            .Normal
+        },
+        .AfterCreate => if std.text.eq_ignore_ascii_case(word, "TRIGGER") {
+            trigger_header_start()
+        } else if std.text.eq_ignore_ascii_case(word, "TEMP")
+            || std.text.eq_ignore_ascii_case(word, "TEMPORARY")
+        {
+            .AfterCreateTemp
+        } else {
+            .Normal
+        },
+        .AfterCreateTemp => if std.text.eq_ignore_ascii_case(word, "TRIGGER") {
+            trigger_header_start()
+        } else {
+            .Normal
+        },
+        .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot } => {
+            if after_dot {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot: false }
+            } else if !saw_on {
+                let is_on: bool = paren == 0u64 && std.text.eq_ignore_ascii_case(word, "ON")
+                .TriggerHeader { saw_on: is_on, saw_on_target: false, paren, case_depth, after_dot: false }
+            } else if !saw_on_target {
+                .TriggerHeader { saw_on: true, saw_on_target: true, paren, case_depth, after_dot: false }
+            } else if std.text.eq_ignore_ascii_case(word, "CASE") {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth: case_depth + 1u64, after_dot: false }
+            } else if std.text.eq_ignore_ascii_case(word, "END") && case_depth > 0u64 {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth: case_depth - 1u64, after_dot: false }
+            } else if paren == 0u64 && case_depth == 0u64 && std.text.eq_ignore_ascii_case(word, "BEGIN") {
+                .TriggerBody { stmt_boundary: true }
+            } else {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot: false }
+            }
+        },
+        .TriggerBody { stmt_boundary } => {
+            if stmt_boundary && std.text.eq_ignore_ascii_case(word, "END") {
+                .Normal
+            } else {
+                .TriggerBody { stmt_boundary: false }
+            }
+        },
+    }
+}
+
+priv fn advance_trigger_quote(mode: SplitMode) -> SplitMode {
+    match mode {
+        .TriggerHeader { saw_on, saw_on_target, paren, case_depth, .. } => {
+            .TriggerHeader {
+                saw_on,
+                saw_on_target: saw_on_target || saw_on,
+                paren,
+                case_depth,
+                after_dot: false,
+            }
+        },
+        .TriggerBody { .. } => .TriggerBody { stmt_boundary: false },
+        _ => .Normal,
+    }
+}
+
+priv fn advance_trigger_punct(mode: SplitMode, b: u8) -> SplitMode {
+    match mode {
+        .TriggerHeader { saw_on, saw_on_target, paren, case_depth, .. } => {
+            let next_paren: u64 = if b == 40u8 {
+                paren + 1u64
+            } else if b == 41u8 && paren > 0u64 {
+                paren - 1u64
+            } else {
+                paren
+            }
+            .TriggerHeader {
+                saw_on,
+                saw_on_target,
+                paren: next_paren,
+                case_depth,
+                after_dot: b == 46u8,
+            }
+        },
+        .TriggerBody { .. } => .TriggerBody { stmt_boundary: false },
+        _ => .Normal,
+    }
+}
+
 /// Split `script` on top-level `;` outside dialect-specific lexical spans: `'...'` (including
 /// PostgreSQL/DuckDB `E'...'` backslash escapes), `"..."`, `--` line comments, and `/* ... */`
 /// block comments; PostgreSQL/DuckDB add nested block comments and `$tag$...$tag$` dollar-quoted
-/// literals, while SQLite adds backticks and `[...]` identifiers. Assumes default server string
-/// modes (PostgreSQL/DuckDB `standard_conforming_strings = on`, matching `lex.blood`). Leading
-/// UTF-8 BOMs are stripped; unquoted mid-statement BOMs and bare `\r` (not `\r\n`) inside `--`
-/// line comments fail with `Error.Usage`. Whitespace-only, UTF-8-BOM-only, and comment-only
-/// segments are omitted.
-/// Note: SQLite `CREATE TRIGGER ... BEGIN ...; END;` bodies containing unquoted semicolons are
-/// not parsed as compound blocks; run trigger definitions via a backend-level script until a
-/// transactional script op is added.
-priv fn split_sql_statements(script: str, syn: SpanSyntax) -> Vec<str> fails { Error } {
+/// literals, while SQLite adds backticks, `[...]` identifiers, and compound
+/// `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ...; END;` blocks (tracking `CASE ... END` in
+/// `WHEN` clauses and closing the trigger body on a statement-boundary `END` after `BEGIN` or
+/// `;`). Assumes default server string modes (PostgreSQL/DuckDB
+/// `standard_conforming_strings = on`, matching `lex.blood`). Leading UTF-8 BOMs are stripped;
+/// unquoted mid-statement BOMs and bare `\r` (not `\r\n`) inside `--` line comments fail with
+/// `Error.Usage`. Whitespace-only, UTF-8-BOM-only, and comment-only segments are omitted.
+priv fn split_sql_statements(script: str, syn: SpanSyntax, dialect: Dialect) -> Vec<str> fails { Error } {
     let bs: [u8] = script
     let n: u64 = bs.len()
     let out: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     let seg_start: u64 = 0u64
     let has_code: bool = false
+    let mode: SplitMode = initial_split_mode(dialect)
     while i < n {
-        // Also stop on ';' (59) and UTF-8 BOM lead byte (239).
-        let next: u64 = find_sql_special_extra(bs, i, n, 59u8, 239u8)
-        if !has_code && next > i && has_non_ascii_ws(bs, i, next) { has_code = true }
-        i = next
-        if i >= n { break }
-        let b: u8 = std.text.byte(script, i)
+        if mode is .Normal {
+            // Also stop on ';' (59) and UTF-8 BOM lead byte (239).
+            let next: u64 = find_sql_special_extra(bs, i, n, 59u8, 239u8)
+            if !has_code && next > i && has_non_ascii_ws(bs, i, next) { has_code = true }
+            i = next
+            if i >= n { break }
+        }
+        let b: u8 = bs[i]
+        if !(mode is .Normal) && is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
         if b == 59u8 {
+            if mode is .TriggerBody { .. } {
+                mode = .TriggerBody { stmt_boundary: true }
+                i += 1u64
+                continue
+            }
             if has_code {
                 out.push(trim_ascii_ws_range(script, seg_start, i))
             }
             seg_start = i + 1u64
             has_code = false
+            mode = initial_split_mode(dialect)
             i += 1u64
             continue
         }
@@ -158,22 +337,50 @@ priv fn split_sql_statements(script: str, syn: SpanSyntax) -> Vec<str> fails { E
             }
             fail Error.Usage
         }
-        match scan_sql_span_with(script, i, syn)? {
-            SqlSpan.Quote { end } => {
-                has_code = true
-                i = end
-            },
-            SqlSpan.LineComment { end } => {
-                reject_bare_cr_in_comment(script, i, end)?
-                i = end
-            },
-            SqlSpan.BlockComment { end } => {
-                i = end
-            },
-            SqlSpan.Plain => {
-                has_code = true
-                i += 1u64
-            },
+        if mode is .Normal || is_sql_special_byte(b) {
+            match scan_sql_span_with(script, i, syn)? {
+                .Quote { end } => {
+                    has_code = true
+                    mode = advance_trigger_quote(mode)
+                    i = end
+                    continue
+                },
+                .LineComment { end } => {
+                    reject_bare_cr_in_comment(script, i, end)?
+                    i = end
+                    continue
+                },
+                .BlockComment { end } => {
+                    i = end
+                    continue
+                },
+                .Plain => {
+                    if mode is .Normal {
+                        has_code = true
+                        i += 1u64
+                        continue
+                    }
+                },
+            }
+        }
+        has_code = true
+        if (b == 58u8 || b == 64u8 || b == 36u8)
+            && i + 1u64 < n
+            && is_sql_ident_continue(bs[i + 1u64])
+            && !(bs[i + 1u64] == 239u8 && is_utf8_bom_at(script, i + 1u64))
+        {
+            i = skip_sqlite_ident_tail(script, bs, i + 2u64, n)
+            mode = advance_trigger_punct(mode, 0u8)
+        } else if is_sql_ident_start(b) {
+            let start: u64 = i
+            i = skip_sqlite_ident_tail(script, bs, i + 1u64, n)
+            mode = advance_trigger_word(mode, script[start..i])
+        } else if std.text.is_ascii_digit(b) || (b == 46u8 && i + 1u64 < n && std.text.is_ascii_digit(bs[i + 1u64])) {
+            i = skip_sqlite_number(bs, i, n)
+            mode = advance_trigger_punct(mode, 0u8)
+        } else {
+            mode = advance_trigger_punct(mode, b)
+            i += 1u64
         }
     }
     if has_code {
@@ -199,11 +406,12 @@ priv fn validate_migration_meta(migrations: [Migration]) fails { Error } {
     }
 }
 
-priv fn prepare_migrations(migrations: [Migration], syn: SpanSyntax) -> Vec<PreparedMigration> fails { Error } {
+priv fn prepare_migrations(migrations: [Migration], dialect: Dialect) -> Vec<PreparedMigration> fails { Error } {
+    let syn: SpanSyntax = migrate_span_syntax(dialect)
     let n: u64 = migrations.len()
     let out: Vec<PreparedMigration> = Vec.with_capacity<PreparedMigration>(n)
     for i in 0u64..n {
-        let stmts: Vec<str> = split_sql_statements(migrations[i].up, syn)?
+        let stmts: Vec<str> = split_sql_statements(migrations[i].up, syn, dialect)?
         if stmts.len() == 0u64 { fail Error.Usage }
         for j in 0u64..stmts.len() {
             reject_txn_control(stmts[j], syn)?
@@ -321,7 +529,7 @@ pub fn migrate(migrations: [Migration]) -> u64 needs { Db } fails { Error } {
     // MySQL DDL triggers an implicit commit, so a failing later statement would leave earlier
     // schema changes applied without a schema_migrations row.
     if dialect is Dialect.Mysql { fail Error.Usage }
-    let prepared: Vec<PreparedMigration> = prepare_migrations(migrations, migrate_span_syntax(dialect))?
+    let prepared: Vec<PreparedMigration> = prepare_migrations(migrations, dialect)?
     create_migrations_table(dialect)?
     let applied: AppliedState = load_applied_migrations()?
     let pending: Vec<u64> = Vec.with_capacity<u64>(migrations.len())

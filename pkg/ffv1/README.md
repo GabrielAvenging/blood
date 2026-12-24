@@ -13,9 +13,11 @@ fn read_frame(width: u64, height: u64, config: [u8], packet: [u8]) -> Vec<u8> fa
 }
 ```
 
-Keep the decoder for the whole stream. In `intra = 1` streams (including encoder
-output), every packet is a keyframe; in `intra = 0` streams, independent reads
-must start on a keyframe. Inspect `decoder.format()` and `decoder.frame_bytes()`
+Keep the decoder for the whole stream. In `intra = 1` streams (including default
+`gop = 1` encoder output), every packet is an independent keyframe; in `intra = 0` streams, keep
+feeding packets in order—each non-keyframe reuses the preceding frame's per-slice
+entropy-coder states—and start (or call `decoder.reset()` before seeking) on a
+keyframe. Inspect `decoder.format()` and `decoder.frame_bytes()`
 for the pixel layout and byte length declared by the configuration record. For
 reuse, pass an exact-sized mutable slice to
 `decoder.decode_into(packet, mut pixels)`. A packet error clears the
@@ -60,23 +62,33 @@ length (`size.byte_len()` is the `Yuv420p` shorthand).
 For default 2 × 2 CRC-protected `Yuv420p` streams, write `ffv1.configuration()`
 once as the track configuration and call `ffv1.encode(size, pixels)` per frame.
 For other formats (including RGB/RGBA and high-bit-depth layouts), custom slice
-grids, optional CRC, or buffer reuse across frames, construct
-`ffv1.Encoder.new(size, options)` with `EncoderOptions`, write
+grids, optional CRC, stateful multi-frame GOPs (`gop`), or buffer reuse across
+frames, construct `ffv1.Encoder.new(size, options)` with `EncoderOptions`, write
 `encoder.configuration()`, and call `encoder.encode(pixels)` or
 `encoder.encode_into(pixels, mut packet)` (reusing quantization tables,
 range-coder state buffers, RCT line buffers, the high-bit-depth line ring, and
-`packet` capacity). Use a finer grid (such as 4 × 4 or 8 × 2) for incompressible
-4K RGB, alpha, or high-bit-depth frames so each slice stays within the 24-bit
-`slice_size` limit (16 MiB − 1). Encoding rejects 10- or 12-bit input samples
-with nonzero upper bits (`>= 1 << bits`) as `Error.InvalidBuffer`.
+`packet` capacity). Set `gop` to `1` (default) for intra-only (`intra = 1`)
+streams, `0` for one initial keyframe followed by inter frames until
+`encoder.reset()`, or `N >= 2` for a keyframe every `N` frames (`intra = 0`,
+retaining per-slice range-coder states across non-keyframes; note that FFmpeg's
+`-g 0` means intra-only rather than infinite GOP). Call
+`encoder.next_is_keyframe()` before encoding to record container keyframe flags.
+Use a finer grid (such as 4 × 4 or 8 × 2) for incompressible 4K RGB, alpha, or
+high-bit-depth frames so each slice stays within the 24-bit `slice_size` limit
+(16 MiB − 1). Encoding rejects 10- or 12-bit input samples with nonzero upper bits
+(`>= 1 << bits`) as `Error.InvalidBuffer`. On `gop != 1` streams, a wrong input
+length leaves GOP state unchanged, while a mid-frame error (an invalid 10/12-bit
+sample or a slice exceeding 16 MiB − 1) clears `packet` and resets the encoder so
+the next frame starts a fresh keyframe.
 Packets mark the picture progressive with unspecified sample aspect ratio.
 
 ## Supported profile
 
 The encoder writes [FFV1 version 3](https://www.rfc-editor.org/rfc/rfc9043.html),
 micro-version 4, in either YCbCr (`colorspace_type = 0`) or JPEG 2000 RCT
-(`colorspace_type = 1`), using the default range coder and initial states, intra
-frames, three gradients, and one slice per grid cell (`1 <= cols * rows <= 256`,
+(`colorspace_type = 1`), using the default range coder and initial states,
+intra-only (`intra = 1`, `gop = 1`) or stateful multi-frame (`intra = 0`,
+`gop != 1`) streams, three gradients, and one slice per grid cell (`1 <= cols * rows <= 256`,
 at least 4 slices above 101,376 pixels per RFC 9043 §5).
 
 The decoder accepts compatible later version 3 micro-versions using any of the
@@ -87,19 +99,31 @@ in `0..=255`); streams above 8 bits accept range coding (`coder_type = 1` or `2`
 only. It accepts both default and custom initial states (`states_coded = 0` or
 `1`, RFC 9043 §§4.2.14–4.2.15, as written by two-pass encoders; for range coders,
 all initial states and states reachable from them and `128` must remain in
-`1..=255` with nonzero transitions—`8..=248` for `coder_type = 1`—while
-`coder_type = 0` parses and ignores coded initial states), any slice raster up
-to 256 cells (including multi-cell slices),
-both CRC-protected (`ec = 1`, 8-byte footer) and unchecked (`ec = 0`, 3-byte
-footer) slice footers, and keyframes from either intra-only (`intra = 1`) or
-multi-frame (`intra = 0`, returning `Error.Unsupported` for non-keyframes)
-streams. It reads the stream's quantization tables, including the five-gradient
-model, and checks configuration parity, slice lengths, error status and CRC-32
-when enabled, exact grid coverage with no overlap (including RFC 9043 §5's
-quarter-raster slice cap above 101,376 pixels), and the end sentinel for
-range-coded slices (Golomb-Rice slices discard the range-coded header sentinel
-bit per RFC 9043 §3.8.1.1.1, reject noncanonical escapes per §3.8.2.1.2, and
-check zero-bit padding and exact slice length per §4.5).
+`1..=255` with nonzero transitions—`8..=248` for `coder_type = 1`, returning
+`Error.Malformed` if any initial state can reach `0`—while `coder_type = 0`
+parses and ignores coded initial states), any slice raster up to 256 cells
+(including multi-cell slices), both CRC-protected (`ec = 1`, 8-byte footer) and
+unchecked (`ec = 0`, 3-byte footer) slice footers, and both intra-only
+(`intra = 1`) and stateful multi-frame (`intra = 0`) streams. On `intra = 0`
+streams, non-keyframe packets carry forward per-slice adaptive range-coder or
+Golomb-Rice VLC states across frames (RFC 9043 §§4.5–4.8), with aggregate
+retained state capped at 64 MiB (checked before allocation; larger streams
+return `Error.Unsupported`, and keyframes release mismatched slot buffers before
+allocating replacements so rotating large tables cannot exceed the cap).
+Non-keyframes before the first keyframe, with a changed slice count, changed
+slice geometry (RFC 9043 §5), or larger quantization table context count, or
+after `reset()` return `Error.Malformed`.
+`Error.InvalidBuffer` leaves `pixels` and retained state untouched; any other
+packet error on an `intra = 0` stream clears `pixels` and invalidates retained
+state until the next valid keyframe so dropping a damaged packet cannot decode
+later non-keyframes against stale contexts. It reads the stream's quantization
+tables, including the five-gradient model, and checks configuration parity,
+slice lengths, error status and CRC-32 when enabled, exact grid coverage with no
+overlap (including RFC 9043 §5's quarter-raster slice cap above 101,376 pixels),
+and the end sentinel for range-coded slices (Golomb-Rice slices discard the
+range-coded header sentinel bit per RFC 9043 §3.8.1.1.1, reject noncanonical
+escapes per §3.8.2.1.2, and check zero-bit padding and exact slice length per
+§4.5).
 
 Chroma planes share probability states within each slice. Per RFC 9043 §§3.6 and
 4.6.5, version 3 slice headers always carry `2 + extra_plane` quantization table
@@ -133,11 +157,13 @@ For a compatible reference stream, run FFmpeg with `-c:v ffv1 -level:v 3`,
 formats (`gray{10,12,16}le`, `yuv{420,422,444}p{10,12,16}le`,
 `yuva{420,422,444}p{10,16}le`, `yuva{422,444}p12le`, `gbrp{10,12,16}le`,
 `gbrap{10,12,16}le`, `rgb48le`, `rgba64le`), `-coder` set to `range_def` or
-`range_tab` (plus `rice` at 8 bits), `-g:v 1` for intra-only streams, any supported
-`-slices:v` count up to 256, and `-slicecrc:v 0` or `1` (an empty configuration
+`range_tab` (plus `rice` at 8 bits), any GOP size (`-g:v 1` for intra-only, or
+default `-g:v 12` / omitted for multi-frame `intra = 0`), any supported
+`-slices:v` count up to 256 (within the 64 MiB `intra = 0` cap for large
+quantization tables), and `-slicecrc:v 0` or `1` (an empty configuration
 record returns `Truncated`, and versions other than 3 return `Unsupported`).
 
-Other profiles, including inter-frame prediction and bit
+Other profiles, including versions other than 3 and bit
 depths outside `{8, 10, 12, 16}` (such as 9- or 14-bit), need a different
 decoder. The package applies only the reversible RGB color transform for `Rgb*`
 and `Rgba*`, leaving YCbCr matrix conversion and display metadata to the caller.

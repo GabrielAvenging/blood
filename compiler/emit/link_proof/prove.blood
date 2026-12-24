@@ -147,9 +147,23 @@ priv fn lp_preflight_ld_flags(flags: Vec<str>, wasm: bool, windows: bool, apple:
     true
 }
 
+/// Whether a native Linux Clang runtime link (`PgoMode.Generate` or sanitizer) may switch to an
+/// exact vendor `--target=<triple>` and resolve a vendor-prefixed linker or `libclang_rt.*`
+/// outside `lp_hash_system_toolchain`'s canonical `link_elf_lld` / `np_resolve_cc_no_xcrun`
+/// checks. Declining in preflight prevents both minting and warm stale reuse (including
+/// `build_fast_holds`) without spawning or duplicating driver resolution.
+priv fn proof_declines_linux_clang_rt_for_host(
+    parsed_target: blood.drive_core.Target, host: blood.drive_core.Target, eff_cc: str,
+    kind: blood.drive_core.LinkKind, purpose: blood.drive_core.EmitPurpose, tcc_flags: Vec<str>,
+) -> bool {
+    if !blood.drive_core.link_is_native_linux_clang(parsed_target, host, eff_cc) { return false }
+    let knobs = blood.drive_core.link_knobs_of_flags(tcc_flags, false)
+    blood.drive_core.link_needs_clang_rt(kind, purpose, knobs)
+}
+
 /// Fast <1 ms preflight before spawning any `clang -M` probes: reject unsupported ELF targets
-/// (`musl`, `android`), non-Apple frameworks, raw unhandled C preprocessor flags, unsupported
-/// `ld_flags`, and bad library search environments.
+/// (`musl`, `android`, and native Linux Clang PGO-generate/sanitizer links), non-Apple frameworks,
+/// raw unhandled C preprocessor flags, unsupported `ld_flags`, and bad library search environments.
 priv fn lp_preflight(
     spec: NativeLinkSpec, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind,
     target: str, objs_dir: str, cc_path: str, cc: CcIdentity,
@@ -176,6 +190,11 @@ priv fn lp_preflight(
     let windows = parsed_target.is_windows()
     let elf = parsed_target.is_elf()
     if elf && (parsed_target.is_musl() || parsed_target.is_android()) { return .None }
+    if elf && proof_declines_linux_clang_rt_for_host(
+        parsed_target, blood.drive_core.physical_host_target(), eff_cc, kind, purpose, tcc.flags,
+    ) {
+        return .None
+    }
     if !apple && eff_spec.inputs.frameworks.len() > 0 { return .None }
     let lib_os = if apple { NativeLibOs.Apple } else if windows { NativeLibOs.Windows } else { NativeLibOs.Elf }
 
@@ -261,7 +280,9 @@ priv fn lp_hash_system_toolchain(
             }
             return .Some(LpToolchain { resolved_cc_hash: .Some(ch), win_tc_lib_dirs })
         }
-        let lld = blood.drive_core.link_elf_lld_for_with_raw(pf.parsed_target, pf.raw_cc, pf.eff_cc)
+        let lld = blood.drive_core.link_elf_lld(blood.drive_core.ElfLldRequest {
+            target: pf.parsed_target, cc_path: pf.eff_cc.clone(), raw_cc: .Some(pf.raw_cc.clone()),
+        })
         let lld_present = !(lld is blood.drive_core.LinkLld.Absent)
         native_field(mut m, lp_lld_tag(lld))
         match lld {
@@ -406,6 +427,35 @@ priv fn lp_new_inspect_state(windows: bool, libs: Vec<str>) -> LpInspectState {
     LpInspectState { dep_seen, win_crt_libs, win_crt_seen, lib_cache: Map.new() }
 }
 
+/// Read, inspect, and digest one `native_objs` input bounded to `max_bytes` (checked before
+/// allocation on host disks via `obj_receipt_read_bounded`). Returns `.Uncertain` when missing,
+/// symlinked, empty, oversized, or rejected by `lp_inspect_link_input_bytes`.
+priv fn lp_probe_native_obj(
+    mut disk: blood.drive_core.Disk,
+    path: str,
+    fmt: compiler.ObjFormat,
+    mut ist: LpInspectState,
+    max_bytes: u64 = EMIT_MAX_OBJ_BYTES,
+) -> LpCandidateRead needs { std.os.Libc } {
+    let ob = if disk.is_system() {
+        let .Some(raw_ob) = obj_receipt_read_bounded(path, max_bytes) else { return .Uncertain }
+        raw_ob
+    } else {
+        try { np_disk_read_regular_bounded(mut disk, path, max_bytes)? } catch {
+            NotFound { .. } => return .Uncertain
+            blood.drive_core.IoFailed { .. } => return .Uncertain
+        }
+    }
+    if ob.len() == 0 { return .Uncertain }
+    if !lp_inspect_link_input_bytes(
+        path, ob.view_of(), fmt, false,
+        mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen,
+    ) {
+        return .Uncertain
+    }
+    .Hit { digest: blood.digest("b2.native.file.v1", ob.view_of()) }
+}
+
 /// Hash, authenticate (`.o.rcpt`), and inspect `jobs` and `native_objs` bytes across all targets
 /// (once per distinct `(obj, key)` or native object path within this call).
 priv fn lp_hash_object_inputs(
@@ -426,7 +476,7 @@ priv fn lp_hash_object_inputs(
                     }
                     ver_pair
                 } else {
-                    let raw_jb = try { blood.drive_core.disk_read(mut disk, j.obj)? } catch {
+                    let raw_jb = try { np_disk_read_regular_bounded(mut disk, j.obj, STD_ARCHIVE_FILE_MAX_BYTES)? } catch {
                         NotFound { .. } => return .None
                         blood.drive_core.IoFailed { .. } => return .None
                     }
@@ -453,23 +503,10 @@ priv fn lp_hash_object_inputs(
         let h: blood.Hash = match nobj_cache.get_cloned(o) {
             .Some(ch) => ch
             .None => {
-                let ob = if disk.is_system() {
-                    let raw_ob = obj_receipt_read_bounded(o, std.sys.MAX_FILE_LEN) ?? return .None
-                    if raw_ob.len() == 0u64 { return .None }
-                    raw_ob
-                } else {
-                    try { np_disk_read_regular(mut disk, o)? } catch {
-                        NotFound { .. } => return .None
-                        blood.drive_core.IoFailed { .. } => return .None
-                    }
+                let dh = match lp_probe_native_obj(mut disk, o, lp_preflight_format(pf), mut ist) {
+                    .Hit { digest } => digest
+                    .Absent | .Uncertain => return .None
                 }
-                if !lp_inspect_link_input_bytes(
-                    o, ob.view_of(), lp_preflight_format(pf), false,
-                    mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen,
-                ) {
-                    return .None
-                }
-                let dh = blood.digest("b2.native.file.v1", ob.view_of())
                 nobj_cache.insert(o.clone(), dh)
                 dh
             }
@@ -693,7 +730,8 @@ priv fn lp_assemble_proof(
 /// Prove all native C/Objective-C compilation and link-time inputs for `spec` in one pass.
 /// Any missing/malformed/unreceipted `.o`, failed or forced header probe, unresolved required
 /// library, GNU ld linker script, thin archive, `-static`/`-Bstatic`/`-fuse-ld=*`, uninspected
-/// `-Wl,`/`-Xlinker`/`-T`/`@rsp` flag, or missing tool binary digest fails closed (`.None`).
+/// `-Wl,`/`-Xlinker`/`-T`/`@rsp` flag, native Linux Clang PGO-generate/sanitizer image link, or
+/// missing tool binary digest fails closed (`.None`).
 pub fn prove_native_inputs(
     spec: NativeLinkSpec,
     purpose: blood.drive_core.EmitPurpose,

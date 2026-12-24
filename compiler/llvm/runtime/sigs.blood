@@ -124,12 +124,20 @@ priv fn resolve_c_rt_sigs(ptr: PtrWidth) -> Vec<RtCSig> {
 /// `TargetProfile` / `c_b32_narrow`.
 /// A symbol `std.os.Libc` binds in two forms (a `str` and a `std.ffi.CStr` path) needs its row here:
 /// the forms lower to different `extern_declaration`s, and one shard cannot declare a symbol twice.
-priv const C_RT_SIG_SPECS: [RtCSigSpec; 106] = [
+priv const C_RT_SIG_SPECS: [RtCSigSpec; 114] = [
+    rt_c("FreeLibrary", .I32, [.Ptr]),
     rt_c("GetCurrentProcess", RtCTy.Ptr, []),
+    rt_c("GetLastError", .I32, []),
+    rt_c("GetModuleFileNameA", .I32, [.Ptr, .Ptr, .I32]),
+    rt_c("GetModuleHandleExA", .I32, [.I32, .Ptr, .Ptr]),
+    rt_c("GetProcAddress", .Ptr, [.Ptr, .PtrNoCapReadOnly]),
     rt_c("GetStdHandle", RtCTy.Ptr, [RtCTy.I32]),
     rt_c("IsProcessorFeaturePresent", RtCTy.I32, [RtCTy.I32]),
+    rt_c("LoadLibraryExA", .Ptr, [.PtrNoCapReadOnly, .Ptr, .I32]),
     rt_c("RtlCaptureStackBackTrace", RtCTy.I16, [RtCTy.I32, RtCTy.I32, RtCTy.Ptr, RtCTy.Ptr]),
+    rt_c("RtlLookupFunctionEntry", .Ptr, [.I64, .Ptr, .Ptr]),
     rt_c("SetErrorMode", RtCTy.I32, [RtCTy.I32]),
+    rt_c("SetLastError", .Void, [.I32]),
     rt_c("SetStdHandle", RtCTy.I32, [RtCTy.I32, RtCTy.Ptr]),
     rt_c("SetThreadStackGuarantee", RtCTy.I32, [RtCTy.Ptr]),
     rt_c("SetUnhandledExceptionFilter", RtCTy.Ptr, [RtCTy.Ptr]),
@@ -417,11 +425,23 @@ pub fn unit_unwind_words(u: UnitUnwind) -> str {
 
 /// Trailing `"target-cpu"` / `"target-features"` fragment for `attributes #0`, or `""` when empty.
 pub fn target_cpu_attr_suffix(attrs: TargetCpuAttrs) -> str {
-    let cpu = attrs.cpu.trim()
-    let feats = attrs.features.trim()
+    let raw_cpu = attrs.cpu.trim()
+    let raw_feats = attrs.features.trim()
     let out: str = ""
-    if cpu != "" && cpu != "native" {
+    let (cpu, extra) = if raw_cpu != "" && raw_cpu != "native" {
+        arm_canonical_cpu_with_features(raw_cpu)
+    } else {
+        ("", "")
+    }
+    if cpu != "" {
         out.push(" \"target-cpu\"=\"$cpu\"")
+    }
+    let feats = if extra == "" {
+        raw_feats.clone()
+    } else if raw_feats == "" {
+        extra
+    } else {
+        "${extra},${raw_feats}"
     }
     if feats != "" {
         out.push(" \"target-features\"=\"$feats\"")
@@ -763,6 +783,104 @@ pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
     }
 }
 
+/// Whether a unit at `mode` on `target` accesses host-owned runtime thread-locals through
+/// exported accessor functions (`@__blood_tls_addr_*`) instead of direct `external thread_local`
+/// globals. On Mach-O `--emit dylib` (`RtMode.Shared`), `-dynamiclib -Wl,-undefined,dynamic_lookup`
+/// marks host-owned symbols undefined-dynamic-lookup; open-source `ld64` and `ld64.lld` reject
+/// `TLVP_LOAD` / `TLV` relocations against dynamic-lookup symbols, whereas calls to exported
+/// accessor functions defined in the `HostExport` runtime link cleanly on every Mach-O linker.
+pub fn rt_tls_uses_accessor(mode: RtMode, target: LlvmTarget) -> bool {
+    mode is .Shared && target_is_darwin(target)
+}
+
+/// The exported host-runtime TLS accessor symbol for a runtime thread-local global `sym`
+/// (e.g. `@__blood_arena_base` -> `@__blood_tls_addr_arena_base`).
+pub fn rt_tls_accessor_sym(sym: str) -> str {
+    if sym.starts_with("@__blood_") { return "@__blood_tls_addr_${sym[9..]}" }
+    if sym.starts_with("__blood_") { return "@__blood_tls_addr_${sym[8..]}" }
+    "@__blood_tls_addr_${sym}"
+}
+
+/// The LLVM IR declaration of `sym`'s host-runtime TLS accessor function.
+pub fn rt_tls_accessor_decl(sym: str) -> str {
+    "declare ptr ${rt_tls_accessor_sym(sym)}() nounwind"
+}
+
+/// Whether `row` in `RT_SIGS` declares a thread-local runtime global.
+priv fn rt_sig_is_tls(row: RtSig) -> bool {
+    match row.shape {
+        .Global { storage, .. } => storage is .Tls
+        .Export { storage, .. } => storage is .Tls
+        _ => false
+    }
+}
+
+/// Whether `sym` is a runtime thread-local in `RT_SIGS`, including C-export recovery state.
+pub fn rt_tls_sym(sym: str) -> bool {
+    if !sym.starts_with("@__blood_") { return false }
+    for row in RT_SIGS {
+        if row.sym == sym { break rt_sig_is_tls(row) }
+    } else { false }
+}
+
+/// Canonical ordered list of every host-owned runtime thread-local symbol: every `RtStorage.Tls`
+/// row in `RT_SIGS` followed by every TLS singleton in [[rt_singleton]].
+pub fn rt_shared_tls_syms() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for row in RT_SIGS {
+        if rt_sig_is_tls(row) { out.push(row.sym.clone()) }
+    }
+    for s in [RtSingleton.Root, .Tls, .Tid] {
+        let row = rt_singleton(s)
+        if row.tls { out.push(row.sym.clone()) }
+    }
+    out
+}
+
+/// The alternate LLVM declaration symbol key emitted for `row` when it differs from `row.sym`
+/// (an `RT_SIGS` thread-local lowered to a host accessor function), or `.None` when `row` emits
+/// under `row.sym` directly.
+priv fn rt_decl_alt_emit_key(row: UnitRtDecl) -> Option<str> {
+    if row.kind is .RuntimeFn && rt_tls_sym(row.sym) {
+        .Some(rt_tls_accessor_sym(row.sym))
+    } else {
+        .None
+    }
+}
+
+/// The LLVM declaration symbol key emitted for `row`: the accessor symbol when `row` lowers an
+/// `RT_SIGS` thread-local to a host accessor function, or `row.sym` otherwise.
+pub fn rt_decl_emit_key(row: UnitRtDecl) -> str {
+    rt_decl_alt_emit_key(row) ?? row.sym.clone()
+}
+
+/// The LLVM IR call expression yielding the `ptr` to runtime thread-local `sym` at `mode`/`target`:
+/// either `call ptr @__blood_tls_addr_<stem>()` (Mach-O `RtMode.Shared`) or
+/// `call ptr @llvm.threadlocal.address.p0(ptr <sym>)`.
+pub fn rt_tls_addr_call(mode: RtMode, target: LlvmTarget, sym: str) -> str {
+    if rt_tls_uses_accessor(mode, target) {
+        "call ptr ${rt_tls_accessor_sym(sym)}()"
+    } else {
+        "call ptr @llvm.threadlocal.address.p0(ptr $sym)"
+    }
+}
+
+/// A unit's declaration row for a runtime `Export` thread-local (`@__blood_export_jmp`,
+/// `@__blood_ctx_restore_head`, `@__blood_stack_cap_head`) at `mode` on `target`: an accessor
+/// function declaration on Mach-O `RtMode.Shared`, or the external global declaration otherwise.
+pub fn rt_export_tls_row(mode: RtMode, target: LlvmTarget, sym: str) -> Option<EmitRow> {
+    let .Some(sig) = rt_sig(sym) else { return .None }
+    let .Export { storage, .. } = sig.shape else { return .None }
+    if storage is .Tls && rt_tls_uses_accessor(mode, target) {
+        .Some(decl_row(rt_tls_accessor_sym(sym), rt_tls_accessor_decl(sym)))
+    } else {
+        match rt_export_global_decl_for(mode, target, sym) {
+            .Some(line) => .Some(external_global_row(sym, line))
+            .None => .None
+        }
+    }
+}
+
 priv fn rt_global_line(mode: RtMode, target: LlvmTarget, sym: str, link_pfx: str, ty: str, storage: RtStorage, init_sfx: str, align: u64) -> str {
     let kind = match storage {
         RtStorage.Global => "global"
@@ -843,10 +961,20 @@ priv fn runtime_decls_at(mode: RtMode, ptr: PtrWidth, target: LlvmTarget) -> Vec
         let row = RT_SIGS[i]
         let (kind, line) = match row.shape {
             RtShape.Type { body } => (UnitRtKind.NamedType, "${row.sym} = type $body")
-            RtShape.Global { ty, storage, align, .. } => (UnitRtKind.ExternalGlobal, rt_global_decl_for(mode, target, row.sym, ty, storage, align))
-            RtShape.Export { ty, storage, align } => {
-                if mode is RtMode.Program || mode is RtMode.Resident { continue }
-                (UnitRtKind.ExternalGlobal, rt_global_decl_for(mode, target, row.sym, ty, storage, align))
+            .Global { ty, storage, align, .. } => {
+                if storage is .Tls && rt_tls_uses_accessor(mode, target) {
+                    (UnitRtKind.RuntimeFn, rt_tls_accessor_decl(row.sym))
+                } else {
+                    (UnitRtKind.ExternalGlobal, rt_global_decl_for(mode, target, row.sym, ty, storage, align))
+                }
+            }
+            .Export { ty, storage, align } => {
+                if mode is .Program || mode is .Resident { continue }
+                if storage is .Tls && rt_tls_uses_accessor(mode, target) {
+                    (UnitRtKind.RuntimeFn, rt_tls_accessor_decl(row.sym))
+                } else {
+                    (UnitRtKind.ExternalGlobal, rt_global_decl_for(mode, target, row.sym, ty, storage, align))
+                }
             }
             RtShape.Function { ret, params, attrs } => {
                 // On Darwin an inline job inside `@blood_rt_run_job` can raise an Objective-C

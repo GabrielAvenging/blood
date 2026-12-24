@@ -13,7 +13,7 @@ fn parse_and_edit(table_bytes: [u8], old_src: [u8], new_src: [u8]) -> std.bytes.
     let _ = tree_sitter.parser_set_scanner(mut p, lang)
 
     let tree = tree_sitter.parse_fresh(mut p, lang, old_src)
-    let old_root = tree.root
+    let old_root = tree_sitter.tree_root(tree) ?? return std.bytes.Bytes.new()
 
     let edit = tree_sitter.InputEdit {
         start_byte: 4,

@@ -346,7 +346,8 @@ pub fn agg_index(env: Env, mut s: State, r: Request, base: std.meta.Expr, index:
     let b = view_operand(mut s, read, base)
     // The row the base names is picked before an index that runs code can move its own index.
     if !v_expr_quiet(env, index) { v_settle_indexes(env, mut s, b)? }
-    let container = s.b.g.types.nodes[blood.Ordinal.index(known_ty(mut s, b, site(base))?)]
+    let base_ty = known_ty(mut s, b, site(base))?
+    let container = s.b.g.types.nodes[blood.Ordinal.index(base_ty)]
     let buffer = container is blood.TyNode.Buf
     if container is blood.TyNode.Named {
         generic_index_read(env, mut s, r, b, index)?
@@ -355,7 +356,7 @@ pub fn agg_index(env: Env, mut s: State, r: Request, base: std.meta.Expr, index:
             blood.TyNode.Buf { elem } | blood.TyNode.Slice { elem } => elem
             blood.TyNode.Array { elem, .. } => elem
             blood.TyNode.Param { .. } => fail gap(at, blood.Feature.Generics)
-            _ => fail missing(at, blood.Construct.IndexNominal)
+            _ => fail not_indexable(env, s, base_ty, at)?
         }
         agg_concrete(env, s.b.g.types, elem, at)?
         let i = check_index_offset(env, mut s, r, index)?
@@ -403,24 +404,120 @@ pub fn agg_default(env: Env, mut s: State, r: Request, owner_path: blood.SlotPat
 }
 
 priv fn agg_default_owner(env: Env, mut s: State, r: Request, owner: DefaultOwner, id: u32, expected: blood.TyId, limit: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    let n = agg_default_value_owner(env, mut s, r, owner, id, Option.Some(expected), limit)?
-    let n = refine_read(env, mut s, n, expected, blood.Binder.View, r.expr)?
-    expect_node(env, mut s, n, expected, site(r.expr), blood.Code.TypeMismatch)?
+    let mode: Mode = .Check { expected, origin: .Slot { site: site(r.expr) } }
+    let n = agg_default_value_owner(env, mut s, r, owner, id, mode, limit)?
+    let n = if field_default_prove(env, mut s, n, expected, r.expr)? is .Some(proved) {
+        proved
+    } else {
+        refine_read(env, mut s, n, expected, .View, r.expr)?
+    }
+    expect_node(env, mut s, n, expected, site(r.expr), .TypeMismatch)?
     n
 }
 
-pub fn agg_default_value(env: Env, mut s: State, r: Request, owner_path: blood.SlotPath, owner_sig: blood.Sig, sub: Subst, id: u32, hint: Option<blood.TyId>, limit: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    agg_default_value_owner(env, mut s, r, DefaultOwner { path: owner_path, sig: owner_sig, sub }, id, hint, limit)?
+pub fn agg_default_value(
+    env: Env,
+    mut s: State,
+    r: Request,
+    owner_path: blood.SlotPath,
+    owner_sig: blood.Sig,
+    sub: Subst,
+    id: u32,
+    mode: Mode,
+    limit: u64,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    agg_default_value_owner(env, mut s, r, DefaultOwner { path: owner_path, sig: owner_sig, sub }, id, mode, limit)?
 }
 
-priv fn agg_default_value_owner(env: Env, mut s: State, r: Request, owner: DefaultOwner, id: u32, hint: Option<blood.TyId>, limit: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
+/// Whether stored `SigValue` `id` (below `limit`) in `owner_sig.values` is a bare untyped scalar
+/// literal or a result-linked generic call whose matching arguments are open literals. Strictly
+/// decreasing indices (`arg < call`) bound the walk in O(visited + edges) time without cycles.
+priv fn sig_value_is_open_lit(
+    env: Env,
+    owner_path: blood.SlotPath,
+    owner_sig: blood.Sig,
+    root: u32,
+    limit: u64,
+) -> bool {
+    let n = owner_sig.values.len()
+    if root.to_u64() >= limit || root.to_u64() >= n { return false }
+    let seen: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: n }
+    let stack: Vec<(u32, u64)> = [(root, limit)]
+    while stack.len() > 0 {
+        let (id, bound) = stack.pop() ?? break
+        let iu = id.to_u64()
+        if iu >= bound || iu >= n { return false }
+        if (sparse_id_get(seen, iu) ?? .Unseen) is .Done { continue }
+        sparse_id_set(mut seen, iu, .Done)
+        match owner_sig.values[iu] {
+            .Lit { lit: .Int { .. } | .Float { .. } | .Char { .. } } => ()
+            .Call { callee, args } => {
+                let indices_opt: Option<Vec<u64>> = try {
+                    let path = rebase(env, owner_path, callee, .Whole)?
+                    if path.slots.len() != 1 { .None } else {
+                        let sig = nominal_sig_view(env, path, .Whole)?
+                        scalar_sig_result_param_indices(sig, args.len())
+                    }
+                } catch {
+                    blood.Unsupported { .. } => .None
+                }
+                let .Some(indices) = indices_opt else { return false }
+                for k in indices { stack.push((args[k], iu)) }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Select an open `Mode.Check` expectation for a stored `SigValue` argument filling an open
+/// generic parameter in `agg_default_call` or `provide_step_call`.
+priv fn sig_value_arg_mode(
+    env: Env,
+    mut s: State,
+    owner_path: blood.SlotPath,
+    owner_sig: blood.Sig,
+    t: Target,
+    mut inf: Infer,
+    p: blood.SigParam,
+    hint: Option<blood.TyId>,
+    arg_id: u32,
+    limit: u64,
+    index: u64,
+    at: blood.Site,
+) -> Mode fails { blood.Unsupported } {
+    let origin: ExpectOrigin = .Param { site: at, index: index.to_u32() }
+    match hint {
+        .Some(h) => .Check { expected: h, origin }
+        .None => if !(p.binder is .Mut)
+            && infer_slot_accepts_open_lit(t.sig, inf, p.ty)
+            && sig_value_is_open_lit(env, owner_path, owner_sig, arg_id, limit)
+        {
+            .Check { expected: infer_param_cty(env, mut s, mut inf, t.sig, t.path, p.ty, origin)?, origin }
+        } else {
+            .Synth
+        }
+    }
+}
+
+priv fn agg_default_value_owner(
+    env: Env,
+    mut s: State,
+    r: Request,
+    owner: DefaultOwner,
+    id: u32,
+    mode: Mode,
+    limit: u64,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     if id.to_u64() >= limit || id.to_u64() >= owner.sig.values.len() { fail missing(at, blood.Construct.Malformed) }
+    // Preserve open structural expectations (e.g. `Vec<?0>` for omitted `items: Vec<T> = []`).
+    let hint = Mode.expected(mode)
     match owner.sig.values[id.to_u64()] {
-        blood.SigValue.Lit { lit } => match lit {
-            blood.SigLit.Int { high, low } => scalar_bare_lit(env, mut s, std.meta.Literal.Int { high, low }, child(r, r.expr, hint))?
-            blood.SigLit.Float { bits } => scalar_bare_lit(env, mut s, std.meta.Literal.Float { bits }, child(r, r.expr, hint))?
-            blood.SigLit.Char { code } => scalar_bare_lit(env, mut s, std.meta.Literal.Char { code }, child(r, r.expr, hint))?
+        .Lit { lit } => match lit {
+            .Int { high, low } => scalar_bare_lit(env, mut s, .Int { high, low }, child_mode(r, r.expr, mode))?
+            .Float { bits } => scalar_bare_lit(env, mut s, .Float { bits }, child_mode(r, r.expr, mode))?
+            .Char { code } => scalar_bare_lit(env, mut s, .Char { code }, child_mode(r, r.expr, mode))?
             blood.SigLit.Typed { ty: t, bits } => {
                 let t = import_inst(env, mut s, owner.sig.types, owner.path, t, owner.sub, at)?
                 v_lit(mut s, bits, t, r.expr)?
@@ -440,7 +537,7 @@ priv fn agg_default_value_owner(env: Env, mut s: State, r: Request, owner: Defau
             let buffer = ty(mut s, blood.TyNode.Buf { elem }, at)?
             v_intrinsic_vals(env, mut s, "buf_new", [], [], buffer, r.expr)?
         }
-        blood.SigValue.Call { callee, args } => agg_default_call(env, mut s, child(r, r.expr, hint), owner, callee, args, id.to_u64())?
+        .Call { callee, args } => agg_default_call(env, mut s, child_mode(r, r.expr, mode), owner, callee, args, id.to_u64())?
         // A layer's state is a provider's local: only a step's call there reads one (`provide_step_call`).
         blood.SigValue.State => fail missing(at, blood.Construct.FieldDefault)
     }
@@ -466,8 +563,9 @@ priv fn agg_default_call(env: Env, mut s: State, r: Request, owner: DefaultOwner
                         blood.DiagArg.Conv { b: p.binder }, blood.DiagArg.Conv { b: blood.Binder.Move }])
                 }
                 let hint = infer_hint(env, mut s, t.sig, t.path, inf, p.ty, at)?
+                let arg_mode = sig_value_arg_mode(env, mut s, owner.path, owner.sig, t, mut inf, p, hint, args[i], limit, i, at)?
                 let m = v_mark(s)
-                let n = agg_default_value_owner(env, mut s, r, owner, args[i], hint, limit)?
+                let n = agg_default_value_owner(env, mut s, r, owner, args[i], arg_mode, limit)?
                 if p.binder is blood.Binder.Move && owner.sig.values[args[i].to_u64()] is blood.SigValue.Const {
                     let vt = known_ty(mut s, n, at)?
                     let cut = ty_cut(s)

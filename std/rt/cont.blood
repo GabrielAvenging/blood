@@ -1,0 +1,785 @@
+/// Stackless continuation frame header, downward scratch writer, and lock-free ready queue.
+///
+/// Reuses `std/rt/wait_line.blood` directly for wait registration, cancellation, exclusive claims,
+/// and lifetime pinning (no duplicate futex table or timer heap):
+/// - [[CONT_HDR_BYTES]] (`64 B`, `32 B`-aligned): sits immediately before an embedded
+///   `WaitRound` (`hdr + 64`) and its `arm_count` contiguous `WaitArm` slots (`hdr + 96 + 32 * i`),
+///   followed by aligned callee-private payload bytes (`hdr + payload_off`). The embedded round's
+///   backend is [[WAIT_BACKEND_CONT]] and its `target` is `hdr`.
+/// - [[ContScratch]] (`linear`): downward-growing frame writer starting on an inline buffer (e.g.
+///   4 KiB on the worker stack) and spilling to 16-byte-aligned heap storage on overflow.
+/// - [[ContReadyQueue]] (`64 B`-padded): lock-free intrusive Treiber stack with ABA-free
+///   `swap(0)` drain ([[ContReadyQueue.pop_all]] / [[cont_ready_pop_all_at]]) and single-CAS
+///   batch splice ([[ContReadyQueue.splice_batch]] / [[cont_ready_splice_batch_at]]). Consuming
+///   a [[ResumeToken]] transfers its retained `firing_ref`
+///   pin through the queue until a worker pops the frame, keeping the frame alive in transit with
+///   zero producer access after the splice CAS.
+namespace std.rt;
+
+/// Header size (`64 B`, multiple of [[WAIT_ROUND_ALIGN]] = `32 B`).
+pub const CONT_HDR_BYTES: u64 = 64u64
+pub const CONT_FRAME_ALIGN: u64 = 32u64
+pub const CONT_ROOT_CODE: u64 = 0u64
+pub const CONT_ROOT_ENV: u64 = 8u64
+pub const CONT_QUEUE_NEXT: u64 = 16u64
+pub const CONT_MASK_DEPTH: u64 = 24u64
+/// Packed layout: `(home_worker: u16 << 48) | (arm_count: u16 << 32) | payload_bytes: u32`.
+pub const CONT_LAYOUT: u64 = 32u64
+/// Byte offset from `hdr` to the start of the materialized callee-private payload.
+pub const CONT_PAYLOAD_OFF: u64 = 40u64
+/// Scheduler ownership state. Exclusive authority to retire, reset, or free `hdr` travels with
+/// `OWNED` / `RUNNING`; independent concurrent reclamation while `PARKED` or `QUEUED_*` is forbidden.
+pub const CONT_SCHED_STATE: u64 = 48u64
+/// Reserved word for parent-frame or `@export` unwind heap-chain linkage.
+pub const CONT_OWNER_NEXT: u64 = 56u64
+
+/// Owner/scheduler holds exclusive authority to call [[cont_frame_mark_running]],
+/// [[ContReadyQueue.push_direct]], retire, reset, or free `hdr` (e.g. after `yield` or raced park).
+pub const CONT_SCHED_OWNED: u64 = 0u64
+/// Queued via a [[ResumeToken]]; retains one `firing_ref` pin released when popped.
+pub const CONT_SCHED_QUEUED_PINNED: u64 = 1u64
+/// Queued directly by the scheduler (initial spawn, raced park, or preemption requeue).
+pub const CONT_SCHED_QUEUED_DIRECT: u64 = 2u64
+pub const CONT_SCHED_RUNNING: u64 = 3u64
+/// Parking or committed sleeping on a `WaitLine`; only a [[ResumeToken]] from `PARKED -> READY`
+/// (or a failed `begin_park` / `commit_park` reverting to [[CONT_SCHED_OWNED]]) may take ownership.
+pub const CONT_SCHED_PARKED: u64 = 4u64
+
+pub const CONT_HOME_WORKER_MAX: u16 = 65535u16
+pub const CONT_SCRATCH_BYTES: u64 = 4096u64
+pub const CONT_SCRATCH_MAX_ALIGN: u64 = 16u64
+/// Minimum per-callee saved-frame size in bytes: `state_id: u16` (`+0`) + `inner_pad: u16` (`+2`).
+pub const CONT_CALLEE_HDR_BYTES: u64 = 4u64
+/// Minimum per-callee saved-frame alignment in bytes (for the `u16` header fields).
+pub const CONT_CALLEE_HDR_ALIGN: u64 = 2u64
+/// Maximum 1-based `state_id` stored in a callee frame header (`0` is reserved).
+pub const CONT_CALLEE_STATE_MAX: u64 = 65535u64
+pub const CONT_COOP_BUDGET: u32 = 128u32
+
+priv const CONT_SCRATCH_ALIGN_MASK: u64 = 0xFFFF_FFFF_FFFF_FFF0u64
+priv const CONT_FRAME_ALIGN_MASK: u64 = 0xFFFF_FFFF_FFFF_FFE0u64
+priv const CONT_ARM_SHIFT: u64 = 32u64
+priv const CONT_HOME_SHIFT: u64 = 48u64
+priv const CONT_U16_MASK: u64 = 0xFFFFu64
+priv const CONT_U32_MASK: u64 = 0xFFFF_FFFFu64
+priv const CONT_U64_ALL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Initial header metadata for [[cont_frame_alloc]] and [[cont_scratch_materialize]].
+@derive(Copy)
+pub struct ContFrameInit {
+    pub root_code: u64 = 0u64,
+    pub root_env: u64 = 0u64,
+    pub mask_depth: u64 = 0u64,
+    pub deadline_ns: u64 = WAIT_DEADLINE_NONE,
+    pub home_worker: u16 = 0u16,
+    pub arm_count: u16 = 1u16,
+    pub gen: u64 = 1u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cont_addr(base: u64, off: u64) -> u64 { base + off }
+
+/// Returns the embedded `WaitRound` address (`hdr + 64`) for `hdr`.
+@inline(always)
+@overflow(wrap)
+pub fn cont_frame_round(hdr: u64) -> u64 { hdr + CONT_HDR_BYTES }
+
+/// Returns the immutable `home_worker` hint stored in `hdr`.
+@inline(always)
+@overflow(wrap)
+pub fn cont_frame_home_worker(hdr: u64) -> u16 {
+    ((rt_load_u64(hdr, CONT_LAYOUT) >> CONT_HOME_SHIFT) & CONT_U16_MASK).to_u16()
+}
+
+/// Returns the exact contiguous `arm_count` stored in `hdr`.
+@inline(always)
+@overflow(wrap)
+pub fn cont_frame_arm_count(hdr: u64) -> u32 {
+    ((rt_load_u64(hdr, CONT_LAYOUT) >> CONT_ARM_SHIFT) & CONT_U16_MASK).to_u32()
+}
+
+/// Returns the materialized payload byte length stored in `hdr`.
+@inline(always)
+@overflow(wrap)
+pub fn cont_frame_payload_bytes(hdr: u64) -> u64 {
+    rt_load_u64(hdr, CONT_LAYOUT) & CONT_U32_MASK
+}
+
+/// Returns the starting address of the callee-private payload stored in `hdr`.
+@inline(always)
+@overflow(wrap)
+pub fn cont_frame_payload_ptr(hdr: u64) -> u64 {
+    hdr + rt_load_u64(hdr, CONT_PAYLOAD_OFF)
+}
+
+/// Returns the `index`-th contiguous `WaitArm` of `hdr`, bounds-checked against `hdr`'s recorded
+/// `arm_count` (fatally traps if out of range).
+@inline
+@overflow(trap)
+pub fn cont_frame_arm_at(hdr: u64, index: u32) -> u64 {
+    if index >= cont_frame_arm_count(hdr) {
+        rt_trap(TRAP_BOUNDS_CHECK | TRAP_FLAG_FATAL, 0u64)
+    }
+    wait_round_arm_at(cont_frame_round(hdr), index)
+}
+
+/// Returns the unpadded minimum byte offset from `hdr` after `ContHdr + WaitRound + arm_count`
+/// arms (always 32-byte aligned). Materialized frames may add `0..CONT_SCRATCH_MAX_ALIGN - 1`
+/// leading pad bytes to preserve outermost-frame alignment; read the actual start via
+/// [[cont_frame_payload_ptr]].
+@inline
+@overflow(trap)
+pub fn cont_frame_payload_offset(arm_count: u32) -> u64 {
+    CONT_HDR_BYTES + wait_round_size_bytes(arm_count)
+}
+
+/// 32-byte-aligned continuation block allocator (`@cold`, step-uncounted).
+@cold
+@overflow(wrap)
+pub fn cont_block_alloc(total_bytes: u64) -> u64 {
+    let overhead: u64 = CONT_FRAME_ALIGN + 8u64
+    if total_bytes > (CONT_U64_ALL - overhead) {
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    let a0: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+    if a0 >= rt_state_get(STATE_HEAP_DEADLINE) {
+        rt_trap(TRAP_HEAP_BUDGET_EXCEEDED, 0u64)
+        return 0u64
+    }
+    let b0: u64 = rt_state_get(STATE_HEAP_BYTES)
+    let need: u64 = total_bytes + overhead
+    let raw: u64 = rt_alloc_host(need)
+    if raw == 0u64 {
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    rt_state_set(STATE_HEAP_ALLOCS, a0 + 1u64)
+    rt_state_set(STATE_HEAP_BYTES, b0 + need)
+    let blk: u64 = (raw + (overhead - 1u64)) & CONT_FRAME_ALIGN_MASK
+    rt_store_u64(blk - 8u64, 0u64, raw)
+    blk
+}
+
+/// Frees a block returned by [[cont_block_alloc]] (`@cold`, step-uncounted; `total_bytes` kept
+/// for future slab-class dispatch).
+@cold
+@overflow(wrap)
+pub fn cont_block_free(hdr: u64, total_bytes: u64) {
+    let _ = total_bytes
+    if hdr != 0u64 { rt_free_host(rt_load_u64(hdr - 8u64, 0u64)) }
+}
+
+/// Writes `ContHdr` and initializes its embedded `WaitRound` (`WAIT_BACKEND_CONT`,
+/// `target = hdr`) plus `init.arm_count` trailing arms in `CONT_SCHED_RUNNING` state (`@cold`,
+/// step-uncounted).
+@cold
+@overflow(wrap)
+pub fn cont_frame_init(hdr: u64, init: ContFrameInit, payload_bytes: u64, payload_off: u64) {
+    let arms: u32 = init.arm_count.to_u32()
+    let expected_off: u64 = CONT_HDR_BYTES + WAIT_ROUND_BYTES + init.arm_count.to_u64() * WAIT_ARM_BYTES
+    let lead_pad: u64 = if payload_off >= expected_off { payload_off - expected_off } else { CONT_SCRATCH_MAX_ALIGN }
+    if hdr == 0u64 || (hdr & (CONT_FRAME_ALIGN - 1u64)) != 0u64 || arms > WAIT_ROUND_MAX_ARMS || payload_bytes > CONT_U32_MASK || init.gen == 0u64 || init.gen > WAIT_GEN_MAX || lead_pad >= CONT_SCRATCH_MAX_ALIGN || (lead_pad + payload_bytes) > CONT_U32_MASK {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return
+    }
+    rt_store_u64(hdr, CONT_ROOT_CODE, init.root_code)
+    rt_store_u64(hdr, CONT_ROOT_ENV, init.root_env)
+    atomic_store_at<u64>(hdr + CONT_QUEUE_NEXT, 0u64, std.sync.Ordering.Relaxed)
+    rt_store_u64(hdr, CONT_MASK_DEPTH, init.mask_depth)
+    let layout: u64 = payload_bytes | (init.arm_count.to_u64() << CONT_ARM_SHIFT) | (init.home_worker.to_u64() << CONT_HOME_SHIFT)
+    rt_store_u64(hdr, CONT_LAYOUT, layout)
+    rt_store_u64(hdr, CONT_PAYLOAD_OFF, payload_off)
+    rt_store_u64(hdr, CONT_OWNER_NEXT, 0u64)
+    let round_a: u64 = hdr + CONT_HDR_BYTES
+    let ctl: u64 = (init.gen << WAIT_GEN_SHIFT) | WAIT_STATE_ARMING
+    atomic_store_at<u64>(round_a + WAIT_ROUND_CTL, ctl, std.sync.Ordering.Relaxed)
+    atomic_store_at<u32>(round_a + WAIT_ROUND_CLAIM, WAIT_CLAIM_NONE, std.sync.Ordering.Relaxed)
+    atomic_store_at<u32>(round_a + WAIT_ROUND_BELL, 0u32, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(round_a + WAIT_ROUND_TARGET, hdr | WAIT_BACKEND_CONT.to_u64(), std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(round_a + WAIT_ROUND_DEADLINE, init.deadline_ns, std.sync.Ordering.Relaxed)
+    let gen_bits: u64 = init.gen << WAIT_ARM_GEN_SHIFT
+    let ai: u64 = 0u64
+    let an: u64 = arms.to_u64()
+    while ai < an {
+        let arm_a: u64 = round_a + WAIT_ROUND_BYTES + ai * WAIT_ARM_BYTES
+        atomic_store_at<u64>(arm_a + WAIT_ARM_PREV, 0u64, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(arm_a + WAIT_ARM_NEXT, 0u64, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(arm_a + WAIT_ARM_LINE, 0u64, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(arm_a + WAIT_ARM_META, gen_bits | ai, std.sync.Ordering.Relaxed)
+        ai = ai + 1u64
+    }
+    atomic_store_at<u64>(round_a + WAIT_ROUND_CTL, ctl, std.sync.Ordering.Release)
+    atomic_store_at<u64>(hdr + CONT_SCHED_STATE, CONT_SCHED_RUNNING, std.sync.Ordering.Release)
+}
+
+/// Allocates and initializes a continuation frame (`@cold`, step-uncounted, zero counted callees)
+/// with `init.arm_count` arms and `payload_bytes` trailing payload bytes (zeroed if `zero_payload`).
+@cold
+@overflow(wrap)
+pub fn cont_frame_alloc(init: ContFrameInit, payload_bytes: u64, zero_payload: bool = false) -> u64 {
+    if init.arm_count.to_u32() > WAIT_ROUND_MAX_ARMS || init.gen == 0u64 || init.gen > WAIT_GEN_MAX {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    if payload_bytes > CONT_U32_MASK {
+        rt_trap(TRAP_INTEGER_OVERFLOW | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    let off: u64 = CONT_HDR_BYTES + WAIT_ROUND_BYTES + init.arm_count.to_u64() * WAIT_ARM_BYTES
+    let hdr: u64 = cont_block_alloc(off + payload_bytes)
+    cont_frame_init(hdr, init, payload_bytes, off)
+    if zero_payload {
+        let i: u64 = 0u64
+        while i < payload_bytes {
+            rt_store_u8(hdr, off + i, 0u8)
+            i = i + 1u64
+        }
+    }
+    hdr
+}
+
+/// Re-arms `hdr`'s embedded `WaitRound` using its recorded exact `arm_count` (must be `IDLE` with
+/// `firing_ref == 0`). Returns the next monotonic generation.
+@inline
+@overflow(trap)
+pub fn cont_frame_reset(hdr: u64, deadline_ns: u64) -> u64 {
+    wait_round_reset(cont_frame_round(hdr), cont_frame_arm_count(hdr), hdr, deadline_ns)
+}
+
+/// Relinquishes a `RUNNING` frame to [[CONT_SCHED_OWNED]] for initial spawn or cooperative
+/// preemption requeue via [[ContReadyQueue.push_direct]]. Traps if not `RUNNING`.
+@inline
+@overflow(trap)
+pub fn cont_frame_yield(hdr: u64) {
+    let (_, ok): (u64, bool) = atomic_cas_at<u64>(
+        cont_addr(hdr, CONT_SCHED_STATE), CONT_SCHED_RUNNING, CONT_SCHED_OWNED, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+    )
+    if !ok { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+}
+
+/// Phase 1 of parking: shifts scheduler state `RUNNING -> PARKED` and the embedded round
+/// `ARMING -> PARKING`. On `false` (already woken/claimed/cancelled), reverts scheduler state to
+/// [[CONT_SCHED_OWNED]] so the caller may call [[cont_frame_mark_running]] or `push_direct`.
+@inline
+@overflow(trap)
+pub fn cont_frame_begin_park(hdr: u64) -> bool {
+    let sched_a: u64 = cont_addr(hdr, CONT_SCHED_STATE)
+    let (_, was_running): (u64, bool) = atomic_cas_at<u64>(
+        sched_a, CONT_SCHED_RUNNING, CONT_SCHED_PARKED, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+    )
+    if !was_running { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+    if wait_round_begin_park_coop(cont_frame_round(hdr)) { return true }
+    let (_, rev): (u64, bool) = atomic_cas_at<u64>(
+        sched_a, CONT_SCHED_PARKED, CONT_SCHED_OWNED, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+    )
+    if !rev { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+    false
+}
+
+/// Phase 2 of parking: commits `PARKING -> PARKED` after control has returned from the frame.
+/// Returns `true` if parked (only a [[ResumeToken]] may now enqueue it), or `false` if a wake or
+/// cancel raced (reverts scheduler state `PARKED -> OWNED` so the caller must resume or requeue).
+@inline
+@overflow(trap)
+pub fn cont_frame_commit_park(hdr: u64) -> bool {
+    if wait_round_commit_park_coop(cont_frame_round(hdr)) { return true }
+    let (_, rev): (u64, bool) = atomic_cas_at<u64>(
+        cont_addr(hdr, CONT_SCHED_STATE), CONT_SCHED_PARKED, CONT_SCHED_OWNED, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+    )
+    if !rev { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+    false
+}
+
+/// Marks an [[CONT_SCHED_OWNED]] continuation frame `RUNNING` and advances its embedded round to
+/// `RUNNING`. Rejects sleeping `CONT_SCHED_PARKED` frames and reverts to `OWNED` if the round is
+/// not in a runnable state.
+@inline
+@overflow(trap)
+pub fn cont_frame_mark_running(hdr: u64) -> bool {
+    let sched_a: u64 = cont_addr(hdr, CONT_SCHED_STATE)
+    let (_, won): (u64, bool) = atomic_cas_at<u64>(
+        sched_a, CONT_SCHED_OWNED, CONT_SCHED_RUNNING, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+    )
+    if !won { return false }
+    if wait_round_mark_running(cont_frame_round(hdr)) { return true }
+    let _ = atomic_cas_at<u64>(sched_a, CONT_SCHED_RUNNING, CONT_SCHED_OWNED, std.sync.Ordering.Release, std.sync.Ordering.Relaxed)
+    false
+}
+
+/// Owner-only diagnostic: returns `true` when `hdr` is null or holds `OWNED`/`RUNNING` with an
+/// `IDLE` embedded round and `firing_ref == 0`. Not a concurrent reclamation protocol.
+@inline
+pub fn cont_frame_can_free(hdr: u64) -> bool {
+    if hdr == 0u64 { return true }
+    let ss: u64 = atomic_load_at<u64>(cont_addr(hdr, CONT_SCHED_STATE), std.sync.Ordering.Acquire)
+    let ctl: u64 = wait_round_ctl(cont_frame_round(hdr))
+    (ss == CONT_SCHED_OWNED || ss == CONT_SCHED_RUNNING) && wait_ctl_state(ctl) == WAIT_STATE_IDLE && wait_ctl_refs(ctl) == 0u64
+}
+
+/// Frees a continuation frame allocated by [[cont_frame_alloc]] or [[cont_scratch_materialize]]
+/// (`@cold`, step-uncounted, zero counted callees). Caller must hold exclusive ownership (`OWNED`
+/// or `RUNNING`) with the embedded round `IDLE` and `firing_ref == 0`.
+@cold
+@overflow(wrap)
+pub fn cont_frame_free(hdr: u64) {
+    if hdr == 0u64 { return }
+    let ss: u64 = atomic_load_at<u64>(hdr + CONT_SCHED_STATE, std.sync.Ordering.Acquire)
+    let ctl: u64 = atomic_load_at<u64>(hdr + CONT_HDR_BYTES + WAIT_ROUND_CTL, std.sync.Ordering.Acquire)
+    if (ss != CONT_SCHED_OWNED && ss != CONT_SCHED_RUNNING) || (ctl & WAIT_STATE_MASK) != WAIT_STATE_IDLE || ((ctl >> WAIT_REF_SHIFT) & WAIT_REF_MASK) != 0u64 {
+        rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64)
+        return
+    }
+    let total: u64 = rt_load_u64(hdr, CONT_PAYLOAD_OFF) + (rt_load_u64(hdr, CONT_LAYOUT) & CONT_U32_MASK)
+    cont_block_free(hdr, total)
+}
+
+/// Downward-growing linear scratch writer starting inline and spilling to 16-byte-aligned heap
+/// storage on overflow. Consume with [[cont_scratch_drop]] to free any heap spill.
+@repr(C)
+pub linear struct ContScratch {
+    priv base: u64,
+    priv limit: u64,
+    priv cursor: u64,
+    priv is_heap: u64,
+    priv heap_raw: u64,
+    priv inline_buf: u64,
+    priv inline_cap: u64,
+    priv max_align: u64,
+}
+
+priv fn cont_scratch_addr(s: ContScratch) -> u64 = @intrinsic("atomic_addr")
+
+/// Initializes a downward scratch writer over `[buf, buf + cap)`.
+@overflow(trap)
+pub fn cont_scratch_init(buf: u64, cap: u64) -> ContScratch {
+    let end: u64 = (buf + cap) & CONT_SCRATCH_ALIGN_MASK
+    let base: u64 = if end >= buf { end } else { buf }
+    ContScratch { base, limit: buf, cursor: base, is_heap: 0u64, heap_raw: 0u64, inline_buf: buf, inline_cap: cap, max_align: 1u64 }
+}
+
+@inline @overflow(trap) pub fn cont_scratch_used(s: ContScratch) -> u64 { s.base - s.cursor }
+@inline @overflow(trap) pub fn cont_scratch_base(s: ContScratch) -> u64 { s.base }
+@inline @overflow(trap) pub fn cont_scratch_cursor(s: ContScratch) -> u64 { s.cursor }
+@inline @overflow(trap) pub fn cont_scratch_is_heap(s: ContScratch) -> bool { s.is_heap != 0u64 }
+
+/// Resets `s` to empty, restoring inline fields before freeing any heap spill (`@cold`, uncounted).
+@cold
+@overflow(wrap)
+pub fn cont_scratch_reset(mut s: ContScratch) {
+    let old_raw: u64 = if s.is_heap != 0u64 { s.heap_raw } else { 0u64 }
+    let end: u64 = (s.inline_buf + s.inline_cap) & CONT_SCRATCH_ALIGN_MASK
+    let base: u64 = if end >= s.inline_buf { end } else { s.inline_buf }
+    s.limit = s.inline_buf
+    s.base = base
+    s.cursor = base
+    s.is_heap = 0u64
+    s.heap_raw = 0u64
+    s.max_align = 1u64
+    if old_raw != 0u64 { rt_free_host(old_raw) }
+}
+
+/// Consumes `s`, freeing any spilled heap buffer (`@cold`, uncounted).
+@cold
+pub fn cont_scratch_drop(move s: ContScratch) {
+    let ContScratch { base: _, limit: _, cursor: _, is_heap, heap_raw, inline_buf: _, inline_cap: _, max_align: _ } = move s
+    if is_heap != 0u64 && heap_raw != 0u64 { rt_free_host(heap_raw) }
+}
+
+/// Spill/growth slow path for [[cont_scratch_reserve]] (`@cold`, step-uncounted).
+@cold
+@overflow(trap)
+pub fn cont_scratch_grow(mut s: ContScratch, bytes: u64, align: u64) -> u64 {
+    if align == 0u64 || (align & (align - 1u64)) != 0u64 || align > CONT_SCRATCH_MAX_ALIGN {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    let mask: u64 = std.u64.wrapping_sub(0u64, align)
+    let used: u64 = s.base - s.cursor
+    let old_cap: u64 = s.base - s.limit
+    let min_cap: u64 = (used + bytes + (align - 1u64) + (CONT_SCRATCH_MAX_ALIGN - 1u64)) & CONT_SCRATCH_ALIGN_MASK
+    let seed: u64 = if old_cap >= CONT_SCRATCH_BYTES { old_cap } else { CONT_SCRATCH_BYTES }
+    let grown: u64 = (seed + (CONT_SCRATCH_MAX_ALIGN - 1u64)) & CONT_SCRATCH_ALIGN_MASK
+    while grown < min_cap {
+        if grown > (std.u64.MAX / 2u64) { grown = min_cap; break }
+        grown *= 2u64
+    }
+    let alloc_bytes: u64 = grown + CONT_SCRATCH_MAX_ALIGN
+    let a0: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+    if a0 >= rt_state_get(STATE_HEAP_DEADLINE) {
+        rt_trap(TRAP_HEAP_BUDGET_EXCEEDED, 0u64)
+        return 0u64
+    }
+    let b0: u64 = rt_state_get(STATE_HEAP_BYTES)
+    let raw: u64 = rt_alloc_host(alloc_bytes)
+    if raw == 0u64 {
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    rt_state_set(STATE_HEAP_ALLOCS, std.u64.wrapping_add(a0, 1u64))
+    rt_state_set(STATE_HEAP_BYTES, std.u64.wrapping_add(b0, alloc_bytes))
+    let new_buf: u64 = std.u64.wrapping_add(raw, CONT_SCRATCH_MAX_ALIGN - 1u64) & CONT_SCRATCH_ALIGN_MASK
+    let tail_off: u64 = std.u64.wrapping_sub(grown, used)
+    if used > 0u64 { rt_memcpy(new_buf, tail_off, s.cursor, 0u64, used) }
+    let old_raw: u64 = if s.is_heap != 0u64 { s.heap_raw } else { 0u64 }
+    let new_base: u64 = std.u64.wrapping_add(new_buf, grown)
+    let new_cursor: u64 = std.u64.wrapping_sub(std.u64.wrapping_add(new_buf, tail_off), bytes) & mask
+    let new_align: u64 = if align > s.max_align { align } else { s.max_align }
+    s.limit = new_buf
+    s.base = new_base
+    s.cursor = new_cursor
+    s.is_heap = 1u64
+    s.heap_raw = raw
+    s.max_align = new_align
+    if old_raw != 0u64 { rt_free_host(old_raw) }
+    new_cursor
+}
+
+/// Reserves `bytes` aligned downward to power-of-two `align` in `1..=16`, spilling on overflow.
+/// Returned addresses expire on any subsequent growth, reset, or materialization; store
+/// end-relative offsets (`base - ptr`) rather than raw interior pointers across reservations.
+@overflow(trap)
+pub fn cont_scratch_reserve(mut s: ContScratch, bytes: u64, align: u64) -> u64 {
+    if align == 0u64 || (align & (align - 1u64)) != 0u64 || align > CONT_SCRATCH_MAX_ALIGN {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    let mask: u64 = std.u64.wrapping_sub(0u64, align)
+    if bytes <= (s.cursor - s.limit) {
+        let aligned: u64 = (s.cursor - bytes) & mask
+        if aligned >= s.limit {
+            if align > s.max_align { s.max_align = align }
+            s.cursor = aligned
+            return aligned
+        }
+    }
+    cont_scratch_grow(mut s, bytes, align)
+}
+
+/// Reserves a callee-private frame of `bytes` (`>= 4`, `<= u32::MAX`, multiple of `align`) aligned
+/// downward to power-of-two `align` (`2..=16`), and writes `state_id` (`1..=65535`) at `+0` and
+/// `inner_pad` (`new_used - old_used - bytes`, invariant across heap spills) at `+2` (`@cold`,
+/// step-uncounted, calling only uncounted [[cont_scratch_grow]] and intrinsics).
+@cold
+@overflow(trap)
+pub fn cont_scratch_reserve_frame(mut s: ContScratch, bytes: u64, align: u64, state_id: u64) -> u64 {
+    if bytes < CONT_CALLEE_HDR_BYTES
+        || bytes > CONT_U32_MASK
+        || align < CONT_CALLEE_HDR_ALIGN
+        || align > CONT_SCRATCH_MAX_ALIGN
+        || (align & (align - 1u64)) != 0u64
+        || (bytes & (align - 1u64)) != 0u64
+        || state_id == 0u64
+        || state_id > CONT_CALLEE_STATE_MAX
+    {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    let old_used: u64 = s.base - s.cursor
+    let mask: u64 = std.u64.wrapping_sub(0u64, align)
+    let frame: u64 = if bytes <= (s.cursor - s.limit) && ((s.cursor - bytes) & mask) >= s.limit {
+        let aligned: u64 = (s.cursor - bytes) & mask
+        if align > s.max_align { s.max_align = align }
+        s.cursor = aligned
+        aligned
+    } else {
+        cont_scratch_grow(mut s, bytes, align)
+    }
+    let new_used: u64 = s.base - s.cursor
+    if frame == 0u64 || new_used < old_used || (new_used - old_used) < bytes {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    let inner_pad: u64 = (new_used - old_used) - bytes
+    if inner_pad > CONT_CALLEE_STATE_MAX {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    cell_store_at<u16>(frame, state_id.to_u16())
+    cell_store_at<u16>(frame + 2u64, inner_pad.to_u16())
+    frame
+}
+
+/// Bare-runtime C-ABI entrypoint invoked by LLVM-generated continuation save blocks
+/// (`declare i64 @blood_rt_cont_scratch_reserve(i64, i64, i64, i64) cold noinline`).
+/// Step-uncounted end-to-end so a shared step budget cannot trap between [[cont_scratch_grow]]
+/// freeing a prior heap spill and writing the updated [[ContScratch]] words back to `scratch_ptr`.
+/// `scratch_ptr` must point to an 8-byte-aligned live [[ContScratch]].
+@c_fn("blood_rt_cont_scratch_reserve")
+@cold
+@overflow(trap)
+pub fn cont_scratch_reserve_c(scratch_ptr: u64, bytes: u64, align: u64, state_id: u64) -> u64 {
+    if scratch_ptr == 0u64 || (scratch_ptr & 7u64) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    let s = ContScratch {
+        base: rt_load_u64(scratch_ptr, 0u64),
+        limit: rt_load_u64(scratch_ptr, 8u64),
+        cursor: rt_load_u64(scratch_ptr, 16u64),
+        is_heap: rt_load_u64(scratch_ptr, 24u64),
+        heap_raw: rt_load_u64(scratch_ptr, 32u64),
+        inline_buf: rt_load_u64(scratch_ptr, 40u64),
+        inline_cap: rt_load_u64(scratch_ptr, 48u64),
+        max_align: rt_load_u64(scratch_ptr, 56u64),
+    }
+    let frame: u64 = cont_scratch_reserve_frame(mut s, bytes, align, state_id)
+    let ContScratch { base, limit, cursor, is_heap, heap_raw, inline_buf, inline_cap, max_align } = move s
+    rt_store_u64(scratch_ptr, 0u64, base)
+    rt_store_u64(scratch_ptr, 8u64, limit)
+    rt_store_u64(scratch_ptr, 16u64, cursor)
+    rt_store_u64(scratch_ptr, 24u64, is_heap)
+    rt_store_u64(scratch_ptr, 32u64, heap_raw)
+    rt_store_u64(scratch_ptr, 40u64, inline_buf)
+    rt_store_u64(scratch_ptr, 48u64, inline_cap)
+    rt_store_u64(scratch_ptr, 56u64, max_align)
+    frame
+}
+
+/// Materializes `ContHdr + WaitRound + arm_count arms + payload`, copying `[cursor, base)` with
+/// leading zero padding so `payload` preserves `max_align` offsets, and resets `s` (`@cold`,
+/// step-uncounted).
+@cold
+@overflow(wrap)
+pub fn cont_scratch_materialize(mut s: ContScratch, init: ContFrameInit) -> u64 {
+    let used: u64 = s.base - s.cursor
+    let pad: u64 = if used == 0u64 { 0u64 } else { s.cursor - (s.cursor & ((s.max_align - 1u64) ^ CONT_U64_ALL)) }
+    let total: u64 = used + pad
+    if init.arm_count.to_u32() > WAIT_ROUND_MAX_ARMS || init.gen == 0u64 || init.gen > WAIT_GEN_MAX {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    if total > CONT_U32_MASK {
+        rt_trap(TRAP_INTEGER_OVERFLOW | TRAP_FLAG_FATAL, 0u64)
+        return 0u64
+    }
+    let off: u64 = CONT_HDR_BYTES + WAIT_ROUND_BYTES + init.arm_count.to_u64() * WAIT_ARM_BYTES
+    let hdr: u64 = cont_block_alloc(off + total)
+    // Store `off + pad` in CONT_PAYLOAD_OFF and `used` in CONT_LAYOUT so `cont_frame_payload_ptr`
+    // points directly at the first aligned saved frame while `cont_frame_free` still frees
+    // `(off + pad) + used == off + total` bytes.
+    cont_frame_init(hdr, init, used, off + pad)
+    let pi: u64 = 0u64
+    while pi < pad {
+        rt_store_u8(hdr, off + pi, 0u8)
+        pi = pi + 1u64
+    }
+    if used > 0u64 { rt_memcpy(hdr, off + pad, s.cursor, 0u64, used) }
+    cont_scratch_reset(mut s)
+    hdr
+}
+
+/// Linear local accumulator of `ResumeToken`s for single-CAS batch splice into [[ContReadyQueue]].
+/// Preserves FIFO order within the batch and retains each frame's `firing_ref` pin until popped.
+pub linear struct ContResumeBatch {
+    priv head: u64,
+    priv tail: u64,
+    priv count: u64,
+}
+
+/// Creates an empty [[ContResumeBatch]].
+@inline
+pub fn cont_batch_new() -> ContResumeBatch {
+    ContResumeBatch { head: 0u64, tail: 0u64, count: 0u64 }
+}
+
+/// Returns the number of frames queued in `b`.
+@inline
+pub fn cont_batch_len(b: ContResumeBatch) -> u64 { b.count }
+
+/// Appends a [[ResumeToken]] to `b`, transferring its `firing_ref` pin and marking the frame
+/// [[CONT_SCHED_QUEUED_PINNED]] (fatally traps on double-enqueue or non-frame target).
+@overflow(trap)
+pub fn cont_batch_push(mut b: ContResumeBatch, move tok: ResumeToken) {
+    let ResumeToken { round_a, target: hdr } = move tok
+    if hdr == 0u64 || round_a != hdr + CONT_HDR_BYTES {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let (_, ok): (u64, bool) = atomic_cas_at<u64>(cont_addr(hdr, CONT_SCHED_STATE), CONT_SCHED_PARKED, CONT_SCHED_QUEUED_PINNED, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if !ok {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    atomic_store_at<u64>(cont_addr(hdr, CONT_QUEUE_NEXT), 0u64, std.sync.Ordering.Relaxed)
+    if b.tail != 0u64 {
+        atomic_store_at<u64>(cont_addr(b.tail, CONT_QUEUE_NEXT), hdr, std.sync.Ordering.Relaxed)
+    } else {
+        b.head = hdr
+    }
+    b.tail = hdr
+    b.count += 1u64
+}
+
+/// Consumes an empty [[ContResumeBatch]] (fatally traps if non-empty).
+@inline
+@overflow(trap)
+pub fn cont_batch_drop_empty(move b: ContResumeBatch) {
+    let ContResumeBatch { head: _, tail: _, count } = move b
+    if count != 0u64 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+}
+
+/// Linear drained chain returned by [[ContReadyQueue.pop_all]] and [[cont_ready_pop_all_at]].
+/// Must be fully iterated via [[cont_drain_next]] until `0` and consumed with
+/// [[cont_drain_finish]].
+pub linear struct ContReadyDrain {
+    priv cur: u64,
+}
+
+/// Pops the next continuation frame from `d` (`0` when empty), marks it [[CONT_SCHED_RUNNING]]
+/// (and advances its embedded round to `RUNNING`), and releases any transferred `ResumeToken` pin.
+@overflow(trap)
+pub fn cont_drain_next(mut d: ContReadyDrain) -> u64 {
+    let hdr: u64 = d.cur
+    if hdr == 0u64 { return 0u64 }
+    d.cur = atomic_load_at<u64>(cont_addr(hdr, CONT_QUEUE_NEXT), std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(cont_addr(hdr, CONT_QUEUE_NEXT), 0u64, std.sync.Ordering.Relaxed)
+    let prev: u64 = atomic_swap_at<u64>(cont_addr(hdr, CONT_SCHED_STATE), CONT_SCHED_RUNNING, std.sync.Ordering.AcqRel)
+    if prev != CONT_SCHED_QUEUED_PINNED && prev != CONT_SCHED_QUEUED_DIRECT {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    if !wait_round_mark_running(cont_frame_round(hdr)) {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    if prev == CONT_SCHED_QUEUED_PINNED {
+        wait_round_unpin(cont_frame_round(hdr))
+    }
+    hdr
+}
+
+/// Consumes an exhausted [[ContReadyDrain]] (fatally traps if unread frames remain).
+@inline
+@overflow(trap)
+pub fn cont_drain_finish(move d: ContReadyDrain) {
+    let ContReadyDrain { cur } = move d
+    if cur != 0u64 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+}
+
+/// 64-byte cache-line-aligned lock-free intrusive MPSC/MPMC ready queue with ABA-free batch drain.
+/// Queue push/splice/drain operations must run inside a region free of recoverable `_longjmp`
+/// step traps (matching `wait_line`) so retained `ResumeToken` pins and drains are never stranded.
+/// Callers passing raw addresses from [[cont_ready_queue_addr]] must keep `q` stationary until all
+/// producers and consumers have quiesced.
+@repr(C) @align(64) @interior_mut
+pub struct ContReadyQueue {
+    priv head: u64 = 0u64,
+    priv pad0: u64 = 0u64, priv pad1: u64 = 0u64, priv pad2: u64 = 0u64,
+    priv pad3: u64 = 0u64, priv pad4: u64 = 0u64, priv pad5: u64 = 0u64, priv pad6: u64 = 0u64,
+}
+
+@inline pub fn cont_ready_queue_addr(q: ContReadyQueue) -> u64 = @intrinsic("atomic_addr");
+
+/// Creates an empty [[ContReadyQueue]].
+@inline
+pub fn ContReadyQueue.new() -> ContReadyQueue { ContReadyQueue {} }
+
+@inline
+priv fn cont_ready_splice_raw(head_a: u64, head: u64, tail: u64) {
+    loop (old: u64 = atomic_load_at<u64>(head_a, std.sync.Ordering.Acquire)) {
+        atomic_store_at<u64>(cont_addr(tail, CONT_QUEUE_NEXT), old, std.sync.Ordering.Relaxed)
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            head_a, old, head, std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
+        )
+        if won { break }
+        continue(prev)
+    }
+}
+
+/// Splices an entire [[ContResumeBatch]] onto `q_a` in one atomic CAS. Returns the count spliced.
+@inline
+pub fn cont_ready_splice_batch_at(q_a: u64, move b: ContResumeBatch) -> u64 {
+    let ContResumeBatch { head, tail, count } = move b
+    if count == 0u64 { return 0u64 }
+    cont_ready_splice_raw(q_a, head, tail)
+    count
+}
+
+/// Splices an entire [[ContResumeBatch]] onto `q` in one atomic CAS. Returns the count spliced.
+@inline
+pub fn ContReadyQueue.splice_batch(q: ContReadyQueue, move b: ContResumeBatch) -> u64 {
+    cont_ready_splice_batch_at(cont_ready_queue_addr(q), move b)
+}
+
+/// Pushes a single [[ResumeToken]] onto `q` in one atomic CAS, transferring its `firing_ref` pin.
+@inline
+@overflow(trap)
+pub fn ContReadyQueue.push_resume(q: ContReadyQueue, move tok: ResumeToken) {
+    let ResumeToken { round_a, target: hdr } = move tok
+    if hdr == 0u64 || round_a != hdr + CONT_HDR_BYTES {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let (_, ok): (u64, bool) = atomic_cas_at<u64>(cont_addr(hdr, CONT_SCHED_STATE), CONT_SCHED_PARKED, CONT_SCHED_QUEUED_PINNED, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if !ok {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    cont_ready_splice_raw(cont_ready_queue_addr(q), hdr, hdr)
+}
+
+/// Pushes an [[CONT_SCHED_OWNED]] continuation frame directly onto `q` (for initial spawn, raced
+/// `begin_park`/`commit_park`, or preemption requeue after [[cont_frame_yield]]). Traps if `hdr`
+/// is not `OWNED` (including committed sleeping `CONT_SCHED_PARKED` frames).
+@inline
+@overflow(trap)
+pub fn ContReadyQueue.push_direct(q: ContReadyQueue, hdr: u64) {
+    if hdr == 0u64 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+    let (_, ok): (u64, bool) = atomic_cas_at<u64>(cont_addr(hdr, CONT_SCHED_STATE), CONT_SCHED_OWNED, CONT_SCHED_QUEUED_DIRECT, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if !ok {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    cont_ready_splice_raw(cont_ready_queue_addr(q), hdr, hdr)
+}
+
+/// Consumes `q`, fatally trapping if any continuation frames remain queued.
+@inline
+@overflow(trap)
+pub fn ContReadyQueue.close(move q: ContReadyQueue) {
+    if atomic_load_at<u64>(cont_ready_queue_addr(q), std.sync.Ordering.Acquire) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let _ = move q
+}
+
+/// Atomically detaches every queued frame from `q_a` in one `swap(0)` instruction (ABA-free).
+@inline
+pub fn cont_ready_pop_all_at(q_a: u64) -> ContReadyDrain {
+    ContReadyDrain { cur: atomic_swap_at<u64>(q_a, 0u64, std.sync.Ordering.AcqRel) }
+}
+
+/// Atomically detaches every queued frame from `q` in one `swap(0)` instruction (ABA-free).
+@inline
+pub fn ContReadyQueue.pop_all(q: ContReadyQueue) -> ContReadyDrain {
+    cont_ready_pop_all_at(cont_ready_queue_addr(q))
+}
+
+/// Returns `true` if `q` currently appears empty (`Acquire`).
+@inline
+pub fn ContReadyQueue.is_empty(q: ContReadyQueue) -> bool {
+    atomic_load_at<u64>(cont_ready_queue_addr(q), std.sync.Ordering.Acquire) == 0u64
+}
+
+/// Fires a pinned chain from [[wait_line_take_all_pinned]] after unlock, accumulating every
+/// resulting [[ResumeToken]] into a local FIFO batch and splicing all of them onto `q` in a
+/// single atomic CAS. Returns `(fired, resumed)`.
+@overflow(trap)
+pub fn cont_ready_fire_detached_at(q_a: u64, head: u64) -> (u64, u64) {
+    let b: ContResumeBatch = cont_batch_new()
+    let fired: u64 = 0u64
+    let cur: u64 = head
+    while cur != 0u64 {
+        let next: u64 = atomic_load_at<u64>(cur + WAIT_ARM_NEXT, std.sync.Ordering.Relaxed)
+        let meta: u64 = atomic_load_at<u64>(cur + WAIT_ARM_META, std.sync.Ordering.Relaxed)
+        let round_a: u64 = wl_round_from_arm_meta(cur, meta)
+        match move wait_notify_resume(FirePin { round_a, tag: WAIT_CLAIM_NONE, exclusive: false }) {
+            .Some(tok) => cont_batch_push(mut b, move tok),
+            .None => (),
+        }
+        fired += 1u64
+        cur = next
+    }
+    let resumed: u64 = cont_ready_splice_batch_at(q_a, move b)
+    (fired, resumed)
+}
+
+@inline
+pub fn ContReadyQueue.fire_detached(q: ContReadyQueue, head: u64) -> (u64, u64) {
+    cont_ready_fire_detached_at(cont_ready_queue_addr(q), head)
+}

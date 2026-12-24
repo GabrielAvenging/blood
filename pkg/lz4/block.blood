@@ -435,15 +435,31 @@ priv fn compress_block_core(src: [u8], mut dst: [u8], accel: u32, org: u32, mut 
     if n < 32u64 || n > (1u64 << 60) || dlen < EMIT_SLACK || dlen > (1u64 << 60) || tbl.len() < HASH_LEN {
         return OVERFLOW_SENTINEL
     }
-    let mflimit: u64 = n - MFLIMIT
     let anchor: u64 = 0u64
     let ip: u64 = 1u64
     let op: u64 = 0u64
+    tbl[lz4_hash5(std.bytes.load_u64_le(src, 0u64))] = org
+    op = compress_block_from_leaf(src, mut dst, accel, org, mut tbl, mut ip, mut anchor, op)
+    if op == OVERFLOW_SENTINEL { return OVERFLOW_SENTINEL }
+    emit_last_literals_raw(mut dst, op, dlen, src, anchor, n)
+}
+
+/// Runs `compress_block_fast_leaf` + slow-emit continuation from `(ip, anchor, op)` until `mflimit`.
+/// Caller must satisfy `compress_block_fast_leaf`'s invariants (`n >= 32`, `dlen >= EMIT_SLACK`,
+/// all active `tbl` entries tagged relative to `org` with no entry reachable from prior epochs).
+@inline(always)
+@overflow(wrap)
+priv fn compress_block_from_leaf(
+    src: [u8], mut dst: [u8], accel: u32, org: u32, mut tbl: [u32],
+    mut ip: u64, mut anchor: u64, op_in: u64,
+) -> u64 {
+    let n: u64 = src.len()
+    let dlen: u64 = dst.len()
+    let mflimit: u64 = n - MFLIMIT
+    let op: u64 = op_in
     let ref_p: u64 = 0u64
     let mlen: u64 = 0u64
     let start_at_match: bool = false
-    tbl[lz4_hash5(std.bytes.load_u64_le(src, 0u64))] = org
-
     while true {
         let rc: u8 = compress_block_fast_leaf(
             src, mut dst, accel, org, mut tbl,
@@ -476,7 +492,167 @@ priv fn compress_block_core(src: [u8], mut dst: [u8], accel: u32, org: u32, mut 
         }
         ip += 1u64
     }
+    op
+}
 
+@inline(always)
+priv fn dict_byte(d_tail: [u8], src: [u8], pos: u64) -> u8 {
+    if pos < d_tail.len() { d_tail[pos] } else { src[pos - d_tail.len()] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dict_load_u32_le(d_tail: [u8], src: [u8], pos: u64) -> u32 {
+    let dl: u64 = d_tail.len()
+    if pos + 4u64 <= dl { return std.bytes.load_u32_le(d_tail, pos) }
+    if pos >= dl { return std.bytes.load_u32_le(src, pos - dl) }
+    let b0: u32 = dict_byte(d_tail, src, pos).to_u32()
+    let b1: u32 = dict_byte(d_tail, src, pos + 1u64).to_u32()
+    let b2: u32 = dict_byte(d_tail, src, pos + 2u64).to_u32()
+    let b3: u32 = dict_byte(d_tail, src, pos + 3u64).to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dict_load_u64_le(d_tail: [u8], src: [u8], pos: u64) -> u64 {
+    let dl: u64 = d_tail.len()
+    if pos + 8u64 <= dl { return std.bytes.load_u64_le(d_tail, pos) }
+    if pos >= dl { return std.bytes.load_u64_le(src, pos - dl) }
+    let out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out |= dict_byte(d_tail, src, pos + i).to_u64() << (i * 8u64)
+        i += 1u64
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dict_extend_match(d_tail: [u8], src: [u8], ip_src: u64, rp_v: u64, mlimit_src: u64) -> u64 {
+    let dl: u64 = d_tail.len()
+    if rp_v >= dl && src.len() >= 32u64 {
+        return extend_match_lz4(src, ip_src, rp_v - dl)
+    }
+    let l: u64 = MINMATCH
+    let cap: u64 = mlimit_src - ip_src
+    while l + 8u64 <= cap && rp_v + l + 8u64 <= dl {
+        let d: u64 = std.bytes.load_u64_le(d_tail, rp_v + l) ^ std.bytes.load_u64_le(src, ip_src + l)
+        if d != 0u64 { return l + (d.trailing_zeros() >> 3u64) }
+        l += 8u64
+    }
+    while l < cap && rp_v + l < dl && d_tail[rp_v + l] == src[ip_src + l] {
+        l += 1u64
+    }
+    if l < cap && rp_v + l >= dl {
+        let rs: u64 = rp_v - dl
+        while l + 8u64 <= cap {
+            let d: u64 = std.bytes.load_u64_le(src, rs + l) ^ std.bytes.load_u64_le(src, ip_src + l)
+            if d != 0u64 { return l + (d.trailing_zeros() >> 3u64) }
+            l += 8u64
+        }
+        while l < cap && src[rs + l] == src[ip_src + l] {
+            l += 1u64
+        }
+    }
+    l
+}
+
+/// Internal sentinel-returning dictionary-aware block compressor.
+/// Indexes at most the trailing `MAX_DISTANCE` (65,535) bytes of `dict` in the shared Hash5
+/// table without copying `src`; once `ip` advances past `MAX_DISTANCE` (where no dictionary
+/// byte can remain within the 16-bit offset window), hands off to `compress_block_from_leaf`.
+@overflow(wrap)
+priv fn compress_block_dict_try(
+    src: [u8], dict: [u8], mut dst: [u8], acceleration: u32, mut scratch: CompressScratch,
+) -> u64 {
+    let n: u64 = src.len()
+    let dlen: u64 = dst.len()
+    if n > MAX_BLOCK_INPUT { return OVERFLOW_SENTINEL }
+    if n == 0u64 || dict.len() < MINMATCH {
+        return compress_block_try(src, mut dst, acceleration, mut scratch)
+    }
+    if n <= MFLIMIT {
+        return emit_last_literals_raw(mut dst, 0u64, dlen, src, 0u64, n)
+    }
+    let d_start: u64 = if dict.len() > MAX_DISTANCE { dict.len() - MAX_DISTANCE } else { 0u64 }
+    let d_tail: [u8] = dict[d_start..dict.len()]
+    let dict_len: u64 = d_tail.len()
+    let accel: u32 = if acceleration < 1u32 { 1u32 } else if acceleration > 65_537u32 { 65_537u32 } else { acceleration }
+    let org_dict: u32 = prepare_hash(mut scratch, dict_len + n)
+    scratch.origin += dict_len + n + ORIGIN_INIT
+    if scratch.table.len() < HASH_LEN { return OVERFLOW_SENTINEL }
+    let tbl: [u32] = scratch.table.slice_mut(0u64, HASH_LEN)
+    let mask: u64 = HASH_LEN - 1u64
+    let org_src: u32 = org_dict + dict_len.to_u32()
+
+    let p: u64 = 0u64
+    while p + 8u64 <= dict_len {
+        tbl[lz4_hash5(std.bytes.load_u64_le(d_tail, p)) & mask] = org_dict + p.to_u32()
+        p += 1u64
+    }
+    while p < dict_len {
+        tbl[lz4_hash5(dict_load_u64_le(d_tail, src, p)) & mask] = org_dict + p.to_u32()
+        p += 1u64
+    }
+
+    let mflimit: u64 = n - MFLIMIT
+    let mlimit: u64 = n - LASTLITERALS
+    let max_d32: u32 = MAX_DISTANCE.to_u32()
+    let can_fast: bool = n >= 32u64 && dlen >= EMIT_SLACK
+    let anchor: u64 = 0u64
+    let ip: u64 = 0u64
+    let op: u64 = 0u64
+
+    while ip <= mflimit {
+        if can_fast && ip >= MAX_DISTANCE { break }
+        let forward_ip: u64 = ip
+        let step: u64 = 1u64
+        let search_nb: u32 = accel << SKIP_TRIGGER
+        let ref_v: u64 = 0u64
+        let found: bool = false
+        while true {
+            ip = forward_ip
+            forward_ip = ip + step
+            step = (search_nb >> SKIP_TRIGGER).to_u64()
+            search_nb += 1u32
+            if ip > mflimit || (can_fast && ip >= MAX_DISTANCE) { break }
+            let cur_seq: u64 = std.bytes.load_u64_le(src, ip)
+            let cur_w: u32 = cur_seq.to_u32()
+            let h: u64 = lz4_hash5(cur_seq) & mask
+            let cand: u32 = tbl[h]
+            let org_ip: u32 = org_src + ip.to_u32()
+            tbl[h] = org_ip
+            if cand + max_d32 >= org_ip {
+                let rp_v: u64 = (cand - org_dict).to_u64()
+                if dict_load_u32_le(d_tail, src, rp_v) == cur_w {
+                    ref_v = rp_v
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found { break }
+        while ip > anchor && ref_v > 0u64 && dict_byte(d_tail, src, ref_v - 1u64) == src[ip - 1u64] {
+            ip -= 1u64
+            ref_v -= 1u64
+        }
+        let mlen: u64 = dict_extend_match(d_tail, src, ip, ref_v, mlimit)
+        let offset: u64 = dict_len + ip - ref_v
+        op = emit_seq_slow(mut dst, op, dlen, src, anchor, ip - anchor, offset, mlen - MINMATCH)
+        if op == OVERFLOW_SENTINEL { return OVERFLOW_SENTINEL }
+        ip += mlen
+        anchor = ip
+        if ip <= mflimit && ip >= 2u64 {
+            tbl[lz4_hash5(std.bytes.load_u64_le(src, ip - 2u64)) & mask] = org_src + (ip - 2u64).to_u32()
+        }
+    }
+
+    if can_fast && ip <= mflimit && ip >= MAX_DISTANCE {
+        op = compress_block_from_leaf(src, mut dst, accel, org_src, mut tbl, mut ip, mut anchor, op)
+        if op == OVERFLOW_SENTINEL { return OVERFLOW_SENTINEL }
+    }
     emit_last_literals_raw(mut dst, op, dlen, src, anchor, n)
 }
 

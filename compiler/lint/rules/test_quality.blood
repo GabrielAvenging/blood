@@ -360,7 +360,7 @@ priv fn ft_list_item_val(state: Vec<u8>, item: std.meta.ListItem) -> bool {
 }
 
 /// Unwrap the synthetic `std.iter.inclusive_bound(b)` marker the parser emits for `a..=b`,
-/// matching `compiler/check/for.blood:for_inclusive_bound`.
+/// matching `compiler/check/expr/for.blood:for_inclusive_bound`.
 priv fn ft_unwrap_inclusive(subject: LintSubject, bound: std.meta.Expr) -> (std.meta.Expr, bool) {
     if bound.id >= subject.def.exprs.len() { return (bound, false) }
     match subject.def.exprs[bound.id] {
@@ -1578,28 +1578,209 @@ priv fn ft_must_check(subject: LintSubject, e: std.meta.Expr, idx: FtCheckCallee
     }
 }
 
-/// Push the expression's own sleep site first, then its children's in pre-order (iterative, O(body size)).
-priv fn ft_collect_sleeps(subject: LintSubject, e: std.meta.Expr, mut scratch: Vec<u32>, mut out: Vec<u32>) {
+/// Bitmask flags for sleep-exempting layers active in a `provide` scope:
+/// - `FT_NOSLEEP_CLOCK`: fake-clock layers (`Clock.Fixed`, `Clock.Test`, `FixedClock`)
+/// - `FT_NOSLEEP_DET_TASKS`: canonical `std.tasks.Tasks.Deterministic` (exempts `std.tasks.sleep` only)
+priv const FT_NOSLEEP_CLOCK: u8 = 1u8
+priv const FT_NOSLEEP_DET_TASKS: u8 = 2u8
+/// Bit stored in `seen[cur]` once `cur` has been emitted as a `SleepInTest` site.
+priv const FT_SLEEP_REPORTED: u8 = 16u8
+
+@derive(Copy)
+priv enum FtSlotName {
+    None,
+    Env { row: u64 },
+    Pres { idx: u64 },
+}
+
+@derive(Copy)
+priv enum FtSleepKind {
+    Clock,
+    Tasks,
+    RawOs,
+}
+
+@derive(Copy)
+priv struct FtSleepSite {
+    priv expr_id: u32
+    priv kind: FtSleepKind
+}
+
+@derive(Copy)
+priv struct FtProvideDelta {
+    priv set_mask: u8
+    priv clear_mask: u8
+}
+
+@derive(Copy)
+priv struct FtSleepFrame {
+    priv expr_id: u32
+    priv active_mask: u8
+}
+
+/// Locate the canonical name for `ref_` without allocating, preferring `subject.env.names` by
+/// target identity (including lineage handles) and falling back to `subject.presentation.slots`.
+@inline
+priv fn ft_locate_slot_name(subject: LintSubject, ref_: std.meta.Def) -> FtSlotName {
+    if ref_.id >= subject.def.refs.len() { return FtSlotName.None }
+    let blood.DefRef.External { slot } = subject.def.refs[ref_.id] else { return FtSlotName.None }
+    let si = slot.to_u64()
+    if si < subject.def.slots.len() && subject.def.slots[si].target == blood.zero_hash() {
+        return FtSlotName.None
+    }
+    if def_slot_env_row_in(subject.def, subject.env, slot) is Option.Some(row) {
+        if row < subject.env.names.len() { return FtSlotName.Env { row } }
+        return FtSlotName.None
+    }
+    match subject.presentation {
+        Option.Some(pres) => if si < pres.slots.len() { FtSlotName.Pres { idx: si } } else { FtSlotName.None }
+        Option.None => FtSlotName.None
+    }
+}
+
+/// Whether `Call { callee, has_member, member, .. }` is a call whose leaf name is `"sleep"`.
+priv fn ft_call_is_sleep(subject: LintSubject, callee: std.meta.Def, has_member: bool, member: str) -> bool {
+    if has_member { return leaf_eq(member, "sleep") }
+    match ft_locate_slot_name(subject, callee) {
+        FtSlotName.Env { row } => leaf_eq(subject.env.names[row], "sleep")
+        FtSlotName.Pres { idx } => match subject.presentation {
+            Option.Some(pres) => leaf_eq(pres.slots[idx], "sleep")
+            Option.None => false
+        }
+        FtSlotName.None => false
+    }
+}
+
+/// Whether canonical `name` lives under `std.os.` (raw OS sleep, never virtualized by Clock or Tasks layers).
+@inline
+priv fn ft_name_is_raw_os(name: str) -> bool {
+    str_starts_with_at(name, 0u64, "std.os.")
+}
+
+@inline
+priv fn ft_name_sleep_kind(name: str, has_member: bool) -> FtSleepKind {
+    if ft_name_is_raw_os(name) {
+        FtSleepKind.RawOs
+    } else if has_member {
+        if name == "std.tasks.Tasks" { FtSleepKind.Tasks } else { FtSleepKind.Clock }
+    } else if name == "std.tasks.sleep" || name == "std.tasks.Tasks.sleep" {
+        FtSleepKind.Tasks
+    } else {
+        FtSleepKind.Clock
+    }
+}
+
+/// Classify a sleep call so each exemption layer only suppresses the sleep family it virtualizes:
+/// - `FtSleepKind.Tasks`: `std.tasks.sleep` / `Tasks.sleep` (virtualized ONLY by `std.tasks.Tasks.Deterministic`)
+/// - `FtSleepKind.Clock`: `std.sys.Clock.sleep`, `std.time.sleep`, and custom clock sleeps (virtualized ONLY by fake `Clock` layers)
+/// - `FtSleepKind.RawOs`: `std.os.*` sleeps (never virtualized by either)
+priv fn ft_call_sleep_kind(subject: LintSubject, callee: std.meta.Def, has_member: bool) -> FtSleepKind {
+    if callee.id >= subject.def.refs.len() { return FtSleepKind.Clock }
+    if subject.def.refs[callee.id] is blood.DefRef.SelfRef {
+        return ft_name_sleep_kind(subject.def_name, has_member)
+    }
+    match ft_locate_slot_name(subject, callee) {
+        FtSlotName.Env { row } => ft_name_sleep_kind(subject.env.names[row], has_member)
+        FtSlotName.Pres { idx } => match subject.presentation {
+            Option.Some(pres) => ft_name_sleep_kind(pres.slots[idx], has_member)
+            Option.None => FtSleepKind.Clock
+        }
+        FtSlotName.None => FtSleepKind.Clock
+    }
+}
+
+@inline
+priv fn ft_apply_provide_delta(active: u8, delta: FtProvideDelta) -> u8 {
+    (active & (~delta.clear_mask)) | delta.set_mask
+}
+
+/// Walk `e` in pre-order (iterative, O(body size)), tracking active `provide` sleep-exemption
+/// scopes and pushing every unexempted sleep site onto `out`.
+priv fn ft_collect_sleeps(subject: LintSubject, e: std.meta.Expr, mut scratch: Vec<u32>, mut out: Vec<FtSleepSite>) {
     let en = subject.def.exprs.len()
     if e.id >= en || e.id > std.u32.MAX.to_u64() { return }
-    let base = scratch.len()
-    let seen = Vec.filled<bool>(en, false)
-    let children: Vec<u32> = []
-    scratch.push(e.id.to_u32())
-    loop {
-        if scratch.len() <= base { break () }
-        let cur_u = scratch.pop() ?? break ()
-        let cur = cur_u.to_u64()
-        if cur >= en || seen[cur] { continue }
-        seen[cur] = true
-        if subject.def.exprs[cur] is std.meta.ExprNode.Call { callee, has_member, member, .. } {
-            if call_parts_leaf_eq(subject, callee, has_member, member, "sleep") { out.push(cur_u) }
+    let open_sleeps = Set.new<u32>()
+    for o: blood.Open in subject.open {
+        if o is blood.Open.DotCall { expr, member } && leaf_eq(member, "sleep") {
+            let _ = open_sleeps.insert(expr)
         }
-        children.clear()
-        push_expr_children(subject.def.exprs[cur], mut children)
-        let cn = children.len()
+    }
+    let has_open_sleeps = open_sleeps.len() != 0u64
+    let base = scratch.len()
+    let seen = Vec.filled<u8>(en, 0u8)
+    let stack: Vec<FtSleepFrame> = []
+    stack.push(FtSleepFrame { expr_id: e.id.to_u32(), active_mask: 0u8 })
+    loop {
+        let frame = stack.pop() ?? break ()
+        let cur = frame.expr_id.to_u64()
+        if cur >= en { continue }
+        let state_bit: u8 = 1u8 << (frame.active_mask & 3u8)
+        if (seen[cur] & state_bit) != 0u8 { continue }
+        seen[cur] = seen[cur] | state_bit
+        match subject.def.exprs[cur] {
+            std.meta.ExprNode.Provide { services, body } => {
+                if body.id < en && body.id <= std.u32.MAX.to_u64() {
+                    let delta = ft_nosleep_slots_delta(subject, services)
+                    let body_mask = ft_apply_provide_delta(frame.active_mask, delta)
+                    stack.push(FtSleepFrame { expr_id: body.id.to_u32(), active_mask: body_mask })
+                }
+                continue
+            }
+            std.meta.ExprNode.ProvideItems { items, body } => {
+                // Provider item expressions evaluate in the outer scope; only `body` runs under the new providers.
+                if body.id < en && body.id <= std.u32.MAX.to_u64() {
+                    let delta = ft_items_nosleep_delta(subject, items)
+                    let body_mask = ft_apply_provide_delta(frame.active_mask, delta)
+                    stack.push(FtSleepFrame { expr_id: body.id.to_u32(), active_mask: body_mask })
+                }
+                scratch.truncate(base)
+                for item: std.meta.ProvideItem in items {
+                    let arg_e = match item {
+                        std.meta.ProvideItem.Wiring { item: arg } => arg.value
+                        std.meta.ProvideItem.Service { layer, .. } => layer
+                    }
+                    if arg_e.id < en && arg_e.id <= std.u32.MAX.to_u64() {
+                        scratch.push(arg_e.id.to_u32())
+                    }
+                }
+                let cn = scratch.len() - base
+                for k: u64 in 0..cn {
+                    stack.push(FtSleepFrame { expr_id: scratch[base + cn - 1u64 - k], active_mask: frame.active_mask })
+                }
+                continue
+            }
+            std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+                let open_sleep = has_open_sleeps && open_sleeps.contains(frame.expr_id)
+                if open_sleep || ft_call_is_sleep(subject, callee, has_member, member) {
+                    let kind = if open_sleep {
+                        if args.len() != 0u64
+                            && args[0].value.id < en
+                            && subject.def.exprs[args[0].value.id] is std.meta.ExprNode.Def { target } {
+                            ft_call_sleep_kind(subject, target, true)
+                        } else {
+                            FtSleepKind.Clock
+                        }
+                    } else {
+                        ft_call_sleep_kind(subject, callee, has_member)
+                    }
+                    let exempt = match kind {
+                        FtSleepKind.Clock => (frame.active_mask & FT_NOSLEEP_CLOCK) != 0u8
+                        FtSleepKind.Tasks => (frame.active_mask & FT_NOSLEEP_DET_TASKS) != 0u8
+                        FtSleepKind.RawOs => false
+                    }
+                    if !exempt && (seen[cur] & FT_SLEEP_REPORTED) == 0u8 {
+                        seen[cur] = seen[cur] | FT_SLEEP_REPORTED
+                        out.push(FtSleepSite { expr_id: frame.expr_id, kind })
+                    }
+                }
+            }
+            _ => ()
+        }
+        scratch.truncate(base)
+        push_expr_children(subject.def.exprs[cur], mut scratch)
+        let cn = scratch.len() - base
         for k: u64 in 0..cn {
-            scratch.push(children[cn - 1u64 - k])
+            stack.push(FtSleepFrame { expr_id: scratch[base + cn - 1u64 - k], active_mask: frame.active_mask })
         }
     }
     scratch.truncate(base)
@@ -1613,49 +1794,143 @@ priv fn ft_path_ends_with_pair(name: str, pair: str) -> bool {
     (off == 0 || name.byte(off - 1) == '.') && str_eq_at(name, off, pair)
 }
 
-/// Whether `slot` names a layer whose sleeps return at once: `Clock.Fixed`, `Clock.Test`, or `FixedClock`.
-priv fn ft_fake_sleep_leaf(subject: LintSubject, slot: std.meta.Def) -> bool {
-    let Option.Some { value: at } = slot_name_idx(subject, slot) else { return false }
-    let Option.Some { value: pres } = subject.presentation else { return false }
-    let name = pres.slots[at]
-    leaf_eq(name, "FixedClock")
+@inline
+priv fn ft_nosleep_name(name: str) -> u8 {
+    if leaf_eq(name, "FixedClock")
         || ft_path_ends_with_pair(name, "Clock.Fixed")
-        || ft_path_ends_with_pair(name, "Clock.Test")
+        || ft_path_ends_with_pair(name, "Clock.Test") {
+        FT_NOSLEEP_CLOCK
+    } else if name == "std.tasks.Tasks.Deterministic" {
+        FT_NOSLEEP_DET_TASKS
+    } else {
+        0u8
+    }
 }
 
-/// Whether `services` in a `Provide` node names a fake clock whose sleeps return at once.
-priv fn ft_any_nosleep_slot(subject: LintSubject, slots: Vec<std.meta.Def>) -> bool {
+/// Which sleep-exemption bits a provider name overrides when rebound in an inner `provide`.
+@inline
+priv fn ft_name_overrides_mask(name: str) -> u8 {
+    if name == "std.tasks.Tasks"
+        || name == "std.tasks.PoolTasks"
+        || name == "std.rt.OffPoolTasks" {
+        FT_NOSLEEP_DET_TASKS
+    } else if name == "std.sys.Clock"
+        || name == "std.sys.Clock.Live"
+        || name == "std.sys.Host"
+        || ft_path_ends_with_pair(name, "Clock.Live") {
+        FT_NOSLEEP_CLOCK
+    } else {
+        0u8
+    }
+}
+
+/// Sleep-exemption delta of `env` row `row` (inspecting `SigNode.Layer` services and
+/// `SigNode.Bundle` members up to bounded depth so inner custom `Tasks`/`Clock` layers clear outer
+/// `Tasks.Deterministic`/`Clock.Fixed` scopes and bundles preserve their member exemptions).
+priv fn ft_env_row_provide_delta(env: blood.Sigs, row: u64, depth: u32) -> FtProvideDelta {
+    let set_mask: u8 = if row < env.names.len() { ft_nosleep_name(env.names[row]) } else { 0u8 }
+    let clear_mask: u8 = if row < env.names.len() { ft_name_overrides_mask(env.names[row]) } else { 0u8 }
+    if depth >= 8u32 || row >= env.sig_count() || row > std.u32.MAX.to_u64() {
+        return FtProvideDelta { set_mask, clear_mask }
+    }
+    match env.sig_view(row).node {
+        blood.SigNode.Layer { services, .. } => {
+            let row_u = row.to_u32()
+            for svc_path in services {
+                if blood.row_from(env, row_u, svc_path) is Option.Some(svc_row) {
+                    let sru = svc_row.to_u64()
+                    if sru < env.names.len() {
+                        let sname = env.names[sru]
+                        if sname == "std.tasks.Tasks" { clear_mask = clear_mask | FT_NOSLEEP_DET_TASKS }
+                        else if sname == "std.sys.Clock" { clear_mask = clear_mask | FT_NOSLEEP_CLOCK }
+                    }
+                }
+            }
+            FtProvideDelta { set_mask, clear_mask }
+        }
+        blood.SigNode.Bundle => {
+            if row < env.edges.len() {
+                for edge in env.edges[row] {
+                    if edge is Option.Some(child) {
+                        let d = ft_env_row_provide_delta(env, child.to_u64(), depth + 1u32)
+                        set_mask = set_mask | d.set_mask
+                        clear_mask = clear_mask | d.clear_mask
+                    }
+                }
+            }
+            FtProvideDelta { set_mask, clear_mask }
+        }
+        _ => FtProvideDelta { set_mask, clear_mask }
+    }
+}
+
+/// Which sleep-exemption bits `slot` sets (`FT_NOSLEEP_CLOCK` for `Clock.Fixed`/`Clock.Test`/
+/// `FixedClock`, `FT_NOSLEEP_DET_TASKS` for canonical `std.tasks.Tasks.Deterministic`) and clears
+/// (when overriding `std.tasks.Tasks` or `std.sys.Clock` in a nested `provide`).
+priv fn ft_slot_provide_delta(subject: LintSubject, slot: std.meta.Def) -> FtProvideDelta {
+    match ft_locate_slot_name(subject, slot) {
+        FtSlotName.Env { row } => ft_env_row_provide_delta(subject.env, row, 0u32)
+        FtSlotName.Pres { idx } => match subject.presentation {
+            Option.Some(pres) => FtProvideDelta {
+                set_mask: ft_nosleep_name(pres.slots[idx]),
+                clear_mask: ft_name_overrides_mask(pres.slots[idx]),
+            }
+            Option.None => FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 }
+        }
+        FtSlotName.None => FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 }
+    }
+}
+
+/// Sleep-exemption scope delta granted by `services` in a `Provide` node.
+priv fn ft_nosleep_slots_delta(subject: LintSubject, slots: Vec<std.meta.Def>) -> FtProvideDelta {
+    let set_mask: u8 = 0u8
+    let clear_mask: u8 = 0u8
     for slot: std.meta.Def in slots {
-        if ft_fake_sleep_leaf(subject, slot) { break true }
-    } else { false }
+        let d = ft_slot_provide_delta(subject, slot)
+        set_mask = set_mask | d.set_mask
+        clear_mask = clear_mask | d.clear_mask
+    }
+    FtProvideDelta { set_mask, clear_mask }
 }
 
-/// Whether a `ProvideItems` list wires a fake clock whose sleeps return at once.
-priv fn ft_items_provide_nosleep(subject: LintSubject, items: Vec<std.meta.ProvideItem>) -> bool {
+/// Sleep-exemption scope delta granted by a `ProvideItems` list.
+priv fn ft_items_nosleep_delta(subject: LintSubject, items: Vec<std.meta.ProvideItem>) -> FtProvideDelta {
+    let set_mask: u8 = 0u8
+    let clear_mask: u8 = 0u8
     for item: std.meta.ProvideItem in items {
-        let hit = match item {
-            std.meta.ProvideItem.Wiring { item: arg } => ft_def_is_nosleep(subject, arg.value)
+        let d = match item {
+            std.meta.ProvideItem.Wiring { item: arg } => ft_def_provide_delta(subject, arg.value)
             std.meta.ProvideItem.Service { service, layer } => {
-                ft_fake_sleep_leaf(subject, service) || ft_def_is_nosleep(subject, layer)
+                let sd = ft_slot_provide_delta(subject, service)
+                let ld = ft_def_provide_delta(subject, layer)
+                FtProvideDelta {
+                    set_mask: sd.set_mask | ld.set_mask,
+                    clear_mask: sd.clear_mask | ld.clear_mask,
+                }
             }
         }
-        if hit { break true }
-    } else { false }
+        set_mask = set_mask | d.set_mask
+        clear_mask = clear_mask | d.clear_mask
+    }
+    FtProvideDelta { set_mask, clear_mask }
 }
 
-/// Whether a provider expression is a bare fake-clock reference or a direct call.
-priv fn ft_def_is_nosleep(subject: LintSubject, e: std.meta.Expr) -> bool {
-    if e.id >= subject.def.exprs.len() { return false }
+/// Sleep-exemption scope delta of a provider expression (bare layer reference or direct call).
+priv fn ft_def_provide_delta(subject: LintSubject, e: std.meta.Expr) -> FtProvideDelta {
+    if e.id >= subject.def.exprs.len() { return FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 } }
     match subject.def.exprs[e.id] {
-        std.meta.ExprNode.Def { target } => ft_fake_sleep_leaf(subject, target)
-        std.meta.ExprNode.Call { callee, has_member, .. } => !has_member && ft_fake_sleep_leaf(subject, callee)
-        _ => false
+        std.meta.ExprNode.Def { target } => ft_slot_provide_delta(subject, target)
+        std.meta.ExprNode.Call { callee, has_member, .. } => {
+            if has_member { FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 } }
+            else { ft_slot_provide_delta(subject, callee) }
+        }
+        _ => FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 }
     }
 }
 
 /// Run the three test rules `allowed_mask` leaves on over a `test` definition's body.
-/// `has_nosleep` and `has_sleep_call` come from the single flat `def.exprs` scan in `rules.blood`.
-priv fn check_fake_test(subject: LintSubject, body: std.meta.Expr, allowed_mask: RuleMask, has_nosleep: bool, has_sleep_call: bool, mut out: LintReport) {
+/// `has_sleep_call` comes from the single flat `def.exprs` scan in `rules.blood`.
+priv fn check_fake_test(subject: LintSubject, body: std.meta.Expr, allowed_mask: RuleMask, has_sleep_call: bool, mut out: LintReport) {
     let scratch: Vec<u32> = []
     let check_assertless = rule_on(allowed_mask, RuleId.AssertlessTest)
     let check_conditional = rule_on(allowed_mask, RuleId.ConditionalAssert)
@@ -1698,17 +1973,22 @@ priv fn check_fake_test(subject: LintSubject, body: std.meta.Expr, allowed_mask:
             )
         }
     }
-    if has_sleep_call && !has_nosleep && rule_on(allowed_mask, RuleId.SleepInTest) {
-        let sites: Vec<u32> = []
+    if has_sleep_call && rule_on(allowed_mask, RuleId.SleepInTest) {
+        let sites: Vec<FtSleepSite> = []
         ft_collect_sleeps(subject, body, mut scratch, mut sites)
-        for site: u32 in sites {
+        for site: FtSleepSite in sites {
+            let hint = match site.kind {
+                FtSleepKind.Tasks => "provide `std.tasks.Tasks.Deterministic`, or wait on the event itself"
+                FtSleepKind.Clock => "provide `std.sys.Clock.Fixed` or `std.sys.Clock.Test`, or wait on the event itself"
+                FtSleepKind.RawOs => "use `std.sys.Clock` with `std.sys.Clock.Fixed` or `std.sys.Clock.Test`, or wait on the event itself"
+            }
             flag_finding(
                 mut out,
                 RuleId.SleepInTest,
                 subject.def_name,
-                blood.Site.Expr { id: site },
+                blood.Site.Expr { id: site.expr_id },
                 "test `${subject.label()}` really sleeps: it is slow, and whatever it waits for can still be late",
-                "provide `std.sys.Clock.Fixed` or `std.sys.Clock.Test`, or wait on the event itself",
+                hint,
             )
         }
     }

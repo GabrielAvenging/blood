@@ -31,10 +31,29 @@ priv fn fires_for(rule: TriggerRule, target: ObjectRef, verb: RowVerb, mentioned
     false
 }
 
+/// Describe colliding FROM sources once, before rewriting trigger names.
+/// prepare_sources lowers USING, so keep the executable query intact.
+priv fn raise_source_cols(mut p: Pager, schema: Schema, q: Query, verb: RowVerb) -> Vec<ColSpec> needs { std.sys.Fs } fails { Error } {
+    for src in q.sources {
+        let shadows_new = verb != .Delete && qualifier_matches(src, "new")
+        let shadows_old = verb != .Insert && qualifier_matches(src, "old")
+        if !shadows_new && !shadows_old { continue }
+        let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Describe([]),
+            describe_only: true, hash_key: schema.hash_key }
+        let probe = q.clone()
+        let cols: Vec<ColSpec> = []
+        let ids: Vec<u64> = []
+        prepare_sources(mut p, mut probe, schema, mut env, 0, false, mut cols, mut ids)?
+        return cols
+    }
+    []
+}
+
 /// Resolve the pseudo-tables without interpolating text or disturbing a
 /// local source called old or new. SQLite assigns these registers the
 /// declared collation, but not the storage affinity except for rowids.
-priv fn trigger_registers(mut q: Query, owner: Table, verb: RowVerb, local: Option<str>) -> Vec<RegisterRead> fails { Error } {
+priv fn trigger_registers(mut q: Query, owner: Table, verb: RowVerb, local: Option<str>,
+                          raise_cols: [ColSpec]) -> Vec<RegisterRead> fails { Error } {
     let reads: Vec<RegisterRead> = []
     for i in 0..q.exprs.len() {
         let node = q.exprs[i]
@@ -44,11 +63,19 @@ priv fn trigger_registers(mut q: Query, owner: Table, verb: RowVerb, local: Opti
         let qualifier = span_str(q.lits.view_of(), prefix)
         let side: RegisterSide = if name_eq(qualifier, "old") { .Old }
             else if name_eq(qualifier, "new") { .New } else { continue }
-        let shadow = local is .Some(name) && name_eq(name, qualifier)
+        let shadow = local is .Some(table) && name_eq(table, qualifier)
         for src in q.sources { if qualifier_matches(src, qualifier) { shadow = true } }
-        if shadow { continue }
-        if (side == .Old && verb == .Insert) || (side == .New && verb == .Delete) { fail Error.NotFound }
+        let unavailable = (side == .Old && verb == .Insert) || (side == .New && verb == .Delete)
+        if shadow && (raise_cols.len() == 0 || unavailable) { continue }
+        if unavailable { fail .NotFound }
         let name = span_str(q.lits.view_of(), span)
+        if shadow {
+            let tab = TableRef { cols: raise_cols, root: 0, rowid_alias: .None }
+            let column = resolve_trigger_local(q, tab, name, .Some(qualifier)) {
+                !owner.without_rowid || owner.col_index(name) is .Some(_)
+            }?
+            if column is .Some(_) { continue }
+        }
         let target = target_column(owner, name)?
         let id = register_id(mut reads, side, target)
         if target is .Rowid { node.affinity = .Integer }
@@ -399,7 +426,7 @@ priv fn trigger_validate_one(mut p: Pager, cat: Catalog, owner: Table, side: u8,
 
 priv fn trigger_sub_matches_target(mut p: Pager, cat: Catalog, owner: Table, side: u8, target: Table, sub: Subquery) -> bool needs { std.sys.Fs } fails { Error } {
     let child = parse_deferred_child(sub)?
-    let t_outer = validation_outer(target)
+    let t_outer = validation_outer(target, .None)
     child.outer = .Some(t_outer.clone())
     let extra: Vec<OuterScope> = []
     if trigger_outer_scope(owner, side, .None, [])? is .Some(to) { extra.push(move to) }
@@ -440,6 +467,17 @@ priv fn trigger_validate_target_subqueries(mut p: Pager, cat: Catalog, owner: Ta
         }
     }
 }
+
+/// Preserve the unbound template when a firing must supply subquery
+/// results before binding comparisons and membership sets.
+priv fn bind_trigger_terms(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, mut q: Query) needs { std.sys.Fs } fails { Error } {
+    let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
+    if q.subqueries.len() == 0 { bind_query(mut q, tab)?; return }
+    trigger_validate_subqueries(mut p, cat, owner, verb, q.subqueries.view_of())?
+    let chk = q.clone()
+    bind_query(mut chk, tab)?
+}
+
 priv fn bind_trigger_guard(mut p: Pager, cat: Catalog, rule: TriggerRule, owner: Table) -> Option<BoundTerms> needs { std.sys.Fs } fails { Error } {
     if rule.guard.len == 0 { return .None }
     let p_when = Parser { b: rule.guard, toks: tokenize(rule.guard)?, params: [], pos: 0,
@@ -448,15 +486,9 @@ priv fn bind_trigger_guard(mut p: Pager, cat: Catalog, rule: TriggerRule, owner:
     let root = parse_expr(mut p_when, mut q, 0)?
     end_statement(p_when)?
     if q.agg_args.len() != 0 || has_win_syntax(q) { fail Error.Unsupported }
-    let reads = trigger_registers(mut q, owner, rule.verb, .None)?
+    let reads = trigger_registers(mut q, owner, rule.verb, .None, [])?
     q.filter = .Some(root)
-    if q.subqueries.len() != 0 {
-        trigger_validate_subqueries(mut p, cat, owner, rule.verb, q.subqueries.view_of())?
-        let chk = q.clone()
-        bind_query(mut chk, TableRef { cols: [], root: 0, rowid_alias: .None })?
-    } else {
-        bind_query(mut q, TableRef { cols: [], root: 0, rowid_alias: .None })?
-    }
+    bind_trigger_terms(mut p, cat, owner, rule.verb, mut q)?
     .Some(BoundTerms { arena: q, roots: [root], reads, affinities: [], rowid_alias: owner.rowid_alias })
 }
 
@@ -490,7 +522,8 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
     let owner = target_meta(cat, cache.views.view_of(), event_target(cat, rule.target)?)?
     let local: Option<str> = if verb == .Update || verb == .Delete { .Some(syntax.table.clone()) } else { .None }
     let q = move syntax.arena
-    let reads = trigger_registers(mut q, owner, rule.verb, local)?
+    let raise_cols = if verb == .Raise { raise_source_cols(mut p, cat.schema, q, rule.verb)? } else { [] }
+    let reads = trigger_registers(mut q, owner, rule.verb, local, raise_cols.view_of())?
     let targets: Vec<Target> = []
     let target: Option<ChangeTarget> = .None
     let fragments: Vec<ReadFragment> = []
@@ -506,18 +539,19 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
             if q.subqueries.len() != 0 {
                 trigger_validate_target_subqueries(mut p, cat, owner, rule.verb, t, q.subqueries.view_of())?
                 let chk = q.clone()
-                bind_write_resolved(mut chk, t)?
+                bind_write_resolved(mut chk, t, .None)?
             } else {
-                bind_write(mut q, t)?
+                bind_write(mut q, t, .None)?
             }
         }
     }
-    if verb == .Select || verb == .Insert {
+    if verb == .Select || verb == .Insert || (verb == .Raise && q.sources.len() != 0) {
         let cols = describe_read(mut p, cat.schema, q, [], mut fragments)?
         width = cols.len()
         if verb == .Insert && cols.len() != targets.len() { fail Error.Sql { at: 0 } }
+    } else if verb == .Raise {
+        bind_trigger_terms(mut p, cat, owner, rule.verb, mut q)?
     }
-    if verb == .Raise { bind_query(mut q, TableRef { cols: [], root: 0, rowid_alias: .None })? }
     TriggerStep { verb, target, mode: syntax.mode, targets, mentioned: move syntax.fields,
         arena: q, reads, fragments, width, action: move syntax.action }
 }

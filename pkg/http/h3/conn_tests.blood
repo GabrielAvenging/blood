@@ -95,6 +95,49 @@ priv fn pump_h3(
     }
 }
 
+priv fn drain_whole_message(
+    mut conn: Connection,
+    want_sid: quic.StreamId,
+) -> (Vec<Header>, std.bytes.Bytes, Vec<Header>) {
+    let headers: Vec<Header> = []
+    let body = std.bytes.Bytes.new()
+    let trailers: Vec<Header> = []
+    let got_headers = false
+    let got_trailers = false
+    let got_finished = false
+    while conn.next_event() is .Some(ev) {
+        match ev {
+            .Headers { stream_id, headers: hdrs, .. } => {
+                assert stream_id == want_sid
+                headers = move hdrs
+                got_headers = true
+            }
+            .Data { stream_id, data, .. } => {
+                assert stream_id == want_sid
+                body.push_bytes(data.view_of())
+            }
+            .Trailers { stream_id, trailers: tr, .. } => {
+                assert stream_id == want_sid
+                trailers = move tr
+                got_trailers = true
+            }
+            .Finished { stream_id } => {
+                assert stream_id == want_sid
+                got_finished = true
+            }
+            _ => assert false
+        }
+    }
+    assert got_headers && got_trailers && got_finished
+    (move headers, move body, move trailers)
+}
+
+priv layer H3FailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
 test "sans-I/O Connection exchanges dynamic-QPACK requests, 1xx informational, trailers, GOAWAY, and RFC 9297 datagrams" {
     provide { quic.Native } {
         let tr = quic.TransportConfig { enable_datagrams: true, max_datagram_frame_size: 1200u64 }
@@ -108,6 +151,7 @@ test "sans-I/O Connection exchanges dynamic-QPACK requests, 1xx informational, t
                 qpack_max_table_capacity: 4096u64,
                 max_field_section_size: 65_536u64,
                 qpack_blocked_streams: 16u64,
+                enable_connect_protocol: true,
                 enable_datagram: true,
             },
             encoder_max_table_capacity: 4096u64,
@@ -137,77 +181,159 @@ test "sans-I/O Connection exchanges dynamic-QPACK requests, 1xx informational, t
         assert cli.next_event() is .Some(.SettingsReceived { .. })
         assert srv.next_event() is .Some(.SettingsReceived { .. })
 
-        // Client sends POST with custom header, body, and trailers
-        let req = Request {
-            method: "POST",
-            authority: "localhost",
-            path: "/dynamic-qpack",
-            headers: [
-                Header.new("content-type", "application/json"),
-                Header.new("x-req-id", "req-001"),
-            ],
-            body: bytes_from_str("{\"ok\":true}"),
-            trailers: [Header.new("x-trailer", "done")],
-        }
-        let sid = cli.send_request(req)?
+        // Open Extended CONNECT without FIN so the stream can carry RFC 9297 datagrams.
+        let sid = cli.send_request_headers([
+            Header.new(":method", "CONNECT"),
+            Header.new(":protocol", "webtransport"),
+            Header.new(":scheme", "https"),
+            Header.new(":authority", "localhost:443"),
+            Header.new(":path", "/dynamic-qpack"),
+            Header.new("content-type", "application/json"),
+            Header.new("x-req-id", "req-001"),
+        ], false)?
+        pump_h3(mut cli, mut srv, mut now_ns, 16u64)?
+
+        // Send response headers without FIN, then exchange datagrams while both sides are open.
+        srv.send_response_headers(sid, [Header.new(":status", "103"), Header.new("link", "</a.css>; rel=preload")], false)?
+        srv.send_response_headers(sid, [Header.new(":status", "200"), Header.new("x-srv", "blood-h3")], false)?
+        cli.send_datagram(sid, b"h3-dg-ping")?
+        srv.send_datagram(sid, b"h3-dg-pong")?
+        let oversized = std.bytes.Bytes.new()
+        oversized.resize(1300u64, 0u8)
+        let dg_cap = cli.state.frame_scratch.cap()
+        assert dg_cap >= 4096u64
+        assert (try cli.send_datagram(sid, oversized.view_of())) is .Err(.InvalidArgument { .. })
+        assert cli.state.frame_scratch.cap() >= dg_cap
+        pump_h3(mut cli, mut srv, mut now_ns, 16u64)?
+        cli.send_data(sid, b"{\"ok\":true}", false)?
+        cli.send_trailers(sid, [Header.new("x-trailer", "done")])?
+
+        assert (try cli.send_datagram(sid, b"late-client-datagram")) is .Err(.InvalidState { .. })
         pump_h3(mut cli, mut srv, mut now_ns, 16u64)?
 
         let srv_body = std.bytes.Bytes.new()
         let srv_got_hdrs = false
         let srv_got_trailers = false
+        let srv_got_dg = false
         while srv.next_event() is .Some(ev) {
             match ev {
                 .Headers { headers, .. } => {
-                    srv_got_hdrs = find_header(headers, ":path") == .Some("/dynamic-qpack")
+                    srv_got_hdrs = find_header(headers, ":authority") == .Some("localhost:443")
                 }
                 .Data { data, .. } => srv_body.push_bytes(data.view_of())
                 .Trailers { trailers, .. } => {
                     srv_got_trailers = find_header(trailers, "x-trailer") == .Some("done")
                 }
+                .Datagram { stream_id, data } => {
+                    srv_got_dg = stream_id == sid && data.view_of().eq(b"h3-dg-ping")
+                }
                 _ => ()
             }
         }
-        assert srv_got_hdrs && srv_body.view_of().eq(b"{\"ok\":true}") && srv_got_trailers
+        assert srv_got_hdrs && srv_body.view_of().eq(b"{\"ok\":true}") && srv_got_trailers && srv_got_dg
 
-        // Server sends 103 Early Hints informational + 200 OK final response + trailing header
-        srv.send_response_headers(sid, [Header.new(":status", "103"), Header.new("link", "</a.css>; rel=preload")], false)?
-        srv.send_response_headers(sid, [Header.new(":status", "200"), Header.new("x-srv", "blood-h3")], false)?
         srv.send_data(sid, b"response-body", false)?
         srv.send_trailers(sid, [Header.new("x-resp-trailer", "verified")])?
+        assert (try srv.send_datagram(sid, b"late-server-datagram")) is .Err(.InvalidState { .. })
 
-        // Exchange an RFC 9297 HTTP/3 datagram on sid
-        cli.send_datagram(sid, b"h3-dg-ping")?
         pump_h3(mut cli, mut srv, mut now_ns, 16u64)?
 
         let cli_got_103 = false
         let cli_got_200 = false
         let cli_body = std.bytes.Bytes.new()
         let cli_got_tr = false
+        let cli_got_dg = false
         while cli.next_event() is .Some(ev) {
             match ev {
                 .InformationalHeaders { status, .. } => cli_got_103 = status == 103u16
                 .Headers { headers, .. } => cli_got_200 = find_header(headers, ":status") == .Some("200")
                 .Data { data, .. } => cli_body.push_bytes(data.view_of())
                 .Trailers { trailers, .. } => cli_got_tr = find_header(trailers, "x-resp-trailer") == .Some("verified")
+                .Datagram { stream_id, data } => {
+                    cli_got_dg = stream_id == sid && data.view_of().eq(b"h3-dg-pong")
+                }
                 _ => ()
             }
         }
-        assert cli_got_103 && cli_got_200 && cli_body.view_of().eq(b"response-body") && cli_got_tr
+        assert cli_got_103 && cli_got_200 && cli_body.view_of().eq(b"response-body") && cli_got_tr && cli_got_dg
 
-        let srv_got_dg = false
+        let data_cap = cli.state.frame_scratch.cap()
+        assert data_cap >= 4096u64
+        assert (try cli.send_data(sid, b"after-fin", false)) is .Err(.Transport { .. })
+        assert cli.state.frame_scratch.cap() >= data_cap
+        let resp_cap = srv.state.frame_scratch.cap()
+        assert resp_cap >= 4096u64
+        assert (try srv.send_response(sid, Response { status: 200u16, headers: [], body: bytes_from_str("after-fin"), trailers: [Header.new("x-t", "1")] })) is .Err(.Transport { .. })
+        assert srv.state.frame_scratch.cap() >= resp_cap
+
+        let sid2 = cli.send_request(Request {
+            method: "POST",
+            authority: "localhost:443",
+            path: "/whole-message",
+            headers: [Header.new("content-type", "application/json")],
+            body: bytes_from_str("{\"msg\":true}"),
+            trailers: [Header.new("x-req-trailer", "sent")],
+        })?
+        assert sid2.raw() == 4u64
+        pump_h3(mut cli, mut srv, mut now_ns, 16u64)?
+        let (srv2_hdrs, srv2_body, srv2_tr) = drain_whole_message(mut srv, sid2)
+        assert find_header(srv2_hdrs, ":method") == .Some("POST")
+        assert find_header(srv2_hdrs, ":path") == .Some("/whole-message")
+        assert find_header(srv2_hdrs, "content-type") == .Some("application/json")
+        assert srv2_body.view_of().eq(b"{\"msg\":true}")
+        assert find_header(srv2_tr, "x-req-trailer") == .Some("sent")
+
+        srv.send_response(sid2, Response {
+            status: 201u16,
+            headers: [Header.new("x-mode", "whole")],
+            body: bytes_from_str("created-body"),
+            trailers: [Header.new("x-resp-trailer", "done")],
+        })?
+        pump_h3(mut cli, mut srv, mut now_ns, 16u64)?
+        let (cli2_hdrs, cli2_body, cli2_tr) = drain_whole_message(mut cli, sid2)
+        assert find_header(cli2_hdrs, ":status") == .Some("201")
+        assert find_header(cli2_hdrs, "x-mode") == .Some("whole")
+        assert cli2_body.view_of().eq(b"created-body")
+        assert find_header(cli2_tr, "x-resp-trailer") == .Some("done")
+
+        let gid = srv.send_goaway(.None)?
+        assert gid == 8u64
+        pump_h3(mut cli, mut srv, mut now_ns, 8u64)?
+        assert cli.next_event() is .Some(.GoAway { id: 8u64 })
+        assert (try cli.send_request(Request.get("localhost", "/after-goaway"))) is .Err(.GoAway { id: 8u64 })
+        assert !cli.is_closed() && cli.state.next_action() is .None && !cli.state.streams.contains(8u64)
+        pump_h3(mut cli, mut srv, mut now_ns, 8u64)?
+        let srv_saw_reset = false
         while srv.next_event() is .Some(ev) {
-            if ev is .Datagram { stream_id, data } {
-                srv_got_dg = stream_id == sid && data.view_of().eq(b"h3-dg-ping")
+            if ev is .StreamReset { stream_id, error_code } {
+                assert stream_id.raw() == 8u64 && error_code == ERR_REQUEST_CANCELLED
+                srv_saw_reset = true
+            } else {
+                assert false
             }
         }
-        assert srv_got_dg
+        assert srv_saw_reset
+        let srv_goaway_st = srv.qconn.stream_state(mk_sid(8u64)?)?
+        assert srv_goaway_st.peer_reset == .Some(ERR_REQUEST_CANCELLED)
+        assert srv_goaway_st.peer_stop_sending == .Some(ERR_REQUEST_CANCELLED)
+        while cli.next_event() is .Some(ev) {
+            if ev is .StreamReset { stream_id, error_code } {
+                assert stream_id.raw() == 8u64 && error_code == ERR_REQUEST_CANCELLED
+            } else {
+                assert false
+            }
+        }
 
-        // Server sends GOAWAY(4) -> client sees GoAway(4) and rejects opening stream 4
-        let gid = srv.send_goaway(.None)?
-        assert gid == 4u64
-        pump_h3(mut cli, mut srv, mut now_ns, 8u64)?
-        assert cli.next_event() is .Some(.GoAway { id: 4u64 })
-        assert (try cli.send_request(Request.get("localhost", "/after-goaway"))) is .Err(.GoAway { id: 4u64 })
+        cli.state.config.max_control_tx_buf = 0u64
+        assert (try cli.send_request_headers([
+            Header.new(":method", "GET"),
+            Header.new(":scheme", "https"),
+            Header.new(":authority", "localhost:443"),
+            Header.new(":path", "/after-goaway-hdrs"),
+        ], true)) is .Err(.GoAway { id: 8u64 })
+        assert cli.state.is_protocol_closed() && cli.is_closed()
+        assert cli.next_event() is .Some(.Closed { is_application: true, code: ERR_EXCESSIVE_LOAD })
+        assert (try cli.send_request(Request.get("localhost", "/after-close"))) is .Err(.Closed { is_application: true, code: ERR_EXCESSIVE_LOAD, .. })
     }
 }
 
@@ -524,5 +650,84 @@ test "CONNECT and Extended CONNECT validation and malformed peer protocol close"
         assert srv.is_closed()
         let ci = raw_cli.close_info()
         assert ci is .Some(info) && info.is_application && info.code == ERR_FRAME_UNEXPECTED
+        assert srv.qconn.is_closed()
+        let late_close = std.bytes.Bytes.new()
+        assert srv.close(ERR_NO_ERROR, "late", mut late_close, now_ns)? == 0u64
+        assert late_close.len() == 0u64
+    }
+}
+
+test "QpackEncoder.new and State.new seed from std.sys.Random and map Errno to Error.Transport" {
+    provide { std.sys.Random.Fixed } {
+        let enc = QpackEncoder.new(4096u64, 16u64, true)?
+        let dec = QpackDecoder.new(4096u64, 16u64, 65_536u64, 128u64)
+        let enc_stream = std.bytes.Bytes.new()
+        let dec_stream = std.bytes.Bytes.new()
+        enc.configure(4096u64, 16u64, 4096u64, 16u64, mut enc_stream)?
+        let headers: Vec<Header> = [
+            Header.new(":method", "GET"),
+            Header.new(":scheme", "https"),
+            Header.new(":authority", "api.example"),
+            Header.new(":path", "/resource"),
+        ]
+        let wire = std.bytes.Bytes.new()
+        enc.encode_section(0u64, headers, mut wire, mut enc_stream)?
+        let _ = dec.feed_encoder_stream(enc_stream.view_of())?
+        enc_stream.clear()
+        let d1 = dec.decode_section(wire.view_of())?
+        match d1 {
+            .Decoded { headers: got, required_insert_count } => {
+                assert got.len() == headers.len()
+                dec.emit_section_ack(0u64, required_insert_count, mut dec_stream)
+            }
+            .Blocked { .. } => assert false,
+        }
+        assert enc.insert_count() > 0u64
+        enc.feed_decoder_stream(dec_stream.view_of())?
+        assert enc.known_received_count() == enc.insert_count()
+        let st = State.new(.Client, Config {})?
+        assert st.role() is .Client
+    }
+    provide { H3FailRandom } {
+        assert (try QpackEncoder.new(0u64, 0u64, false)) is .Err(.Transport { .. })
+        assert (try State.new(.Client, Config {})) is .Err(.Transport { .. })
+    }
+}
+
+test "Connection.close prefers pending closed_err and returns zero once closed" {
+    provide { quic.Native } {
+        let tr = quic.TransportConfig {}
+        let cli_tls = quic.ClientTlsCtx.new(test_qclient_cfg(tr.clone()))?
+        defer cli_tls.close()
+        let srv_tls = quic.ServerTlsCtx.new(test_qserver_cfg(tr.clone()))?
+        defer srv_tls.close()
+        let now_ns: u64 = 1_000_000_000u64
+        let ca = std.sys.SocketAddr.localhost(41_001u16)
+        let sa = std.sys.SocketAddr.localhost(44_341u16)
+        let cli = Connection.client_with_tls_and_key(cli_tls, "localhost", tr.clone(), Config {}, ca, sa, now_ns, h3_test_key())?
+        defer cli.destroy()
+        let init = std.bytes.Bytes.new()
+        let ilen = cli.write_packet(mut init, now_ns)?
+        now_ns += 100_000u64
+        let srv = Connection.server_with_tls_and_key(srv_tls, init.view_of()[0u64..ilen], tr.clone(), Config {}, sa, ca, now_ns, h3_test_key())?
+        defer srv.destroy()
+        pump_h3(mut cli, mut srv, mut now_ns, 32u64)?
+        assert cli.is_handshake_completed() && srv.is_handshake_completed()
+
+        state_fail_conn(mut srv.state, ERR_EXCESSIVE_LOAD, "overflow")
+        assert srv.state.is_protocol_closed()
+        srv.cancel_stream(mk_sid(0u64)?, ERR_REQUEST_CANCELLED)
+        assert srv.state.is_protocol_closed() && srv.is_closed()
+
+        let out = std.bytes.Bytes.new()
+        let n1 = srv.close(ERR_NO_ERROR, "caller", mut out, now_ns)?
+        assert n1 > 0u64
+        assert srv.qconn.is_closed()
+        now_ns += 100_000u64
+        assert (try cli.read_packet(out.view_of()[0u64..n1], ca, sa, now_ns)) is .Err(.Closed { .. })
+        assert cli.close_info() is .Some(info) && info.is_application && info.code == ERR_EXCESSIVE_LOAD
+        let out2 = std.bytes.Bytes.new()
+        assert srv.close(ERR_NO_ERROR, "again", mut out2, now_ns)? == 0u64
+        assert out2.len() == 0u64
     }
 }

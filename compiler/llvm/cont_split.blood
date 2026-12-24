@@ -1,0 +1,470 @@
+/// Wiring between [[cont_demote_regs]], [[frame_layout_run]], [[cont_emit_prologue]] /
+/// [[cont_emit_park_check]] / [[cont_emit_save_block]] / [[cont_emit_resume_block]], and
+/// `emit_function` / `calls.blood` / `push_call_fn`.
+///
+/// Opt-in per `FnEmit` via `cont_req: Option<ContSplitRequest>` (default `None`). When `None`,
+/// `emit_function` produces byte-identical LLVM IR for every existing function.
+namespace compiler;
+
+/// Caller-supplied request to lower an already-demoted `BirFunction` with stackless splitting.
+pub struct ContSplitRequest {
+    pub layout: FnFrameLayout,
+    pub site_dst_slots: Vec<Option<u32>>,
+}
+
+/// Active suspend-call descriptor consumed by `push_direct_call_inner`, `push_blood_call`, and
+/// `push_call_fn` right after the callee returns and before `zero_after` / `drop_call_args_ref`.
+pub struct ContActiveCall {
+    pub state_id: u16,
+    pub dst_reg: Option<u32>,
+    pub dst_slot_ptr: str,
+    pub dst_slot_align: u64,
+    pub dst_is_unit: bool,
+    pub resume_slot_ptr: str,
+}
+
+/// Validated, cell-bound continuation split plan attached to `FnEmit.cont_plan` inside
+/// `prepare_function` and consumed throughout `emit_function_blocks`.
+pub struct ContEmitPlan {
+    pub layout: FnFrameLayout,
+    pub site_dst_slots: Vec<Option<u32>>,
+    pub reg_cells: Vec<ContCell>,
+    pub slot_cells: Vec<ContCell>,
+    pub resume_slots: Vec<ContCell>,
+}
+
+/// Runs [[cont_demote_regs]] and re-runs [[frame_layout_run]] to build a verified
+/// `(demoted_fn, ContSplitRequest)` pair, failing closed with `None` if `f` has layout errors,
+/// non-zero `drop_flag_count` (until drop-flag bit maintenance is wired), a non-zero entry block
+/// id (required by `fn_bind_params`), or any surviving non-cell non-ZST `Reg` field.
+priv fn cont_prepare_split(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    raw_sites: [SuspendCallSite],
+    cfg: FrameLayoutConfig,
+) -> Option<(BirFunction, ContSplitRequest)> {
+    if f.blocks.len() == 0u64 || f.blocks[0u64].id != 0u32 { return Option.None }
+    let dem = cont_demote_regs(m, mut memo, f, raw_sites, cfg)
+    if dem.has_errors || dem.sites.len() == 0u64 { return Option.None }
+    let lay = frame_layout_run(m, mut memo, dem.function, dem.sites.view_of(), cfg)
+    if !lay.emit_ready || lay.has_errors || lay.sites.len() != dem.site_dst_slots.len() {
+        return Option.None
+    }
+    for si in 0u64..lay.sites.len() {
+        let sf = lay.sites[si]
+        if sf.drop_flag_count != 0u32 || (sf.kind is FrameSiteKind.DirectPark) { return Option.None }
+    }
+    for fld in lay.fields {
+        match fld.kind {
+            FrameItemKind.Reg { id } => {
+                if fld.size > 0u64 && !uses_reg_cell(m, mut memo, dem.function.reg_types[id.to_u64()]) { return .None }
+            },
+            FrameItemKind.Slot { id } => {
+                if dem.function.slots[id.to_u64()].guarded { return Option.None }
+            },
+            _ => (),
+        }
+    }
+    Option.Some((dem.function, ContSplitRequest { layout: lay, site_dst_slots: dem.site_dst_slots }))
+}
+
+priv fn cont_site_has_resume_target(layout: FnFrameLayout, sf: SiteFrameLayout) -> bool {
+    for fi in sf.field_start..(sf.field_start + sf.field_len) {
+        if layout.fields[fi].kind is FrameItemKind.ResumeTarget { return true }
+    }
+    false
+}
+
+/// Binds a [[ContSplitRequest]] to the entry-block LLVM allocas created by `fn_allocas` /
+/// `home_function`, allocating `%crt_slot_<k>` for every site with a `ResumeTarget` field.
+pub fn cont_bind_emit_plan(
+    m: BirModule,
+    mut memo: EmitMemo,
+    c: FnCtx,
+    mut fe: FnEmitter,
+    move req: ContSplitRequest,
+) -> ContEmitPlan fails { BodyGap } {
+    let lay = req.layout
+    if !cont_fn_eligible(c.target, c.f, fe, lay) {
+        fail BodyGap { reason: "function failed cont_fn_eligible during cont_bind_emit_plan" }
+    }
+    let nb: u64 = c.f.blocks.len()
+    let nr: u64 = c.f.reg_types.len()
+    let ns: u64 = c.f.slots.len()
+    if nb == 0u64 || c.f.blocks[0u64].id != 0u32 {
+        fail BodyGap { reason: "continuation-split function must start with block id 0" }
+    }
+    if req.site_dst_slots.len() != lay.sites.len() {
+        fail BodyGap { reason: "site_dst_slots length does not match layout.sites" }
+    }
+    for p in c.f.params {
+        let pu: u64 = p.slot.to_u64()
+        if pu >= fe.frame.slots.len() || !(fe.frame.slots[pu] is SlotStorage.Ptr) {
+            fail BodyGap { reason: "continuation-split parameter slot must use SlotStorage.Ptr" }
+        }
+    }
+
+    // Track all registers read at least once (for validating missing site_dst_slots) and ensure
+    // Unit registers are emitted before any block that reads them.
+    let reg_read: Vec<bool> = Vec.filled(nr, false)
+    let unit_def_bi: Vec<u64> = Vec.filled(nr, std.u64.MAX)
+    for bi in 0u64..nb {
+        for inst in c.f.blocks[bi].insts {
+            let lo = local_operands(inst.op)
+            for d in lo.defs {
+                let du: u64 = d.to_u64()
+                if du < nr && m.types[c.f.reg_types[du].to_u64()] is BirTypeNode.Unit { unit_def_bi[du] = bi }
+            }
+        }
+    }
+    for bi in 0u64..nb {
+        let blk = c.f.blocks[bi]
+        for inst in blk.insts {
+            for r in local_operands(inst.op).reads {
+                let ru: u64 = r.to_u64()
+                if ru < nr { reg_read[ru] = true }
+                if ru < nr && unit_def_bi[ru] != std.u64.MAX && unit_def_bi[ru] > bi {
+                    fail BodyGap { reason: "Unit register read in earlier block than its definition" }
+                }
+            }
+        }
+        if term_read(blk.term) is .Some(r) {
+            let ru: u64 = r.to_u64()
+            if ru < nr { reg_read[ru] = true }
+            if ru < nr && unit_def_bi[ru] != std.u64.MAX && unit_def_bi[ru] > bi {
+                fail BodyGap { reason: "Unit register read in terminator of earlier block than its definition" }
+            }
+        }
+    }
+
+    let reg_cells: Vec<ContCell> = Vec.with_capacity(nr)
+    for ri in 0u64..nr {
+        let ty: u32 = c.f.reg_types[ri]
+        let ok_home: bool = ri < fe.frame.homes.len() && fe.frame.homes[ri] is RegHome.ScratchAlloca
+        if ok_home && uses_reg_cell(m, mut memo.abi, ty) {
+            let (_, ra) = reg_alloca_ty_align(m, mut memo, ty)
+            reg_cells.push(ContCell { ptr: "%areg_$ri", align: if ra >= 1u64 { ra } else { 1u64 } })
+        } else {
+            reg_cells.push(ContCell { ptr: "", align: 1u64 })
+        }
+    }
+    let slot_cells: Vec<ContCell> = Vec.with_capacity(ns)
+    for si in 0u64..ns {
+        if si < fe.frame.slots.len() && fe.frame.slots[si] is SlotStorage.Ptr { name } {
+            let sa = type_size_align(m, mut memo.abi, c.f.slots[si].ty)
+            slot_cells.push(ContCell { ptr: name.clone(), align: if sa.align >= 1u64 { sa.align } else { 1u64 } })
+        } else {
+            slot_cells.push(ContCell { ptr: "", align: 1u64 })
+        }
+    }
+
+    // Validate site correspondence, unique coordinates, opcode/kind match, and site_dst_slots.
+    let seen_coords: Set<u64> = Set.new()
+    for si in 0u64..lay.sites.len() {
+        let sf = cont_validate_site(c, fe, lay, si)?
+        if sf.drop_flag_count != 0u32 {
+            fail BodyGap { reason: "continuation sites with drop flags are not yet wired into emit_function" }
+        }
+        if sf.kind is FrameSiteKind.DirectPark {
+            fail BodyGap { reason: "DirectPark continuation sites require a continuation-aware runtime leaf" }
+        }
+        let .Some(bi) = tf_block_idx(c.f, sf.site.block_id) else {
+            fail BodyGap { reason: "continuation site block_id out of range" }
+        }
+        let ii: u64 = sf.site.inst_idx.to_u64()
+        let blk = c.f.blocks[bi]
+        if ii >= blk.insts.len() {
+            fail BodyGap { reason: "continuation site inst_idx out of range" }
+        }
+        let coord_key: u64 = (bi << 32u64) | ii
+        if seen_coords.contains(coord_key) {
+            fail BodyGap { reason: "duplicate continuation site coordinate" }
+        }
+        seen_coords.insert(coord_key)
+        if !(blk.insts[ii].ownership is Option.None) {
+            fail BodyGap { reason: "continuation site instruction must not carry an OwnershipOp" }
+        }
+        let op = blk.insts[ii].op
+        let (dst, call_ret): (u32, RetAbi) = match op {
+            BirOp.Call { dst: d, callee, .. } => {
+                if !(sf.kind is FrameSiteKind.DirectCall) { fail BodyGap { reason: "site kind mismatch for BirOp.Call" } }
+                let ti: u64 = fn_row_or_gap(memo.abi.functions, callee)?
+                (d, callee_abi(m, mut memo.abi, callee, m.functions[ti].function).ret)
+            },
+            BirOp.CallFn { dst: d, callee, .. } => {
+                if !(sf.kind is FrameSiteKind.IndirectCall) { fail BodyGap { reason: "site kind mismatch for BirOp.CallFn" } }
+                match m.types[body_reg_ty(c, callee).to_u64()] {
+                    BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => (d, for_fn_type(m, mut memo.abi, params, ret).ret),
+                    _ => fail BodyGap { reason: "CallFn callee is not a function value" },
+                }
+            },
+            _ => fail BodyGap { reason: "continuation site opcode is not Call or CallFn" },
+        }
+        if req.site_dst_slots[si] is Option.Some(sl) {
+            let slu: u64 = sl.to_u64()
+            let rty: u32 = body_reg_ty(c, dst)
+            if slu >= ns || slot_cells[slu].ptr.len() == 0u64 {
+                fail BodyGap { reason: "site_dst_slot $sl lacks a SlotStorage.Ptr cell" }
+            }
+            let sdef = c.f.slots[slu]
+            if !(sdef.kind is BirSlotKind.Temp) || sdef.guarded || sdef.ty != rty {
+                fail BodyGap { reason: "site_dst_slot $sl must be an unguarded Temp slot matching dst type" }
+            }
+            if (m.types[rty.to_u64()] is BirTypeNode.Unit) || uses_reg_cell(m, mut memo.abi, rty) || !(call_ret is RetAbi.Scalar) {
+                fail BodyGap { reason: "site_dst_slot $sl requires a non-Unit non-cell Scalar return" }
+            }
+            if ii + 1u64 >= blk.insts.len() || !(blk.insts[ii + 1u64].ownership is Option.None) {
+                fail BodyGap { reason: "site_dst_slot $sl missing following bare StorePlace instruction" }
+            }
+            let ok_st: bool = match blk.insts[ii + 1u64].op {
+                BirOp.StorePlace { place: BirPlace { root, projections }, src } => root == sl && projections.len() == 0u64 && src == dst,
+                _ => false,
+            }
+            if !ok_st {
+                fail BodyGap { reason: "instruction after suspend call does not match StorePlace into site_dst_slot $sl" }
+            }
+        } else {
+            let rty: u32 = body_reg_ty(c, dst)
+            let is_unit: bool = m.types[rty.to_u64()] is BirTypeNode.Unit
+            let sz: u64 = type_size_align(m, mut memo.abi, rty).size
+            if reg_read[dst.to_u64()] && !is_unit && sz > 0u64 && !uses_reg_cell(m, mut memo.abi, rty) {
+                fail BodyGap { reason: "used non-cell scalar suspend-call dst $dst requires a demoted site_dst_slot" }
+            }
+        }
+    }
+
+    // Verify every spilled reg/slot (including ZSTs) matches its exact type/size and guarded rules.
+    for fld in lay.fields {
+        match fld.kind {
+            FrameItemKind.Reg { id } => {
+                let ru: u64 = id.to_u64()
+                if ru >= nr { fail BodyGap { reason: "spilled register $id out of range" } }
+                let ty: u32 = c.f.reg_types[ru]
+                if fld.ty != ty || fld.size != type_size_align(m, mut memo.abi, ty).size {
+                    fail BodyGap { reason: "spilled register $id field type/size mismatches register layout" }
+                }
+                if fld.size > 0u64 && reg_cells[ru].ptr.len() == 0u64 {
+                    fail BodyGap { reason: "spilled register $id lacks a ScratchAlloca %areg cell" }
+                }
+            },
+            FrameItemKind.Slot { id } => {
+                let su: u64 = id.to_u64()
+                if su >= ns { fail BodyGap { reason: "spilled slot $id out of range" } }
+                if c.f.slots[su].guarded {
+                    fail BodyGap { reason: "guarded lexical slot $id cannot spill until occupancy flag restore is wired" }
+                }
+                let ty: u32 = c.f.slots[su].ty
+                if fld.ty != ty || fld.size != type_size_align(m, mut memo.abi, ty).size {
+                    fail BodyGap { reason: "spilled slot $id field type/size mismatches slot layout" }
+                }
+                if fld.size > 0u64 && slot_cells[su].ptr.len() == 0u64 {
+                    fail BodyGap { reason: "spilled slot $id lacks a SlotStorage.Ptr cell" }
+                }
+            },
+            FrameItemKind.DropFlags => fail BodyGap { reason: "DropFlags field not supported yet in cont_bind_emit_plan" },
+            FrameItemKind.ResumeTarget | FrameItemKind.None => (),
+        }
+    }
+
+    let n_sites: u64 = lay.sites.len()
+    let resume_slots: Vec<ContCell> = Vec.with_capacity(n_sites)
+    for k in 0u64..n_sites {
+        if cont_site_has_resume_target(lay, lay.sites[k]) {
+            let nm: str = "%crt_slot_$k"
+            fe.allocas.push(IrAlloca { name: nm.clone(), ty: "ptr", align: 8u64 })
+            resume_slots.push(ContCell { ptr: nm, align: 8u64 })
+        } else {
+            resume_slots.push(ContCell { ptr: "", align: 1u64 })
+        }
+    }
+
+    ContEmitPlan {
+        layout: lay,
+        site_dst_slots: move req.site_dst_slots,
+        reg_cells: move reg_cells,
+        slot_cells: move slot_cells,
+        resume_slots: move resume_slots,
+    }
+}
+
+/// Finds the 0-based index into `plan.layout.sites` matching `(block_id, inst_idx)`, if any.
+pub fn cont_find_site_idx(plan: ContEmitPlan, block_id: u32, inst_idx: u64) -> Option<u64> {
+    for k in 0u64..plan.layout.sites.len() {
+        let sc = plan.layout.sites[k].site
+        if sc.block_id == block_id && sc.inst_idx.to_u64() == inst_idx { return Option.Some(k) }
+    }
+    Option.None
+}
+
+/// Builds the [[ContActiveCall]] descriptor for `plan.layout.sites[site_idx]`.
+pub fn cont_make_active_call(m: BirModule, c: FnCtx, plan: ContEmitPlan, op: BirOp, site_idx: u64) -> ContActiveCall {
+    let sid: u16 = plan.layout.sites[site_idx].state_id
+    let dst_reg: Option<u32> = match op {
+        BirOp.Call { dst, .. } | BirOp.CallFn { dst, .. } => Option.Some(dst),
+        _ => Option.None,
+    }
+    let dst_is_unit: bool = match dst_reg {
+        Option.Some(dr) => m.types[body_reg_ty(c, dr).to_u64()] is BirTypeNode.Unit,
+        Option.None => false,
+    }
+    let (dst_slot_ptr, dst_slot_align): (str, u64) = match plan.site_dst_slots[site_idx] {
+        Option.Some(sl) => (plan.slot_cells[sl.to_u64()].ptr.clone(), plan.slot_cells[sl.to_u64()].align),
+        Option.None => ("", 1u64),
+    }
+    ContActiveCall {
+        state_id: sid,
+        dst_reg,
+        dst_slot_ptr,
+        dst_slot_align,
+        dst_is_unit,
+        resume_slot_ptr: plan.resume_slots[site_idx].ptr.clone(),
+    }
+}
+
+/// Emits the normal-path scalar `dst` store (when demoted), `br label %cont_chk_<id>`, the shared
+/// park check, and the `cont_ok_<id>:` continuation label. Called right after the call/park result
+/// and *before* `zero_after` / `push_post_freezes` / `drop_call_args_ref` so parking does not drop
+/// arguments still owned by the saved frame.
+pub fn cont_emit_post_call_split(
+    mut out: str,
+    mut fe: FnEmitter,
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    ac: ContActiveCall,
+    abi_ret: Option<RetAbi>,
+) fails { BodyGap } {
+    if ac.dst_slot_ptr.len() > 0u64 && ac.dst_reg is Option.Some(dr) && !ac.dst_is_unit {
+        let Option.Some(RetAbi.Scalar { value: av }) = abi_ret else {
+            fail BodyGap { reason: "dst_slot_ptr requires a RetAbi.Scalar call return" }
+        }
+        let lty: str = llvm_value_ty(av)
+        let tmp: str = if lty == "i1" { "%ctd_${fresh_tmp(mut fe)}" } else { "" }
+        push_scalar_store(mut out, fe, lty, reg_ssa(fe, dr), ac.dst_slot_ptr, ac.dst_slot_align, tmp)
+    }
+    let labels = cont_site_labels(ac.state_id)
+    out.push("  br label %"); out.push(labels.check); out.push("\n")
+    cont_emit_park_check(mut out, mut fe, c, labels)?
+    out.push(labels.ok); out.push(":\n")
+    if ac.dst_is_unit && ac.dst_reg is Option.Some(dr) {
+        fe.frame.regs[dr.to_u64()] = "0"
+    }
+}
+
+/// Replaces any `Unit` register defined by `op` with constant `"0"` after its defining instruction
+/// has been emitted, so later uses across a split suspend point never reference a non-dominating
+/// `i8` SSA register.
+pub fn cont_canonicalize_def_units(m: BirModule, c: FnCtx, mut fe: FnEmitter, op: BirOp) {
+    for d in local_operands(op).defs {
+        let du: u64 = d.to_u64()
+        if du < c.f.reg_types.len() && du < fe.frame.regs.len() && m.types[c.f.reg_types[du].to_u64()] is BirTypeNode.Unit {
+            fe.frame.regs[du] = "0"
+        }
+    }
+}
+
+priv fn cont_build_result_dest(
+    m: BirModule,
+    mut memo: EmitMemo,
+    c: FnCtx,
+    fe: FnEmitter,
+    plan: ContEmitPlan,
+    site_idx: u64,
+    dst: u32,
+    abi_ret: RetAbi,
+) -> (str, str, ContResultDest) fails { BodyGap } {
+    let rty: u32 = body_reg_ty(c, dst)
+    let is_unit: bool = m.types[rty.to_u64()] is BirTypeNode.Unit
+    let is_dead: bool = dst.to_u64() < fe.frame.homes.len() && fe.frame.homes[dst.to_u64()] is RegHome.Dead
+    match abi_ret {
+        RetAbi.Sret { ty, .. } => {
+            if dst.to_u64() >= plan.reg_cells.len() || plan.reg_cells[dst.to_u64()].ptr.len() == 0u64 {
+                fail BodyGap { reason: "Sret suspend-call dst $dst lacks a ScratchAlloca %areg cell" }
+            }
+            (mem_ty(m, mut memo, ty), plan.reg_cells[dst.to_u64()].ptr.clone(), ContResultDest.Discard)
+        },
+        RetAbi.Coerced => {
+            if dst.to_u64() >= plan.reg_cells.len() || plan.reg_cells[dst.to_u64()].ptr.len() == 0u64 {
+                if is_dead { return ("", "", ContResultDest.Discard) }
+                fail BodyGap { reason: "Coerced suspend-call dst $dst lacks a ScratchAlloca %areg cell" }
+            } else {
+                let rc = plan.reg_cells[dst.to_u64()]
+                ("", "", ContResultDest.StoreCell { cell: ContCell { ptr: rc.ptr.clone(), align: rc.align } })
+            }
+        },
+        RetAbi.Scalar { .. } => {
+            if is_unit { return ("", "", ContResultDest.Discard) }
+            if plan.site_dst_slots[site_idx] is Option.Some(sl) {
+                let sc = plan.slot_cells[sl.to_u64()]
+                ("", "", ContResultDest.StoreCell { cell: ContCell { ptr: sc.ptr.clone(), align: sc.align } })
+            } else if uses_reg_cell(m, mut memo.abi, rty) {
+                if dst.to_u64() >= plan.reg_cells.len() || plan.reg_cells[dst.to_u64()].ptr.len() == 0u64 {
+                    if is_dead { return ("", "", ContResultDest.Discard) }
+                    fail BodyGap { reason: "cell-backed Scalar suspend-call dst $dst lacks a ScratchAlloca %areg cell" }
+                }
+                let rc = plan.reg_cells[dst.to_u64()]
+                ("", "", ContResultDest.StoreCell { cell: ContCell { ptr: rc.ptr.clone(), align: rc.align } })
+            } else {
+                ("", "", ContResultDest.Discard)
+            }
+        },
+    }
+}
+
+/// Emits all `cont_save_<id>` and `cont_resume_<id>` cold blocks for `plan` after the function's
+/// normal BIR blocks.
+pub fn cont_emit_all_site_blocks(
+    mut out: str,
+    mut fe: FnEmitter,
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    plan: ContEmitPlan,
+) fails { BodyGap } {
+    let no_df = ContCell { ptr: "", align: 1u64 }
+    for k in 0u64..plan.layout.sites.len() {
+        let sf = plan.layout.sites[k]
+        let rs = plan.resume_slots[k]
+        cont_emit_save_block(
+            mut out, mut fe, c, m, mut memo, plan.layout, k,
+            plan.reg_cells.view_of(), plan.slot_cells.view_of(), rs, no_df,
+        )?
+        let .Some(bi) = tf_block_idx(c.f, sf.site.block_id) else {
+            fail BodyGap { reason: "continuation site block_id not found" }
+        }
+        let op = c.f.blocks[bi].insts[sf.site.inst_idx.to_u64()].op
+        let reenter: ContReenter = match op {
+            BirOp.Park { op: ParkOp.Wait, .. } => ContReenter.DirectPark,
+            BirOp.Call { dst, callee, .. } => {
+                let ti: u64 = fn_row_or_gap(memo.abi.functions, callee)?
+                let abi: FnAbi = callee_abi(m, mut memo.abi, callee, m.functions[ti].function)
+                let sym: str = memo_fn_symbol(m, memo, callee)?
+                let (sret_ty, sret_ptr, dest) = cont_build_result_dest(m, mut memo, c, fe, plan, k, dst, abi.ret)?
+                let blame: str = if abi.caller_site { fe_blame_sym(fe) } else { "" }
+                ContReenter.DirectCall { callee_sym: sym, abi, sret_ty, sret_ptr, dest, blame_ptr: blame }
+            },
+            BirOp.CallFn { dst, callee, .. } => {
+                match m.types[body_reg_ty(c, callee).to_u64()] {
+                    BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => {
+                        let abi: FnAbi = for_fn_type(m, mut memo.abi, params, ret)
+                        let (sret_ty, sret_ptr, dest) = cont_build_result_dest(m, mut memo, c, fe, plan, k, dst, abi.ret)?
+                        let blame: str = if abi.caller_site { fe_blame_sym(fe) } else { "" }
+                        let tgt: ContIndirectTarget = if rs.ptr.len() > 0u64 {
+                            ContIndirectTarget.ResumeTargetSlot
+                        } else {
+                            ContIndirectTarget.SpilledFnReg { callee_reg: callee }
+                        }
+                        ContReenter.IndirectCall { target: tgt, abi, sret_ty, sret_ptr, dest, blame_ptr: blame }
+                    },
+                    _ => fail BodyGap { reason: "CallFn callee is not a function value" },
+                }
+            },
+            _ => fail BodyGap { reason: "unsupported opcode at continuation site" },
+        }
+        cont_emit_resume_block(
+            mut out, mut fe, c, m, plan.layout, k,
+            plan.reg_cells.view_of(), plan.slot_cells.view_of(), rs, no_df, reenter,
+        )?
+    }
+}

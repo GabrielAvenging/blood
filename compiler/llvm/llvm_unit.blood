@@ -26,20 +26,46 @@ pub fn write_arena_scratch_reset(mut out: str, link: str, arena_release: Option<
     out.push("define ${link}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n${release_call}  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
 }
 
+/// 64-byte size-prefix header ahead of each Linux/Android `mmap`-backed per-thread arena block
+/// (must match `ARENA_MMAP_HDR_BYTES` in `std/rt/arena.blood`).
+priv const ARENA_MMAP_HDR_BYTES: u64 = 64u64
+/// `PROT_READ | PROT_WRITE` (`0x01 | 0x02`).
+priv const ARENA_MMAP_PROT_RW: i32 = 3i32
+/// Linux/Android `MAP_PRIVATE | MAP_ANONYMOUS` (`0x02 | 0x20`, cf. `compiler/llvm/llvm_crash_unwind.blood`);
+/// hardcoded for the target ABI so cross-compiling from Darwin does not emit `0x1000`.
+priv const ARENA_MMAP_FLAGS_LINUX: i32 = 34i32
+
+/// Whether `target` (Linux or Android, matching `std.os.linux()`) backs per-thread arena blocks
+/// directly with `mmap`/`munmap` instead of `posix_memalign`/`free`.
+priv fn target_uses_mmap_arena(target: LlvmTarget) -> bool {
+    target_os_tag(target) == 0u8
+}
+
+/// IR statements freeing a non-null per-thread arena block `ptr_reg` on `target`.
+pub fn arena_block_free_ir(ptr_reg: str, target: LlvmTarget) -> str {
+    if target_uses_mmap_arena(target) {
+        "  %abf_raw = getelementptr inbounds i8, ptr ${ptr_reg}, i64 -${ARENA_MMAP_HDR_BYTES}\n  %abf_tot = load i64, ptr %abf_raw, align 8\n  %abf_raw_i = ptrtoint ptr %abf_raw to i64\n  %abf_um = call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)\n"
+    } else {
+        let free_fn: str = if target_is_windows(target) { "@_aligned_free" } else { "@free" }
+        "  call void ${free_fn}(ptr ${ptr_reg})\n"
+    }
+}
+
 /// The runtime's one teardown of an arena block a foreign thread adopted (a callback trampoline, an
 /// `@export` that opened it, or the `--cdylib` thread-exit hook): [[write_arena_scratch_reset]]
-/// releases overflow through `std.rt.arena_release` (when linked), then the block goes, and the
+/// releases overflow through `std.rt.arena_release` (when linked), then frees the block (`munmap`
+/// via its 64-byte size prefix on Linux/Android, `_aligned_free` on Windows, `free` elsewhere), and the
 /// thread's base reads empty. When `buf_flush` is present (native
 /// `RtMode.Library`), `std.rt.buf_flush` runs afterward on both paths so arena-free foreign threads
 /// also drain their `%BufCacheExt`, free lists and owned slabs.
 pub fn write_arena_foreign_exit(mut out: str, link: str, pal: u64, target: LlvmTarget, buf_flush: Option<UnitSym>) {
-    let free_fn: str = if target_is_windows(target) { "@_aligned_free" } else { "@free" }
+    let free_ir: str = arena_block_free_ir("%base", target)
     let flush_call: str = match buf_flush {
         Option.Some(bf) => "  call fastcc i8 ${bf.raw}()\n"
         Option.None => ""
     }
     out.push("define ${link}void @__blood_arena_foreign_exit() noinline #0 {\nentry:\n  call void @__blood_arena_scratch_reset()\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %free_block\n")
-    out.push("free_block:\n  store ptr null, ptr %base_p, align 8\n  call void ${free_fn}(ptr %base)\n  br label %done\ndone:\n${flush_call}  ret void\n}\n\n")
+    out.push("free_block:\n  store ptr null, ptr %base_p, align 8\n${free_ir}  br label %done\ndone:\n${flush_call}  ret void\n}\n\n")
 }
 
 /// `emit_fn_unit_at` for one unit of a shard: glue `shard_glue` names is already in the shard from
@@ -181,9 +207,13 @@ priv fn emit_unit_on_target(move input: UnitInput, target: LlvmTarget, metadata_
     let callee_clean: Map<u32, u64> = Map.new()
     for cc in input.callees { if cc.clean_buf_params != 0 { callee_clean.insert(cc.def, cc.clean_buf_params) } }
     let callee_with_cap: Vec<u32> = Vec.new()
-    for cc in input.callees { if cc.with_capacity_empty { callee_with_cap.push(cc.def) } }
+    let callee_switch_inline: Vec<u32> = Vec.new()
+    for cc in input.callees {
+        if cc.with_capacity_empty { callee_with_cap.push(cc.def) }
+        if input.optimized && cc.switch_arm_inline && !cc.cold && !fn_sym_is_crypto_or_tls(unit_sym_text(cc.syms.fn_sym)) { callee_switch_inline.push(cc.def) }
+    }
     let e = Emit { memo, md: module_metadata_at(metadata_base + COLD_PROF_MD_COUNT), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
-    emit_unit_body_in(input, move f, m, mut e, target, metadata_base, callee_clean, move callee_with_cap, native_checks, mut shard_glue)?
+    emit_unit_body_in(input, move f, m, mut e, target, metadata_base, callee_clean, move callee_with_cap, move callee_switch_inline, native_checks, mut shard_glue)?
 }
 
 /// One unit's body, export wrapper, leaves, glue and records, written on the `e.memo` its caller
@@ -193,7 +223,7 @@ priv fn emit_unit_on_target(move input: UnitInput, target: LlvmTarget, metadata_
 /// `callee_clean` each callee's `clean_buf_params` by def, `callee_with_cap` each callee proved
 /// `with_capacity_empty` by def, and `native_checks` whether the uncut body runs a native test
 /// check (`has_native_checks`).
-priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, mut e: Emit, target: LlvmTarget, metadata_base: u64, callee_clean: Map<u32, u64>, move callee_with_cap: Vec<u32>, native_checks: bool, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
+priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, mut e: Emit, target: LlvmTarget, metadata_base: u64, callee_clean: Map<u32, u64>, move callee_with_cap: Vec<u32>, move callee_switch_inline: Vec<u32>, native_checks: bool, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
     reset_type_tracking(mut e.memo, TypeTracking.On)
     defer { reset_type_tracking(mut e.memo, TypeTracking.Off) }
     let ops = body_ops(f)
@@ -253,13 +283,16 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     if has_leaves {
         for li in 0..n_leaves { if fn_may_read_never_static(input.leaves[li].function) { need_ns_leaves = true; break } }
     }
-    let clean: Map<u32, u64> = if need_ns_f || need_ns_leaves { unit_buf_clean_in(callee_clean, f, unit_refs_has_callee(refs, f.def)) } else { Map.new() }
-    let ns_roots: Vec<u32> = if need_ns_f { buf_never_static_roots(f, input.never_static_params, clean) } else { Vec.new() }
+    let no_buf: Vec<bool> = if need_ns_f || need_ns_leaves { buf_module_no_buf(m.types.view_of(), m.structs.view_of(), m.enums.view_of()) } else { Vec.new() }
+    let clean: Map<u32, u64> = if need_ns_f || need_ns_leaves { unit_buf_clean_in(callee_clean, f, m.types.view_of(), no_buf.view_of(), unit_refs_has_callee(refs, f.def)) } else { Map.new() }
+    let ns_roots: Vec<u32> = if need_ns_f { buf_never_static_roots(f, m.types.view_of(), no_buf.view_of(), input.never_static_params, clean) } else { Vec.new() }
     let with_cap_defs: Vec<u32> = move callee_with_cap
+    let switch_inline_defs: Vec<u32> = move callee_switch_inline
     if has_leaves {
         for li in 0..n_leaves {
             let lfn = input.leaves[li].function
             if lfn.params.len() == 1u64 && !with_cap_defs.contains(lfn.def) && body_is_with_capacity_empty_in(lfn, m.types, m.structs) { with_cap_defs.push(lfn.def) }
+            if input.optimized && !switch_inline_defs.contains(lfn.def) && !fn_sym_is_crypto_or_tls(input.leaves[li].sym) && body_switch_arm_inline(lfn) { switch_inline_defs.push(lfn.def) }
         }
     }
     let ownership = match move f.counted { Option.Some(value) => value, Option.None => fail Malformed { at: 4 } }
@@ -268,7 +301,7 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     let eff_steps = effective_unit_steps(input.self_sym.unit_name, input.steps)
     let run_decl_attrs = if input.steps is StepCount.Off { input.decl_attrs.clone() } else { "" }
     let eff_mask: u16 = if input.monotonic_contracts { 0u16 } else { x86_target_feature_effective(target, input.target_attrs, input.simd_isa, f.target_features) }
-    let run = FnEmit { ctx: FnCtx { f: move f, target, abi, ownership: move ownership, strings: move strings, recoverable_handles: input.recoverable_handles, never_static: ns_roots, simd_isa: input.simd_isa, simd_dotprod: target_has_dotprod(target, input.target_attrs), rt_mode: input.rt_mode, target_attrs: input.target_attrs.clone(), monotonic_contracts: input.monotonic_contracts, with_cap_defs: move with_cap_defs, simd_features: eff_mask }, key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: eff_steps, ops, scan, loop_hint: LoopHint.Normal, linkage: run_linkage, call_sites: input.internal_call_sites, source: input.source.clone(), decl_attrs: run_decl_attrs }
+    let run = FnEmit { ctx: FnCtx { f: move f, target, abi, ownership: move ownership, strings: move strings, recoverable_handles: input.recoverable_handles, never_static: ns_roots, simd_isa: input.simd_isa, simd_dotprod: target_has_dotprod(target, input.target_attrs), rt_mode: input.rt_mode, target_attrs: input.target_attrs.clone(), monotonic_contracts: input.monotonic_contracts, with_cap_defs: move with_cap_defs, switch_inline_defs: move switch_inline_defs, simd_features: eff_mask, spin_loop_hint: unit_name_is_spin_loop_hint(input.self_sym.unit_name) }, key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: eff_steps, ops, scan, loop_hint: LoopHint.Normal, linkage: run_linkage, call_sites: input.internal_call_sites, source: input.source.clone(), decl_attrs: run_decl_attrs }
     let body_def = match classify_std_box_primitive_in_module(m, run.ctx.f) {
         Option.Some(prim) => emit_std_box_primitive(mut e, mut run, m, prim)?
         Option.None => emit_function(mut e, mut run, m)?
@@ -276,23 +309,21 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     if eff_mask != 0u16 { body_def.attr_group = 16u16 + eff_mask }
     body_def.ret = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
     let bodies: Vec<EmitRow> = [fn_def_row(move body_def)]
-    if input.function.export_name is Option.Some(c_name) {
+    if input.function.export_name is .Some(c_name) && (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0 {
         let wasm_internal = is_internal_export_sym(c_name)
-        if !(wasm_internal && ((input.function.target_mask.to_u64() >> target_os_tag(target).to_u64()) & 1u64) == 0u64) {
-            let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
-            let need = unit_export_need(input, run.ctx.f, c_name)?
-            let wrap_ir = if need is ExportFrameNeed.Full && input.steps is StepCount.Off && input.leaves.len() == 0 && input.rt_mode is RtMode.Program && !input.apple_objc { emit_export_wrapper(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name)? } else { emit_export_wrapper_frame_at(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name, input.steps, input.leaves, input.rt_mode, need, input.apple_objc)? }
-            // The wrapper is its own function: a boundary check it emits (`tramp_nonnull`, an enum tag
-            // range, a slice extent, a disjoint-region promise) is the export's trap even when the
-            // inner body has none. Its `@.site_*` rows compact into the same `(fn_id, expr)` ids as
-            // the body's, and the trap it can raise anchors `@__blood_last_trap_ptr` for the host.
-            let wrapper_had_trap = if wasm_compact_traps_on(target, e.md.mode) { compact_wasm_traps_in_fn(mut wrap_ir, mut e.traps) } else if target is LlvmTarget.Wasm32Unknown { traps_has_site(e.traps) } else { false }
-            if target is LlvmTarget.Wasm32Unknown && (input.rt_mode is RtMode.Library || input.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe && !wasm_internal {
-                record_wasm_host_export_demands(mut e.traps, "@$c_name", m, mut e.memo, run.ctx.f, run.ops, wrapper_had_trap)
-            }
-            bodies.push(text_def_row("@$c_name", wrap_ir, false))
-            if target_is_wasm(target) && !wasm_internal { bodies.push(used_row("@$c_name")) }
+        let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
+        let need = unit_export_need(input, run.ctx.f, c_name)?
+        let wrap_ir = if need is ExportFrameNeed.Full && input.steps is StepCount.Off && input.leaves.len() == 0 && input.rt_mode is RtMode.Program && !input.apple_objc { emit_export_wrapper(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name)? } else { emit_export_wrapper_frame_at(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name, input.steps, input.leaves, input.rt_mode, need, input.apple_objc)? }
+        // The wrapper is its own function: a boundary check it emits (`tramp_nonnull`, an enum tag
+        // range, a slice extent, a disjoint-region promise) is the export's trap even when the
+        // inner body has none. Its `@.site_*` rows compact into the same `(fn_id, expr)` ids as
+        // the body's, and the trap it can raise anchors `@__blood_last_trap_ptr` for the host.
+        let wrapper_had_trap = if wasm_compact_traps_on(target, e.md.mode) { compact_wasm_traps_in_fn(mut wrap_ir, mut e.traps) } else if target is LlvmTarget.Wasm32Unknown { traps_has_site(e.traps) } else { false }
+        if target is LlvmTarget.Wasm32Unknown && (input.rt_mode is RtMode.Library || input.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe && !wasm_internal {
+            record_wasm_host_export_demands(mut e.traps, "@$c_name", m, mut e.memo, run.ctx.f, run.ops, wrapper_had_trap)
         }
+        bodies.push(text_def_row("@$c_name", wrap_ir, false))
+        if target_is_wasm(target) && !wasm_internal { bodies.push(used_row("@$c_name")) }
     }
     // Pin `@__blood_hot_unwind` through a retained pointer constant in `--dylib` (`RtMode.Shared`)
     // images that publish hot leases so a pre-patch `--export-rt` host fails `dlopen` eagerly
@@ -307,7 +338,7 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     // `emit_function` only reads its strings: the table `scan_unit_ops` interned comes back whole.
     strings = move run.ctx.strings
     let own_ops_len = all_ops.len()
-    let leaf_defs = emit_unit_leaves(input, m, target, mut strings, clean, run.ctx.with_cap_defs, move leaf_ops, mut all_ops, mut e, mut bodies)?
+    let leaf_defs = emit_unit_leaves(input, m, target, mut strings, clean, no_buf.view_of(), run.ctx.with_cap_defs, move leaf_ops, mut all_ops, mut e, mut bodies)?
     collect_unit_glue_types(m, mut e.memo.abi, mut e.glue, mut refs, seen)
     let tags = unit_glue_tags_in(m, e.memo, e.glue)?
     let helpers: Vec<EmitRow> = Vec.new()
@@ -663,6 +694,7 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
     let rows: Vec<EmitRow> = Vec.with_capacity(input.rt_decls.len() + 32u64 + parts.refs.callees.len() + parts.strings.texts.len() + parts.bodies.len() + parts.glue.len() + parts.helpers.len() + parts.printers.len() + e.md.nodes.len())
     let meta = tracked_meta(e.memo)
     push_tracked_rt_decl_rows(mut rows, input.rt_decls, meta, e.memo.abi.ptr)?
+    let rt_decl_end = rows.len()
     check_reachable_struct_layouts(m, mut e.memo.abi, parts.refs.tys, parts.refs.enums)?
     let has_c_decl_op: bool = for oi in 0..parts.ops.len() { if op_may_add_c_decl(parts.ops[oi]) { break true } } else { false }
     let c_decls = if has_c_decl_op {
@@ -723,7 +755,9 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
     push_objc_globals(mut rows, target, parts.refs.objc_sels, parts.refs.objc_classes)
     if e.traps.sites.len() > 0 {
         for s in sorted_defs(e.traps.sites) {
-            let dup = s.kind is RowKind.Declare && (for r in input.rt_decls { if r.sym == s.key && (!rt_tls_sym(r.sym) || meta.tls.contains(r.sym)) { break true } } else { false })
+            let dup = s.kind is .Declare && (for ri in 0u64..rt_decl_end {
+                if rows[ri].kind is .Declare && rows[ri].key == s.key { break true }
+            } else { false })
             if !dup { rows.push(s.clone()) }
         }
     }

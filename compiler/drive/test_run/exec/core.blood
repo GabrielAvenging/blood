@@ -34,6 +34,9 @@ struct K2Choice {
     observation: Option<blood.runner.TestObservation> = .None
     /// The observation is a remembered pass for this exact cone and policy, not a fresh run.
     cached: bool = false
+    /// Sticky bit set as soon as a fresh non-cacheable observation runs for this choice, so
+    /// seeded/replay fallback recursion cannot lose execution history if a subsequent attempt fails.
+    priv executed_unreplayable: bool = false
     /// The verdict cache keyed this cone: a pass here may be remembered and replayed.
     recallable: bool = false
 }
@@ -86,6 +89,8 @@ struct K2Receipt {
     /// Top `N` slowest freshly executed tests when `--slowest N` was requested; `None` when omitted.
     slowest: Option<Vec<K2SlowTest>> = .None
     expect_notes: Vec<str> = []
+    /// Compiler/build warnings emitted to stderr by `dispatch_test_plan_k2` without altering stdout/JSON.
+    priv warnings: Vec<str> = []
     /// Per-file content digests of the workspace snapshot admitted by a `blood test --update` run.
     /// Not serialized into `K2ReceiptRow`; consumed and cleared by `k2_apply_expect_updates`.
     sealed_files: Option<Map<str, blood_core.ContentDigest>> = .None
@@ -94,9 +99,17 @@ struct K2Receipt {
     stopped: bool = false
     /// True once `expect_sanitize_receipt` has stripped observation markers so `k2_render` and `--last` agree.
     sanitized: bool = false
+    /// Sticky veto set when an initial failing observation (such as a seed-range batch failure) is
+    /// replaced by a refusal during bisection, so superseded retry cannot mask a real failure.
+    priv retry_vetoed: bool = false
     ok: bool = false
     exit_code: u8 = 2
 }
+
+priv const K2_SUPERSEDED_SELECTION_MSG: str = "superseded K2 test selection"
+priv const K2_SUPERSEDED_RUN_MSG: str = "superseded K2 test run"
+priv const K2_SUPERSEDED_EXEC_MSG: str = "superseded before execution"
+priv const K2_SUPERSEDED_NATIVE_MSG: str = "superseded before native dispatch"
 
 fn k2_notice(mut r: K2Receipt, name: str, why: str) {
     r.refusals.push(K2Notice { name: name.clone(), why: why.clone() })
@@ -307,6 +320,9 @@ struct K2TestHost {
     failed_replay_tried: Set<str> = Set.new()
     branch: str = ""
     witness_mode: u8 = 0u8
+    /// `FileId`s of every outer and ancestor `k2-test.lock` currently held, forwarded to witness
+    /// persistence so `test-witnesses.lock` cannot alias any held outer lock inode and self-deadlock.
+    priv held_lock_ids: Vec<std.sys.FileId> = []
     witness_index: TestWitnessIndex = TestWitnessIndex.Absent
     /// Witness hashes (`"<hi>:<lo>#<hash>"`) already replayed in this invocation.
     witness_tried: Set<str> = Set.new()
@@ -331,6 +347,8 @@ struct K2TestHost {
     /// `DefId`s (`"<hi>:<lo>"`) whose witness lookup encountered an unreadable or non-regular
     /// `.bw1` entry / directory error, forcing `VerdictBypass.SkipAll` for that test.
     witness_unreadable: Set<str> = Set.new()
+    /// Trusted `std.dbg` callers stripped across release test builds in this invocation.
+    priv release_dbg: ReleaseDbgCollector = release_dbg_collector()
 }
 
 fn k2_case_source(cases: TestCases) -> blood.runner.CaseSource {
@@ -356,10 +374,7 @@ fn k2_native_inputs(mut disk: blood.drive_core.Disk, root: str, target: str, ent
         blood.drive_core.WorkspaceFault.Unreadable { path } => fail HostRefusal { text: "cannot read $path" }
         blood.drive_core.WorkspaceFault.Malformed { path, at } => fail HostRefusal { text: "$path: $at" }
     }
-    blood.emit.NativeLinkSpec {
-        inputs: blood.drive_core.LinkInputs { libs: l.libs, lib_dirs: l.lib_dirs, frameworks: l.frameworks, ld_flags: l.ld_flags }
-        c_sources: l.c_sources, include_dirs: l.include_dirs, c_flags: l.c_flags, units: l.units
-    }
+    blood.emit.native_link_from_spec(move l)
 }
 
 /// Match `pkg_home_of` (`compiler/drive_core/manifest.blood:778-791`) over the checkout's own
@@ -412,6 +427,73 @@ fn k2_native_inputs_cached(mut disk: blood.drive_core.Disk, mut h: K2TestHost, t
     let built = k2_native_inputs(mut disk, h.root, target, path, k2_symbols_cache(h))?
     memo.insert(key, built.clone())
     built
+}
+
+/// Per-phase native-callback lookup cache reusing one `PkgNativeResolver` across all tests in
+/// a `k2_execute` run (cohort grouping + singleton fallback) or a `k2_try_lift_wide_with_verdicts`
+/// probe so manifests and locks load once.
+priv struct K2NativeCbCache {
+    priv resolver: blood.drive_core.PkgNativeResolver
+    priv cb_memo: Map<(str, str), (Vec<str>, Vec<str>)> = Map.new<(str, str), (Vec<str>, Vec<str>)>()
+}
+
+priv fn k2_native_cb_cache(h: K2TestHost) -> K2NativeCbCache needs { std.os.Libc } {
+    K2NativeCbCache { resolver: blood.drive_core.PkgNativeResolver.new(h.root, k2_symbols_cache(h)) }
+}
+
+/// Resolve `(ffi_packages, native_callbacks)` for one test's package home, memoized in `cb_cache`
+/// alongside `native_memo`. Manifest/FFI errors return empty so `k2_native_inputs_cached` surfaces
+/// the exact refusal on the offending test.
+priv fn k2_native_callbacks_cached(
+    mut disk: blood.drive_core.Disk,
+    mut h: K2TestHost,
+    target: str,
+    path: str,
+    mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>,
+    mut cb_cache: K2NativeCbCache,
+) -> (Vec<str>, Vec<str>) needs { std.os.Libc } {
+    if h.root == "" || path == "" { return ([], []) }
+    let pkg_key_opt = k2_native_pkg_key(mut disk, mut h, path)
+    if pkg_key_opt is .Some(pk) {
+        let key = (pk.clone(), target.clone())
+        if cb_cache.cb_memo.get_cloned(key) is .Some(found) { return found }
+    }
+    let link_res = try cb_cache.resolver.resolve(mut disk, path, target, true)
+    let .Ok(l) = move link_res else {
+        if pkg_key_opt is .Some(pk) {
+            cb_cache.cb_memo.insert((pk, target.clone()), ([], []))
+        }
+        return ([], [])
+    }
+    let cbs: (Vec<str>, Vec<str>) = if l.native_callbacks.len() != 0 {
+        (l.ffi_packages.clone(), l.native_callbacks.clone())
+    } else {
+        ([], [])
+    }
+    if pkg_key_opt is .Some(pk) {
+        let key = (pk.clone(), target.clone())
+        cb_cache.cb_memo.insert(key.clone(), cbs.clone())
+        if !native_memo.contains(key) {
+            native_memo.insert(key, blood.emit.native_link_from_spec(move l))
+        }
+    }
+    cbs
+}
+
+/// Return `base_q` with `CloseTarget.ffi_packages` and `CloseTarget.native_callbacks` populated
+/// when `native_callbacks` is non-empty, or `base_q` unchanged otherwise.
+priv fn k2_request_with_native_callbacks(
+    base_q: blood.query.QueryRequest,
+    ffi_packages: Vec<str>,
+    native_callbacks: Vec<str>,
+) -> blood.query.QueryRequest {
+    if native_callbacks.len() == 0 { return base_q.clone() }
+    let key = blood.query.close_target_key()
+    let .Some(raw) = base_q.parameters.get_view(key) else { return base_q.clone() }
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw.view_of()) ?? return base_q.clone()
+    let next_q = base_q.clone()
+    qv2_set_native_target(mut next_q, move target, ffi_packages.clone(), native_callbacks.clone())
+    next_q
 }
 
 fn k2_live(owner: blood.store_v2.Session, pin: blood_core.PublishFence) -> bool needs { std.sys.Fs } {
@@ -570,18 +652,21 @@ fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed: bloo
     // like a direct dev image's; under `--frozen` both live inside the intra-run scratch cache.
     let link_objs_dir = if cache_objs_dir != "" { cache_objs_dir.clone() } else { "$scratch_dir/c-objs" }
     let _ = try std.os.mkdir_all(link_objs_dir)
-    let cc_path = blood.drive_core.cc_program()
     let purpose: blood.drive_core.EmitPurpose = if t.engine is .Release { .Release } else { .Test }
     let receipts = blood.emit.ObjectReceipts.at(cache_objs_dir)
     let host_cache = k2_test_host_obj_cache(h, cold)
     let host_cache_access = qv2_host_cache_access(h.frozen)
     let sanitizer = blood.runner.resolved_sanitizer(t, h.policy)
+    let parsed_target = try { blood.drive_core.Target.parse_or_host(t.target)? } catch {
+        blood.drive_core.TargetInvalid.Unrecognized { text } => fail blood.drive_core.build_fault_word(.Lower, t.name, blood.drive_core.unrecognized_target_message(text), .Emit)
+    }
+    let cc_path = blood.drive_core.cc_program_for_link(parsed_target, .Executable, sanitizer)?
     let (staged_archive, archive_stage_dir) = k2_std_archive_stage(k2_test_std_archive_root(h, cold, sanitizer))
     defer {
         if archive_stage_dir is Option.Some { value } { let _ = try std.os.remove_all(value) }
     }
     let (result, cc) = try {
-        blood.emit.emit_with_sources_for_build_archived(move closed, purpose, .Executable, cc_path, cache_objs_dir, receipts, h.identity.emitter, host_cache, host_cache_access, sources, .Off, false, Map.new(), sanitizer, blood.drive_core.BuildKnobs {}, Option<str>.None, move staged_archive)?
+        blood.emit.emit_with_sources_for_build_archived(move closed, purpose, .Executable, cc_path, cache_objs_dir, receipts, h.identity.emitter, host_cache, host_cache_access, sources, .Off, false, Map.new(), [], sanitizer, blood.drive_core.BuildKnobs {}, Option<str>.None, move staged_archive)?
     } catch {
         why => fail blood.emit.emit_fault_to_fault(why, t.name)
     }
@@ -607,21 +692,11 @@ fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed: bloo
     }
     if result.compiled > 0 || obj_reused > 0 { blood.drive_core.record_reuse(mut prof, stage, obj_reused, result.compiled) }
     let _ = blood.drive_core.advance_excluding(mut prof, mut phase, .Link, result.cc_ns)
-    let parsed_target = try { blood.drive_core.Target.parse_or_host(t.target)? } catch {
-        blood.drive_core.TargetInvalid.Unrecognized { text } => fail blood.drive_core.build_fault_word(.Lower, t.name, blood.drive_core.unrecognized_target_message(text), .Emit)
-    }
     let n_objs = link_objs.len()
     let link = blood.drive_core.LinkPlan { objects: link_objs, out_path: bin.clone(), purpose, target: parsed_target, kind: .Executable, keep_syms: false }
     let profiling = k2_wants_slow_items(prof)
     let link_start: u64 = if profiling { blood.drive_core.clock_now_ns() } else { 0u64 }
-    try { let _ = blood.emit.link_package(link, native, link_objs_dir, cc_path, cc, mut disk)? } catch {
-        blood.drive_core.LinkFault.Spawn { at, path } => fail blood.emit.link_fault_to_fault(.Spawn { at, path })
-        blood.drive_core.LinkFault.Cc { at, exit, stderr } => fail blood.emit.link_fault_to_fault(.Cc { at, exit, stderr })
-        blood.emit.NativeFault.Spawn { at, path } => fail blood.emit.native_fault_to_fault(.Spawn { at, path })
-        blood.emit.NativeFault.Cc { at, exit, stderr } => fail blood.emit.native_fault_to_fault(.Cc { at, exit, stderr })
-        blood.emit.NativeFault.Io { op, code, path } => fail blood.emit.native_fault_to_fault(.Io { op, code, path })
-        _ => fail blood.drive_core.build_fault_word(.Lower, t.name, "cannot link native test", .Emit)
-    }
+    let _ = blood.emit.link_native_test_package(link, native, link_objs_dir, cc_path, cc, mut disk, t.name)?
     if profiling {
         let link_ns = blood.drive_core.profile_since_ns(link_start, blood.drive_core.clock_now_ns())
         let a0 = std.perf.heap_allocs()
@@ -714,7 +789,7 @@ fn k2_profile_batch_row(mut h: K2TestHost, mut prof: blood.drive_core.RunProfile
 }
 
 fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pin: blood_core.PublishFence, mut h: K2TestHost, cold: bool, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, path: str, move exec: K2Exec, move t: blood.runner.SelectedTest, cut: Option<str>, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan) -> blood.runner.TestObservation needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
-    if !k2_live(owner, pin) { fail HostRefusal { text: "superseded before execution" } }
+    if !k2_live(owner, pin) { fail HostRefusal { text: K2_SUPERSEDED_EXEC_MSG } }
     let (closed, validated, bundle_sources) = match move exec {
         .Image(done, native, validated) => {
             if t.target != blood.drive_core.host_target_triple() { fail HostRefusal { text: "cannot run a foreign native test" } }
@@ -770,7 +845,7 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
             f => fail HostRefusal { text: blood.diag.render_fault(f, .Compact) }
         }
     }
-    if !k2_live(owner, pin) { fail HostRefusal { text: "superseded before native dispatch" } }
+    if !k2_live(owner, pin) { fail HostRefusal { text: K2_SUPERSEDED_NATIVE_MSG } }
     let _ = blood.drive_core.advance_span(mut prof, mut phase, .TestRun)
     let t0 = k2_obs_start(h, prof)
     let o = blood.runner.observe_selected_native(t, h.policy, validated, blood.runner.NativeExec.Binary(bin))

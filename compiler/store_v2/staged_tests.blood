@@ -50,7 +50,7 @@ priv fn staged_test_load_fault(mut s: Session, staged_dir: str) -> Option<DiskFa
     }
 }
 
-priv fn staged_test_clear_fault(staged_dir: str, expected: Option<blood_core.PublishFence>, mut cuts: Cuts) -> Option<DiskFault> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn staged_test_clear_fault(staged_dir: str, expected: Option<Anchor>, mut cuts: Cuts) -> Option<DiskFault> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     try {
         let _ = clear_staged(staged_dir, expected, mut cuts)?
         .None
@@ -84,7 +84,7 @@ priv fn staged_test_load_io_kind(mut s: Session, staged_dir: str) -> Option<std.
     }
 }
 
-priv fn staged_test_clear_io_kind(staged_dir: str, expected: Option<blood_core.PublishFence>, mut cuts: Cuts) -> Option<std.sys.IoKind> needs { std.sys.Fs, std.sys.Process } fails { DiskFault } {
+priv fn staged_test_clear_io_kind(staged_dir: str, expected: Option<Anchor>, mut cuts: Cuts) -> Option<std.sys.IoKind> needs { std.sys.Fs, std.sys.Process } fails { DiskFault } {
     try {
         let _ = clear_staged(staged_dir, expected, mut cuts)?
         .None
@@ -194,10 +194,11 @@ test "staged sidecar round-trips delta without touching HEAD and publishes clean
             assert !after.load_staged(staged)?
             assert after.owner() == want_fence
 
-            // Conditional clear ignores a mismatched fence and removes on the matching one.
-            assert !clear_staged(staged, .Some(want_fence), mut cuts)?
+            // Conditional clear ignores a mismatched anchor and removes on the matching one.
+            assert s1.anchor() == accepted_anchor && after.anchor() != accepted_anchor
+            assert !clear_staged(staged, .Some(after.anchor()), mut cuts)?
             assert lstat_if_present(staged_path(staged, STAGED_META))? is .Some(_)
-            assert clear_staged(staged, .Some(accepted_fence), mut cuts)?
+            assert clear_staged(staged, .Some(accepted_anchor), mut cuts)?
             assert lstat_if_present(staged_path(staged, STAGED_META))? is .None
             assert lstat_if_present(staged_path(staged, STAGED_OBJECTS_0))? is .None
             assert lstat_if_present(staged_path(staged, STAGED_OBJECTS_1))? is .None
@@ -339,8 +340,17 @@ test "staged sidecar enforces path isolation, superseded checks, released heap, 
             let comp = recover(dir)?
             comp.compact(mut cuts)?
             let post_comp = recover_tip(dir)?
-            assert post_comp.owner() == s1.owner() && post_comp.anchor != s1.anchor
+            assert post_comp.owner() == s1.owner() && post_comp.anchor() != s1.anchor()
             assert !post_comp.load_staged(staged)?
+
+            // A stale pre-compaction caller sharing the same PublishFence must not clear a post-compaction sidecar.
+            let .Ok(v3_post) = post_comp.prepare(v2, [k2_create(4, "post_win", b"pw", [])])? else { fail damaged() }
+            assert post_comp.save_staged(staged, mut cuts)?
+            assert !clear_staged(staged, .Some(s1.anchor()), mut cuts)?
+            let post_reader = recover_tip(dir)?
+            assert post_reader.load_staged(staged)? && post_reader.current() == v3_post
+            assert clear_staged(staged, .Some(post_comp.anchor()), mut cuts)?
+            assert lstat_if_present(staged_path(staged, STAGED_META))? is .None
 
             // Released heap fails Corrupt on both save and load.
             let rel = recover(dir)?
@@ -524,7 +534,7 @@ test "staged sidecar rejects tampered objects, duplicate revisions, bad counts, 
             std.sys.Fs.write_durable(meta_path, bad_meta.view_of(), .Ordered)?
             let r5 = recover_tip(dir)?
             assert staged_test_load_fault(mut r5, staged)? == .Some(.Corrupt)
-            assert staged_test_clear_fault(staged, .Some(s.owner()), mut cuts)? == .Some(.Corrupt)
+            assert staged_test_clear_fault(staged, .Some(s.anchor()), mut cuts)? == .Some(.Corrupt)
             assert clear_staged(staged, .None, mut cuts)?
             assert lstat_if_present(meta_path)? is .None && lstat_if_present(obj_path)? is .None
 
@@ -928,7 +938,97 @@ test "staged sidecar enforces real SystemFs symlink isolation and overwrite dura
         assert lstat_if_present(staged_path(real_staged, STAGED_OBJECTS_1))? is .None
         let rr = recover_tip(real_dir)?
         assert rr.load_staged(real_staged)? && rr.current() == rv2
+
+        // Private POSIX creation modes: `0o700` for newly created `staged_dir` and `0o600` for sidecar files (masked by umask).
+        let ref_dir = "$root/ref-0700"
+        let ref_file = "$root/ref-0600"
+        std.sys.Fs.create_dir_mode(ref_dir, 448u32)?
+        let rfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(ref_file), .CreateNew, 384u32)?
+        std.sys.close_quiet(move rfd)
+        let want_dir_mode = std.sys.stat_mode(std.os.lstat(ref_dir)?) & 511u16
+        let want_file_mode = std.sys.stat_mode(std.os.lstat(ref_file)?) & 511u16
+        let mode_staged = "$root/staged-mode"
+        assert rw.save_staged(mode_staged, mut cuts)?
+        let got_dir_mode = std.sys.stat_mode(std.os.lstat(mode_staged)?) & 511u16
+        assert got_dir_mode == want_dir_mode && (got_dir_mode & 63u16) == 0u16
+        for name in [STAGED_LOCK, STAGED_OBJECTS_0, STAGED_META] {
+            let got = std.sys.stat_mode(std.os.lstat(staged_path(mode_staged, name))?) & 511u16
+            assert got == want_file_mode && (got & 63u16) == 0u16
+        }
     }
+}
+
+priv struct StagedFsLog {
+    mode_mkdirs: Vec<(str, u32)> = []
+    plain_creates: Vec<str> = []
+    mode_opens: Vec<(str, u32)> = []
+    sync_dirs: Vec<str> = []
+}
+
+priv layer StagedFsSpy(log: std.sync.Shared<std.sync.Mutex<StagedFsLog>>): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<StagedFsLog, ()>(log, |mut l: StagedFsLog| { l.mode_mkdirs.push((path.clone(), mode)) })
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .CreateNew | .ReadWriteCreateNoFollow {
+            std.sync.Shared.with_mutex<StagedFsLog, ()>(log, |mut l: StagedFsLog| { l.plain_creates.push(path.clone()) })
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .CreateNew | .ReadWriteCreateNoFollow {
+            std.sync.Shared.with_mutex<StagedFsLog, ()>(log, |mut l: StagedFsLog| { l.mode_opens.push((path.display_safe(), mode)) })
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<StagedFsLog, ()>(log, |mut l: StagedFsLog| { l.sync_dirs.push(dir.display_safe()) })
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn staged_spy_take_syncs(log: std.sync.Shared<std.sync.Mutex<StagedFsLog>>) -> Vec<str> {
+    let out: Vec<str> = []
+    std.sync.Shared.with_mutex<StagedFsLog, ()>(log, |mut l: StagedFsLog| {
+        out = std.mem.replace<Vec<str>>(mut l.sync_dirs, [])
+    })
+    out
+}
+
+priv fn staged_test_pre_admit_fault(s: Session, root: blood_core.ContentDigest, bindings: Option<blood_core.ContentDigest>, kind: ScrubKind, routed: u64, mut probe: Forest) -> (Option<DiskFault>, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let obj_fd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move obj_fd)
+    let bfd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move bfd)
+    let blocks = Map.new<blood_core.ContentDigest, Vec<Locator>>()
+    let directory = Directory { pages: [] }
+    let b_idx: Option<BackingIndex> = .None
+    let b_full = false
+    let reads = Reads {}
+    let fault: Option<DiskFault> = try {
+        staged_pre_admit_leaf(s, root, bindings, kind, routed, mut probe, mut obj_fd, mut bfd, mut blocks, mut directory, mut b_idx, mut b_full, mut reads)?
+        .None
+    } catch {
+        DiskFault.Corrupt => .Some(.Corrupt)
+        DiskFault.Superseded => .Some(.Superseded)
+        DiskFault.Interrupted => .Some(.Interrupted)
+        DiskFault.Limit => .Some(.Limit)
+        DiskFault.Unavailable => .Some(.Unavailable)
+        _ => ?
+    }
+    (fault, obj_fd is .Some(_))
+}
+
+priv fn staged_test_probe_pre_admit(s: Session, root: blood_core.ContentDigest, bindings: Option<blood_core.ContentDigest>, kind: ScrubKind, routed: u64) -> Forest needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, Demand } {
+    let probe = Forest.new()
+    let (fault, _) = staged_test_pre_admit_fault(s, root, bindings, kind, routed, mut probe)?
+    if fault is .Some(f) { fail f }
+    // A single `scrub_map` pass must succeed with zero `Demand` restarts after pre-admission.
+    let seen: Set<ScrubKey> = []
+    scrub_map(probe, root, bindings, kind, 0u64, routed, mut seen)?
+    probe
 }
 
 test "staged sidecar rejects zero blob digest and lowered issued high-water, allows dotdot sibling, and syncs parent on retry" {
@@ -1040,6 +1140,227 @@ test "staged sidecar rejects zero blob digest and lowered issued high-water, all
             let rz = recover(z_dir)?
             assert staged_test_load_fault(mut rz, z_staged)? == .Some(.Corrupt)
             assert rz.current() == genesis()
+        }
+    }
+}
+
+test "staged sidecar enforces private modes, parent sync on retry, zero-object clear sync, damaged std_prefix, disabled backing.idx, and single-pass leaf pre-admit" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let dir = "/st-hard-k2"
+            initialize(dir, 61, "main", mut cuts)?
+            let s = recover(dir)?
+            let .Ok(v1) = s.prepare(s.current(), [k2_create(0, "base", b"b0", [])])? else { fail damaged() }
+            s.publish(mut cuts)?
+            let .Ok(v2) = s.prepare(v1, [k2_create(1, "edit", b"b1", [])])? else { fail damaged() }
+
+            // 1. Exact 0o700 / 0o600 creation modes (even independent of host umask) and parent-dir sync on retry.
+            let spy = std.sync.Shared.new_mutex<StagedFsLog>(StagedFsLog {})
+            defer std.sync.Shared.release_mutex<StagedFsLog>(move spy)
+            provide { StagedFsSpy(spy) } {
+                let fresh = "/st-hard-fresh"
+                assert s.save_staged(fresh, mut cuts)?
+                let mkdir_n = 0u64
+                let plain_cr = 0u64
+                let saw_dir = false
+                let saw_lock = false
+                let saw_obj_tmp = false
+                let saw_meta_tmp = false
+                std.sync.Shared.with_mutex<StagedFsLog, ()>(spy, |mut l: StagedFsLog| {
+                    mkdir_n = l.mode_mkdirs.len()
+                    plain_cr = l.plain_creates.len()
+                    for (p, m) in l.mode_mkdirs {
+                        assert m == STAGED_DIR_MODE
+                        if p == fresh { saw_dir = true }
+                    }
+                    for (p, m) in l.mode_opens {
+                        assert m == STAGED_FILE_MODE
+                        if p == staged_path(fresh, STAGED_LOCK) { saw_lock = true }
+                        if p.contains(STAGED_OBJECTS_0) { saw_obj_tmp = true }
+                        if p.contains(STAGED_META) { saw_meta_tmp = true }
+                    }
+                })
+                assert mkdir_n == 1u64 && plain_cr == 0u64 && saw_dir && saw_lock && saw_obj_tmp && saw_meta_tmp
+
+                let parent = "/st-hard-parent"
+                let retry_dir = "$parent/empty-retry"
+                std.sys.Fs.create_dir_mode(parent, STAGED_DIR_MODE)?
+                std.sys.Fs.create_dir_mode(retry_dir, STAGED_DIR_MODE)?
+                let _ = staged_spy_take_syncs(spy)
+                let bar = Cuts { stop: 1u64 }
+                assert staged_test_save_fault(s, retry_dir, mut bar)? == .Some(.Interrupted)
+                let syncs = staged_spy_take_syncs(spy)
+                assert syncs.len() == 1u64 && syncs[0] == parent
+                assert lstat_if_present(staged_path(retry_dir, STAGED_OBJECTS_0))? is .None
+                assert lstat_if_present(staged_path(retry_dir, STAGED_META))? is .None
+                assert s.save_staged(retry_dir, mut cuts)?
+
+                // 2. Zero-object sidecar whose `staged.meta` was unlinked before crash still syncs `zdir` on retry clear.
+                let sz = recover(dir)?
+                sz.checkout(genesis())?
+                let zdir = "/st-hard-zero-clr"
+                assert sz.save_staged(zdir, mut cuts)?
+                assert lstat_if_present(staged_path(zdir, STAGED_OBJECTS_0))? is .None
+                assert lstat_if_present(staged_path(zdir, STAGED_OBJECTS_1))? is .None
+                std.sys.Fs.remove(staged_path(zdir, STAGED_META))?
+                let _ = staged_spy_take_syncs(spy)
+                assert !clear_staged(zdir, .Some(sz.anchor()), mut cuts)?
+                assert staged_spy_take_syncs(spy).len() == 0u64
+                assert !clear_staged(zdir, .None, mut cuts)?
+                let zsyncs = staged_spy_take_syncs(spy)
+                assert zsyncs.len() == 1u64 && zsyncs[0] == zdir
+            }
+
+            // 3. `Demand { damaged: true }` from a corrupt resident `std_prefix` fails closed instead of falling through to `objects`.
+            let rd = recover_tip(dir)?
+            let zero = blood_core.ContentDigest.zero()
+            let bad_dir = StdDirectory { key: zero, writer: 0u64, tree: genesis(), pack: zero, catalog: zero, slots: [], parts: [] }
+            rd.store.pages.std_prefix = .Some(StdIndex { directory: bad_dir, path: "", stamp: dummy_stat() })
+            assert staged_test_load_fault(mut rd, "/st-hard-fresh")? == .Some(.Corrupt)
+            assert rd.current() == v1
+            rd.store.pages.std_prefix = .None
+            assert rd.load_staged("/st-hard-fresh")? && rd.current() == v2
+
+            // 4. `s.backing_index_disabled` skips a non-regular `backing.idx` while `!mounted()` and scans the pack directly.
+            let bdir = "/st-hard-bdis"
+            let bseal = blood_core.digest("test.seal", b"staged-bdis")
+            let (btip, _, _, _) = seed_three_lib_store(bdir, bseal)?
+            let bw = recover(bdir)?
+            let cat = bw.admit_catalog()?
+            assert cat.len() > 0u64
+            let .Ok(btip2) = bw.prepare(btip, [k2_update(cat[0].id, b"updated-backing-def")])? else { fail damaged() }
+            let bstaged = "/st-hard-bdis-staged"
+            assert bw.save_staged(bstaged, mut cuts)?
+            let _ = try std.sys.Fs.remove("$bdir/backing.idx")
+            std.sys.Fs.create_dir("$bdir/backing.idx")?
+            let br = recover_tip(bdir)?
+            assert !br.store.pages.mounted()
+            assert staged_test_load_fault(mut br, bstaged)? == .Some(.Corrupt)
+            br.backing_index_disabled = true
+            assert br.load_staged(bstaged)? && br.current() == btip2
+            assert !br.store.pages.mounted()
+
+            // 5. `staged_pre_admit_leaf` admits multi-row cold `.Definitions` and `.Assets` leaves so `scrub_map` needs 0 restarts.
+            let ldir = "/st-hard-leaf"
+            initialize(ldir, 67, "main", mut cuts)?
+            let lw = recover(ldir)?
+            let .Ok(lv1) = lw.prepare(lw.current(), [k2_create(0, "seed", b"s", [])])? else { fail damaged() }
+            let d_cells: Vec<Cell> = []
+            let b_cells: Vec<Cell> = []
+            let target_def_id = blood_core.DefId { hi: 1000u64, lo: 1u64 }
+            let target_route = route(blood_core.packed(target_def_id).view_of())
+            let found_defs: Vec<blood_core.DefId> = []
+            let cand: u64 = 1u64
+            while found_defs.len() < 4u64 && cand < 200000u64 {
+                let cid = blood_core.DefId { hi: 1000u64 + cand, lo: 1u64 }
+                if route(blood_core.packed(cid).view_of()) == target_route { found_defs.push(cid) }
+                cand += 1u64
+            }
+            assert found_defs.len() == 4u64
+            let cold_def_blobs: Vec<blood_core.ContentDigest> = []
+            for i in 0..4u64 {
+                let k = blood_core.packed(found_defs[i])
+                let body_h = lw.store.pages.stage(blood_core.packed(blood_core.DefContent { form: std.bytes.of_str("cold-def-$i"), slots: [] }))
+                cold_def_blobs.push(body_h)
+                d_cells.push(Cell { key: k.clone(), value: blood_core.packed(blood_core.ContentHash { blob: body_h }) })
+                b_cells.push(Cell { key: k, value: blood_core.packed(blood_core.DefName { pkg: "main", ns: "main", label: "cd$i" }) })
+            }
+            d_cells.sort_by(|a: Cell, b: Cell| -> std.Ordering { a.key.cmp(b.key) })
+            b_cells.sort_by(|a: Cell, b: Cell| -> std.Ordering { a.key.cmp(b.key) })
+            let d_root = lw.store.pages.stage(blood_core.packed(d_cells))
+            let b_root = lw.store.pages.stage(blood_core.packed(b_cells))
+
+            let a_route_target = route(blood_core.packed(blood_core.path_id(blood_core.WorkspacePath.parse("x/0.bin") ?? fail damaged())).view_of())
+            let found_paths: Vec<blood_core.WorkspacePath> = []
+            let ac: u64 = 0u64
+            while found_paths.len() < 4u64 && ac < 200000u64 {
+                let wp = blood_core.WorkspacePath.parse("x/$ac.bin") ?? fail damaged()
+                if route(blood_core.packed(blood_core.path_id(wp)).view_of()) == a_route_target { found_paths.push(wp) }
+                ac += 1u64
+            }
+            assert found_paths.len() == 4u64
+            let a_cells: Vec<Cell> = []
+            let cold_asset_blobs: Vec<blood_core.ContentDigest> = []
+            for i in 0..4u64 {
+                let spec = blood_core.AssetSpec { path: found_paths[i].clone(), kind: .Binary, mode: .Regular, stability: .Sealed }
+                let spec_h = lw.store.pages.stage(blood_core.packed(spec.clone()))
+                let blob_h = lw.store.pages.stage(std.bytes.of_str("cold-asset-$i"))
+                cold_asset_blobs.push(spec_h)
+                cold_asset_blobs.push(blob_h)
+                a_cells.push(Cell { key: blood_core.packed(blood_core.path_id(found_paths[i])), value: blood_core.packed(blood_core.AssetEntry { spec, blob: blob_h }) })
+            }
+            a_cells.sort_by(|a: Cell, b: Cell| -> std.Ordering { a.key.cmp(b.key) })
+            let a_root = lw.store.pages.stage(blood_core.packed(a_cells))
+            lw.publish(mut cuts)?
+            let _ = lv1
+            let lr = recover_tip(ldir)?
+            for h in cold_def_blobs { assert !lr.store.pages.has(h) }
+            for h in cold_asset_blobs { assert !lr.store.pages.has(h) }
+            let dp = staged_test_probe_pre_admit(lr, d_root, .Some(b_root), .Definitions, target_route)?
+            for h in cold_def_blobs { assert dp.has(h) }
+            let ap = staged_test_probe_pre_admit(lr, a_root, .None, .Assets, a_route_target)?
+            for h in cold_asset_blobs { assert ap.has(h) }
+        }
+    }
+}
+
+test "staged_pre_admit_leaf rejects malformed DefContent at row 0 before probing cold row 1" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let dir = "/st-malformed-row0"
+            initialize(dir, 71, "main", mut cuts)?
+            let w = recover(dir)?
+            let .Ok(_) = w.prepare(w.current(), [k2_create(0, "seed", b"s", [])])? else { fail damaged() }
+            let target_route = route(blood_core.packed(blood_core.DefId { hi: 2000u64, lo: 1u64 }).view_of())
+            let found: Vec<blood_core.DefId> = []
+            let cand: u64 = 1u64
+            while found.len() < 2u64 && cand < 200000u64 {
+                let cid = blood_core.DefId { hi: 2000u64 + cand, lo: 1u64 }
+                if route(blood_core.packed(cid).view_of()) == target_route { found.push(cid) }
+                cand += 1u64
+            }
+            assert found.len() == 2u64
+            let pa = blood_core.packed(found[0])
+            let pb = blood_core.packed(found[1])
+            let (k0, k1) = if pa.cmp(pb) is .Less { (pa, pb) } else { (pb, pa) }
+
+            let bad_bytes: Vec<u8> = [0xffu8, 0xffu8, 0xffu8]
+            let bad_h = w.store.pages.stage(move bad_bytes)
+            let cold_h = w.store.pages.stage(blood_core.packed(blood_core.DefContent { form: std.bytes.of_str("row1-ok"), slots: [] }))
+            let d_cells: Vec<Cell> = [
+                Cell { key: k0.clone(), value: blood_core.packed(blood_core.ContentHash { blob: bad_h }) },
+                Cell { key: k1.clone(), value: blood_core.packed(blood_core.ContentHash { blob: cold_h }) },
+            ]
+            let b_cells: Vec<Cell> = [
+                Cell { key: k0.clone(), value: blood_core.packed(blood_core.DefName { pkg: "main", ns: "main", label: "bad0" }) },
+                Cell { key: k1.clone(), value: blood_core.packed(blood_core.DefName { pkg: "main", ns: "main", label: "ok1" }) },
+            ]
+            let d_root = w.store.pages.stage(blood_core.packed(d_cells))
+            let b_root = w.store.pages.stage(blood_core.packed(b_cells))
+            w.publish(mut cuts)?
+
+            // 1. Both blobs cold: row 0 fails DiskFault.Corrupt without admitting cold row 1.
+            let r = recover_tip(dir)?
+            assert !r.store.pages.has(bad_h) && !r.store.pages.has(cold_h)
+            let probe = Forest.new()
+            let (fault, opened_obj) = staged_test_pre_admit_fault(r, d_root, .Some(b_root), .Definitions, target_route, mut probe)?
+            assert fault == .Some(.Corrupt) && opened_obj
+            assert probe.has(bad_h) && !probe.has(cold_h)
+
+            // 2. With `d_root`, `b_root`, and `bad_h` already in `probe` and `objects` intact,
+            //    row 0 fails DiskFault.Corrupt before opening `objects` or admitting row 1.
+            let (fault2, opened_obj2) = staged_test_pre_admit_fault(r, d_root, .Some(b_root), .Definitions, target_route, mut probe)?
+            assert fault2 == .Some(.Corrupt) && !opened_obj2 && !probe.has(cold_h)
+
+            // 3. With a stale format (no `objects` file for incarnation 999, so `read_part` would
+            //    return `DiskFault.Superseded` if called), row 0 still fails `DiskFault.Corrupt`
+            //    before probing row 1.
+            let r_stale = r
+            r_stale.anchor.format = BASE_FORMAT + 999u64
+            let (fault3, opened_obj3) = staged_test_pre_admit_fault(r_stale, d_root, .Some(b_root), .Definitions, target_route, mut probe)?
+            assert fault3 == .Some(.Corrupt) && !opened_obj3 && !probe.has(cold_h)
         }
     }
 }

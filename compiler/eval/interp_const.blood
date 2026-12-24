@@ -81,14 +81,15 @@ priv fn baked_feed(mut stack: Vec<BakedFrame>, move v: Val, span: u64) {
 /// Materializes a non-recursive, side-effect-free baked leaf without touching `h` or `seen`.
 /// Leaf `BirConstNode`s are self-describing and intentionally skip `m.types` (unlike `Tuple`,
 /// `Array`, `Struct`, and `Enum` in `eval_baked_at`). String leaves are billed against `clk`
-/// before cloning.
+/// before cloning and set `str_billed` only when a non-empty charge is committed.
 @inline
-priv fn eval_baked_leaf(node: compiler.BirConstNode, mut clk: EvalClock) -> Option<Val> fails { Gap } {
+priv fn eval_baked_leaf(node: compiler.BirConstNode, mut clk: EvalClock, mut str_billed: bool) -> Option<Val> fails { Gap } {
     match node {
         compiler.BirConstNode.Unit => .Some(Val.Unit)
         compiler.BirConstNode.Bool { value } => .Some(Val.Bool { b: value })
         compiler.BirConstNode.Str { value } => {
             baked_bill(mut clk, value.len)?
+            if value.len > 0u64 { str_billed = true }
             .Some(Val.Str { s: value.clone() })
         }
         compiler.BirConstNode.Scalar { scalar, bits } => .Some(scalar_literal(compiler.BirLiteral.Scalar { scalar, bits }))
@@ -104,18 +105,117 @@ priv fn eval_baked_leaf(node: compiler.BirConstNode, mut clk: EvalClock) -> Opti
 /// `EVAL_BAKED_MAX_DEPTH`.
 priv fn eval_baked_billed(m: compiler.BirModule, id: u32, ty: u32, mut h: Heap, mut clk: EvalClock) -> Val fails { Gap } {
     if id.to_u64() >= m.baked.len() { fail Gap { what: "baked node $id" } }
-    if eval_baked_leaf(m.baked[id.to_u64()], mut clk)? is .Some(v) { return v }
+    let str_billed: bool = false
+    if eval_baked_leaf(m.baked[id.to_u64()], mut clk, mut str_billed)? is .Some(v) { return v }
     let seen: Map<u64, (Val, u64)> = Map.new<u64, (Val, u64)>()
-    eval_baked_at(m, id, ty, 0, mut h, mut seen, mut clk)?.0
+    eval_baked_at_impl(m, id, ty, 0, mut h, mut seen, mut clk, true)?.0
+}
+
+priv fn baked_visit(mut visits: u64, cost: u64) fails { Gap } {
+    if cost > EVAL_PLAN_VISIT_LIMIT || visits > EVAL_PLAN_VISIT_LIMIT - cost { fail Gap { what: "baked nominal visit limit" } }
+    visits = visits + cost
+}
+
+/// State of one baked nominal row index: not scanned yet, scanned once, or fully indexed.
+@derive(Copy)
+priv enum BakedTableState { Empty, Scanned, Indexed }
+
+/// Scans linearly on first lookup with zero allocation so single-node cap failures do not
+/// allocate, then builds the index on the second lookup without double-charging visits.
+priv struct BakedLookup {
+    struct_state: BakedTableState = BakedTableState.Empty,
+    struct_rows: Map<u32, u64> = Map.new<u32, u64>(),
+    enum_state: BakedTableState = BakedTableState.Empty,
+    enum_rows: Map<u32, u64> = Map.new<u32, u64>(),
+    first_variant_def: Option<u32> = Option<u32>.None,
+    enum_variants: Map<u32, Map<str, u64>> = Map.new<u32, Map<str, u64>>(),
+    visits: u64 = 0u64,
+}
+
+/// First row index of struct `def`: linear scan on the first lookup, then one cached index table.
+priv fn baked_struct_row(m: compiler.BirModule, def: u32, mut lk: BakedLookup) -> Option<u64> fails { Gap } {
+    match lk.struct_state {
+        BakedTableState.Empty => {
+            baked_visit(mut lk.visits, m.structs.len())?
+            lk.struct_state = BakedTableState.Scanned
+            let row: Option<u64> = for i in 0..m.structs.len() {
+                if m.structs[i].def == def { break Option<u64>.Some(i) }
+            } else { Option<u64>.None }
+            row
+        }
+        BakedTableState.Scanned => {
+            for i in 0..m.structs.len() {
+                let d = m.structs[i].def
+                if !lk.struct_rows.contains(d) { lk.struct_rows.insert(d, i) }
+            }
+            lk.struct_state = BakedTableState.Indexed
+            lk.struct_rows.get_cloned(def)
+        }
+        BakedTableState.Indexed => lk.struct_rows.get_cloned(def),
+    }
+}
+
+/// First row index of enum `def`: linear scan on the first lookup, then one cached index table.
+priv fn baked_enum_row(m: compiler.BirModule, def: u32, mut lk: BakedLookup) -> Option<u64> fails { Gap } {
+    match lk.enum_state {
+        BakedTableState.Empty => {
+            baked_visit(mut lk.visits, m.enums.len())?
+            lk.enum_state = BakedTableState.Scanned
+            let row: Option<u64> = for i in 0..m.enums.len() {
+                if m.enums[i].def == def { break Option<u64>.Some(i) }
+            } else { Option<u64>.None }
+            row
+        }
+        BakedTableState.Scanned => {
+            for i in 0..m.enums.len() {
+                let d = m.enums[i].def
+                if !lk.enum_rows.contains(d) { lk.enum_rows.insert(d, i) }
+            }
+            lk.enum_state = BakedTableState.Indexed
+            lk.enum_rows.get_cloned(def)
+        }
+        BakedTableState.Indexed => lk.enum_rows.get_cloned(def),
+    }
+}
+
+/// First-match variant index in enum row `k`: the first enum scans linearly with zero
+/// allocation, and later index builds charge each enum's variant scan once.
+priv fn baked_variant_row(m: compiler.BirModule, def: u32, k: u64, variant: str, mut lk: BakedLookup) -> u64 fails { Gap } {
+    let vs = m.enums[k].variants
+    if lk.first_variant_def is Option.None && lk.enum_variants.len() == 0u64 {
+        baked_visit(mut lk.visits, vs.len())?
+        lk.first_variant_def = Option<u32>.Some(def)
+        let found: u64 = for j in 0..vs.len() {
+            if vs[j].name == variant { break j }
+        } else { fail Gap { what: "baked variant $variant" } }
+        return found
+    }
+    if lk.enum_variants.index_of_opt(def) is Option.None {
+        let already_scanned: bool = match lk.first_variant_def {
+            Option.Some(fd) => fd == def,
+            Option.None => false,
+        }
+        if !already_scanned { baked_visit(mut lk.visits, vs.len())? }
+        let by_name: Map<str, u64> = if vs.len() > 0u64 { Map.with_capacity<str, u64>(vs.len()) } else { Map.new<str, u64>() }
+        for j in 0..vs.len() {
+            let name = vs[j].name
+            if !by_name.contains_str(name) { by_name.insert(name.clone(), j) }
+        }
+        lk.enum_variants.insert(def, move by_name)
+    }
+    if lk.enum_variants.get_view(def) is Option.Some(by_name) {
+        if by_name.get_cloned_str(variant) is Option.Some(j) { return j }
+    }
+    fail Gap { what: "baked variant $variant" }
 }
 
 /// Opens baked node `id` at type `ty` and depth `depth`: returns a leaf, a validated memo
 /// hit, or an inlined SIMD record immediately; otherwise validates and bills the node and pushes
 /// one worklist frame. `visiting` rejects a node that names itself while still open.
-priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: Heap, mut seen: Map<u64, (Val, u64)>, mut visiting: Set<u64>, mut clk: EvalClock, mut stack: Vec<BakedFrame>) -> Option<(Val, u64)> fails { Gap } {
+priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: Heap, mut seen: Map<u64, (Val, u64)>, mut seen_added: Vec<u64>, mut visiting: Set<u64>, mut lk: BakedLookup, mut str_billed: bool, mut clk: EvalClock, mut stack: Vec<BakedFrame>) -> Option<(Val, u64)> fails { Gap } {
     if depth >= EVAL_BAKED_MAX_DEPTH { fail Gap { what: "baked constant recursion limit" } }
     if id.to_u64() >= m.baked.len() { fail Gap { what: "baked node $id" } }
-    if eval_baked_leaf(m.baked[id.to_u64()], mut clk)? is .Some(v) { return Option<(Val, u64)>.Some((v, 0u64)) }
+    if eval_baked_leaf(m.baked[id.to_u64()], mut clk, mut str_billed)? is .Some(v) { return Option<(Val, u64)>.Some((v, 0u64)) }
     let key = baked_seen_key(id, ty)
     if visiting.contains(key) { fail Gap { what: "baked constant cycle recursion limit" } }
     if seen.get_cloned(key) is .Some((value, span)) {
@@ -159,6 +259,7 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
                     }
                     let v = heap_put_move(mut h, move Cell.Record { fields: values })
                     let span: u64 = if n > 0u64 { 1u64 } else { 0u64 }
+                    if !seen.contains(key) { seen_added.push(key) }
                     seen.insert(key, (v.clone(), span))
                     Option<(Val, u64)>.Some((v, span))
                 }
@@ -186,14 +287,18 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
                         let bytes: Vec<u8> = Vec.with_capacity(n)
                         for item in items {
                             if item.to_u64() >= m.baked.len() { fail Gap { what: "baked node $item" } }
-                            let bval: Val = match eval_baked_leaf(m.baked[item.to_u64()], mut clk)? {
-                                Option.Some(value) => value
-                                Option.None => fail Gap { what: "baked byte item" }
+                            match m.baked[item.to_u64()] {
+                                compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U8, bits } => {
+                                    if bits > 255u64 { fail Gap { what: "expected u8 scalar" } }
+                                    bytes.push(bits.to_u8())
+                                }
+                                compiler.BirConstNode.Scalar { .. } => fail Gap { what: "expected u8 scalar" },
+                                _ => fail Gap { what: "baked byte item" },
                             }
-                            bytes.push(seq_byte(bval)?)
                         }
                         let v = heap_put_move(mut h, move Cell.Bytes { bytes })
                         let span: u64 = if n > 0u64 { 1u64 } else { 0u64 }
+                        if !seen.contains(key) { seen_added.push(key) }
                         seen.insert(key, (v.clone(), span))
                         Option<(Val, u64)>.Some((v, span))
                     } else {
@@ -215,8 +320,9 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
             if ty.to_u64() >= m.types.len() { fail Gap { what: "baked struct type $ty out of bounds" } }
             let compiler.BirTypeNode.Struct { def: td } = m.types[ty.to_u64()] else { fail Gap { what: "baked struct type" } }
             if td != def { fail Gap { what: "baked struct def mismatch" } }
-            let k = compiler.struct_at(m, def) ?? fail Gap { what: "baked struct $def" }
-            let s = m.structs[k.to_u64()]
+            let row_opt = baked_struct_row(m, def, mut lk)?
+            let Option.Some(k) = row_opt else { fail Gap { what: "baked struct $def" } }
+            let s = m.structs[k]
             if s.repr is compiler.BirRepr.Union { fail Gap { what: "baked union struct $def" } }
             if s.interior_mut { fail Gap { what: "baked interior_mut struct $def" } }
             let children = baked_fields_children(s.fields, fields, depth, mut clk)?
@@ -229,9 +335,10 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
             if ty.to_u64() >= m.types.len() { fail Gap { what: "baked enum type $ty out of bounds" } }
             let compiler.BirTypeNode.Enum { def: td } = m.types[ty.to_u64()] else { fail Gap { what: "baked enum type" } }
             if td != def { fail Gap { what: "baked enum def mismatch" } }
-            let k = compiler.enum_at(m, def) ?? fail Gap { what: "baked enum $def" }
-            let vs = m.enums[k.to_u64()].variants
-            let idx: u64 = for j in 0..vs.len() { if vs[j].name == variant { break j } } else { fail Gap { what: "baked variant $variant" } }
+            let row_opt = baked_enum_row(m, def, mut lk)?
+            let Option.Some(k) = row_opt else { fail Gap { what: "baked enum $def" } }
+            let idx = baked_variant_row(m, def, k, variant, mut lk)?
+            let vs = m.enums[k].variants
             let children = baked_fields_children(vs[idx].fields, fields, depth, mut clk)?
             let nchildren = children.len()
             let _ = visiting.insert(key)
@@ -243,10 +350,39 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
 }
 
 /// Baked node `id` at type `ty` materialized by an explicit worklist, with no host recursion.
+/// A failure always rolls back newly built cells and clock charges.
 priv fn eval_baked_at(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: Heap, mut seen: Map<u64, (Val, u64)>, mut clk: EvalClock) -> (Val, u64) fails { Gap } {
+    eval_baked_at_impl(m, id, ty, depth, mut h, mut seen, mut clk, false)?
+}
+
+/// Shared materializer body. `eval_baked_at` restores the clock on every failure and rolls
+/// back every key it newly inserted into caller-owned `seen`; the `eval_baked_billed` caller
+/// opts into `keep_str_billing`, which skips `eval_clock_restore` when a non-empty string leaf
+/// was billed (keeping charges accumulated since `cmk`, as existing scalar tests require),
+/// tracked explicitly rather than inferred from heap or error-message shape.
+priv fn eval_baked_at_impl(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: Heap, mut seen: Map<u64, (Val, u64)>, mut clk: EvalClock, keep_str_billing: bool) -> (Val, u64) fails { Gap } {
+    let hmk = heap_mark(h)
+    let cmk = eval_clock_mark(clk)
+    let str_billed: bool = false
+    let seen_added: Vec<u64> = []
+    try {
+        let out = eval_baked_at_inner(m, id, ty, depth, mut h, mut seen, mut seen_added, mut str_billed, mut clk)?
+        out
+    } catch {
+        Gap { what } => {
+            heap_rollback(mut h, hmk)
+            for k in seen_added { let _ = seen.remove(k) }
+            if !(keep_str_billing && str_billed) { eval_clock_restore(mut clk, cmk) }
+            fail Gap { what }
+        }
+    }
+}
+
+priv fn eval_baked_at_inner(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: Heap, mut seen: Map<u64, (Val, u64)>, mut seen_added: Vec<u64>, mut str_billed: bool, mut clk: EvalClock) -> (Val, u64) fails { Gap } {
     let stack: Vec<BakedFrame> = []
     let visiting: Set<u64> = Set.new<u64>()
-    let first = baked_enter(m, id, ty, depth, mut h, mut seen, mut visiting, mut clk, mut stack)?
+    let lk = BakedLookup {}
+    let first = baked_enter(m, id, ty, depth, mut h, mut seen, mut seen_added, mut visiting, mut lk, mut str_billed, mut clk, mut stack)?
     if first is Option.Some(res) { return res }
     while stack.len() > 0u64 {
         let top = stack.len() - 1u64
@@ -256,7 +392,7 @@ priv fn eval_baked_at(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h
             stack[top].idx = ci + 1u64
             let (cid, cty) = stack[top].children[ci]
             let cdepth = stack[top].child_depth
-            let res = baked_enter(m, cid, cty, cdepth, mut h, mut seen, mut visiting, mut clk, mut stack)?
+            let res = baked_enter(m, cid, cty, cdepth, mut h, mut seen, mut seen_added, mut visiting, mut lk, mut str_billed, mut clk, mut stack)?
             if res is Option.Some((cv, ch)) { baked_feed(mut stack, move cv, ch) }
         } else {
             let popped = stack.pop() ?? break
@@ -267,6 +403,7 @@ priv fn eval_baked_at(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h
                 BakedBuild.Enum { variant } => heap_put_move(mut h, move Cell.Enum { variant, fields: fvals })
             }
             let _ = visiting.remove(fkey)
+            if !seen.contains(fkey) { seen_added.push(fkey) }
             seen.insert(fkey, (v.clone(), fmax))
             if stack.len() > 0u64 {
                 baked_feed(mut stack, move v, fmax)

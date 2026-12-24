@@ -56,7 +56,7 @@ Inline images are skipped by scanning for a whitespace-delimited `EI`. If that b
 
 ## Built-in safety limits
 
-Font lookups charge the full dictionary size per search, up to 16,777,216 entries per extraction. Other default bounds live in `obj.blood`:
+Font lookups charge `max(1, len)` entries per dictionary search (1 for empty or non-dictionary objects) plus 1 per indirect-reference hop (including cached and dangling references), up to a combined budget of 16,777,216 charged entries and hops per extraction, and equal-length compared key bytes are capped separately at 67,108,864 bytes (64 MiB) per extraction. Other default bounds live in `obj.blood`:
 
 - `MAX_FILE_SIZE` (512 MiB), `MAX_PREALLOC` (16 MiB), `MAX_PAGES` (1,000,000)
 - `MAX_XREF_SIZE` (2,000,000), `MAX_XREF_CHAIN` (128)
@@ -64,5 +64,7 @@ Font lookups charge the full dictionary size per search, up to 16,777,216 entrie
 - `MAX_OBJSTM_SIZE` (64 MiB), `MAX_OBJSTM_N` (500,000), `MAX_TOTAL_OBJSTM_SLOTS` (2,000,000 cumulative)
 - `MAX_STREAM_DECODE` (128 MiB), `MAX_DEFLATE_BLOCKS` (1,000,000)
 - `MAX_DOC_TEXT_DECODE` (256 MiB cumulative), `MAX_DOC_TEXT_OUTPUT` (256 MiB cumulative); overridable via `extract_all_text_with_limits`
+- Text extraction caps live content-stream and `TJ` operands at 1,048,576 each, independently of output size
+- Object arenas cap objects and array/dict storage at 4,000,000 entries; one array or dictionary caps at 1,048,576 elements
 
 When splitting or merging, `append_doc_pages` pre-marks unselected pages, interior `/Pages` nodes, and the source `/Catalog` with a skip sentinel so cross-page references (such as `/Annots` `/Dest`) rewrite to `null` instead of pulling unselected pages into the output.

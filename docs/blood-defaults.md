@@ -7,14 +7,14 @@ What Blood picks when you don't say, what each choice costs, and how to change i
 
 | Area | Default | What it costs | Change it |
 |---|---|---|---|
-| [Maps](#maps) | A fast hash with no random seed | Someone who chooses the keys can make lookups slow | `std.SecureMap` |
+| [Maps](#maps) | Fast hash, no random seed | Chosen keys can make lookups slow | `std.SecureMap` |
 | [Memory](#memory) | Each thread keeps some freed memory | The process stays bigger after a burst | `BLOOD_RT_NOCACHE=1`, for debugging |
 | [CPU](#cpu) | AVX2 on x86-64, Apple M1 on a Mac | The program won't start on older CPUs | `BLOOD_CPU=generic` |
 | [macOS version](#macos-version) | 15.0 or newer | The program won't start on older systems | `MACOSX_DEPLOYMENT_TARGET=14.0` |
 | [Budgets](#budgets) | Compile-time code stops at 50 million steps or 1 million allocations | A long computation is refused | `@budget` |
-| [What a package may do](#what-a-package-may-do) | A package you fetch gets no access and can't call C | You grant access by hand | `Dep { caps, allow_ffi }`, `Grant` |
+| [What a package may do](#what-a-package-may-do) | Fetched packages get no access or C calls | Grant access by hand | `Dep { caps, allow_ffi }`, `Grant` |
 | [TLS](#tls) | TLS 1.3 only | No check for revoked certificates | Don't use it in production |
-| [Standard library](#the-prebuilt-standard-library) | A compiled copy ships with `blood` | None: it saves building `std` in each project | `BLOOD_STD_STORE` |
+| [Standard library](#the-prebuilt-standard-library) | Compiled copy ships with `blood` | None (skips rebuilding `std`) | `BLOOD_STD_STORE` |
 
 ## Maps
 
@@ -43,12 +43,12 @@ A thread keeps small blocks it frees and reuses them:
   idle.
 - **Larger blocks** go straight to the system allocator, and a thread gives everything back when it exits.
 
-Three switches help find memory bugs. The `BLOOD_RT_` prefix is part of the name.
+Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
 
 | Set | Effect |
 |---|---|
 | `BLOOD_RT_SCRUB=1` | Fills freed memory with `0xDD` and checks it before reuse |
-| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for ASan, `leaks` and Instruments |
+| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for `leaks` and Instruments; `--asan` implies it on Linux and macOS |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
 ## CPU
@@ -62,22 +62,24 @@ Three switches help find memory bugs. The `BLOOD_RT_` prefix is part of the name
 | iPhone and other Apple devices | Clang's default for the device |
 | WebAssembly | 128-bit SIMD, bulk memory, mutable globals, sign extension and saturating conversions |
 
-Set `BLOOD_CPU` to change it for a build:
+Override with `BLOOD_CPU`:
 
 - `BLOOD_CPU=generic` omits the optional CPU flag on every target, including `-msimd128` on WebAssembly
-  (keeping the four other base WebAssembly features above and lowering SIMD without `simd128`). Use
-  `BLOOD_CPU=no-simd128` to also pass `-mno-simd128` explicitly to LLVM.
-- `BLOOD_CPU=x86-64-v4` names another CPU; this one turns on AVX-512.
-- A value that starts with `-`, such as `-march=armv8-a+crypto`, goes to Clang as it is.
+  (keeping the other four features above; SIMD lowers without `simd128`). `BLOOD_CPU=no-simd128` also
+  passes `-mno-simd128` to LLVM.
+- `BLOOD_CPU=x86-64-v4` names another CPU (enables AVX-512).
+- Values starting with `-` (such as `-march=armv8-a+crypto`) pass straight to Clang.
 
-A build for a different architecture ignores `BLOOD_CPU`, except for `generic` and, on WebAssembly,
-features such as `no-simd128`.
+Cross-architecture builds ignore `BLOOD_CPU`, except `generic` and WebAssembly features like `no-simd128`.
 
-Some hashing and encryption code, such as SHA-256, AES-GCM and CRC-32, looks for the CPU's own instructions
-while the program runs and uses them if they're there.
+Some hashing and encryption code (such as SHA-256, AES-GCM and CRC-32) checks for CPU instructions at run
+time and uses them if present. On x86-64, `BLOOD_CPU=-mno-sha`, `-mno-aes` or `-mno-pclmul` (and
+`BLOOD_CPU=native` without SHA) drop the matching helpers and checks; because `-mno-*` replaces
+`-march=x86-64-v3`, `-mno-sha` picks scalar SHA-256, while `native` on an AVX2 CPU without SHA uses direct
+AVX2.
 
-`blood test` builds without optimization, and `blood test --release` with it. Both use the same CPU
-target, and neither reuses the other's results.
+`blood test` runs unoptimized and `blood test --release` optimized; both share the CPU target without
+reusing each other's results.
 
 ## macOS version
 
@@ -87,7 +89,7 @@ iOS and the other Apple systems ignore this variable.
 
 ## Budgets
 
-`@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)` limits a function or a test.
+`@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)` limits a `fn` or a `const` (`test` declarations do not take `@budget`).
 
 - **At compile time,** the defaults above apply without it. You can raise them to 500 million steps and
   10 million allocations.
@@ -95,8 +97,7 @@ iOS and the other Apple systems ignore this variable.
   `buffer_copy_budget_exceeded`. Only the paths that run are checked. Memory from
   `provide { std.mem.Arena }` doesn't count.
 
-A budget can keep a function from being inlined, so put it on a small test that calls your hot function,
-not on the function.
+A budget can block inlining; put it on a small private test wrapper `fn` instead of the hot function.
 
 ## What a package may do
 

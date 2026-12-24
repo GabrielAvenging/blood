@@ -193,7 +193,57 @@ priv fn dev_lower_program(mut uin: compiler.UnitInput, move sites: compiler.Nati
     dev_lower_program_deps(mut uin, move sites, mut rows, mut seen)?.0
 }
 
-priv fn dev_lower_program_deps(mut uin: compiler.UnitInput, move sites: compiler.NativeProgram, mut rows: Vec<compiler.EmitRow>, mut seen: Set<str>) -> (compiler.ObjImage, Vec<str>) fails { DevGap, compiler.BodyGap } {
+priv fn dev_leaf_owner(sites: compiler.NativeProgram, leaf: compiler.UnitLeaf, li: u64, leaf_owners: Vec<str>) -> str {
+    if li < leaf_owners.len() && leaf_owners[li] != "" { return leaf_owners[li].clone() }
+    if leaf.source is .Some(s) && s.name != "" { return s.name.clone() }
+    sites.owner.clone()
+}
+
+/// Replay accepted `InlineWitness` records in wave order, collecting the sorted dependency
+/// symbols and mapping every spliced callee block to its own [[compiler.NativeSite]] while keeping
+/// caller and continuation blocks bound to their parent.
+priv fn dev_apply_inline_sites(
+    mut sites: compiler.NativeProgram,
+    orig_nb: u64,
+    final_nb: u64,
+    witnesses: Vec<RewriteWitness>,
+    leaves: Vec<compiler.UnitLeaf>,
+    leaf_owners: Vec<str>,
+) -> Vec<str> fails { DevGap } {
+    let seen_syms = Set.new<str>()
+    let block_sites: Vec<u32> = if final_nb > orig_nb { Vec.filled(final_nb, 0) } else { [] }
+    let leaf_to_site: Vec<u32> = Vec.filled(leaves.len(), 0)
+    let any_site = false
+    for w in witnesses {
+        let .Inline(iw) = w else { continue }
+        let li = iw.leaf_idx.to_u64()
+        if li >= leaves.len() {
+            fail DevGap { reason: "out-of-range inline witness leaf index" }
+        }
+        let _ = seen_syms.insert_str_view(leaves[li].sym)
+        let eb = iw.entry_block.to_u64()
+        let cont = iw.cont_block.to_u64()
+        let cb = iw.call_block.to_u64()
+        if !(eb < cont && cont < block_sites.len() && cb < block_sites.len()) {
+            fail DevGap { reason: "out-of-range inline witness block index" }
+        }
+        let parent_site = block_sites[cb]
+        let sidx = leaf_to_site[li]
+        if sidx == 0 {
+            let lowner = dev_leaf_owner(sites, leaves[li], li, leaf_owners)
+            sites.inlined_sites.push(dev_native_site(lowner, leaves[li].source))
+            sidx = sites.inlined_sites.len().to_u32()
+            leaf_to_site[li] = sidx
+        }
+        for b in eb..cont { block_sites[b] = sidx }
+        block_sites[cont] = parent_site
+        any_site = true
+    }
+    if any_site { sites.block_sites = block_sites }
+    if seen_syms.len() > 0 { compiler.sorted_text(seen_syms.items_view()) } else { [] }
+}
+
+priv fn dev_lower_program_deps(mut uin: compiler.UnitInput, move sites: compiler.NativeProgram, mut rows: Vec<compiler.EmitRow>, mut seen: Set<str>, leaf_owners: Vec<str> = []) -> (compiler.ObjImage, Vec<str>) fails { DevGap, compiler.BodyGap } {
     let uncounted = compiler.unit_name_is_step_uncounted(uin.self_sym.unit_name)
     if uncounted && !uin.function.cold {
         fail compiler.BodyGap { reason: "a step-uncounted runtime boundary must be @cold: ${uin.self_sym.unit_name}" }
@@ -204,6 +254,8 @@ priv fn dev_lower_program_deps(mut uin: compiler.UnitInput, move sites: compiler
     }
     sites.steps = eff_steps
     sites.recoverable = uin.recoverable_handles
+    sites.spin_loop_hint = compiler.unit_name_is_spin_loop_hint(uin.self_sym.unit_name)
+    if uin.steps is .Off { sites.spin_hint_def = compiler.unit_spin_loop_hint_def(uin.callees) }
     if !uncounted && uin.function.budget is .Some(budget) && budget.max_steps is .Some(limit) && !(eff_steps is .Own) {
         fail DevGap { reason: "missing shared step plan for limit $limit" }
     }
@@ -231,23 +283,12 @@ priv fn dev_lower_program_deps(mut uin: compiler.UnitInput, move sites: compiler
     }
     let inlined_syms: Vec<str> = []
     if eff_steps is .Off {
+        let orig_nb = uin.function.blocks.len()
         let qres = run_quick_opt_unit(mut uin)
-        if qres.changed && uin.leaves.len() > 0u64 {
-            let seen_syms = Set.new<str>()
-            for w in qres.witnesses {
-                if w is .Inline(iw) {
-                    let li = iw.leaf_idx.to_u64()
-                    if li >= uin.leaves.len() {
-                        fail DevGap { reason: "out-of-range inline witness leaf index" }
-                    }
-                    let _ = seen_syms.insert_str_view(uin.leaves[li].sym)
-                }
-            }
-            if seen_syms.len() > 0u64 {
-                inlined_syms = compiler.sorted_text(seen_syms.items_view())
-            }
+        if qres.changed && uin.leaves.len() > 0 {
+            inlined_syms = dev_apply_inline_sites(mut sites, orig_nb, uin.function.blocks.len(), qres.witnesses, uin.leaves, leaf_owners)?
         }
-        if uin.leaves.len() > 0u64 { uin.leaves.clear() }
+        if uin.leaves.len() > 0 { uin.leaves.clear() }
     }
     if compiler.has_native_checks(uin.function) {
         sites.checks = compiler.scan_checks_rows(uin.function, compiler.body_ops(uin.function))
@@ -259,10 +300,34 @@ priv fn dev_lower_program_deps(mut uin: compiler.UnitInput, move sites: compiler
         fail compiler.BodyGap { reason: "call ABI mismatch at block ${miss.block}, instruction ${miss.inst}" }
     }
     if dev_reached_gap(m, uin) is .Some(reason) { fail DevGap { reason } }
-    // x64 plans both sides of every crossing in the lowerer itself.
-    if on is .Aarch64MacOs {
+    let has_baked_arr = uin.function.counted is .Some(_) && for cr in uin.consts {
+        if cr.backing is .BakedArray { .. } { break true }
+    } else { false }
+    if has_baked_arr || on is .Aarch64MacOs {
         let memo = compiler.abi_memo(m)
-        if dev_unit_abi_gap(m, mut memo, uin) is .Some(why) { fail DevGap { reason: why } }
+        if has_baked_arr {
+            let has_rec_arr = for cr in uin.consts {
+                if cr.backing is .BakedArray { .. } && compiler.type_has_rec_cell_in(m, memo, cr.ty) {
+                    break true
+                }
+            } else { false }
+            if has_rec_arr {
+                let memo_sc = compiler.unit_emit_memo_for(m, on, compiler.build_emit_syms(uin))
+                let (staged, _) = try {
+                    compiler.plan_staged_consts(uin.function, m, mut memo_sc)?
+                } catch { compiler.BodyGap { reason } => fail DevGap { reason: "staged const plan: $reason" } }
+                for sc in staged {
+                    let su = sc.slot.to_u64()
+                    if su < uin.function.slots.len() && compiler.type_has_rec_cell_in(m, memo_sc.abi, uin.function.slots[su].ty) {
+                        fail DevGap { reason: "staged const array with recursive cells routes to LLVM for heap-budget parity" }
+                    }
+                }
+            }
+        }
+        // x64 plans both sides of every crossing in the lowerer itself.
+        if on is .Aarch64MacOs {
+            if dev_unit_abi_gap(m, mut memo, uin) is .Some(why) { fail DevGap { reason: why } }
+        }
     }
     try {
         rows = compiler.dev_type_glue(uin, m, mut sites.glue, mut sites.inline_strings, mut sites.thunks, mut sites.disposers, mut sites.packets, mut seen)?

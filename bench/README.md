@@ -85,7 +85,7 @@ blood-dev bench-cli-suite --tool bwc --runs 6 --out -
 ```
 
 Optional flags and environment variables (`blood-dev bench-cli-suite --help` lists them all):
-- `--pin-core SPEC` (`BENCH_PIN_CORE`): pin `bbench` and counter runs via `taskset -c SPEC` (exit `2` on invalid spec, `3` if `taskset` is missing).
+- `--pin-core SPEC` (`BENCH_PIN_CORE`): pin timed runs and counter runs via `taskset -c SPEC` (on Unix, each timed child is pinned after a `taskset` probe so `bbench`'s pipe drainer is free to run on other cores, with `--bin` preserving candidate metadata; exit `2` on invalid spec, `3` if `taskset` is missing).
 - `--collect-counters LIBCNT` (`BENCH_LIBCNT`): after a passing `bbench` run, run each candidate once untimed under `LD_PRELOAD=LIBCNT` (`CNT_FORMAT=json`) and attach `counters` to `candidates[]`. Linux only; path must not contain `:` or whitespace.
 - `BENCH_WARMUP` (default `3`), `BENCH_REBUILD=1` (regenerate the corpus), `BENCH_KEEP=1` (keep the per-run work directory).
 
@@ -144,15 +144,21 @@ a SHA-256 over the sorted relative path list.
 ### Workloads
 
 Every command runs from the same process environment, on the same corpus, with no TTY (the tools'
-redirected-output formatting). For `bfd` (`tree_ext`, `tree_match`) and `bdu` (`tree_b_1t`),
+redirected-output formatting). On Unix, timed stdout is drained through `bbench --output pipe`;
+when `--pin-core` is set, `taskset` is probed first and applied to each timed child (with `--bin`
+set to the candidate binary) so the pipe drainer is free to run on other cores. For `bgrep`
+(`tree_count_1t`, `tree_count_mt`), `bfd` (`tree_ext`, `tree_match`) and `bdu` (`tree_b_1t`),
 the runner sorts stdout lines under `LC_ALL=C` before comparing digests, preserves duplicate
-lines, and times the commands with `bbench --verify-sort`. For `bgrep` `tree_count` it passes
-`--sort path` to both tools and compares stdout verbatim.
+lines, and times the commands with `bbench --verify-sort` (avoiding `--sort path`, which disables
+ripgrep's parallel directory walk; `tree_count_mt` uses each tool's default parallelism subject to
+CPU affinity and worker cap). The `bgrep` lane also sets `BGREP_NO_CACHE=1`.
 
 | tool | rival | workload | command |
 |---|---|---|---|
-| `bgrep` | `rg` | `log_count` | `-c ERROR log50m.txt` |
-| `bgrep` | `rg` | `tree_count` | `-c --sort path NEEDLE_A tree/` |
+| `bgrep` | `rg` | `log_count_1t` | `--no-config -j1 -c ERROR log50m.txt` |
+| `bgrep` | `rg` | `log_regex_1t` | `--no-config -j1 'svc-(0[0-9]\|1[0-5]).*ms=[89][0-9]{2}' log50m.txt` |
+| `bgrep` | `rg` | `tree_count_1t` | `--no-config -j1 -c NEEDLE_A tree/` |
+| `bgrep` | `rg` | `tree_count_mt` | `--no-config -c NEEDLE_A tree/` |
 | `bfd` | `fd` | `tree_ext` | `-t f -e log . tree/` |
 | `bfd` | `fd` | `tree_match` | `-t f file_07 tree/` |
 | `bjq` | `jq` | `ndjson_levels` | `-r .level events.ndjson` |

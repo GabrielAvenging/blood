@@ -41,6 +41,7 @@ let sample = materials.eval_recipe(spec.recipe, x_m, y_m, 42u32)
   conductor F0 in `[0.01, 1.0]`, and transmissive tint in `[0.008, 1.0]`.
 - **Seamless tiling.** Every non-`Flat` recipe repeats strictly modulo `(tile_x_m, tile_y_m)`
   using `noise.periodic_*` primitives with exact integer periods (no 4-corner feathering).
-- **Cost & purity.** `eval_recipe` and every recipe evaluator are `@budget(max_heap_allocs: 0)`
-  and pure functions of `(recipe, x_m, y_m, seed)`. `MatSpec` uses closed `RecipeId` tags rather
+- **Cost & purity.** `eval_recipe` and every recipe evaluator allocate no heap memory (verified
+  with `@budget(max_heap_allocs: 0)` in `materials_tests.blood`) and are pure functions of
+  `(recipe, x_m, y_m, seed)`. `MatSpec` uses closed `RecipeId` tags rather
   than closures so specs remain plain data.

@@ -1,6 +1,6 @@
 // Wayland backend for the Linux ui host (pkg/ui/linux/wayland_linux.c):
 // registry binding, seat/keyboard/pointer listeners, wl_output geometry & buffer_scale,
-// xdg-shell + xdg-decoration, and optional zwp_text_input_v3 IME.
+// xdg-shell + xdg-decoration, wlr-layer-shell, and optional zwp_text_input_v3 IME.
 #include "shell_linux.h"
 
 #if UI_LINUX_HAS_SHELL
@@ -9,6 +9,50 @@ UI_LINUX_DEP_LIB("wayland-client");
 #endif
 
 #include <signal.h>
+
+#include "protocols/wlr-layer-shell-unstable-v1-client-protocol.h"
+// The host and its standalone smoke driver both build this backend via shell_linux.c.
+#include "protocols/wlr-layer-shell-unstable-v1-protocol.c"
+#undef WL_PRIVATE
+
+// Matches ui.LayerRequest. Window.open_layer scopes this copy to one synchronous
+// Window.open, clearing it even if the host never tries Wayland.
+typedef struct {
+    uint32_t layer, anchors;
+    int32_t top, right, bottom, left, zone;
+    uint32_t keyboard, output;
+} LayerRequest;
+static _Thread_local LayerRequest staged_layer;
+static _Thread_local bool has_staged_layer;
+
+void blood_linux_stage_layer(const LayerRequest *request, uint64_t count) {
+    has_staged_layer = request && count == 1;
+    if (has_staged_layer) staged_layer = *request;
+}
+
+// One registry per window. Keep the role and its remap state with that registry.
+typedef struct {
+    LinuxShell *shell;
+    struct zwlr_layer_shell_v1 *manager;
+    struct zwlr_layer_surface_v1 *surface;
+    LayerRequest request;
+    uint32_t requested_w, requested_h;
+    bool closed;
+    char app_id[256]; // from the opening title: later titles do not rename the app
+} WaylandRegistry;
+
+static WaylandRegistry *wayland_registry(const LinuxShell *s) {
+    return s->wl_reg ? wl_registry_get_user_data(s->wl_reg) : NULL;
+}
+
+#ifdef UI_LINUX_SHELL_UNITY
+uint64_t blood_linux_layer_active(uint64_t handle) {
+    BORROW_SHELL(s, handle);
+    if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND) return 0;
+    WaylandRegistry *reg = wayland_registry(s);
+    return reg && reg->surface;
+}
+#endif
 
 #define WL_CLIP_MAX              (4u * 1024u * 1024u)
 #define WL_CLIP_TIMEOUT_NS       100000000uLL
@@ -343,12 +387,16 @@ static void wl_clip_ensure_device(LinuxShell *s) {
     if (cs->dev) wl_data_device_add_listener(cs->dev, &wl_clip_dd_l, cs);
 }
 
-UI_LINUX_INTERNAL void sync_wayland_min_size(LinuxShell *s) {
-    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->xdg_top) return;
+static void toplevel_min_size(LinuxShell *s) {
     float ui_sc = ui_scale_of(s);
     int32_t mw = s->min_w_pt > 0.0f ? (int32_t)lroundf(s->min_w_pt * ui_sc) : 0;
     int32_t mh = s->min_h_pt > 0.0f ? (int32_t)lroundf(s->min_h_pt * ui_sc) : 0;
     xdg_toplevel_set_min_size(s->xdg_top, mw, mh);
+}
+
+UI_LINUX_INTERNAL void sync_wayland_min_size(LinuxShell *s) {
+    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->xdg_top) return;
+    toplevel_min_size(s);
     // The shown buffer may not divide by a pending scale, a fatal error to commit: the next frame commits both.
     if (s->wl_surf && !s->wl_scale_pending) wl_surface_commit(s->wl_surf);
     if (s->wl_dpy) (void)wl_display_flush(s->wl_dpy);
@@ -369,6 +417,7 @@ static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
     (void)k;
     LinuxShell *s = d;
     if (fmt == WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP) {
+        compose_reset(s);
         if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
         if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
         if (fd >= 0) close(fd);
@@ -384,6 +433,7 @@ static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
                 if (map) {
                     struct xkb_state *nst = xkb_state_new(map);
                     if (nst) {
+                        compose_reset(s);
                         if (s->xkb_st) xkb_state_unref(s->xkb_st);
                         if (s->xkb_map) xkb_keymap_unref(s->xkb_map);
                         s->xkb_map = map;
@@ -407,6 +457,7 @@ static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_su
 // The pointer may stay over the surface after the keyboard stops reporting modifiers.
 static void reset_keyboard_state(LinuxShell *s) {
     s->rep_active = false;
+    compose_reset(s);
     if (s->xkb_st) xkb_state_update_mask(s->xkb_st, 0, 0, 0, 0, 0, 0);
 }
 static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *sf) {
@@ -680,18 +731,19 @@ static void top_close(void *d, struct xdg_toplevel *t) {
 }
 static const struct xdg_toplevel_listener top_l = { .configure = top_configure, .close = top_close };
 
+static uint32_t wayland_points(const LinuxShell *s, uint32_t size) {
+    long pt = lroundf((float)size / ui_scale_of(s));
+    return pt < 1L ? 1u : (pt > 16384L ? 16384u : (uint32_t)pt);
+}
+
 static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     LinuxShell *s = d;
     xdg_surface_ack_configure(xs, ser);
-    s->fullscreen = s->pending_full;
+    // Only a change is news: a configure sent before a fullscreen request repeats the old state.
+    if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
     s->configured = true;
     if (s->pending_w > 0 && s->pending_h > 0) {
-        float ui_sc = ui_scale_of(s);
-        long rw = lroundf((float)s->pending_w / ui_sc);
-        long rh = lroundf((float)s->pending_h / ui_sc);
-        uint32_t w_pt = rw < 1L ? 1u : (rw > 16384L ? 16384u : (uint32_t)rw);
-        uint32_t h_pt = rh < 1L ? 1u : (rh > 16384L ? 16384u : (uint32_t)rh);
-        set_size(s, w_pt, h_pt);
+        set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
     }
 }
 static const struct xdg_surface_listener surf_l = { .configure = surf_configure };
@@ -788,9 +840,60 @@ static const struct zwp_text_input_v3_listener ti_l = {
 static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) { (void)d; (void)deco; (void)mode; }
 static const struct zxdg_toplevel_decoration_v1_listener deco_l = { .configure = deco_configure };
 
+static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
+                            uint32_t serial, uint32_t width, uint32_t height) {
+    LinuxShell *s = data;
+    zwlr_layer_surface_v1_ack_configure(surface, serial);
+    s->configured = true;
+    // Each zero dimension independently leaves the size up to the client.
+    set_size(s, width ? wayland_points(s, width) : s->w_pt,
+                height ? wayland_points(s, height) : s->h_pt);
+}
+
+static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
+    (void)surface;
+    LinuxShell *s = data;
+    wayland_registry(s)->closed = true;
+    if (s->gpu) shell_die(s);
+}
+static const struct zwlr_layer_surface_v1_listener layer_l = {
+    .configure = layer_configure, .closed = layer_closed
+};
+
+static void layer_size(LinuxShell *s, WaylandRegistry *reg, bool initial) {
+    uint32_t horizontal = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    uint32_t vertical = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+    uint32_t edges = reg->request.anchors;
+    float scale = ui_scale_of(s);
+    // Only opposite anchors permit a compositor-assigned dimension.
+    uint32_t w = (edges & horizontal) == horizontal ? 0 : (uint32_t)lroundf(s->w_pt * scale);
+    uint32_t h = (edges & vertical) == vertical ? 0 : (uint32_t)lroundf(s->h_pt * scale);
+    if (!initial && w == reg->requested_w && h == reg->requested_h) return;
+    zwlr_layer_surface_v1_set_size(reg->surface, w, h);
+    reg->requested_w = w;
+    reg->requested_h = h;
+}
+
+static void layer_apply(LinuxShell *s, WaylandRegistry *reg) {
+    const LayerRequest *r = &reg->request;
+    struct zwlr_layer_surface_v1 *surface = reg->surface;
+    zwlr_layer_surface_v1_set_anchor(surface, r->anchors);
+    layer_size(s, reg, true);
+    zwlr_layer_surface_v1_set_margin(surface, r->top, r->right, r->bottom, r->left);
+    zwlr_layer_surface_v1_set_exclusive_zone(surface, r->zone);
+    uint32_t keyboard = r->keyboard;
+    if (s->no_key || (keyboard == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND &&
+        zwlr_layer_surface_v1_get_version(surface) < ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE_VERSION))
+        keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
+    zwlr_layer_surface_v1_set_keyboard_interactivity(surface, keyboard);
+}
+
 static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
-    LinuxShell *s = d;
-    if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
+    WaylandRegistry *state = d;
+    LinuxShell *s = state->shell;
+    if (s->is_panel && !state->manager && strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+        state->manager = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4u ? ver : 4u);
+    } else if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
         uint32_t bind_ver = ver < 4u ? ver : 4u;
         s->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, bind_ver);
         if (s->wl_comp) s->wl_comp_ver = bind_ver;
@@ -852,7 +955,7 @@ static void drop_output(LinuxShell *s, uint32_t i) {
 // An unplugged output may be gone before the surface leaves it.
 static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {
     (void)r;
-    LinuxShell *s = d;
+    LinuxShell *s = ((WaylandRegistry *)d)->shell;
     for (uint32_t i = 0; i < s->out_n; i++) {
         if (s->wl_out[i] && s->out_name[i] == name) {
             output_left(s, i);
@@ -874,15 +977,56 @@ static void app_id_of(const char *title, char *out, size_t cap) {
     out[o] = 0;
 }
 
+static void destroy_toplevel(LinuxShell *s) {
+    if (s->deco) { zxdg_toplevel_decoration_v1_destroy(s->deco); s->deco = NULL; }
+    if (s->xdg_top) { xdg_toplevel_destroy(s->xdg_top); s->xdg_top = NULL; }
+    if (s->xdg_surf) { xdg_surface_destroy(s->xdg_surf); s->xdg_surf = NULL; }
+    s->pending_w = 0;
+    s->pending_h = 0;
+    s->pending_full = false;
+    s->acked_full = false;
+}
+
+// Gives the surface its xdg-shell window; the caller commits. On false, destroy_toplevel cleans up.
+static bool create_toplevel(LinuxShell *s, const char *app_id) {
+    s->xdg_surf = xdg_wm_base_get_xdg_surface(s->xdg_base, s->wl_surf);
+    if (!s->xdg_surf) return false;
+    xdg_surface_add_listener(s->xdg_surf, &surf_l, s);
+    s->xdg_top = xdg_surface_get_toplevel(s->xdg_surf);
+    if (!s->xdg_top) return false;
+    xdg_toplevel_add_listener(s->xdg_top, &top_l, s);
+    xdg_toplevel_set_title(s->xdg_top, s->title);
+    xdg_toplevel_set_app_id(s->xdg_top, app_id);
+    toplevel_min_size(s);
+    if (s->fullscreen) xdg_toplevel_set_fullscreen(s->xdg_top, NULL);
+    if (s->deco_mgr) {
+        s->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(s->deco_mgr, s->xdg_top);
+        if (s->deco) {
+            zxdg_toplevel_decoration_v1_add_listener(s->deco, &deco_l, s);
+            uint32_t mode = s->is_panel
+                ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+                : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+            zxdg_toplevel_decoration_v1_set_mode(s->deco, mode);
+        }
+    }
+    return true;
+}
+
 UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     wl_clip_release(s);
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->ti) { zwp_text_input_v3_destroy(s->ti); s->ti = NULL; }
     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
 #endif
-    if (s->deco) { zxdg_toplevel_decoration_v1_destroy(s->deco); s->deco = NULL; }
-    if (s->xdg_top) { xdg_toplevel_destroy(s->xdg_top); s->xdg_top = NULL; }
-    if (s->xdg_surf) { xdg_surface_destroy(s->xdg_surf); s->xdg_surf = NULL; }
+    WaylandRegistry *reg = wayland_registry(s);
+    if (reg && reg->surface) zwlr_layer_surface_v1_destroy(reg->surface);
+    if (reg && reg->manager) {
+        if (zwlr_layer_shell_v1_get_version(reg->manager) >= ZWLR_LAYER_SHELL_V1_DESTROY_SINCE_VERSION)
+            zwlr_layer_shell_v1_destroy(reg->manager);
+        else
+            wl_proxy_destroy((struct wl_proxy *)reg->manager);
+    }
+    destroy_toplevel(s);
     wayland_drop_frame(s);
     if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
     release_wl_keyboard(s);
@@ -907,6 +1051,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     s->wl_buffer_scale = 0;
     s->wl_scale_pending = false;
     if (s->wl_reg) { wl_registry_destroy(s->wl_reg); s->wl_reg = NULL; }
+    free(reg);
     if (s->wl_dpy) { wl_display_disconnect(s->wl_dpy); s->wl_dpy = NULL; }
     if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
     if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
@@ -922,9 +1067,12 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     (void)wl_clip_acquire(s);
     s->wl_reg = wl_display_get_registry(s->wl_dpy);
     if (!s->wl_reg) goto fail;
-    wl_registry_add_listener(s->wl_reg, &reg_l, s);
+    WaylandRegistry *reg = calloc(1, sizeof(*reg));
+    if (!reg) goto fail;
+    reg->shell = s;
+    if (wl_registry_add_listener(s->wl_reg, &reg_l, reg) < 0) { free(reg); goto fail; }
     if (wl_display_roundtrip(s->wl_dpy) < 0 || wl_display_roundtrip(s->wl_dpy) < 0) goto fail;
-    if (!s->wl_comp || !s->xdg_base) goto fail;
+    if (!s->wl_comp || (!reg->manager && !s->xdg_base)) goto fail;
     int32_t sc = 1;
     if (s->wl_comp_ver >= 3u) {
         for (uint32_t i = 0; i < s->out_n; i++) if (s->out_scale[i] > sc) sc = s->out_scale[i];
@@ -940,25 +1088,21 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
         wl_surface_set_buffer_scale(s->wl_surf, sc);
         s->wl_buffer_scale = sc;
     }
-    s->xdg_surf = xdg_wm_base_get_xdg_surface(s->xdg_base, s->wl_surf);
-    if (!s->xdg_surf) goto fail;
-    xdg_surface_add_listener(s->xdg_surf, &surf_l, s);
-    s->xdg_top = xdg_surface_get_toplevel(s->xdg_surf);
-    if (!s->xdg_top) goto fail;
-    xdg_toplevel_add_listener(s->xdg_top, &top_l, s);
-    char app_id[256];
-    app_id_of(s->title, app_id, sizeof(app_id));
-    xdg_toplevel_set_title(s->xdg_top, s->title);
-    xdg_toplevel_set_app_id(s->xdg_top, app_id);
-    if (s->deco_mgr) {
-        s->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(s->deco_mgr, s->xdg_top);
-        if (s->deco) {
-            zxdg_toplevel_decoration_v1_add_listener(s->deco, &deco_l, s);
-            uint32_t mode = s->is_panel
-                ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
-                : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
-            zxdg_toplevel_decoration_v1_set_mode(s->deco, mode);
-        }
+    app_id_of(s->title, reg->app_id, sizeof(reg->app_id));
+    if (reg->manager) {
+        reg->request = has_staged_layer ? staged_layer : (LayerRequest){
+            .layer = s->is_overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+            .keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND,
+            .output = UINT32_MAX,
+        };
+        uint32_t index = reg->request.output;
+        struct wl_output *output = index < s->out_n ? s->wl_out[index] : NULL;
+        reg->surface = zwlr_layer_shell_v1_get_layer_surface(reg->manager, s->wl_surf,
+            output, reg->request.layer, reg->app_id);
+        if (!reg->surface || zwlr_layer_surface_v1_add_listener(reg->surface, &layer_l, s) < 0) goto fail;
+        layer_apply(s, reg);
+    } else if (!create_toplevel(s, reg->app_id)) {
+        goto fail;
     }
 #if UI_LINUX_HAS_TEXT_INPUT
     if (!s->no_key && s->ti_mgr && s->wl_seat) {
@@ -975,7 +1119,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     }
     wl_surface_commit(s->wl_surf);
     for (int i = 0; i < 50 && !s->configured; i++) {
-        if (wl_display_roundtrip(s->wl_dpy) < 0) goto fail;
+        if (wl_display_roundtrip(s->wl_dpy) < 0 || reg->closed) goto fail;
     }
     if (!s->configured) goto fail;
     float es = effective_scale(s);
@@ -985,6 +1129,14 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     s->gpu = ui_gpu_create(&sd, gw, gh, es);
     if (!s->gpu) goto fail;
     s->kind = UI_SURFACE_WAYLAND;
+    // The size above assumed the largest limit; a smaller one can break its fit to buffer_scale.
+    // Re-check without eagerly configuring the swapchain when (gw, gh, es) did not change.
+    if (ui_gpu_max_dim(s->gpu) < UI_MAX_IMAGE_DIM) {
+        float es2 = effective_scale(s);
+        uint32_t gw2 = s->w_pt, gh2 = s->h_pt;
+        ui_linux_wayland_gpu_dims(s, es2, &gw2, &gh2, &es2);
+        if (gw2 != gw || gh2 != gh || es2 != es) ui_gpu_resize(s->gpu, gw2, gh2, es2);
+    }
     return true;
 fail:
     teardown_wayland(s);
@@ -992,9 +1144,6 @@ fail:
     s->h_pt = init_h;
     s->fullscreen = false;
     s->focused = false;
-    s->pending_w = 0;
-    s->pending_h = 0;
-    s->pending_full = false;
     s->rep_rate = init_rate;
     s->rep_delay_ms = init_delay;
     pthread_mutex_lock(&s->mu);
@@ -1005,7 +1154,7 @@ fail:
 }
 
 // Waits for compositor input; false when the connection is gone and will never answer again.
-UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, int timeout) {
+UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, uint64_t host, int timeout) {
     // Read through prepare_read so no other reader of this display can lose an event.
     int spins = 0;
     while (wl_display_prepare_read(s->wl_dpy) != 0) {
@@ -1020,21 +1169,16 @@ UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, int timeout) {
         }
         wl_events |= POLLOUT;
     }
-    struct pollfd pfds[2] = {
-        { .fd = wl_display_get_fd(s->wl_dpy), .events = wl_events },
-        { .fd = s->wake_fds[0], .events = POLLIN },
-    };
-    nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
-    int n = poll(pfds, nfds, timeout);
+    struct pollfd display = { .fd = wl_display_get_fd(s->wl_dpy), .events = wl_events };
+    int n = ui_linux_poll_fds(s, host, &display, timeout);
     if (n < 0) {
         wl_display_cancel_read(s->wl_dpy);
         return errno == EINTR;
     }
-    if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
-    if (n > 0 && (pfds[0].revents & POLLIN)) return wl_display_read_events(s->wl_dpy) >= 0;
+    if (n > 0 && (display.revents & POLLIN)) return wl_display_read_events(s->wl_dpy) >= 0;
     wl_display_cancel_read(s->wl_dpy);
     // A hung-up display reports readable forever: the caller quits instead of polling it again.
-    return n == 0 || !(pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL));
+    return n == 0 || !(display.revents & (POLLHUP | POLLERR | POLLNVAL));
 }
 
 UI_LINUX_INTERNAL void wayland_dispatch_pending(LinuxShell *s) {
@@ -1056,6 +1200,10 @@ static const struct wl_callback_listener frame_l = { .done = frame_done };
 
 // Asks to be told when the compositor has shown the next commit.
 UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
+    if (s->is_panel && !s->xdg_top) {
+        WaylandRegistry *reg = wayland_registry(s);
+        if (reg && reg->surface) layer_size(s, reg, false);
+    }
     s->frame_cb = wl_surface_frame(s->wl_surf);
     if (s->frame_cb) wl_callback_add_listener(s->frame_cb, &frame_l, s);
 }
@@ -1076,7 +1224,7 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
         uint64_t now = mono_ns();
         if (now >= deadline) {
             s->frame_skipped = true;
-        } else if (!wayland_wait(s, (int)((deadline - now) / 1000000uLL) + 1)) {
+        } else if (!wayland_wait(s, 0, (int)((deadline - now) / 1000000uLL) + 1)) {
             shell_die(s);
             return false;
         } else if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) {
@@ -1090,21 +1238,40 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
 }
 
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
+    WaylandRegistry *reg = wayland_registry(s);
     if (!ui_shell_core_is_visible(&s->core)) {
+        // Let the last presentation finish before unmapping. Otherwise the
+        // Vulkan FIFO can wait forever for its frame callback on remap.
+        // A window no output shows gets no callback: its swapchain cannot be used again.
+        if (!wayland_frame_ready(s)) ui_gpu_retire_swapchain(s->gpu);
+        if (s->dead) return 0;
         wayland_drop_frame(s);
         if (s->ptr_inside) pointer_left(s);
+        // Unmapping resets the toplevel and voids any configure still on its way: acking one would
+        // be a fatal error, so drop the object it is addressed to. Showing makes a new one.
+        destroy_toplevel(s);
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
         if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
         s->configured = false;
     } else if (!s->configured) {
+        // Unmapping resets all layer state and hiding destroyed the toplevel. Replay the one or
+        // recreate the other before the empty remap commit.
+        if (!reg) goto fail;
+        if (reg->surface) layer_apply(s, reg);
+        else if (!create_toplevel(s, reg->app_id)) goto fail;
         wl_surface_commit(s->wl_surf);
         for (int i = 0; i < 50 && !s->configured; i++) {
-            if (wl_display_roundtrip(s->wl_dpy) < 0) { ui_shell_core_set_visible(&s->core, false); shell_die(s); return 0; }
+            if (wl_display_roundtrip(s->wl_dpy) < 0 || s->dead) { shell_die(s); goto fail; }
         }
-        if (!s->configured) { ui_shell_core_set_visible(&s->core, false); return 0; }
+        if (!s->configured) goto fail;
     }
     return 1;
+fail:
+    ui_shell_core_set_visible(&s->core, false);
+    destroy_toplevel(s);
+    if (!s->dead && s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
+    return 0;
 }
 
 UI_LINUX_INTERNAL void wayland_set_title(LinuxShell *s) {
@@ -1114,9 +1281,13 @@ UI_LINUX_INTERNAL void wayland_set_title(LinuxShell *s) {
 }
 
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
-    if (!s->xdg_top) return 0;
-    if (s->fullscreen) xdg_toplevel_unset_fullscreen(s->xdg_top);
-    else xdg_toplevel_set_fullscreen(s->xdg_top, NULL);
+    if (s->dead || !s->xdg_base) return 0;
+    // A shown window leaves the state it is in, so a refused request can be made again. A hidden one
+    // has no toplevel: showing it asks for the state kept here.
+    s->fullscreen = s->xdg_top ? !s->acked_full : !s->fullscreen;
+    if (!s->xdg_top) return 1;
+    if (s->fullscreen) xdg_toplevel_set_fullscreen(s->xdg_top, NULL);
+    else xdg_toplevel_unset_fullscreen(s->xdg_top);
     wl_display_flush(s->wl_dpy);
     return 1;
 }
@@ -1232,7 +1403,7 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, u
     if (wl_display_get_error(s->wl_dpy) != 0) { shell_die(s); return 0uLL; }
     WlClipState *cs = wl_clip_find(s);
     if (!cs) return 0uLL;
-    if (wl_display_dispatch_pending(s->wl_dpy) < 0 || !wayland_wait(s, 0) || wl_display_dispatch_pending(s->wl_dpy) < 0) {
+    if (wl_display_dispatch_pending(s->wl_dpy) < 0 || !wayland_wait(s, 0, 0) || wl_display_dispatch_pending(s->wl_dpy) < 0) {
         shell_die(s);
         return 0uLL;
     }

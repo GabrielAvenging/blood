@@ -167,7 +167,7 @@ To make a variant of a style, write `ui.Style { radius: 10.0, ..base }` or use a
 
 ## Clicks and keys
 
-`v.on_click(msg)` makes the node declared just before it clickable, by pointer and by keyboard. Call it first inside a container to make the whole container clickable. `v.key(key, mods, msg)` adds a shortcut.
+`v.on_click(msg)` makes the preceding leaf or container clickable, by pointer and by keyboard. Call it either first inside a container or immediately after the container closes to make the whole container clickable. `v.key(key, mods, msg)` adds a shortcut.
 
 ```blood
 v.row_ix(i, ui.Box { style: row, gap: 8.0 }) { mut v =>
@@ -216,7 +216,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 
 ## Animation
 
-Set `animate: true` or `transition: .Curve(spring)` with a `ui.motion.Spring` on a style to animate its changes. `fade_enter` and `fade_exit` fade nodes in and out. `v.spring_size()` animates changes to a fixed width or height. Call it right after a leaf such as `v.rect`, or first inside a container. `v.spring(name, target, token)` returns a number that springs toward `target`, for use in `draw`.
+Set `scale` on a style to scale the whole group after layout. The anchor is a fraction of the group's bounds: `anchor_x: 0.0, anchor_y: 0.0` fixes the top left and both default to 0.5 (center). A scale of 1 keeps the natural size. Picking and accessibility follow the presented bounds. For example, `ui.Style { scale: if down { 0.97 } else { 1.0 }, animate: true }` springs a button and its contents together. Use `.Scale` for an explicit track.
+
+Set `animate: true` or `transition: .Curve(spring)` with a `ui.motion.Spring` on a style to animate its changes. `fade_enter` and `fade_exit` fade nodes in and out. `v.spring_size()` animates changes to a fixed width or height. Call it right after a leaf such as `v.rect`, first inside a container, or immediately after a container closes. `v.spring(name, target, token)` returns a number that springs toward `target`, for use in `draw`.
 
 ## Test without a window
 

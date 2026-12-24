@@ -88,7 +88,7 @@ pub struct InboxSignal {
 
 /// Inbox cell layout (heap, refcounted like a `Shared` block: the slot's row holds one reference,
 /// every [[InboxSignal]] one more). `lock`/`owner` are a `std.rt.mutex_lock_at` pair; `pending` is
-/// the latched signal; `closed` is set once the source is removed; `tag`, `claim_a` and `firing_a`
+/// the latched signal; `closed` is set once the source is removed; `tag`, `claim_a` and `poll_cell`
 /// name the waiter while a wait round has the inbox linked (`tag == 0`: not linked).
 priv const INBOX_OWNER: u64 = 8u64;
 priv const INBOX_LOCK: u64 = 16u64;
@@ -96,7 +96,7 @@ priv const INBOX_PENDING: u64 = 20u64;
 priv const INBOX_CLOSED: u64 = 24u64;
 priv const INBOX_TAG: u64 = 28u64;
 priv const INBOX_CLAIM_A: u64 = 32u64;
-priv const INBOX_FIRING_A: u64 = 40u64;
+priv const INBOX_POLL_CELL: u64 = 40
 priv const INBOX_BYTES: u64 = 48u64;
 
 /// An empty slot: no source, no readiness queue, no heap beyond its two waiter words.
@@ -177,7 +177,7 @@ pub fn IoSlot.inbox(mut s: IoSlot) -> WaitSource {
     std.rt.atomic_store_at<u32>(c + INBOX_CLOSED, 0u32, Ordering.Relaxed);
     std.rt.atomic_store_at<u32>(c + INBOX_TAG, 0u32, Ordering.Relaxed);
     std.rt.atomic_store_at<u64>(c + INBOX_CLAIM_A, 0u64, Ordering.Relaxed);
-    std.rt.atomic_store_at<u64>(c + INBOX_FIRING_A, 0u64, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(c + INBOX_POLL_CELL, 0, .Relaxed)
     std.rt.atomic_store_at<u64>(c, 1u64, Ordering.Release);
     let src = io_slot_alloc(mut s, WAIT_KIND_INBOX, -1, 0u64, c);
     s.inbox_n = s.inbox_n + 1u64;
@@ -190,6 +190,13 @@ pub fn IoSlot.inbox_signal(s: IoSlot, src: WaitSource) -> Option<InboxSignal> {
         .Some(slot) => .Some(inbox_signal_make(shared_inc(s.rows[slot].cell))),
         .None => .None,
     }
+}
+
+/// A mixed wait consumes the signal only if its post-poll scan selects this inbox.
+priv fn inbox_claim(c: u64, claim_a: u64, tag: u32) -> bool {
+    if !wait_claim(claim_a, tag) { return false }
+    if tag != WAIT_TAG_RECHECK { std.rt.atomic_store_at<u32>(c + INBOX_PENDING, 0, .Relaxed) }
+    true
 }
 
 /// Fires the inbox: latches its signal and, if a wait has it linked, wins that wait for it and
@@ -206,20 +213,17 @@ pub fn InboxSignal.signal(sig: InboxSignal) -> bool {
     let fresh = std.rt.atomic_swap_at<u32>(c + INBOX_PENDING, 1u32, Ordering.SeqCst) == 0u32;
     let tag = std.rt.atomic_load_at<u32>(c + INBOX_TAG, Ordering.Relaxed);
     let claim_a = std.rt.atomic_load_at<u64>(c + INBOX_CLAIM_A, Ordering.Relaxed);
-    let firing_a = std.rt.atomic_load_at<u64>(c + INBOX_FIRING_A, Ordering.Relaxed);
-    let won = tag != 0u32 && wait_claim(claim_a, tag);
+    let poll_cell = std.rt.atomic_load_at<u64>(c + INBOX_POLL_CELL, .Relaxed)
+    let won = tag != 0 && inbox_claim(c, claim_a, tag)
+    let firing_a: u64 = if won { claim_a + WAIT_CORE_FIRING } else { 0 }
     if won {
         // Pin the waiter before the lock drops: its teardown unlinks under this lock, then waits
-        // for `firing == 0`, so the claim word outlives the wake below.
+        // for `firing == 0`, so the claim word and retained wake cell outlive the wake below.
         let _ = std.rt.atomic_fetch_add_at<u32>(firing_a, 1u32, Ordering.AcqRel);
-        std.rt.atomic_store_at<u32>(c + INBOX_PENDING, 0u32, Ordering.Relaxed);
         std.rt.atomic_store_at<u32>(c + INBOX_TAG, 0u32, Ordering.Relaxed);
     }
     std.rt.mutex_unlock_at(c + INBOX_LOCK, c + INBOX_OWNER);
-    if won {
-        std.rt.wake_all_u32(claim_a);
-        let _ = std.rt.atomic_fetch_sub_at<u32>(firing_a, 1u32, Ordering.Release);
-    }
+    if won { wait_fire(claim_a, firing_a, poll_cell) }
     fresh
 }
 
@@ -248,16 +252,16 @@ priv fn inbox_take(c: u64) -> bool {
     won
 }
 
-/// Links the inbox to a wait round under its lock: a pending signal claims the waiter at once (and
-/// is consumed only if that claim wins); otherwise, while the waiter is unclaimed, the round's tag
-/// and words are published for [[InboxSignal.signal]].
-priv fn inbox_link(c: u64, claim_a: u64, firing_a: u64, tag: u32) {
+/// `claim_a` is the base of `IoSlot.core`, which also holds the pin count.
+/// A pending signal claims the waiter at once; only a direct claim consumes it here.
+/// Otherwise publish the unclaimed round for [[InboxSignal.signal]] under the inbox lock.
+priv fn inbox_link(c: u64, claim_a: u64, poll_cell: u64, tag: u32) {
     std.rt.mutex_lock_at(c + INBOX_LOCK, c + INBOX_OWNER);
     if std.rt.atomic_load_at<u32>(c + INBOX_PENDING, Ordering.SeqCst) != 0u32 {
-        if wait_claim(claim_a, tag) { std.rt.atomic_store_at<u32>(c + INBOX_PENDING, 0u32, Ordering.Relaxed) }
+        let _ = inbox_claim(c, claim_a, tag)
     } else if std.rt.atomic_load_at<u32>(claim_a, Ordering.Acquire) == 0u32 {
         std.rt.atomic_store_at<u64>(c + INBOX_CLAIM_A, claim_a, Ordering.Relaxed);
-        std.rt.atomic_store_at<u64>(c + INBOX_FIRING_A, firing_a, Ordering.Relaxed);
+        std.rt.atomic_store_at<u64>(c + INBOX_POLL_CELL, poll_cell, .Relaxed)
         std.rt.atomic_store_at<u32>(c + INBOX_TAG, tag, Ordering.Relaxed);
     }
     std.rt.mutex_unlock_at(c + INBOX_LOCK, c + INBOX_OWNER);
@@ -268,7 +272,7 @@ priv fn inbox_unlink(c: u64) {
     std.rt.mutex_lock_at(c + INBOX_LOCK, c + INBOX_OWNER);
     std.rt.atomic_store_at<u32>(c + INBOX_TAG, 0u32, Ordering.Relaxed);
     std.rt.atomic_store_at<u64>(c + INBOX_CLAIM_A, 0u64, Ordering.Relaxed);
-    std.rt.atomic_store_at<u64>(c + INBOX_FIRING_A, 0u64, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(c + INBOX_POLL_CELL, 0, .Relaxed)
     std.rt.mutex_unlock_at(c + INBOX_LOCK, c + INBOX_OWNER);
 }
 
@@ -298,7 +302,7 @@ pub fn IoSlot.chan<T: ?Discard + std.Portable>(mut s: IoSlot, rx: Receiver<T>) -
     std.rt.atomic_store_at<u32>(arm + ARM_HELD, 0u32, Ordering.Relaxed);
     std.rt.atomic_store_at<u32>(arm + ARM_ALIGN, align.to_u32(), Ordering.Relaxed);
     std.rt.cell_store_at<ChanAddrs>(arm + ARM_ADDRS, chan_addrs<T>(own.ptr));
-    std.rt.cell_store_at<ChanWait>(arm, chan_wait_node(s.core, s.core + WAIT_CORE_FIRING, arm + slot_off, s.core, 1u32));
+    std.rt.cell_store_at<ChanWait>(arm, chan_wait_node(s.core, s.core + WAIT_CORE_FIRING, arm + slot_off, 0, 1))
     let src = io_slot_alloc(mut s, WAIT_KIND_CHAN, -1, 0u64, arm);
     s.chan_n = s.chan_n + 1u64;
     chan_source_make<T>(src, move own)
@@ -585,23 +589,26 @@ priv fn io_token_row(s: IoSlot, token: std.sys.Token) -> Option<u64> {
 }
 
 /// One kernel wait of at most `bound` on the slot's queue, with the pool `parked` bit set around
-/// it, latching each reported descriptor's readiness on its row (`hit`). Answers how many events
-/// the queue reported.
+/// it, latching each reported descriptor's readiness on its row (`hit`). Exclude the slot's
+/// wake token from the count: a late wake must not trigger the unrelated-descriptor backoff.
 priv fn io_slot_poll(mut s: IoSlot, bound: Option<u64>) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
     let blocks = if bound is .Some(ns) { ns != 0u64 } else { true };
     let page = if blocks { s.page } else { 0u64 };
     let pslot = s.pslot;
     io_slot_set_parked_on(page, pslot, true);
     defer io_slot_set_parked_on(page, pslot, false);
-    let n = std.sys.Poll.wait(mut s.poller, mut s.events, bound)?;
-    for k in 0u64..n {
-        if io_token_row(s, s.events[k].token) is .Some(slot) {
+    let n = std.sys.Poll.wait(mut s.poller, mut s.events, bound)?
+    let count = n
+    for k in 0..n {
+        if s.events[k].token == std.sys.WAKE_TOKEN {
+            count -= 1
+        } else if io_token_row(s, s.events[k].token) is .Some(slot) {
             let r = s.rows[slot];
             r.hit = true;
             s.rows[slot] = r;
         }
     }
-    n
+    count
 }
 
 /// Marks descriptor `fd` readable on the slot's [[std.sys.Poll.Test]] queue (`std.sync` tests only).

@@ -56,6 +56,6 @@ pub struct Quad {
 - Imports: `extern service` + `ffi.symbols`; Wasm `common: Link { ld_flags: ["--allow-undefined"] }` needs its own package.
 - Buffers: `[T]`/`mut [T]` or `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` signed (`x >>> 0`), `u64` `BigInt`; rebuild views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0 fails), `e.blood_free(p, n)`; call `__wasm_call_ctors()` once if exported.
-- Traps: freestanding `cdylib` raises `RuntimeError`, omits native `blood_*` hooks, and exports `__blood_last_trap_ptr()` when traps are reachable (16 B, align 4, four 32-bit LE words: `kind`, `expr_id`, `fn_word`, `fn_len`; `kind` 1-based, `255` unhandled; `expr_id` `-1` if omitted; `fn_word` is a UTF-8 ptr when `fn_len > 0` else compact id). Engine traps (e.g. stack overflow, OOB) leave it stale. Shadow stack pointer and `defer`/arenas do not unwind; re-instantiate after any trap.
+- Traps: freestanding `cdylib` raises `RuntimeError`, omits the 5 native host hooks, and exports `__blood_last_trap_ptr()` when traps are reachable (16 B, align 4, 4 32-bit LE words: `kind`, `expr_id`, `fn_word`, `fn_len`; `kind` 1-based, `255` unhandled/`_exit`; `expr_id` `-1` if omitted; `fn_word` is UTF-8 ptr when `fn_len > 0` else compact id). Engine traps (stack overflow, OOB) leave it stale. Shadow stack pointer and `defer`/arenas do not unwind; re-instantiate after any trap.
 
 See also: `blood guide std`, `blood map --sig 'abi.*'`.

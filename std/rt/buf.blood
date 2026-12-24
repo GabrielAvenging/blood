@@ -3419,7 +3419,8 @@ priv const PROF_SHARD_DROPPED: u64 = 48
 /// Per-shard unreturned freed-byte credit still counted in `PROF_RET_LIVE_BYTES`, updated under
 /// `PROF_SHARD_LOCK` to absorb steady-state alloc/free churn without bouncing the global line.
 priv const PROF_SHARD_CREDIT: u64 = 56
-/// Maximum buffered freed-byte credit per shard (16 KiB; at most 63 * 16 KiB < 1 MiB total).
+/// Maximum buffered freed-byte credit per shard (16 KiB; up to 64 * 16 KiB buffered at rest,
+/// and at most 63 * 16 KiB < 1 MiB peak overshoot since the peaking shard drains its own).
 priv const PROF_LIVE_CREDIT_MAX: u64 = 16_384
 /// Per-shard capacities (64 shards * 64 = 4,096 initial; 64 * 65,536 = 4,194,304 max, bounding any
 /// single shard rehash to 2 MiB instead of 128 MiB).
@@ -3435,7 +3436,9 @@ priv const PROF_CTL_ACTIVE_MASK: u64 = PROF_CTL_FD_MASK | PROF_CTL_COUNTERS;
 /// bit 0 = exit record already claimed/emitted, bit 1 = a worker flush timed out or OOM'd
 /// (snapshot may be incomplete), bits 32..63 = owner process `getpid()` (guards `fork` without `exec`).
 priv const PROF_EMIT_DONE: u64 = 1u64;
-priv const PROF_EMIT_INCOMPLETE: u64 = 2u64;
+/// Bit 1 of `ROOT_PROF_EMITTED`: marks the snapshot incomplete (shared with LLVM's weak
+/// `blood_rt_scope_unwind` fallback in `compiler/llvm/runtime/export_frame.blood`).
+pub const PROF_EMIT_INCOMPLETE: u64 = 2
 priv const PROF_EMIT_PID_SHIFT: u64 = 32u64;
 priv const PROF_TLS_OWNER: u64 = 1u64;
 priv const PROF_TLS_DEPTH_STEP: u64 = 2u64;
@@ -3822,10 +3825,10 @@ priv fn rt_prof_init_env_with(env: u64, retain: ProfRetainInit) -> (bool, u64) {
     }
     let fd = (fd_word - 1).to_i32()
     if !rt_prof_set_cloexec(fd) { return (false, 0) }
-    let sites_bit = if env_has_case(env, "BLOOD_PROFILE_ALLOC_SITES=1", EnvCase.Exact) {
+    let sites_bit = if env_has_case(env, "BLOOD_PROFILE_ALLOC_SITES=1", .Exact) {
         PROF_CTL_SITES
     } else { 0 }
-    let live_bit = if env_has_case(env, "BLOOD_PROFILE_HEAP_LIVE=1", EnvCase.Exact) {
+    let live_bit = if env_has_case(env, "BLOOD_PROFILE_HEAP_LIVE=1", .Exact) {
         PROF_CTL_LIVE
     } else { 0 }
     // Publish owner PID before releasing `ROOT_PROF_CTL` so a `fork()` child without `exec()`
@@ -3900,8 +3903,7 @@ priv fn rt_prof_try_late_init(register_exit: bool) -> u64 {
         return 0u64
     }
     let env: u64 = rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure());
-    let retain = if register_exit { ProfRetainInit.Immediate } else { ProfRetainInit.Defer }
-    let need_reg = rt_prof_init_env_with(env, retain).0
+    let need_reg = rt_prof_init_env_with(env, if register_exit { .Immediate } else { .Defer }).0
     if need_reg {
         if register_exit { rt_prof_register_exit() }
     } else {
@@ -4008,7 +4010,7 @@ priv fn prof_wait_retain_published(slot: u64) {
     if !ready { prof_mark_incomplete() }
 }
 
-/// Allocates the 256-byte, 128-byte-aligned `ProfRetain` block once when profiling starts
+/// Allocates the 384-byte, 128-byte-aligned `ProfRetain` block once when profiling starts
 /// (resolving optional runtime symbols outside exit) and claims `PROF_CTL_RETAIN_CLAIM` before
 /// publishing `ROOT_PROF_RETAIN_{LO,HI}` and setting `PROF_CTL_RETAIN`.
 @cold
@@ -4510,18 +4512,6 @@ priv fn prof_live_mix(addr: u64) -> u64 {
 
 @inline
 @overflow(wrap)
-priv fn prof_live_shard_index(addr: u64) -> u64 {
-    prof_live_mix(addr) & PROF_LIVE_SHARD_MASK
-}
-
-@inline
-@overflow(wrap)
-priv fn prof_live_shard_ptr(shards: u64, addr: u64) -> u64 {
-    shards + (prof_live_shard_index(addr) << PROF_LIVE_SHARD_SHIFT)
-}
-
-@inline
-@overflow(wrap)
 priv fn prof_live_hash(addr: u64, mask: u64) -> u64 {
     (prof_live_mix(addr) >> 6u64) & mask
 }
@@ -4802,16 +4792,14 @@ priv fn prof_live_free_shards(ptr: u64) {
     }
 }
 
-/// Concurrent sharded live-allocation insert into `ptr`. Performs `rt_alloc_host`, `zero_bytes`,
-/// and old-table `rt_free_host` strictly outside the per-shard lock.
+/// Concurrent sharded live-allocation insert into `ptr`'s `shards` table. Performs
+/// `rt_alloc_host`, `zero_bytes`, and old-table `rt_free_host` strictly outside the shard lock.
 @cold
 @overflow(wrap)
-priv fn prof_live_alloc_in(ptr: u64, addr: u64, site: u64, elem_size: u64, bytes: u64) {
-    if ptr == 0u64 || addr < 2u64 { return () }
-    let shards: u64 = std.rt.atomic_load_at<u64>(
-        ptr + PROF_RET_LIVE_SHARDS, std.sync.Ordering.Acquire,
-    );
-    if shards == 0 { return () }
+priv fn prof_live_alloc_in(
+    ptr: u64, shards: u64, addr: u64, site: u64, elem_size: u64, bytes: u64,
+) {
+    if ptr == 0 || shards == 0 || addr < 2 { return () }
     let mix = prof_live_mix(addr)
     let sh = shards + ((mix & PROF_LIVE_SHARD_MASK) << PROF_LIVE_SHARD_SHIFT)
     let lk = prof_try_lock_u32(sh + PROF_SHARD_LOCK, PROF_LIVE_LOCK_SPINS, .WithSleep)
@@ -4873,15 +4861,11 @@ priv fn prof_live_alloc_in(ptr: u64, addr: u64, site: u64, elem_size: u64, bytes
     prof_live_shard_insert_locked(ptr, sh, mix >> 6, addr, site, elem_size, bytes)
 }
 
-/// Concurrent sharded live-allocation removal from `ptr`. Returns `true` if removed.
+/// Removes `addr` from `ptr`'s `shards` table; returns `true` if removed.
 @cold
 @overflow(wrap)
-priv fn prof_live_free_in(ptr: u64, addr: u64) -> bool {
-    if ptr == 0 || addr < 2 { return false }
-    let shards = std.rt.atomic_load_at<u64>(
-        ptr + PROF_RET_LIVE_SHARDS, std.sync.Ordering.Acquire,
-    )
-    if shards == 0 { return false }
+priv fn prof_live_free_in(ptr: u64, shards: u64, addr: u64) -> bool {
+    if ptr == 0 || shards == 0 || addr < 2 { return false }
     let mix = prof_live_mix(addr)
     let sh = shards + ((mix & PROF_LIVE_SHARD_MASK) << PROF_LIVE_SHARD_SHIFT)
     let lk = prof_try_lock_u32(sh + PROF_SHARD_LOCK, PROF_LIVE_LOCK_SPINS, .WithSleep)
@@ -4902,11 +4886,11 @@ priv fn rt_prof_live_alloc(addr: u64, site: u64, elem_size: u64, bytes: u64) {
     if addr < 2 { return () }
     let ptr = rt_prof_retain_ptr()
     if ptr == 0 { prof_mark_incomplete(); return () }
-    let shs = std.rt.atomic_load_at<u64>(ptr + PROF_RET_LIVE_SHARDS, std.sync.Ordering.Acquire)
+    let shs = std.rt.atomic_load_at<u64>(ptr + PROF_RET_LIVE_SHARDS, .Acquire)
     if shs == 0 { prof_mark_incomplete(); return () }
     if !prof_hook_enter() { prof_mark_incomplete(); return () }
     defer prof_hook_leave()
-    prof_live_alloc_in(ptr, addr, site, elem_size, bytes)
+    prof_live_alloc_in(ptr, shs, addr, site, elem_size, bytes)
 }
 
 /// Removes one live allocation from the global sharded table, marking incomplete if retain init
@@ -4917,11 +4901,11 @@ priv fn rt_prof_live_free(addr: u64) {
     if addr < 2 { return () }
     let ptr = rt_prof_retain_ptr()
     if ptr == 0 { prof_mark_incomplete(); return () }
-    let shs = std.rt.atomic_load_at<u64>(ptr + PROF_RET_LIVE_SHARDS, std.sync.Ordering.Acquire)
+    let shs = std.rt.atomic_load_at<u64>(ptr + PROF_RET_LIVE_SHARDS, .Acquire)
     if shs == 0 { prof_mark_incomplete(); return () }
     if !prof_hook_enter() { prof_mark_incomplete(); return () }
     defer prof_hook_leave()
-    let _ = prof_live_free_in(ptr, addr)
+    let _ = prof_live_free_in(ptr, shs, addr)
 }
 
 @cold

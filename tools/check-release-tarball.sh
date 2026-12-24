@@ -37,8 +37,10 @@
 #   glibc     POSIX only: the highest GLIBC symbol version in `readelf -V` is <= 2.34 by default, or
 #             <= the numeric --max-glibc value (2.27 for the compiler release). A readelf -V
 #             failure or an unreadable/empty version set on a dynamically linked ELF fails closed
-#   isa       POSIX only: linux-x86_64 declares `x86-64-v3` in `readelf -n`; linux-x86_64-baseline
-#             has zero AVX/AVX-512/VEX and BMI1/BMI2 instructions in `objdump -d`, declares no
+#   isa       linux-x86_64 declares `x86-64-v3` in `readelf -n`; linux-x86_64-baseline and
+#             windows-x86_64 compiler archives (`blood`, covering both `blood.exe` and `bdev.exe`)
+#             have zero AVX/AVX-512/VEX, BMI1/BMI2, `lzcnt`, `movbe`, or `popcnt` instructions in
+#             `objdump -d` (`tzcnt` is allowed as `rep bsf`). linux-x86_64-baseline also declares no
 #             x86-64-v3, and, when qemu-x86_64 (or qemu-x86_64-static) is installed, boots under
 #             `-cpu Nehalem` and `-cpu qemu64`; linux-arm64 is `ARM aarch64` with the aarch64
 #             interpreter and, when qemu-aarch64 (or qemu-aarch64-static) is installed, runs under
@@ -974,8 +976,9 @@ isa_awk='
         for (i in t) nonvex[t[i]] = 1
         # tzcnt (F3 0F BC) is intentionally omitted: it encodes rep bsf, which LLVM emits under
         # -march=x86-64 / BLOOD_CPU=generic for non-zero cttz; pre-BMI1 CPUs run bsf with the same
-        # result on non-zero operands (matches apps/bdev/release_check.blood:1010).
-        split("mulx bzhi shlx shrx sarx rorx pext pdep andn lzcnt blsi blsr blsmsk bextr adcx adox", t, " ")
+        # result on non-zero operands (matches apps/bdev/release/check.blood).
+        # movbe and popcnt match pkg/binfmt/x86_isa_scan.blood baseline checks.
+        split("mulx bzhi shlx shrx sarx rorx pext pdep andn lzcnt blsi blsr blsmsk bextr adcx adox movbe popcnt", t, " ")
         for (i in t) bmiset[t[i]] = 1
     }
     {
@@ -1301,14 +1304,34 @@ readelf_cmd() {
     return 1
 }
 
-# The offending AVX/VEX/BMI instructions of $tb_bin_path, one "address<TAB>mnemonic" per line.
-# Returns 1 when the binary cannot be disassembled at all.
+# The offending AVX/VEX/BMI/MOVBE/POPCNT instructions of $tb_bin_path, one "address<TAB>mnemonic" per line.
+# Returns non-zero when disassembly or scanning fails.
 isa_scan() {
     if ! objdump -d "$tb_bin_path" > "$tb_work/dis" 2>"$tb_work/objdump.err"; then
+        rm -f "$tb_work/dis"
         return 1
     fi
-    awk "$isa_awk" "$tb_work/dis" > "$1"
-    return 0
+    awk "$isa_awk" "$tb_work/dis" > "$1" 2>>"$tb_work/objdump.err"
+    _isa_rc=$?
+    rm -f "$tb_work/dis"
+    return "$_isa_rc"
+}
+
+check_baseline_isa() { # subject, hint
+    if ! isa_scan "$tb_work/isa.bad"; then
+        bad isa "objdump cannot disassemble it: $(head -n 1 "$tb_work/objdump.err")"
+        return
+    fi
+    _vex=$(wc -l < "$tb_work/isa.bad" | tr -d ' ')
+    if [ "$_vex" -eq 0 ]; then
+        ok isa "zero AVX/VEX/BMI/MOVBE/POPCNT instructions"
+    else
+        bad isa "$_vex AVX/VEX/BMI/MOVBE/POPCNT instruction(s) in $1"
+        head -n 5 "$tb_work/isa.bad" | while IFS="$tab" read -r _addr _mn; do
+            more "$_mn at 0x$_addr"
+        done
+        more "$2"
+    fi
 }
 
 check_elf() {
@@ -1427,20 +1450,8 @@ check_elf() {
             fi
             ;;
         linux-x86_64-baseline)
-            if ! isa_scan "$tb_work/isa.bad"; then
-                bad isa "objdump cannot disassemble it: $(head -n 1 "$tb_work/objdump.err")"
-            else
-                _vex=$(wc -l < "$tb_work/isa.bad" | tr -d ' ')
-                if [ "$_vex" -eq 0 ]; then
-                    ok isa "zero AVX/VEX/BMI instructions"
-                else
-                    bad isa "$_vex AVX/VEX/BMI instruction(s) in a -baseline asset"
-                    head -n 5 "$tb_work/isa.bad" | while IFS="$tab" read -r _addr _mn; do
-                        more "$_mn at 0x$_addr"
-                    done
-                    more "build with -march=x86-64 (no -mavx, no -mbmi2) or ship the linux-x86_64 (v3) asset"
-                fi
-            fi
+            check_baseline_isa "a -baseline asset" \
+                "build with -march=x86-64 (no -mavx, no -mbmi2) or ship the linux-x86_64 (v3) asset"
             if ! "$_re" -n "$tb_bin_path" > "$tb_work/en" 2>"$tb_work/en.err"; then
                 _n_err=$(head -n 1 "$tb_work/en.err")
                 bad isa "$_re -n failed on it: ${_n_err:-no diagnostic}"
@@ -1552,9 +1563,13 @@ check_pe() {
         *) bad arch "a $tb_target asset that is not PE32+ $_want_arch: $_f" ;;
     esac
 
+    _pe_hdr_ok=0
     _hdr=$(od -An -v -tu1 -N 4096 "$tb_bin_path" 2>/dev/null | awk "$pe_awk")
     case $_hdr in
-        "machine=$_want_machine magic=0x20b") ok pe "MZ, PE\\0\\0, PE32+, machine $_want_hex" ;;
+        "machine=$_want_machine magic=0x20b")
+            ok pe "MZ, PE\\0\\0, PE32+, machine $_want_hex"
+            _pe_hdr_ok=1
+            ;;
         short) bad pe "too small to hold a PE32+ header" ;;
         nomz) bad pe "no MZ DOS signature" ;;
         nosig) bad pe "no PE\\0\\0 signature at e_lfanew" ;;
@@ -1571,6 +1586,15 @@ check_pe() {
             ;;
         *) bad pe "cannot read the PE header ($_hdr)" ;;
     esac
+
+    if [ "$_pe_hdr_ok" = 1 ] && [ "$tb_target" = windows-x86_64 ] && [ "$tb_name" = blood ]; then
+        if ! command -v objdump >/dev/null 2>&1 || ! objdump -i 2>/dev/null | grep -q 'pei-x86-64'; then
+            skip isa "no pei-x86-64 objdump; the Windows compiler ISA scan was not run"
+        else
+            check_baseline_isa "a Windows compiler asset ($tb_member)" \
+                "build with BLOOD_CPU=x86-64 (no -mavx, no -mbmi2)"
+        fi
+    fi
 
     _pe_rc=0
     _dlls=$(pe_imports "$tb_bin_path") || _pe_rc=$?

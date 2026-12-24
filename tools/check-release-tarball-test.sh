@@ -1059,9 +1059,49 @@ if command -v clang >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1 && co
         cp NOTICE win/NOTICE
         mkzip "$work/wingood/$win_asset" bgrep.exe=win/bgrep.exe LICENSE=win/LICENSE README.md=win/README.md THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md NOTICE=win/NOTICE
 
+        cat > win-v3.c <<'C'
+int main(void) {
+    __asm__ volatile ("vpxor %ymm0, %ymm0, %ymm0; vzeroupper");
+    return 0;
+}
+C
+        cat > win-movbe.c <<'C'
+int main(void) {
+    unsigned long long x = 0, y = 0;
+    __asm__ volatile ("movbe %1, %0" : "=r"(y) : "m"(x));
+    return (int)y;
+}
+C
+        cat > win-popcnt.c <<'C'
+int main(void) {
+    unsigned long long x = 7, y = 0;
+    __asm__ volatile ("popcnt %1, %0" : "=r"(y) : "r"(x));
+    return (int)y;
+}
+C
+        win_v3_ok=0
+        if clang --target=x86_64-pc-windows-msvc -O2 -march=x86-64-v3 -fuse-ld=lld-link -nostdlib \
+            -Wl,/entry:main -Wl,/subsystem:console -Wl,/nodefaultlib win-v3.c -o win/bgrep-v3.exe 2>win/v3.err && \
+            clang --target=x86_64-pc-windows-msvc -O2 -march=x86-64 -mmovbe -fuse-ld=lld-link -nostdlib \
+            -Wl,/entry:main -Wl,/subsystem:console -Wl,/nodefaultlib win-movbe.c -o win/bgrep-movbe.exe 2>>win/v3.err && \
+            clang --target=x86_64-pc-windows-msvc -O2 -march=x86-64 -mpopcnt -fuse-ld=lld-link -nostdlib \
+            -Wl,/entry:main -Wl,/subsystem:console -Wl,/nodefaultlib win-popcnt.c -o win/bgrep-popcnt.exe 2>>win/v3.err; then
+            win_v3_ok=1
+        fi
         compiler_zip=blood-0.0.3-windows-x86_64.zip
         mkzip "$work/wincompiler/$compiler_zip" bin/blood.exe=win/bgrep.exe bin/bdev.exe=win/bgrep.exe \
             LICENSE=win/LICENSE README.md=win/README.md THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt=win/NOTICE
+        if [ "$win_v3_ok" = 1 ]; then
+            mkzip "$work/wingood-v3/$win_asset" bgrep.exe=win/bgrep-v3.exe LICENSE=win/LICENSE README.md=win/README.md THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md NOTICE=win/NOTICE
+            mkzip "$work/wincompiler-v3-blood/$compiler_zip" bin/blood.exe=win/bgrep-v3.exe bin/bdev.exe=win/bgrep.exe \
+                LICENSE=win/LICENSE README.md=win/README.md THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt=win/NOTICE
+            mkzip "$work/wincompiler-v3-bdev/$compiler_zip" bin/blood.exe=win/bgrep.exe bin/bdev.exe=win/bgrep-v3.exe \
+                LICENSE=win/LICENSE README.md=win/README.md THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt=win/NOTICE
+            mkzip "$work/wincompiler-movbe/$compiler_zip" bin/blood.exe=win/bgrep-movbe.exe bin/bdev.exe=win/bgrep.exe \
+                LICENSE=win/LICENSE README.md=win/README.md THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt=win/NOTICE
+            mkzip "$work/wincompiler-popcnt/$compiler_zip" bin/blood.exe=win/bgrep-popcnt.exe bin/bdev.exe=win/bgrep.exe \
+                LICENSE=win/LICENSE README.md=win/README.md THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt=win/NOTICE
+        fi
         mkzip "$work/winnobdev/$compiler_zip" bin/blood.exe=win/bgrep.exe \
             LICENSE=win/LICENSE README.md=win/README.md THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt=win/NOTICE
 
@@ -1799,6 +1839,19 @@ esac
 if [ "$pe_ok" = 1 ]; then
     expect_ok "clean windows-x86_64 .zip passes" "wingood/$win_asset"
     expect_ok "the Windows compiler zip has both programs in bin/" "wincompiler/$compiler_zip"
+    if [ "$win_v3_ok" = 1 ]; then
+        expect_ok "a Windows CLI tool zip may still use x86-64-v3" "wingood-v3/$win_asset"
+        if objdump -i 2>/dev/null | grep -q 'pei-x86-64'; then
+            expect_fail "VEX code in Windows compiler blood.exe fails isa" "wincompiler-v3-blood/$compiler_zip" isa
+            expect_fail "VEX code in Windows compiler bdev.exe fails isa" "wincompiler-v3-bdev/$compiler_zip" isa
+            expect_fail "movbe in Windows compiler blood.exe fails isa" "wincompiler-movbe/$compiler_zip" isa
+            expect_fail "popcnt in Windows compiler blood.exe fails isa" "wincompiler-popcnt/$compiler_zip" isa
+        else
+            skip "objdump lacks pei-x86-64 support; Windows compiler ISA controls skipped"
+        fi
+    else
+        no "Windows x86-64-v3 PE fixture failed to build: $(head -n 1 win/v3.err)"
+    fi
     expect_ok "a FAT-origin compiler zip with a matching ver= pin passes" "winfatok/$compiler_zip"
     expect_fail "a FAT-origin compiler zip with a mismatched ver= pin fails" "winfatbad/$compiler_zip" manifest
     expect_fail_diag "a .zip symlink member fails manifest" "winsym/$compiler_zip"
@@ -2410,6 +2463,52 @@ expect_args_exit2() { # what, args...
 expect_args_exit2 "--aarch64-sysroot missing a value exits 2 on stderr" --aarch64-sysroot
 expect_args_exit2 "--aarch64-sysroot empty value exits 2 on stderr" --aarch64-sysroot= "$asset"
 expect_args_exit2 "--aarch64-sysroot leading dash exits 2 on stderr" --aarch64-sysroot=-bad "$asset"
+
+win_wf=$here/../.github/workflows/windows.yml
+if [ ! -f "$win_wf" ]; then
+    skip ".github/workflows/windows.yml is absent (Windows release CPU baseline control skipped)"
+else
+    if awk '
+        /^  [a-zA-Z0-9_-]+:/ {
+            job = $1
+            sub(/:$/, "", job)
+            in_emit_step = 0
+            in_emit_env = 0
+            in_win_env = 0
+            next
+        }
+        /^[[:space:]]*#/ { next }
+        job == "cold-bootstrap-emit" {
+            if (/^      - name: Stage 1 \(K2\) emits x86_64-pc-windows-msvc LLVM IR/) { in_emit_step = 1; next }
+            if (in_emit_step && /^      - /) { in_emit_step = 0; in_emit_env = 0 }
+            if (in_emit_step && /^        env:/) { in_emit_env = 1; next }
+            if (in_emit_env && /^        [^ ]/) { in_emit_env = 0 }
+            if (in_emit_env && /^          BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) emit_cpu = 1
+            if (in_emit_step && /grep/ && /MANIFEST\.txt/) {
+                chk = $0
+                sub(/\|\|.*$/, "", chk)
+                if (chk ~ /-march=x86-64([^a-zA-Z0-9-]|$)/) emit_chk = 1
+            }
+        }
+        job == "cold-bootstrap-windows" {
+            if (/^    env:/) { in_win_env = 1; next }
+            if (in_win_env && /^    [^ ]/) { in_win_env = 0 }
+            if (in_win_env && /^      BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) win_cpu = 1
+        }
+        job == "cold-bootstrap-gate" {
+            if (/check-release-tarball\.sh/ && /--strict([[:space:]]|$)/ && /--name blood([[:space:]]|$)/ && /--target windows-x86_64([[:space:]]|$)/) gate_ok = 1
+        }
+        END {
+            if (emit_cpu && emit_chk && win_cpu && gate_ok) exit 0
+            printf "emit_cpu=%d emit_chk=%d win_cpu=%d gate_ok=%d\n", emit_cpu+0, emit_chk+0, win_cpu+0, gate_ok+0 > "/dev/stderr"
+            exit 1
+        }
+    ' "$win_wf" 2>"$work/win-wf.err"; then
+        ok "windows.yml cold-bootstrap pins BLOOD_CPU=x86-64 and runs the strict release gate"
+    else
+        no "windows.yml cold-bootstrap is missing BLOOD_CPU=x86-64 or strict gate: $(cat "$work/win-wf.err")"
+    fi
+fi
 
 printf '\n'
 total=$((okc + badc))

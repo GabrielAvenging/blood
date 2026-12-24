@@ -929,11 +929,133 @@ priv fn PrimaryHit.locator(h: PrimaryHit) -> u64 {
     (h.page.to_u64() << 32) | h.cell.payload_off
 }
 
-priv fn check_trimmed_hit(mut seen: std.SecureMap<u64, u8>, trim: Option<u64>, hit: PrimaryHit) fails { Error } {
-    if trim is .Some(lim) && lim > 1 {
-        let before = seen.len()
-        if seen.put(hit.locator(), 1) < before { fail .Corrupt }
+@derive(Copy, Eq)
+priv enum TrimPhase {
+    Combined,
+    VerifyOnly,
+    EmitOnly,
+    Off,
+}
+
+/// Tracks resolved primary-tree locators for a trimmed `WITHOUT ROWID` secondary-index
+/// scan inside `acc.results.retained` / `MAX_RETAINED` (expects an empty `acc.results`).
+/// Uses a flat `Vec<u64>` charged from live `Vec.cap()` (8 bytes per slot, floored at
+/// `charged / 8` because the BIR VM returns `len()` from `Vec.cap()`) via
+/// `charge_tracked`, and checks uniqueness with zero-allocation in-place
+/// `std.slice.sort_unstable()` (pinned by `check_trim_unique_zero_alloc`). When holding both buffered
+/// rows and `locators` would exceed `MAX_RETAINED`, drops the buffered rows, finishes
+/// collecting and verifying the entire original `limit` prefix in `.VerifyOnly`, frees
+/// `locators`, and re-walks the prefix in `.EmitOnly` with full row headroom.
+priv struct TrimSeen {
+    priv locators: Vec<u64> = [],
+    priv limit: u64 = 0,
+    priv charged: u64 = 0,
+    priv base_retained: u64 = 0,
+    priv phase: TrimPhase = .Off,
+}
+
+priv fn trim_seen_new(trim: Option<u64>, base_retained: u64) -> TrimSeen {
+    if trim is .Some(lim) {
+        if lim > 1 {
+            return TrimSeen { limit: lim, base_retained, phase: .Combined }
+        }
+        return TrimSeen { limit: lim, base_retained, phase: .Off }
     }
+    TrimSeen { base_retained, phase: .Off }
+}
+
+priv fn trim_seen_release(mut ts: TrimSeen, mut retained: u64) {
+    ts.locators = []
+    retained -= ts.charged
+    ts.charged = 0
+}
+
+priv fn trim_seen_drop_rows(mut ts: TrimSeen, mut acc: Acc) {
+    acc.results.rows = []
+    acc.results.peak = 0
+    acc.results.retained = ts.base_retained + ts.charged
+    acc.seen = 0
+    ts.phase = .VerifyOnly
+}
+
+priv fn trim_seen_check_unique(mut ts: TrimSeen, extra: Option<u64>) fails { Error } {
+    let n = ts.locators.len()
+    if n > 1 {
+        let sorted = ts.locators.slice_mut(0, n)
+        sorted.sort_unstable()
+        for i in 1..n {
+            if sorted[i] == sorted[i - 1] { fail .Corrupt }
+        }
+    }
+    if extra is .Some(loc) {
+        for prev in ts.locators {
+            if prev == loc { fail .Corrupt }
+        }
+    }
+}
+
+priv fn trim_seen_record(mut ts: TrimSeen, hit: PrimaryHit, mut acc: Acc) fails { Error } {
+    if ts.phase is .Off | .EmitOnly { return }
+    let loc = hit.locator()
+    let n = ts.locators.len()
+    let cur_cap = std.num.max(ts.locators.cap(), ts.charged / 8)
+    if n == cur_cap {
+        // `Vec.reserve` requests exact `target` from `cap == 0` and `max(target, cap * 2)`
+        // once allocated (`push_buf_grow_u8`), so charging `cur_cap * 2` matches the real
+        // allocation instead of under-checking non-power-of-two `ts.limit` (no `reserve_exact`).
+        let grow_cap = if cur_cap == 0 { std.num.min(ts.limit, 8u64) } else { cur_cap * 2 }
+        let peak = (cur_cap + grow_cap) * 8
+        let rows_ret = acc.results.retained - ts.charged
+        if peak > MAX_RETAINED - rows_ret {
+            if ts.phase is .Combined && rows_ret > ts.base_retained && peak <= MAX_RETAINED - ts.base_retained {
+                trim_seen_drop_rows(mut ts, mut acc)
+            } else {
+                trim_seen_check_unique(mut ts, .Some(loc))?
+                fail .ResourceLimit
+            }
+        }
+        ts.locators.reserve(grow_cap - n)
+        let actual_bytes = std.num.max(ts.locators.cap(), grow_cap) * 8
+        let delta = actual_bytes - ts.charged
+        if (try charge_tracked(mut acc.results.retained, mut ts.charged, delta)) is .Err(e) {
+            if ts.phase is .Combined && acc.results.retained - ts.charged > ts.base_retained {
+                trim_seen_drop_rows(mut ts, mut acc)
+                if (try charge_tracked(mut acc.results.retained, mut ts.charged, delta)) is .Ok(_) {
+                    ts.locators.push(loc)
+                    return
+                }
+            }
+            trim_seen_check_unique(mut ts, .Some(loc))?
+            fail e
+        }
+    }
+    ts.locators.push(loc)
+}
+
+priv fn trim_seen_emit(mut ts: TrimSeen, mut p: Pager, q: Query, t: TableRef, page: [u8], cell: TableCell,
+                       mut rec: Rec, mut bytes: std.bytes.Bytes, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if ts.phase is .VerifyOnly { return }
+    if (try emit_record(mut p, q, t, page, cell, mut rec, mut bytes, mut acc, mut out)) is .Err(e) {
+        if e is .ResourceLimit && ts.phase is .Combined {
+            trim_seen_drop_rows(mut ts, mut acc)
+            return
+        }
+        fail e
+    }
+}
+
+priv fn trim_seen_finish_pass(mut ts: TrimSeen, hits: u64, emitted: u64, mut retained: u64) -> bool fails { Error } {
+    if ts.phase is .VerifyOnly {
+        trim_seen_check_unique(mut ts, .None)?
+        trim_seen_release(mut ts, mut retained)
+        ts.phase = .EmitOnly
+        return true
+    }
+    if ts.phase is .Combined {
+        trim_seen_check_unique(mut ts, .None)?
+    }
+    if hits == ts.limit && emitted < hits { fail .Corrupt }
+    false
 }
 
 // A primary b-tree has data on interior pages too. On equality use that
@@ -1006,22 +1128,25 @@ priv fn scan_primary_secondary_rev(mut p: Pager, q: Query, t: TableRef, plan: In
     if has_second_phase(plan) { fail Error.Unsupported }
     let cap: u64 = trim ?? std.u64.MAX
     let lits: [u8] = q.lits.view_of()
-    let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .None)
     let b: ScanBuffers = scan_buffers(p)
-    let seen: std.SecureMap<u64, u8> = std.SecureMap.with_key(acc.buckets.index.hash_key)
+    let seen = trim_seen_new(trim, acc.results.retained)
+    defer { acc.results.retained -= seen.charged }
     let target: Vec<OwnedVal> = []
-    let hits = 0u64
-    while hits < cap && !acc.stopped {
-        let .Some(idx) = c.prev(mut p, plan, lits)? else { break }
-        let (ord, _) = c.entry(mut p, idx, plan, lits, slots.view_of(), mut target)?
-        if ord is .Less { break }
-        if ord is .Greater { fail .Corrupt }
-        hits += 1
-        let hit = primary_hit_at(mut p, t, primary, target, mut b)?
-        check_trimmed_hit(mut seen, trim, hit)?
-        emit_record(mut p, q, t, b.page.view_range(0, usable(p)), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
+    loop {
+        let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .None)
+        let hits = 0u64
+        while hits < cap && !acc.stopped {
+            let .Some(idx) = c.prev(mut p, plan, lits)? else { break }
+            let (ord, _) = c.entry(mut p, idx, plan, lits, slots.view_of(), mut target)?
+            if ord is .Less { break }
+            if ord is .Greater { fail .Corrupt }
+            hits += 1
+            let hit = primary_hit_at(mut p, t, primary, target, mut b)?
+            trim_seen_record(mut seen, hit, mut acc)?
+            trim_seen_emit(mut seen, mut p, q, t, b.page.view_range(0, usable(p)), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
+        }
+        if !trim_seen_finish_pass(mut seen, hits, acc.seen, mut acc.results.retained)? { break }
     }
-    if trim is .Some(lim) && hits == lim && acc.seen < hits { fail .Corrupt }
     index_plan(plan)
 }
 
@@ -1051,29 +1176,32 @@ priv fn scan_secondary(mut p: Pager, q: Query, t: TableRef, s: Schema, plan: Ind
     }
     let cap: u64 = trim ?? std.u64.MAX
     let target: Vec<OwnedVal> = []
-    let eff = plan_for_phase(plan, 0)
-    let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .Some(eff))
     let b: ScanBuffers = scan_buffers(p)
-    let seen: std.SecureMap<u64, u8> = std.SecureMap.with_key(acc.buckets.index.hash_key)
+    let seen = trim_seen_new(trim, acc.results.retained)
+    defer { acc.results.retained -= seen.charged }
     let lits: [u8] = q.lits.view_of()
-    let hits = 0u64
-    while hits < cap && !acc.stopped {
-        let .Some(j) = c.next(mut p, lits)? else { break }
-        let (ord, _) = c.entry(mut p, j, eff, lits, slots.view_of(), mut target)?
-        if ord is .Greater {
-            if c.advance_phase(p, plan) {
-                eff = plan_for_phase_like(plan, 1)
-                continue
+    loop {
+        let eff = plan_for_phase(plan, 0)
+        let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .Some(eff))
+        let hits = 0u64
+        while hits < cap && !acc.stopped {
+            let .Some(j) = c.next(mut p, lits)? else { break }
+            let (ord, _) = c.entry(mut p, j, eff, lits, slots.view_of(), mut target)?
+            if ord is .Greater {
+                if c.advance_phase(p, plan) {
+                    eff = plan_for_phase_like(plan, 1)
+                    continue
+                }
+                break
             }
-            break
+            if ord is .Less { fail .Corrupt }
+            hits += 1
+            let hit = primary_hit_at(mut p, t, primary, target, mut b)?
+            trim_seen_record(mut seen, hit, mut acc)?
+            trim_seen_emit(mut seen, mut p, q, t, b.page.view_range(0, usable(p)), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
         }
-        if ord is .Less { fail .Corrupt }
-        hits += 1
-        let hit = primary_hit_at(mut p, t, primary, target, mut b)?
-        check_trimmed_hit(mut seen, trim, hit)?
-        emit_record(mut p, q, t, b.page.view_range(0, usable(p)), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
+        if !trim_seen_finish_pass(mut seen, hits, acc.seen, mut acc.results.retained)? { break }
     }
-    if trim is .Some(lim) && hits == lim && acc.seen < hits { fail .Corrupt }
     index_plan(plan)
 }
 

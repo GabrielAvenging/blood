@@ -3,10 +3,7 @@
 ## Reference notes
 
 Moved from the README when it was rewritten for users. Keep the README's flag tables in step with
-`HELP_TEXT` and the `BgrepCli` struct. They already differ: `HELP_TEXT` omits `--no-include-zero`,
-`--no-crlf`, `--no-multiline`, `--no-multiline-dotall`, `--no-pcre2`, `--no-search-zip`,
-`--unicode`, `--pcre2-unicode`, `--no-max-columns-preview`, `--no-follow`, `--no-column`,
-`--no-byte-offset` and `--colors`. The README lists them all; `BgrepCli` is the source of truth.
+`HELP_TEXT` and the `BgrepCli` struct; `BgrepCli` is the source of truth.
 
 ### Key files and checks
 

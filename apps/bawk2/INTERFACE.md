@@ -11,7 +11,7 @@
 7. `print "x" | getline`: parses as output-pipe redirect `print "x" | (getline)`.
 8. `length(a)` before `a[1] = 42`: returns `0` **without** promoting or committing `a`'s kind.
 
-Binding-power table (lowest to highest): assign `(2,1)` right, ternary `(4,3)` right, `||` `(6,7)` left, `&&` `(8,9)` left, `in` `(10,11)` left, `~`/`!~` `(12,13)` left-chained per rule 2, relops `(14,15)` non-assoc (`>` terminates `ExprCtx.PrintArg`), `cmd | getline` `(16,17)` left (`Full` only), implicit `CAT` `(18,19)` left, `+`/`-` `(20,21)` left, `*`/`/`/`%` `(22,23)` left, unary `!`/`+`/`-` `(_,24)`, `^` `(26,25)` right, pre-inc/dec `(_,28)`, post-inc/dec `(29,_)`, `$` `(_,30)`, primary/index/call `(31,_)`.
+Binding-power table (lowest to highest): assign `(2,1)` right, ternary `(4,3)` right, `||` `(6,7)` left, `&&` `(8,9)` left, `in` `(10,11)` left, `~`/`!~` `(12,13)` left-chained per rule 2, relops `(14,15)` non-assoc (`>` terminates `ExprCtx.PrintArg`), `cmd | getline` `(16,17)` left (`Full` only), implicit `CAT` `(18,19)` left, `+`/`-` `(20,21)` left, `*`/`/`/`%` `(22,23)` left, unary `!`/`+`/`-` `(_,24)`, `^` `(26,25)` right, post-inc/dec `(29,_)`, pre-inc/dec and `$` `(_,30)`, primary/index/call `(31,_)`.
 
 ## 2. Core Runtime & Compiler Invariants
 

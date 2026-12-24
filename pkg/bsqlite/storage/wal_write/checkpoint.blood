@@ -234,7 +234,8 @@ priv fn ww_reset_wal_after_ckpt(mut p: Pager, mut next: WalState, reset: WalRese
     if cleaned is .Err(e) { ww_poison_wal(mut p); fail e }
     next.committed = Frontier { frames: 0, pages: 0, sum: Pair { a: 0, b: 0 } }
     next.map = .Indexed(empty_directory(.Frames))
-    next.stable = .Empty
+    // Only .Truncate cut and drained -wal to zero; .Restart leaves old frames on disk.
+    next.stable = if reset is .Truncate { .Empty } else { .Unknown }
     next.restart = .NextAppend
     p.snap.base = .Wal(next)
 }
@@ -460,6 +461,52 @@ priv fn try_reset_backfilled(mut p: Pager, reset: WalReset) -> bool needs { std.
     true
 }
 
+/// SQLite `walClose` protocol on clean session close: when a writable
+/// connection closes a named WAL database and no other connection (including a
+/// read-only one) has it open, proved via non-blocking exclusive locks on main
+/// and any `-shm` lock span, checkpoint committed frames into main, drain main,
+/// and retire `-wal` and `-shm` while still holding the exclusive main lock.
+/// Contention leaves both sidecars intact. A failure after acquiring exclusion
+/// poisons `p` and leaves `-wal` intact (unless `ww_retire_log` already unlinked
+/// it); if this connection created `-shm` (`made_shm`), `Pager.close` may still
+/// unlink that connection's own unowned `-shm` via `retire_index`.
+priv fn wal_close(mut p: Pager) needs { std.sys.Fs } {
+    if !(p.phase is .Snapshot) || in_transaction(p) { return }
+    if !(p.lease.scope is .Named) || is_virtual(p) { return }
+    if !writer_access(p.lease.access) { return }
+    if !(p.snap.base is .Wal(_)) { return }
+    let _ = (try wal_close_inner(mut p)).ok()
+}
+
+priv fn wal_close_inner(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.files.main is .None { return }
+    let upgraded = false
+    if p.lease.access is .SharedWriter {
+        release_tx_locks(mut p)
+        if p.phase is .Poisoned || p.read_lock_held || p.tx_write_lock { return }
+        lock_shared_writer_exclusive_until(mut p, 0)?
+        upgraded = true
+    } else if !(p.lease.access is .Exclusive && (
+        p.lease.guard is .IdleLocked ||
+        (p.lease.guard is .Watch | .Private && p.main_lock is .Exclusive && p.files.shm is .None)
+    )) {
+        return
+    }
+    errdefer { p.phase = .Poisoned }
+    if upgraded {
+        // Verify names and refresh under exclusion before leaving SharedWriter
+        // so contended closes skip I/O and peer commits are never dropped.
+        check_main_and_shm_names(p)?
+        let _ = refresh_writer_locked(mut p)?
+        if !(p.snap.base is .Wal(_)) { fail Error.Busy }
+        enter_idle_locked(mut p)
+    }
+    check_lease_names(p)?
+    if p.files.wal is .None && p.files.shm is .None { return }
+    let _ = checkpoint_run(mut p, .Full)?
+    ww_retire_log(mut p)?
+}
+
 /// Auto-checkpoint runs a non-blocking PASSIVE (never sleeping or waiting on
 /// busy_timeout). When the only participant is this connection, the fully
 /// backfilled WAL is truncated without blocking so callers observe an empty log.
@@ -513,10 +560,12 @@ priv fn ww_set_versions(mut p: Pager, version: u8, cfg: Settings) needs { std.sy
 /// pinned, and an unexpected nonempty one is never silently removed.
 priv fn ww_enable_wal(mut p: Pager, cfg: Settings) needs { std.sys.Fs } fails { Error } {
     let name = ww_wal_path(p)
-    // An inherited leftover is refused before any name is created (P10).
-    if slot_len(p.files.wal)? != 0 { fail Error.Corrupt }
-    // A virtual genesis has no main yet: its publication creates and drains it.
-    if p.files.main is .Some { ww_stable_main(p)? }
+    // Refuse inherited data before creating any name.
+    if slot_len(p.files.wal)? != 0 { fail .Corrupt }
+    // Hold the exclusive main lock across the probe and page 1 publication.
+    // Otherwise a peer can adopt the empty probe and commit before unlink.
+    uj_ensure_main(mut p)?
+    ww_stable_main(p)?
     if p.files.wal is .None { ww_probe_wal(name)? } else { ww_stable_wal(p)? }
     sync_parent(name)?
     // Rollback publication drains the empty log before arming (uj_settle_sidecars).

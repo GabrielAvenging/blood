@@ -117,6 +117,89 @@ priv fn copy_borrow_source_ok(m: BirModule, mut memo: AbiMemo, c: FnCtx, pl: Bir
     place_no_deref(pl)
 }
 
+/// Whether projections `projs[from..]` stay strictly inside the starting object's own storage
+/// (`Struct`/`Tuple` fields and `Array` element indices), excluding `Deref`, `Slice`, `Buf`,
+/// `Variant`, and `UnionField`.
+priv fn projs_stay_inline(m: BirModule, start_ty: u32, projs: Vec<BirProj>, from: u64) -> bool {
+    let ty = start_ty
+    for i in from..projs.len() {
+        let tu = ty.to_u64()
+        if tu >= m.types.len() { return false }
+        match projs[i] {
+            .Field { field_ty, .. } => {
+                if !(m.types[tu] is .Struct { .. } || m.types[tu] is .Tuple { .. }) { return false }
+                ty = field_ty
+            }
+            .Index { elem_ty, .. } => {
+                if !(m.types[tu] is .Array { .. }) { return false }
+                ty = elem_ty
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Whether `pl` (already accepted by [[copy_borrow_source_ok]]) addresses bytes strictly within
+/// the `ParamBorrow` parameter's own `noalias readonly` object: an unpacked slice's element buffer
+/// on a leading `Index`, or a non-`View` `RefPtr` pointee.
+priv fn param_borrow_stays_in_object(m: BirModule, f: BirFunction, ssa_slices: buf<bool>, pl: BirPlace) -> bool {
+    let su = pl.root.to_u64()
+    if su >= f.slots.len() { return false }
+    if ssa_slices.get(su) {
+        if pl.projections.len() == 0u64 { return false }
+        match pl.projections[0] {
+            .Index { elem_ty, .. } => projs_stay_inline(m, elem_ty, pl.projections, 1u64)
+            _ => false
+        }
+    } else {
+        let rty = f.slots[su].ty
+        if rty.to_u64() >= m.types.len() || m.types[rty.to_u64()] is .View { .. } { return false }
+        projs_stay_inline(m, rty, pl.projections, 0u64)
+    }
+}
+
+/// Single-use non-owning `Copy` `LoadPlace` defining `rr` at flat site `k` whose sole use `k2` is
+/// a canonical raw `BirOp.StorePlace` in the same block with a destination proved disjoint from
+/// the source place (either inside an immutable `ParamBorrow` object or inside a distinct
+/// non-escaped, non-lent, non-view-escaped local/temp slot group).
+priv fn disjoint_copy_store_place(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, st: HomeState, b: u64, j: u64, k: u64, k2: u64, rr: u32, ty: u32) -> Option<BirPlace> {
+    let .StorePlace { place: dst_pl, src } = ops[k2] else { return .None }
+    if src != rr { return .None }
+    let f = c.f
+    let j2 = k2 - st.start.get(b)
+    if !(f.blocks[b].insts[j2].ownership is .None) { return .None }
+    let r = rr.to_u64()
+    if r >= c.ownership.regs.len() || st.move_args.get(r) { return .None }
+    if c.ownership.blocks.len() != f.blocks.len() || f.blocks[b].id.to_u64() != b || j >= c.ownership.blocks[b].insts.len() { return .None }
+    let io = c.ownership.blocks[b].insts[j]
+    if !(io.unused_def is .None) || inst_drops_live(m, mut memo, c, io) { return .None }
+    let inst = f.blocks[b].insts[j]
+    if !(inst.ownership is .Some(.Copy { .. })) { return .None }
+    let .LoadPlace { place: op_pl, .. } = ops[k] else { return .None }
+    let .Some(pl) = copy_read_place(m, mut memo, inst, ops[k], rr, ty) else { return .None }
+    if type_size_align(m, mut memo, ty).size == 0u64 { return .None }
+    let su = pl.root.to_u64()
+    let du = dst_pl.root.to_u64()
+    let ns = f.slots.len()
+    if su >= ns || du >= ns || du >= c.ownership.slots.len() || su == du || f.slots[su].id != pl.root || f.slots[du].id != dst_pl.root { return .None }
+    if st.slots[du] is .BorrowPtr || st.slots[du] is .Staged || compact_place(m, memo, f, dst_pl) { return .None }
+    let ro_param = copy_borrow_source_ok(m, mut memo, c, pl, st.writes, st.borrow_bad, st.hard_escaped)
+        && param_borrow_stays_in_object(m, f, st.ssa_slices, pl)
+        && param_borrow_stays_in_object(m, f, st.ssa_slices, op_pl)
+    let pg = group(st.slots, pl.root)
+    let pgu = pg.to_u64()
+    let distinct_local = !ro_param && pg != group(st.slots, dst_pl.root)
+        && !(st.slots[su] is .BorrowPtr || st.slots[su] is .Staged)
+        && !(st.slots[pgu] is .BorrowPtr || st.slots[pgu] is .Staged || st.slots[pgu] is .SretOut)
+        && plain_slot(c, st.escaped, su) && plain_slot(c, st.escaped, pgu)
+        && !st.view_escaped.get(su) && !st.view_escaped.get(pgu)
+        && !st.slot_lent.get(su) && !st.slot_lent.get(pgu)
+        && projs_stay_inline(m, f.slots[su].ty, pl.projections, 0u64)
+        && projs_stay_inline(m, f.slots[su].ty, op_pl.projections, 0u64)
+    if ro_param || distinct_local { .Some(pl) } else { .None }
+}
+
 /// Non-owning `LoadPlace` `Copy` whose place cannot trap (no checked index or deref).
 /// Excludes `OwnershipOp.Take` (whose lowering bypasses `push_place_load` and may owe `%full_`
 /// clearing or slot zeroing) and owning types (whose `Copy` passes `retain = true`).
@@ -253,7 +336,7 @@ priv fn inline_chain_root(ops: Vec<BirOp>, regs: Vec<RegHome>, defs: Vec<SiteCou
             RegHome.DestSret => return InlineChainRoot.Sret
             RegHome.ScratchAlloca => return InlineChainRoot.Reg { id: cur }
             RegHome.DestField { parent, .. } => { cur = parent }
-            RegHome.InlinePlace => {
+            .InlinePlace { .. } => {
                 let SiteCount.One { site: dk } = defs[cu] else { return InlineChainRoot.Invalid }
                 if dk >= ops.len() { return InlineChainRoot.Invalid }
                 match ops[dk] {
@@ -484,13 +567,99 @@ priv fn slot_uninit_at_returns(m: BirModule, mut memo: AbiMemo, c: FnCtx, mut ru
     ru.slots.get(si)
 }
 
+/// Whether slot `s` carries no `%full_` guard flag and owes no zeroing on take.
+priv fn slot_unflagged(c: FnCtx, s: u64) -> bool {
+    !c.f.slots[s].guarded && !(s < c.ownership.slots.len() && c.ownership.slots[s].needs_zero)
+}
+
 /// A local or temporary slot whose address nothing hands out ([[compiler.note_addr_captured]]),
 /// never flag-guarded or zeroed on take: its storage may be shared with a register or another slot
 /// the rules below prove disjoint in time.
 priv fn plain_slot(c: FnCtx, escaped: buf<bool>, s: u64) -> bool {
-    let slot = c.f.slots[s]
-    let local = slot.kind is BirSlotKind.Local || slot.kind is BirSlotKind.Temp
-    local && !slot.guarded && !escaped.get(s) && !(s < c.ownership.slots.len() && c.ownership.slots[s].needs_zero)
+    c.f.slots[s].kind is .Local | .Temp && !escaped.get(s) && slot_unflagged(c, s)
+}
+
+/// Charges `cost` scan steps against `budget` and [[HOME_SCAN_CAP]], clamping to
+/// `HOME_SCAN_CAP + 1` and returning `false` once the cap is exceeded.
+priv fn home_charge_budget(mut budget: buf<u64>, cost: u64) -> bool {
+    let used = budget.get(0)
+    if used > HOME_SCAN_CAP || cost > HOME_SCAN_CAP - used {
+        if used <= HOME_SCAN_CAP { budget.set(0, HOME_SCAN_CAP + 1u64) }
+        return false
+    }
+    budget.set(0, used + cost)
+    true
+}
+
+/// An ordinary own-alloca `ParamValue` or non-`AggregateByMovePtr` `ParamSink` (`fn_allocas`)
+/// whose entry store matches a `Local`/`Temp` slot for H1 storage sharing. Kept separate from
+/// [[plain_slot]] so `lifetime_marks` and H3 continue skipping entry-bound parameters, and gated on
+/// `!st.returns_twice`, `!st.view_escaped`, and `!st.slot_lent`.
+priv fn own_param_slot(c: FnCtx, st: HomeState, moved_by: buf<bool>, s: u32) -> bool {
+    let su = s.to_u64()
+    let slot = c.f.slots[su]
+    !st.returns_twice && st.param_order_ok && c.abi.params.len() == c.f.params.len()
+        && slot.id == s && slot.ownership is .Ordinary
+        && slot.kind is .ParamValue | .ParamSink
+        && !moved_by.get(su) && !st.ssa_slices.get(su)
+        && st.slots[su] is .Own && !st.escaped.get(su)
+        && !st.view_escaped.get(su) && !st.slot_lent.get(su) && slot_unflagged(c, su)
+}
+
+/// Whether `op` does not let register `reg`'s `%areg_` cell address escape past the instruction.
+/// `CCall`, `MakeStackFn`, and `LendValue` are already covered by `st.val_escaped`; here we also
+/// check Blood calls via `FnAbi.escape` (matching [[call_reg_nocapture]] while keeping `Scalar` and
+/// `Coerced` value loads, and rejecting `CallFn` and unknown callees) plus ops that can yield a
+/// pointer into an inline `str` cell (`StrSlice`, `SliceSub`, `RtStrParts`). Call argument scans
+/// charge `budget` via [[home_charge_budget]] and fail closed past [[HOME_SCAN_CAP]].
+priv fn own_param_use_safe(m: BirModule, mut memo: AbiMemo, op: BirOp, reg: u32, mut budget: buf<u64>) -> bool {
+    match op {
+        .Call { callee, args, .. } => {
+            if !home_charge_budget(mut budget, args.len()) { return false }
+            let used = for a in args {
+                if a is .ByValue { reg: arg, .. } && arg == reg { break true }
+            } else { false }
+            if !used { return true }
+            let .Some(row) = fn_row(memo.functions, callee) else { return false }
+            if !home_charge_budget(mut budget, args.len() + 1u64) { return false }
+            let abi = callee_abi(m, mut memo, callee, m.functions[row].function)
+            for i in 0..args.len() {
+                let .ByValue { reg: arg, .. } = args[i] else { continue }
+                if arg != reg { continue }
+                if i >= abi.params.len() { return false }
+                if !(abi.params[i] is .Scalar { .. } | .Coerced) && !(escape_at(abi, i) is .Cannot) {
+                    return false
+                }
+            }
+            true
+        }
+        .CallFn { callee, args, .. } => {
+            if callee == reg || !home_charge_budget(mut budget, args.len()) { return false }
+            for a in args {
+                if a is .ByValue { reg: arg, .. } && arg == reg { return false }
+            }
+            true
+        }
+        .StrSlice { src, .. } | .SliceSub { src, .. } | .RtStrParts { src, .. } => src != reg
+        _ => true
+    }
+}
+
+/// Whether no use of register `reg` in `ops[start + from_j .. start + end_j]` lets `%areg_reg`
+/// escape. Multi-use suffix scans and call argument lists charge `budget` against
+/// [[HOME_SCAN_CAP]] and fail closed once exhausted.
+priv fn own_param_uses_safe(m: BirModule, mut memo: AbiMemo, ops: Vec<BirOp>, start: u64, from_j: u64, end_j: u64, uses: SiteCount, reg: u32, mut budget: buf<u64>) -> bool {
+    match uses {
+        .None => true
+        .One { site } => site < ops.len() && own_param_use_safe(m, mut memo, ops[site], reg, mut budget)
+        .Many => {
+            if end_j < from_j || !home_charge_budget(mut budget, end_j - from_j) { return false }
+            for ju in from_j..end_j {
+                if !own_param_use_safe(m, mut memo, ops[start + ju], reg, mut budget) { return false }
+            }
+            true
+        }
+    }
 }
 
 @derive(Copy)
@@ -652,13 +821,8 @@ priv fn span_index_no_overlap(idx: SpanIndex, b: u64, from: u64, to: u64, g: u32
 /// Whether ops `from..to` of block `b` touch no slot stored in group `g`. `budget` counts ops scanned;
 /// returns `false` without scanning once `budget` is past `HOME_SCAN_CAP` or `from..to` would cross it.
 priv fn span_clean(slots: Vec<SlotHome>, touch: Vec<u32>, touch_at: buf<u64>, start: buf<u64>, b: u64, from: u64, to: u64, g: u32, mut budget: buf<u64>) -> bool {
-    let used = budget.get(0)
     let span = if from >= to { 0u64 } else { to - from }
-    if used > HOME_SCAN_CAP || span > HOME_SCAN_CAP - used {
-        if used <= HOME_SCAN_CAP { budget.set(0, HOME_SCAN_CAP + 1u64) }
-        return false
-    }
-    budget.set(0, used + span)
+    if !home_charge_budget(mut budget, span) { return false }
     for j in from..to {
         let k = start.get(b) + j
         for i in touch_at.get(k)..touch_at.get(k + 1) { if group(slots, touch[i]) == g { return false } }

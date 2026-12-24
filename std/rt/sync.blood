@@ -210,12 +210,18 @@ priv const POOL_SEARCHING_OFF: u64 = 37760;
 /// Isolated on its own 128-byte cache line (`37888..38016`).
 pub const POOL_SPIN_SUPPRESS_OFF: u64 = 37888;
 /// Clotmon's rescue-thread monitor state (`u32`, `38016..38144`): `0` unstarted/synthetic,
-/// `1` armed (timed cadence), `2` explicitly disarmed (waiting on [[pool_clotmon_nudge_after_seqcst]]).
-/// Leaving `0` un-nudged preserves zero-initialized synthetic pages that have no rescue thread.
+/// `1` `CLOTMON_STATE_ARMED` (active/preempt cadence), `2` `CLOTMON_STATE_DISARMED` (indefinite
+/// park, woken by [[pool_clotmon_nudge_after_seqcst]], [[pool_wake_or_spawn_on]], or
+/// [[pool_width_nudge_narrow]]), `3` `CLOTMON_STATE_ARMED_IDLE` (normal <= 230 ms idle sleep,
+/// woken on queued work), `4` `CLOTMON_STATE_BACKOFF` (extended idle-CPU or quiet-watch backoff,
+/// woken on queued work or narrowed width probes). Any state `>= CLOTMON_STATE_DISARMED` is woken
+/// by [[pool_wake_or_spawn_on]] / [[pool_need_wake_after_seqcst]]; leaving `0` un-nudged preserves
+/// zero-initialized synthetic pages that have no rescue thread.
 priv const POOL_CLOTMON_ARMED_OFF: u64 = 38016;
 priv const CLOTMON_STATE_ARMED: u32 = 1;
 priv const CLOTMON_STATE_DISARMED: u32 = 2;
-priv const CLOTMON_STATE_ARMED_IDLE: u32 = 3;
+priv const CLOTMON_STATE_ARMED_IDLE: u32 = 3
+priv const CLOTMON_STATE_BACKOFF: u32 = 4
 /// Relaxed atomic counter for job completions executed by threads without a cached pool slot
 /// (`slot >= POOL_SLOTS`). Shares the cold `38016..38144` line; untouched by pool workers.
 priv const POOL_EXT_COMPLETED_OFF: u64 = 38024;
@@ -1472,8 +1478,9 @@ priv fn pool_width_nudge_narrow(page: u64) {
         }
         return ()
     }
-    if std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, std.sync.Ordering.SeqCst) == CLOTMON_STATE_DISARMED
-        && std.rt.atomic_load_at<u64>(page + POOL_RESCUE_SNAP_OFF, std.sync.Ordering.Acquire) != 0u64
+    let cm_st = std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst)
+    if (cm_st == CLOTMON_STATE_DISARMED || cm_st == CLOTMON_STATE_BACKOFF)
+        && std.rt.atomic_load_at<u64>(page + POOL_RESCUE_SNAP_OFF, .Acquire) != 0
     {
         pool_rescue_wake_from_peer(page)
     }
@@ -1540,16 +1547,30 @@ pub fn cpu_count() -> u64 {
 /// blocking workers. The rescue thread comes on top.
 @overflow(trap)
 pub fn total_os_threads_max(cpus: u64) -> u64 {
+    total_os_threads_max_for_pids(cpus, cgroup_limits(.PidsOnly).0)
+}
+
+/// Shared OS-thread budget for `cpus` given an already-probed Linux cgroup `pids.max` (`0` when
+/// unlimited or absent).
+@overflow(trap)
+priv fn total_os_threads_max_for_pids(cpus: u64, pids: u64) -> u64 {
     let base = std.num.max(256, std.num.min(cpus, POOL_MAX_SLOTS) * 16)
     let nproc = provide { std.os.Libc } { std.os.nproc_soft_limit() }
     let by_nproc = if nproc != 0 { std.num.min(base, nproc / 4) } else { base }
-    let pids = cgroup_pids_max()
     std.num.max(1, if pids != 0 { std.num.min(by_nproc, pids / 4) } else { by_nproc })
 }
 
-/// Largest cgroup control file [[cgroup_read_all]] reads (a membership list or mount table longer
-/// than this counts as unreadable).
+/// Largest cgroup control file [[cgroup_read_all]] accepts inclusively (files longer than this
+/// count as unreadable).
 priv const CGROUP_READ_MAX: u64 = 1048576
+/// Largest `/proc/self/cgroup`, `pids.max`, or `cpu.max` file read in a single `open` (the
+/// allocated buffer is one byte larger so EOF is observed, fitting in the default arena block
+/// with zero overflow slabs).
+priv const CGROUP_SMALL_READ_CAP: u64 = 4096
+/// Largest `/proc/self/mountinfo` file read in a single `open` (128 KiB; the unzeroed arena
+/// buffer is one byte larger so EOF is observed, holding large container mount tables in one
+/// `open` while staying well within the default 1 MiB arena with zero overflow slabs).
+priv const CGROUP_MOUNTINFO_READ_CAP: u64 = 131072
 /// The OS-thread limit assumed for a cgroup `pids` hierarchy this process belongs to whose limit
 /// cannot be read or whose directory cannot be resolved: never more threads than this, so an unknown
 /// limit is treated as a tight one rather than ignored.
@@ -1558,45 +1579,161 @@ priv const CGROUP_PIDS_FALLBACK: u64 = 256
 priv const CG_OK: u8 = 0
 priv const CG_ABSENT: u8 = 1
 priv const CG_ERROR: u8 = 2
+/// Internal sentinel written to `slot_a[8]` when a buffer smaller than `CGROUP_READ_MAX + 1` fills
+/// before EOF so the caller closes the descriptor first and retries with a doubled buffer.
+priv const CG_MORE: u8 = 3
 
-/// Reads all of `path` (any length) into a fresh region slice that doubles as needed up to
-/// [[CGROUP_READ_MAX]], and closes the descriptor: the outcome ([[CG_OK]], [[CG_ABSENT]] or
-/// [[CG_ERROR]]) and the bytes read. Region memory, never the caller's heap.
-priv fn cgroup_read_all(path: [u8]) -> (u8, [u8]) needs { std.mem.Arena } {
-    let cap: u64 = 4096
-    let buf: [u8] = std.slice.new<u8>(cap, 0)
-    if path.len == 0 { return (CG_ERROR, buf[0..0]) }
-    let fd = try {
-        provide { std.os.Libc } { std.os.open_bytes(path, std.os.O_RDONLY, 0)? }
-    } catch {
-        std.os.Errno { code } => return (if code == std.os.ENOENT { CG_ABSENT } else { CG_ERROR }, buf[0..0]),
-    }
-    let kind: u8 = CG_OK
-    let len: u64 = 0
+/// Which Linux cgroup limits [[cgroup_limits]] resolves in one `/proc/self/*` pass.
+@derive(Copy, Eq)
+priv enum CgroupProbe {
+    PidsOnly,
+    PidsAndCpu,
+}
+
+/// Loops `read_once(offset, remaining)` into a caller-allocated buffer of `cap` bytes until EOF
+/// (`got == 0`), capacity exhaustion ([[CG_MORE]] when `cap <= CGROUP_READ_MAX`, or [[CG_ERROR]]
+/// when `cap > CGROUP_READ_MAX`, i.e. more than [[CGROUP_READ_MAX]] bytes exist), or error.
+/// Retries `EINTR` up to [[POOL_ENV_EINTR_MAX]] consecutive interruptions before failing closed.
+priv fn cgroup_read_chunk_loop(
+    cap: u64,
+    read_once: (u64, u64) -> (i64, i32),
+) -> (u8, u64) {
+    let n: u64 = 0
+    let eintr: u64 = 0
     loop {
-        if len == cap {
-            if cap >= CGROUP_READ_MAX {
-                kind = CG_ERROR
-                break
+        if n >= cap {
+            return (if cap > CGROUP_READ_MAX { CG_ERROR } else { CG_MORE }, n)
+        }
+        let rem = cap - n
+        let (got, err) = read_once(n, rem)
+        if got > rem.to_i64() { return (CG_ERROR, n) }
+        if got < 0 {
+            if err == std.os.EINTR && eintr < POOL_ENV_EINTR_MAX {
+                eintr += 1
+                continue
             }
-            let bigger: [u8] = std.slice.new<u8>(cap * 2, 0)
-            for k: u64 in 0..len { bigger[k] = buf[k] }
-            buf = bigger
-            cap = cap * 2
+            return (CG_ERROR, n)
         }
-        let got: u64 = try {
-            provide { std.os.Libc } { std.os.read(fd, mut buf[len..cap])? }
-        } catch {
-            std.os.Errno { code } => if code == std.os.EINTR { continue } else {
-                kind = CG_ERROR
-                break
-            },
-        }
-        if got == 0 { break }
-        len = len + got
+        if got == 0 { return (CG_OK, n) }
+        n += got.to_u64()
+        eintr = 0
     }
-    provide { std.os.Libc } { std.os.close_quiet(move fd) }
-    (kind, buf[0..len])
+}
+
+/// Linux-only single `read(2)` into `dst[0..len]` through [[RtPoolEnvSys]]; guarded directly inside
+/// the same function so non-Linux targets prune the Linux-only extern op cleanly.
+priv fn cgroup_read_linux_once(fd: i32, dst: u64, len: u64) -> (i64, i32) {
+    if !std.os.linux() { return (-1, std.os.ENOSYS) }
+    let got = provide { RtPoolEnvSys } { RtPoolEnvSys.read_ptr(fd, dst, len) }
+    (got, if got < 0 { rt_posix_errno(0) } else { 0 })
+}
+
+/// Reads from the open Linux descriptor in `slot_a[0]` into caller-arena buffer
+/// `slot_a[16][0..slot_a[24]]` using [[cgroup_read_chunk_loop]], writing `(kind, n)` to
+/// `slot_a[8]` and `slot_a[32]`. Runs inside [[pool_env_run_linux]]'s trap firewall.
+priv fn cgroup_read_fd_to_slot(slot_a: u64) {
+    if !std.os.linux() {
+        rt_store_u64(slot_a, 8, CG_ERROR.to_u64())
+        return
+    }
+    let fd = rt_load_u64(slot_a, 0).to_i32()
+    let ptr = rt_load_u64(slot_a, 16)
+    let cap = rt_load_u64(slot_a, 24)
+    let (kind, n) = cgroup_read_chunk_loop(cap) { off, rem =>
+        cgroup_read_linux_once(fd, ptr + off, rem)
+    }
+    rt_store_u64(slot_a, 8, kind.to_u64())
+    rt_store_u64(slot_a, 32, n)
+}
+
+/// Read seam for Linux cgroup probing: production wires [[CgroupRead.Live]] through
+/// [[pool_env_run_linux]] (step-uncounted open/close trap firewall with inline arena path
+/// marshalling and zero heap allocations), while tests supply forwarding spy or in-memory
+/// fixture layers at the read boundary.
+priv service CgroupRead {
+    /// Opens `path` (`path_ptr` points to a NUL-terminated arena copy valid for the call) and
+    /// reads up to `out_a[24]` bytes into caller-arena buffer `out_a[16]`, writing `out_a[8]=kind`
+    /// and `out_a[32]=n` while closing the handle unconditionally even across a recoverable trap.
+    fn read_to_slot(path: [u8], path_ptr: u64, out_a: u64)
+}
+
+/// Live Linux implementation behind [[CgroupRead.Live]], shared with sibling test wrappers.
+priv fn cgroup_live_read_to_slot(path: [u8], path_ptr: u64, out_a: u64) {
+    if !std.os.linux() || path.len() == 0 || path_ptr == 0 {
+        rt_store_u64(out_a, 8, CG_ERROR.to_u64())
+        return
+    }
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let hook = rt_job_parts_fn({ =>
+        if !std.os.linux() { return }
+        cgroup_read_fd_to_slot(out_a)
+    })
+    let (rc, err) = pool_env_run_linux_retry(path_ptr, out_a, hook, flags)
+    let _ = std.u64.black_box(hook.1)
+    if rc < 0 {
+        rt_store_u64(out_a, 8, (if err == std.os.ENOENT { CG_ABSENT } else { CG_ERROR }).to_u64())
+    }
+}
+
+priv layer CgroupRead.Live: CgroupRead {
+    fn read_to_slot(path: [u8], path_ptr: u64, out_a: u64) {
+        cgroup_live_read_to_slot(path, path_ptr, out_a)
+    }
+}
+
+/// Reads all of `path` (up to [[CGROUP_READ_MAX]] bytes inclusive) through [[CgroupRead]] into a
+/// caller-arena buffer allocated before opening (never allocating while a descriptor is open).
+/// Starts with `init_cap + 1` bytes so files up to `init_cap` bytes inclusive finish in a single
+/// `open`; if a file exceeds `init_cap` ([[CG_MORE]]), rewinds the discarded scratch buffer after
+/// closing the descriptor and retries with a doubled capacity up to `CGROUP_READ_MAX + 1`, keeping
+/// normal `/proc` reads inside the default 1 MiB arena with zero overflow slabs.
+priv fn cgroup_read_all_with_cap(path: [u8], init_cap: u64) -> (u8, [u8]) needs { std.mem.Arena, CgroupRead } {
+    let empty = std.slice.new<u8>(0, 0)
+    if path.len() == 0 { return (CG_ERROR, empty) }
+    if std.bytes.find_byte(path, 0, path.len(), 0) != path.len() { return (CG_ERROR, empty) }
+    let cpath = std.slice.new<u8>(path.len() + 1, 0)
+    let _ = std.slice.copy_bytes(mut cpath[0..path.len()], path)
+    let path_ptr = rt_slice_ptr(cpath)
+    let cap = if init_cap == 0 { CGROUP_SMALL_READ_CAP } else { init_cap }
+    let wm0 = rt_state_get(STATE_ARENA_WM)
+    loop {
+        let limit = std.num.min(cap, CGROUP_READ_MAX)
+        let try_cap = limit + 1
+        let raw_ptr = arena_alloc(rt_state_get(STATE_ARENA_WM), try_cap, 1, false, 0)
+        let slot = JobEnv { cell: 0, w1: CG_ERROR.to_u64(), w2: raw_ptr, w3: try_cap, w4: 0 }
+        let slot_a = job_env_addr(slot)
+        CgroupRead.read_to_slot(path, path_ptr, slot_a)
+        let kind = rt_load_u64(slot_a, 8).to_u8()
+        let n = rt_load_u64(slot_a, 32)
+        let _ = std.u64.black_box(slot_a)
+        if kind == CG_MORE {
+            let _ = arena_alloc(wm0, 0, 0, false, 0)
+            if limit >= CGROUP_READ_MAX {
+                let _ = std.u64.black_box(path_ptr)
+                return (CG_ERROR, empty)
+            }
+            cap = if cap >= CGROUP_READ_MAX / 2 { CGROUP_READ_MAX } else { cap * 2 }
+            continue
+        }
+        let _ = std.u64.black_box(path_ptr)
+        if kind != CG_OK || n == 0 {
+            let _ = arena_alloc(wm0, 0, 0, false, 0)
+            return (kind, empty)
+        }
+        if n > limit {
+            let _ = arena_alloc(wm0, 0, 0, false, 0)
+            return (CG_ERROR, empty)
+        }
+        let out = std.slice.new<u8>(n, 0)
+        rt_memcpy(rt_slice_ptr(out), 0, raw_ptr, 0, n)
+        return (CG_OK, out)
+    }
+}
+
+/// Reads all of control file `path` (up to [[CGROUP_READ_MAX]] bytes inclusive) through
+/// [[CgroupRead]] into region memory, starting at [[CGROUP_SMALL_READ_CAP]].
+priv fn cgroup_read_all(path: [u8]) -> (u8, [u8]) needs { std.mem.Arena, CgroupRead } {
+    cgroup_read_all_with_cap(path, CGROUP_SMALL_READ_CAP)
 }
 
 /// Returns the smaller positive limit, or the other when one is `0` (unlimited / absent).
@@ -1658,13 +1795,6 @@ priv fn cgroup_line_pids_rel(line: [u8]) -> (u8, u64, u64) {
     if kind == 0 { return (0, 0, 0) }
     if !cgroup_rel_safe(line[pstart..end]) { return (kind, 0, 0) }
     (kind, pstart, end)
-}
-
-/// Whether `a` and `b` hold the same bytes.
-priv fn cgroup_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len { return false }
-    for k: u64 in 0..a.len { if a[k] != b[k] { return false } }
-    true
 }
 
 /// Writes `src` into `out` (at least `src.len` bytes long), decoding `/proc/self/mountinfo`'s
@@ -1738,8 +1868,8 @@ priv fn cgroup_mountinfo_line(line: [u8]) -> (u8, u64, u64, u64, u64) {
         }
     }
     if !sep || re <= rs || me <= ms || fe <= fs { return (0, 0, 0, 0, 0) }
-    if cgroup_bytes_eq(line[fs..fe], b"cgroup2") { return (2, rs, re, ms, me) }
-    if cgroup_bytes_eq(line[fs..fe], b"cgroup") && se > ss && cgroup_has_pids_ctrl(line[ss..se]) {
+    if std.bytes.eq(line[fs..fe], b"cgroup2") { return (2, rs, re, ms, me) }
+    if std.bytes.eq(line[fs..fe], b"cgroup") && se > ss && cgroup_has_pids_ctrl(line[ss..se]) {
         return (1, rs, re, ms, me)
     }
     (0, 0, 0, 0, 0)
@@ -1757,26 +1887,77 @@ priv fn cgroup_path_under(path: [u8], root: [u8]) -> (bool, u64) {
     if path.len == rlen || path[rlen] == 47 { (true, rlen) } else { (false, 0) }
 }
 
+/// Builds a mutable scratch directory path `(dir, dlen, mount_len)` in the current `Arena` by
+/// unescaping `mnt_escaped` and appending `rel[off..]`, trimming trailing `/` past `mount_len`,
+/// with room for a control-file suffix (`/pids.max` or `/cpu.max`).
+priv fn cgroup_mount_dir(mnt_escaped: [u8], rel: [u8], off: u64) -> ([u8], u64, u64) needs { std.mem.Arena } {
+    let tail = rel.len() - off
+    let dir = std.slice.new<u8>(mnt_escaped.len() + tail + 16, 0)
+    let mount_len = cgroup_unescape(mnt_escaped, mut dir)
+    let _ = std.slice.copy_bytes(mut dir[mount_len..mount_len + tail], rel[off..rel.len()])
+    let dlen = mount_len + tail
+    while dlen > mount_len && dir[dlen - 1] == 47 { dlen -= 1 }
+    (dir, dlen, mount_len)
+}
+
+/// Parent directory length when stepping one level up from `dir[0..dlen]` toward `mount_len`.
+priv fn cgroup_parent_dir_len(dir: [u8], dlen: u64, mount_len: u64) -> u64 {
+    let cut = dlen
+    while cut > mount_len && dir[cut - 1] != 47 { cut -= 1 }
+    if cut > mount_len + 1 { cut - 1 } else { mount_len }
+}
+
+/// Invokes `visit(mut dir, dlen, mount_len)` inside an isolated nested `Arena` for every mount
+/// entry in `mi` matching hierarchy `kind` (`2` v2, `1` v1 `pids`) whose mount root contains
+/// `rel`. Answers `true` iff at least one matching mount was visited.
+priv fn cgroup_each_mount(
+    mi: [u8],
+    kind: u8,
+    rel: [u8],
+    visit: (mut [u8], u64, u64) -> (),
+) -> bool needs { std.mem.Arena } {
+    let root = std.slice.new<u8>(mi.len() + 1, 0)
+    let seen = false
+    let at: u64 = 0
+    while at < mi.len() {
+        let start = at
+        let end = std.bytes.next_line(mi, mut at)
+        let line = mi[start..end]
+        let (k, rs, re, ms, me) = cgroup_mountinfo_line(line)
+        if k != kind { continue }
+        let rn = cgroup_unescape(line[rs..re], mut root)
+        let (under, off) = cgroup_path_under(rel, root[0..rn])
+        if !under { continue }
+        seen = true
+        provide { std.mem.Arena } {
+            let (dir, dlen, mount_len) = cgroup_mount_dir(line[ms..me], rel, off)
+            visit(mut dir, dlen, mount_len)
+        }
+    }
+    seen
+}
+
 /// Smallest finite `pids.max` from the directory `dir[0..dlen]` up to and including the
 /// hierarchy's mount point (its first `mount_len` bytes), with no depth limit (`dir` has room for a
 /// `/pids.max` suffix). An absent file (the root group, or a level without the controller) is
 /// skipped; an unreadable one counts as [[CGROUP_PIDS_FALLBACK]].
-priv fn cgroup_pids_walk_dir(mut dir: [u8], dlen0: u64, mount_len: u64) -> u64 needs { std.mem.Arena } {
+priv fn cgroup_pids_walk_dir(mut dir: [u8], dlen0: u64, mount_len: u64) -> u64 needs { CgroupRead } {
     let suffix: [u8] = b"/pids.max"
     let best: u64 = 0
-    let dlen: u64 = dlen0
+    let dlen = dlen0
     loop {
-        for k: u64 in 0..suffix.len { dir[dlen + k] = suffix[k] }
-        let (k, val): (u8, [u8]) = cgroup_read_all(dir[0..dlen + suffix.len])
+        let _ = std.slice.copy_bytes(mut dir[dlen..dlen + suffix.len()], suffix)
+        let (k, parsed): (u8, u64) = provide { std.mem.Arena } {
+            let (rk, val) = cgroup_read_all(dir[0..dlen + suffix.len()])
+            (rk, if rk == CG_OK { pids_max_parse(val) } else { 0 })
+        }
         if k == CG_OK {
-            best = cgroup_min_nonzero(best, pids_max_parse(val))
+            best = cgroup_min_nonzero(best, parsed)
         } else if k == CG_ERROR {
             best = cgroup_min_nonzero(best, CGROUP_PIDS_FALLBACK)
         }
         if dlen <= mount_len { break }
-        let cut: u64 = dlen
-        while cut > mount_len && dir[cut - 1] != 47 { cut = cut - 1 }
-        let next: u64 = if cut > mount_len + 1 { cut - 1 } else { mount_len }
+        let next = cgroup_parent_dir_len(dir, dlen, mount_len)
         if next >= dlen { break }
         dlen = next
     }
@@ -1789,72 +1970,90 @@ priv fn cgroup_pids_walk_dir(mut dir: [u8], dlen0: u64, mount_len: u64) -> u64 n
 /// any of them shows wins (a subtree mount whose levels are all unlimited never hides a finite
 /// ancestor another mount exposes). No such mount (the group is not visible here) answers
 /// [[CGROUP_PIDS_FALLBACK]].
-priv fn cgroup_pids_for(mi: [u8], kind: u8, rel: [u8]) -> u64 needs { std.mem.Arena } {
-    let root: [u8] = std.slice.new<u8>(mi.len + 1, 0)
+priv fn cgroup_pids_for(mi: [u8], kind: u8, rel: [u8]) -> u64 needs { std.mem.Arena, CgroupRead } {
     let best: u64 = 0
-    let seen: bool = false
-    let i: u64 = 0
-    while i < mi.len {
-        let start: u64 = i
-        while i < mi.len && mi[i] != 10 { i = i + 1 }
-        let stop: u64 = i
-        if i < mi.len { i = i + 1 }
-        let line: [u8] = mi[start..stop]
-        let (k, rs, re, ms, me): (u8, u64, u64, u64, u64) = cgroup_mountinfo_line(line)
-        if k != kind { continue }
-        let rn: u64 = cgroup_unescape(line[rs..re], mut root)
-        let (under, off): (bool, u64) = cgroup_path_under(rel, root[0..rn])
-        if !under { continue }
-        let tail: u64 = rel.len - off
-        let dir: [u8] = std.slice.new<u8>((me - ms) + tail + 16, 0)
-        let mount_len: u64 = cgroup_unescape(line[ms..me], mut dir)
-        for t: u64 in 0..tail { dir[mount_len + t] = rel[off + t] }
-        let dlen: u64 = mount_len + tail
-        while dlen > mount_len && dir[dlen - 1] == 47 { dlen = dlen - 1 }
-        seen = true
+    let seen = cgroup_each_mount(mi, kind, rel) { mut dir, dlen, mount_len =>
         best = cgroup_min_nonzero(best, cgroup_pids_walk_dir(mut dir, dlen, mount_len))
     }
     if seen { best } else { CGROUP_PIDS_FALLBACK }
 }
 
-/// Smallest finite `pids.max` across this process's cgroup v2 group, cgroup v1 `pids` group, and
-/// every ancestor up to each hierarchy's mount point, located through `/proc/self/mountinfo` (so
-/// container and nested mount roots resolve correctly) and read whole (no path or file-size
-/// truncation, no depth cap). `0` (no limit) when `/proc/self/cgroup` is absent or names no such
-/// hierarchy; [[CGROUP_PIDS_FALLBACK]] is folded in wherever a membership list, mount table,
-/// directory or limit file cannot be read or resolved, so an unknown limit is never ignored.
-priv fn cgroup_pids_max() -> u64 {
-    if !std.os.linux() { return 0 }
-    // Region memory: the probe's buffers never count as the caller's heap allocations (pool start
-    // runs inside user code, under its `@budget`), and are all released when the probe returns.
-    provide { std.mem.Arena } { cgroup_pids_max_probe() }
+/// Whether `/proc/self/cgroup` text `text` names at least one cgroup v2 (`0::`) or cgroup v1
+/// `pids` membership line. When `false`, neither `pids.max` nor `cpu.max` applies and reading
+/// `/proc/self/mountinfo` is unnecessary.
+priv fn cgroup_text_has_hierarchy(text: [u8]) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        if cgroup_line_pids_rel(text[start..end]).0 != 0 { return true }
+    }
+    false
 }
 
-/// [[cgroup_pids_max]]'s body, run inside an `Arena` region.
-priv fn cgroup_pids_max_probe() -> u64 needs { std.mem.Arena } {
-    let (ck, text): (u8, [u8]) = cgroup_read_all(b"/proc/self/cgroup")
-    if ck == CG_ABSENT { return 0 }
-    if ck != CG_OK { return CGROUP_PIDS_FALLBACK }
-    let (mk, mi): (u8, [u8]) = cgroup_read_all(b"/proc/self/mountinfo")
-    let best: u64 = 0
-    let i: u64 = 0
-    while i < text.len {
-        let start: u64 = i
-        while i < text.len && text[i] != 10 { i = i + 1 }
-        best = cgroup_min_nonzero(best, cgroup_member_limit(mk, mi, text[start..i]))
-        if i < text.len { i = i + 1 }
+/// Smallest finite `pids.max` across this process's cgroup v2 group, cgroup v1 `pids` group, and
+/// every ancestor up to each hierarchy's mount point, paired with the initial whole-CPU runnable
+/// target hint (`ceil(quota_us / period_us)`) from cgroup v2 `cpu.max` (`0` for `.PidsOnly`,
+/// unlimited, or absent). Located through `/proc/self/mountinfo` (so container and nested mount
+/// roots resolve correctly) and read whole in one shared outer `Arena` probe (one open for
+/// `/proc/self/cgroup` <= [[CGROUP_SMALL_READ_CAP]] and at most one open for `/proc/self/mountinfo`
+/// <= [[CGROUP_MOUNTINFO_READ_CAP]], retrying with a doubled buffer if larger; `(0, 0)` on non-Linux, or
+/// when `/proc/self/cgroup` is absent or names no `pids` / v2 hierarchy).
+/// [[CGROUP_PIDS_FALLBACK]] is folded into `pids_max` wherever a membership list, mount table,
+/// directory or limit file cannot be read or resolved, so an unknown limit is never ignored.
+priv fn cgroup_limits(probe: CgroupProbe) -> (u64, u64) {
+    provide { CgroupRead.Live } { cgroup_limits_with(probe) }
+}
+
+/// [[cgroup_limits]] over the active [[CgroupRead]] layer, returning `(0, 0)` off Linux.
+priv fn cgroup_limits_with(probe: CgroupProbe) -> (u64, u64) needs { CgroupRead } {
+    if !std.os.linux() { return (0, 0) }
+    cgroup_limits_probe(probe)
+}
+
+/// [[cgroup_limits]]'s Linux probe body: keeps the shared `/proc/self/cgroup` and
+/// `/proc/self/mountinfo` slices in an outer `Arena` and isolates each walk's scratch in nested
+/// `Arena` regions.
+priv fn cgroup_limits_probe(probe: CgroupProbe) -> (u64, u64) needs { CgroupRead } {
+    // Region memory: the probe's buffers never count as the caller's heap allocations (pool start
+    // runs inside user code, under its `@budget`), and are all released when the probe returns.
+    provide { std.mem.Arena } {
+        let (ck, text) = cgroup_read_all(b"/proc/self/cgroup")
+        if ck == CG_ABSENT { return (0, 0) }
+        if ck != CG_OK { return (CGROUP_PIDS_FALLBACK, 0) }
+        if !cgroup_text_has_hierarchy(text) { return (0, 0) }
+        let (mk, mi) = cgroup_read_all_with_cap(b"/proc/self/mountinfo", CGROUP_MOUNTINFO_READ_CAP)
+        cgroup_limits_from(mk, mi, text, probe)
     }
-    best
+}
+
+/// Resolves `(pids_max, cpu_quota_cpus)` from `/proc/self/cgroup` bytes `text` and
+/// `/proc/self/mountinfo` bytes `mi` (read with outcome `mk`), skipping the `cpu.max` walk for
+/// `.PidsOnly`. Each walk runs in its own nested `Arena` so scratch allocations are never
+/// retained across walks.
+priv fn cgroup_limits_from(mk: u8, mi: [u8], text: [u8], probe: CgroupProbe) -> (u64, u64) needs { CgroupRead } {
+    let best_pids: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        best_pids = cgroup_min_nonzero(best_pids, cgroup_member_limit(mk, mi, text[start..end]))
+    }
+    let quota_cpus: u64 = match probe {
+        .PidsOnly => 0,
+        .PidsAndCpu => cgroup_cpu_quota_from(mk, mi, text),
+    }
+    (best_pids, quota_cpus)
 }
 
 /// The `pids` limit one `/proc/self/cgroup` line contributes (`0`: none), given mount table `mi`
 /// read with outcome `mk`: [[CGROUP_PIDS_FALLBACK]] for a `pids` membership the mount table or an
 /// unsafe path (a `..` segment) leaves unresolved, else its resolved limit ([[cgroup_pids_for]]).
-priv fn cgroup_member_limit(mk: u8, mi: [u8], line: [u8]) -> u64 needs { std.mem.Arena } {
-    let (kind, ps, pe): (u8, u64, u64) = cgroup_line_pids_rel(line)
+priv fn cgroup_member_limit(mk: u8, mi: [u8], line: [u8]) -> u64 needs { CgroupRead } {
+    let (kind, ps, pe) = cgroup_line_pids_rel(line)
     if kind == 0 { return 0 }
     if mk != CG_OK || pe == 0 { return CGROUP_PIDS_FALLBACK }
-    cgroup_pids_for(mi, kind, line[ps..pe])
+    provide { std.mem.Arena } { cgroup_pids_for(mi, kind, line[ps..pe]) }
 }
 
 /// `pids.max`'s value: a decimal count, or `0` for `max` and anything unparsable.
@@ -1901,84 +2100,67 @@ priv fn cpu_max_parse(text: [u8]) -> (u64, u64) {
     (q, p)
 }
 
+/// Returns the tighter finite `(quota_us, period_us)` pair, treating `quota_us == 0` as unlimited.
+@inline
+priv fn cgroup_tighter_ratio(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    if b.0 == 0 {
+        a
+    } else if a.0 == 0 || std.sys.telemetry_ratio_lt(b.0, b.1, a.0, a.1) {
+        b
+    } else {
+        a
+    }
+}
+
 /// Tightest finite cgroup v2 `cpu.max` ratio `(quota_us, period_us)` from `dir[0..dlen0]` up to
 /// `mount_len`, or `(0, 100_000)` when unconstrained or absent.
-priv fn cgroup_cpu_walk_dir(mut dir: [u8], dlen0: u64, mount_len: u64) -> (u64, u64) needs { std.mem.Arena } {
+priv fn cgroup_cpu_walk_dir(mut dir: [u8], dlen0: u64, mount_len: u64) -> (u64, u64) needs { CgroupRead } {
     let suffix: [u8] = b"/cpu.max"
-    let best_q: u64 = 0
-    let best_p: u64 = 100_000
-    let dlen: u64 = dlen0
+    let best: (u64, u64) = (0, 100_000)
+    let dlen = dlen0
     loop {
-        for k: u64 in 0..suffix.len { dir[dlen + k] = suffix[k] }
-        let (k, val): (u8, [u8]) = cgroup_read_all(dir[0..dlen + suffix.len])
-        if k == CG_OK {
-            let (q, p): (u64, u64) = cpu_max_parse(val)
-            if q > 0 && (best_q == 0 || std.sys.telemetry_ratio_lt(q, p, best_q, best_p)) {
-                best_q = q
-                best_p = p
-            }
+        let _ = std.slice.copy_bytes(mut dir[dlen..dlen + suffix.len()], suffix)
+        let candidate: (u64, u64) = provide { std.mem.Arena } {
+            let (rk, val) = cgroup_read_all(dir[0..dlen + suffix.len()])
+            if rk == CG_OK { cpu_max_parse(val) } else { (0, 100_000) }
         }
+        best = cgroup_tighter_ratio(best, candidate)
         if dlen <= mount_len { break }
-        let cut: u64 = dlen
-        while cut > mount_len && dir[cut - 1] != 47 { cut = cut - 1 }
-        let next: u64 = if cut > mount_len + 1 { cut - 1 } else { mount_len }
+        let next = cgroup_parent_dir_len(dir, dlen, mount_len)
         if next >= dlen { break }
         dlen = next
     }
-    (best_q, best_p)
+    best
 }
 
 /// Initial whole-CPU runnable target hint (`ceil(quota_us / period_us)`) from Linux cgroup v2
-/// `cpu.max` across the hierarchy, or `0` when unlimited/absent/non-Linux. Only narrows the
-/// initial runnable-token target `P` when `BLOOD_THREADS` is unset; never caps total OS threads.
-priv fn cgroup_cpu_quota_cpus() -> u64 {
-    if !std.os.linux() { return 0 }
-    provide { std.mem.Arena } { cgroup_cpu_quota_probe() }
-}
-
-priv fn cgroup_cpu_quota_probe() -> u64 needs { std.mem.Arena } {
-    let (ck, text): (u8, [u8]) = cgroup_read_all(b"/proc/self/cgroup")
-    if ck != CG_OK { return 0 }
-    let (mk, mi): (u8, [u8]) = cgroup_read_all(b"/proc/self/mountinfo")
+/// `cpu.max` across the hierarchy, resolved from already-read `/proc/self/cgroup` bytes `text` and
+/// `/proc/self/mountinfo` bytes `mi` (outcome `mk`), or `0` when unlimited/absent/unreadable.
+/// Only narrows the initial runnable-token target `P` when `BLOOD_THREADS` is unset; never caps
+/// total OS threads.
+priv fn cgroup_cpu_quota_from(mk: u8, mi: [u8], text: [u8]) -> u64 needs { CgroupRead } {
     if mk != CG_OK { return 0 }
-    let root: [u8] = std.slice.new<u8>(mi.len + 1, 0)
-    let best_q: u64 = 0
-    let best_p: u64 = 100_000
-    let i: u64 = 0
-    while i < text.len {
-        let start: u64 = i
-        while i < text.len && text[i] != 10 { i = i + 1 }
-        let (kind, ps, pe): (u8, u64, u64) = cgroup_line_pids_rel(text[start..i])
+    let best: (u64, u64) = (0, 100_000)
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line = text[start..end]
+        let (kind, ps, pe) = cgroup_line_pids_rel(line)
         if kind == 2 && pe > ps {
-            let rel: [u8] = text[start + ps..start + pe]
-            let j: u64 = 0
-            while j < mi.len {
-                let ms0: u64 = j
-                while j < mi.len && mi[j] != 10 { j = j + 1 }
-                let mline: [u8] = mi[ms0..j]
-                if j < mi.len { j = j + 1 }
-                let (k, rs, re, ms, me): (u8, u64, u64, u64, u64) = cgroup_mountinfo_line(mline)
-                if k != 2 { continue }
-                let rn: u64 = cgroup_unescape(mline[rs..re], mut root)
-                let (under, off): (bool, u64) = cgroup_path_under(rel, root[0..rn])
-                if !under { continue }
-                let tail: u64 = rel.len - off
-                let dir: [u8] = std.slice.new<u8>((me - ms) + tail + 16, 0)
-                let mlen: u64 = cgroup_unescape(mline[ms..me], mut dir)
-                for t: u64 in 0..tail { dir[mlen + t] = rel[off + t] }
-                let dlen: u64 = mlen + tail
-                while dlen > mlen && dir[dlen - 1] == 47 { dlen = dlen - 1 }
-                let (q, p): (u64, u64) = cgroup_cpu_walk_dir(mut dir, dlen, mlen)
-                if q > 0 && (best_q == 0 || std.sys.telemetry_ratio_lt(q, p, best_q, best_p)) {
-                    best_q = q
-                    best_p = p
+            let rel = line[ps..pe]
+            let line_best: (u64, u64) = provide { std.mem.Arena } {
+                let cur: (u64, u64) = (0, 100_000)
+                let _ = cgroup_each_mount(mi, 2, rel) { mut dir, dlen, mlen =>
+                    cur = cgroup_tighter_ratio(cur, cgroup_cpu_walk_dir(mut dir, dlen, mlen))
                 }
+                cur
             }
+            best = cgroup_tighter_ratio(best, line_best)
         }
-        if i < text.len { i = i + 1 }
     }
-    if best_q == 0 { return 0 }
-    let whole: u64 = best_q / best_p + (if best_q % best_p != 0 { 1 } else { 0 })
+    if best.0 == 0 { return 0 }
+    let whole = best.0 / best.1 + (if best.0 % best.1 != 0 { 1 } else { 0 })
     if whole == 0 { 1 } else { whole }
 }
 /// The carrier slot cap for a pool on `cpus` CPUs: every slot, unless the host's thread budget
@@ -3213,28 +3395,32 @@ priv fn pool_stat_completed_inc(page: u64, slot: u64) {
     }
 }
 
-/// Monotonic sum of completed jobs across every allocated chunk plus external completions (chunks
-/// are never freed while `page` lives, so the total stays monotonic even when `POOL_WIDTH_OFF` shrinks).
+/// Sum of `ST_COMPLETED` (plus `POOL_EXT_COMPLETED_OFF`) and `ST_TAKEN` across every initialized
+/// chunk on `page` in a single pass (relaxed).
 @overflow(wrap)
-priv fn pool_stats_completed_total(page: u64) -> u64 {
-    let sum: u64 = std.rt.atomic_load_at<u64>(page + POOL_EXT_COMPLETED_OFF, std.sync.Ordering.Relaxed);
-    let nchunks: u64 = pool_chunk_count(page);
-    for ci: u64 in 0u64..nchunks {
-        let base: u64 = if ci == 0u64 {
+priv fn pool_stats_totals(page: u64) -> (u64, u64) {
+    let completed = std.rt.atomic_load_at<u64>(page + POOL_EXT_COMPLETED_OFF, .Relaxed)
+    let taken: u64 = 0
+    let nchunks = pool_chunk_count(page)
+    for ci in 0..nchunks {
+        let base = if ci == 0 {
             page + POOL_SLOT_STATS_OFF
         } else {
-            let ch: u64 = pool_chunk_at(page, ci);
-            if ch == 0u64 { continue }
+            let ch = pool_chunk_at(page, ci)
+            if ch == 0 { continue }
             ch + CH_SLOT_STATS_OFF
-        };
-        for si: u64 in 0u64..POOL_SLOTS {
-            sum = sum + std.rt.atomic_load_at<u64>(
-                base + si * POOL_SLOT_STATS_STRIDE + ST_COMPLETED,
-                std.sync.Ordering.Relaxed,
-            )
+        }
+        for si in 0..POOL_SLOTS {
+            let line = base + si * POOL_SLOT_STATS_STRIDE
+            completed = completed + std.rt.atomic_load_at<u64>(line + ST_COMPLETED, .Relaxed)
+            taken = taken + std.rt.atomic_load_at<u64>(line + ST_TAKEN, .Relaxed)
         }
     }
-    sum
+    (completed, taken)
+}
+
+priv fn pool_stats_completed_total(page: u64) -> u64 {
+    pool_stats_totals(page).0
 }
 
 /// The calling thread's CPU clock, by which any thread may look at it ([[thread_look]]): a clock id on
@@ -3393,9 +3579,9 @@ priv fn pool_clotmon_nudge_after_seqcst(page: u64) {
 @inline
 @overflow(wrap)
 priv fn pool_clotmon_ctl_sleep_ns(now_ns: u64, wake_at: u64) -> u64 {
-    let ctl_rem: u64 = wake_at.saturating_sub(now_ns);
-    if ctl_rem == 0 || ctl_rem > 230_000_000 {
-        230_000_000
+    let ctl_rem = wake_at.saturating_sub(now_ns)
+    if ctl_rem == 0 || ctl_rem > POOL_CLOTMON_EPOCH_BASE_NS {
+        POOL_CLOTMON_EPOCH_BASE_NS
     } else if ctl_rem < 1_000_000 {
         1_000_000
     } else {
@@ -3495,6 +3681,72 @@ priv fn pool_apply_ctl_target(page: u64, applied: u64) -> bool {
     pool_apply_ctl_target_with(page, applied, lim, is_root)
 }
 
+/// Baseline Clotmon controller epoch length (230 ms).
+priv const POOL_CLOTMON_EPOCH_BASE_NS: u64 = 230_000_000
+/// Process CPU threshold (per mille of one CPU) below which [[pool_rescue_loop]] skips
+/// procfs/cgroupfs sampling while no work is queued, no width probe is pending, no tokens are
+/// lent, and memory pressure is clear.
+priv const POOL_IDLE_SAMPLE_CPU_PM: u64 = 100
+priv const POOL_IDLE_SAMPLE_MIN_NS: u64 = POOL_CLOTMON_EPOCH_BASE_NS * 2
+priv const POOL_IDLE_SAMPLE_MAX_NS: u64 = 5_000_000_000
+/// Ceiling between full host-telemetry refreshes while `p_held != 0` under quiet CPU (so a
+/// dynamic quota shrunk below [[POOL_IDLE_SAMPLE_CPU_PM]] is still observed in bounded time).
+priv const POOL_IDLE_REFRESH_NS: u64 = 60_000_000_000
+
+/// Whether process CPU usage over `(prev_now_ns, prev_cpu_ns) -> (now_ns, cur_cpu_ns)` stayed
+/// below [[POOL_IDLE_SAMPLE_CPU_PM]] (10% of one CPU). Fails open (`false`) when either reading
+/// is unavailable (`0`), monotonic time did not advance, or CPU time went backwards.
+@inline
+@overflow(wrap)
+priv fn pool_idle_cpu_quiet(
+    prev_now_ns: u64,
+    prev_cpu_ns: u64,
+    now_ns: u64,
+    cur_cpu_ns: u64,
+) -> bool {
+    if prev_cpu_ns == 0 || cur_cpu_ns == 0 || now_ns <= prev_now_ns || cur_cpu_ns < prev_cpu_ns {
+        return false
+    }
+    let dt_ns = now_ns - prev_now_ns
+    let d_cpu_ns = cur_cpu_ns - prev_cpu_ns
+    std.sys.telemetry_mul_div(d_cpu_ns, 1000, dt_ns) < POOL_IDLE_SAMPLE_CPU_PM
+}
+
+/// Exponential idle telemetry probe backoff (`460 ms` .. `5 s`) while the pool has no backlog and
+/// process CPU stays quiet.
+@inline
+@overflow(wrap)
+priv fn pool_idle_sample_backoff_ns(prev_ns: u64) -> u64 {
+    if prev_ns == 0 { return POOL_IDLE_SAMPLE_MIN_NS }
+    let doubled = prev_ns << 1
+    if doubled < prev_ns || doubled > POOL_IDLE_SAMPLE_MAX_NS {
+        POOL_IDLE_SAMPLE_MAX_NS
+    } else {
+        doubled
+    }
+}
+
+/// Publishes Clotmon's `state` word on `page` with `SeqCst` ordering; [[pool_rescue_loop]] is its
+/// sole writer while running.
+@inline
+@overflow(wrap)
+priv fn pool_clotmon_publish(page: u64, state: u32) {
+    std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, state, .SeqCst)
+}
+
+/// Switches `POOL_CLOTMON_ARMED_OFF` back to `CLOTMON_STATE_ARMED` when currently
+/// `CLOTMON_STATE_DISARMED`, leaving `0`, `ARMED`, `ARMED_IDLE`, and `BACKOFF` untouched.
+@inline
+@overflow(wrap)
+priv fn pool_clotmon_rearm_if_disarmed(page: u64) {
+    // Sole writer while `pool_rescue_loop` runs, so `.Relaxed` reads its own latest store.
+    if std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .Relaxed)
+        == CLOTMON_STATE_DISARMED
+    {
+        pool_clotmon_publish(page, CLOTMON_STATE_ARMED)
+    }
+}
+
 /// Inner rescue loop executed inside [[pool_rescue_main]]'s outer `rt_try_run` firewall.
 @overflow(wrap)
 priv fn pool_rescue_loop(page: u64) {
@@ -3509,6 +3761,12 @@ priv fn pool_rescue_loop(page: u64) {
     let single_core_quota = false;
     let last_ka_enc: u64 = 0;
     let sample_backoff_until: u64 = 0;
+    let last_cpu_ns: u64 = 0
+    let last_cpu_at_ns: u64 = 0
+    let last_taken: u64 = 0
+    let has_taken = false
+    let idle_probe_ns: u64 = 0
+    let idle_probe_until: u64 = 0
     let next_lend_ns: u64 = 0;
     let gen_a: u64 = page + POOL_RESCUE_GEN_OFF;
     if std.os.target_os() != 3 {
@@ -3521,7 +3779,12 @@ priv fn pool_rescue_loop(page: u64) {
     }
     loop {
         let gen: u32 = std.rt.atomic_load_at<u32>(gen_a, std.sync.Ordering.SeqCst);
-        std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 0, std.sync.Ordering.SeqCst);
+        // Clear `DISARMED` before dropping `POOL_RESCUE_NEEDED_OFF` so a waking pass never looks
+        // disarmed while active, suppressing redundant `pool_p_retake` nudges mid-pass.
+        if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst) != 0 {
+            pool_clotmon_rearm_if_disarmed(page)
+            std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 0, .SeqCst)
+        }
         std.sync.fence(std.sync.Ordering.SeqCst);
         if std.rt.atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, std.sync.Ordering.SeqCst) != 2 { break }
         if rt_try_run(rt_job_parts_fn(|| -> () { pool_rescue_pass(page) })) != 0 {
@@ -3533,15 +3796,19 @@ priv fn pool_rescue_loop(page: u64) {
         let cm_sleep: u64 = 0;
         let cm_disarmed: bool = false;
         let cm_armed_idle: bool = false;
+        let cm_backoff = false
         let cm_can_probe: bool = false;
         let now_ns: u64 = std.rt.monotonic_ns();
         if now_ns != 0 && page == std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) {
             let p_held: u64 = pool_p_held_relaxed(page);
             let queued: bool = pool_any_work_on(page);
+            let lent = pool_ld(page + POOL_LENT_OFF)
+            let (completed, taken) = pool_stats_totals(page)
+            let taken_moved = has_taken && taken != last_taken
             let obs = ClotmonObs {
                 runnable_ps: p_held.to_u32(),
                 queued_tasks: if queued { 1 } else { 0 },
-                tasks_completed: pool_stats_completed_total(page),
+                tasks_completed: completed,
                 mem_pressure_high: mem_pressure,
                 eagain_no_rewake: std.rt.atomic_load_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, std.sync.Ordering.Acquire) != 0,
             };
@@ -3550,9 +3817,52 @@ priv fn pool_rescue_loop(page: u64) {
             // a narrowed `pool_width() == 1` caller) nudges Clotmon, `controller_due` fires on time.
             let width_probe: bool = snap_box != 0 && pool_narrowed_to_one_on(page)
                 && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, std.sync.Ordering.SeqCst) != 0u32;
+            let active_telem = !has_prev || queued || width_probe || mem_pressure || lent != 0
+            if active_telem || (last_cpu_at_ns != 0 && now_ns < last_cpu_at_ns) {
+                idle_probe_ns = 0
+                idle_probe_until = 0
+            }
+            if !has_taken || now_ns >= idle_probe_until {
+                last_taken = taken
+                has_taken = true
+            }
             let need_snap: bool = now_ns >= sample_backoff_until
                 && (!has_prev || ((p_held != 0 || queued || width_probe) && clotmon.controller_due(now_ns)));
-            let sampled_ctl: bool = need_snap && snap_box != 0;
+            let refresh_due = has_prev && p_held != 0
+                && sub_sat_u64(now_ns, prev_snap.now_ns) >= POOL_IDLE_REFRESH_NS
+            let sampled_ctl = if need_snap && snap_box != 0 {
+                if active_telem || refresh_due {
+                    idle_probe_ns = 0
+                    idle_probe_until = 0
+                    true
+                } else if now_ns < idle_probe_until {
+                    false
+                } else {
+                    let cur_cpu = std.rt.proc_cpu_ns()
+                    if cur_cpu != 0 && last_cpu_ns == 0 {
+                        // Fresh wakeup after disarm: baseline process CPU and recheck after one
+                        // backoff slice so a brief timed-wait return skips procfs/cgroupfs while
+                        // sustained CPU work triggers sampling on the next check.
+                        last_cpu_at_ns = now_ns
+                        last_cpu_ns = cur_cpu
+                        idle_probe_ns = pool_idle_sample_backoff_ns(0)
+                        idle_probe_until = add_sat_u64(now_ns, idle_probe_ns)
+                        false
+                    } else if pool_idle_cpu_quiet(last_cpu_at_ns, last_cpu_ns, now_ns, cur_cpu) {
+                        last_cpu_at_ns = now_ns
+                        last_cpu_ns = cur_cpu
+                        idle_probe_ns = pool_idle_sample_backoff_ns(idle_probe_ns)
+                        idle_probe_until = add_sat_u64(now_ns, idle_probe_ns)
+                        false
+                    } else {
+                        idle_probe_ns = 0
+                        idle_probe_until = 0
+                        true
+                    }
+                }
+            } else {
+                false
+            }
             if sampled_ctl && width_probe {
                 std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 0u32, std.sync.Ordering.SeqCst)
             }
@@ -3605,13 +3915,19 @@ priv fn pool_rescue_loop(page: u64) {
                         1
                     } else { 0 };
                     std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, suppress, std.sync.Ordering.Release);
+                    last_cpu_at_ns = if cur.now_ns != 0 { cur.now_ns } else { now_ns }
+                    last_cpu_ns = cur.proc_cpu_ns
+                    idle_probe_ns = 0
+                    idle_probe_until = 0
                     prev_snap = move cur;
                     has_prev = true;
                     t
                 } else {
                     unwind_recover_self_locks(page, pool_tid());
                     mem_pressure = false;
-                    sample_backoff_until = add_sat_u64(now_ns, 230_000_000);
+                    idle_probe_ns = 0
+                    idle_probe_until = 0
+                    sample_backoff_until = add_sat_u64(now_ns, POOL_CLOTMON_EPOCH_BASE_NS)
                     let keep_s: u64 = if single_core_quota { 1 } else { 0 };
                     std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, keep_s, std.sync.Ordering.Release);
                     clotmon.tick(now_ns, obs)
@@ -3640,7 +3956,6 @@ priv fn pool_rescue_loop(page: u64) {
             }
             // A carrier in a call the runtime was not told about keeps its `P`, so the pool lends another.
             let target: u64 = pool_target_on(page);
-            let lent: u64 = pool_ld(page + POOL_LENT_OFF);
             if p_held < target {
                 if lent != 0 { std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, .SeqCst) }
             } else if (queued || lent != 0) && now_ns >= next_lend_ns {
@@ -3653,17 +3968,43 @@ priv fn pool_rescue_loop(page: u64) {
             if tick.starvation_wake && rt_try_run(rt_job_parts_fn(|| -> () { pool_p_handoff(page) })) != 0 {
                 unwind_recover_self_locks(page, pool_tid())
             }
+            let quiet_watch = !tick.armed && has_prev && snap_box != 0
+                && !width_probe && (taken_moved || now_ns < idle_probe_until)
+            if quiet_watch && now_ns >= idle_probe_until {
+                // Tasks woke and blocked again without queueing work or holding `P` long enough to
+                // keep Clotmon armed: hold in `BACKOFF` instead of disarming immediately so periodic
+                // timed waits do not wake the rescue thread on every `pool_p_retake`. Reset backoff
+                // if CPU was busy during the window so bursty workloads do not escalate to 5 s.
+                let cur_cpu = std.rt.proc_cpu_ns()
+                if cur_cpu != 0 {
+                    if last_cpu_ns != 0
+                        && !pool_idle_cpu_quiet(last_cpu_at_ns, last_cpu_ns, now_ns, cur_cpu)
+                    {
+                        idle_probe_ns = 0
+                    }
+                    last_cpu_at_ns = now_ns
+                    last_cpu_ns = cur_cpu
+                }
+                idle_probe_ns = pool_idle_sample_backoff_ns(idle_probe_ns)
+                idle_probe_until = add_sat_u64(now_ns, idle_probe_ns)
+            }
             if !tick.armed {
-                // Clear transient throttle/pressure suppression on idle disarm; keep it only
-                // when an active cgroup quota caps the process to <= 1 CPU.
+                // Clear transient throttle/pressure suppression on idle disarm or quiet-watch;
+                // keep it only when an active cgroup quota caps the process to <= 1 CPU.
                 mem_pressure = false;
+                if !quiet_watch {
+                    last_cpu_at_ns = 0
+                    last_cpu_ns = 0
+                    idle_probe_ns = 0
+                    idle_probe_until = 0
+                }
                 let keep: u64 = if single_core_quota { 1 } else { 0 };
                 std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, keep, std.sync.Ordering.Release)
             }
             cm_can_probe = snap_box != 0 && (!has_prev || tick.next_ctl_ns != std.u64.MAX);
-            let keep_armed: bool = tick.armed
+            let keep_armed = tick.armed || quiet_watch
                 || (cm_can_probe && pool_narrowed_to_one_on(page)
-                    && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, std.sync.Ordering.SeqCst) != 0u32);
+                    && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, .SeqCst) != 0)
             cm_disarmed = !keep_armed;
             let want_preempt: bool = queued && p_held != 0u64;
             pool_preempt_scan(page, now_ns, want_preempt);
@@ -3671,11 +4012,25 @@ priv fn pool_rescue_loop(page: u64) {
                 cm_sleep = pool_clotmon_sleep_ns(now_ns, tick);
                 if queued && (cm_sleep == 0u64 || cm_sleep > POOL_PREEMPT_QUANTUM_NS) {
                     cm_sleep = POOL_PREEMPT_QUANTUM_NS
+                } else if !queued && idle_probe_until > now_ns {
+                    if has_prev && p_held != 0 {
+                        let refresh_at = add_sat_u64(prev_snap.now_ns, POOL_IDLE_REFRESH_NS)
+                        if idle_probe_until > refresh_at { idle_probe_until = refresh_at }
+                    }
+                    let idle_rem = sub_sat_u64(idle_probe_until, now_ns)
+                    cm_sleep = if idle_rem < 1_000_000 { 1_000_000 } else { idle_rem }
+                }
+            } else if quiet_watch {
+                let idle_rem = sub_sat_u64(idle_probe_until, now_ns)
+                cm_sleep = if idle_rem < POOL_CLOTMON_EPOCH_BASE_NS {
+                    POOL_CLOTMON_EPOCH_BASE_NS
+                } else {
+                    idle_rem
                 }
             } else if keep_armed {
                 let wake_at: u64 = if sample_backoff_until > tick.next_ctl_ns { sample_backoff_until } else { tick.next_ctl_ns };
                 if !sampled_ctl && now_ns >= wake_at {
-                    std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_ARMED, std.sync.Ordering.SeqCst);
+                    pool_clotmon_publish(page, CLOTMON_STATE_ARMED)
                     continue
                 }
                 cm_sleep = pool_clotmon_ctl_sleep_ns(now_ns, wake_at)
@@ -3684,39 +4039,77 @@ priv fn pool_rescue_loop(page: u64) {
             }
             cm_armed_idle = keep_armed && !queued
                 && (cm_sleep == 0u64 || cm_sleep > POOL_PREEMPT_QUANTUM_NS);
+            cm_backoff = cm_armed_idle && (quiet_watch || cm_sleep > POOL_CLOTMON_EPOCH_BASE_NS)
             let cm_state: u32 = if !keep_armed {
                 CLOTMON_STATE_DISARMED
+            } else if cm_backoff {
+                CLOTMON_STATE_BACKOFF
             } else if cm_armed_idle {
                 CLOTMON_STATE_ARMED_IDLE
             } else {
                 CLOTMON_STATE_ARMED
             };
-            std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, cm_state, std.sync.Ordering.SeqCst);
+            let pub_state = if cm_disarmed
+                && std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst) != 0
+            {
+                CLOTMON_STATE_ARMED
+            } else {
+                cm_state
+            }
+            pool_clotmon_publish(page, pub_state)
+        } else if now_ns == 0
+            && page == std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+            && std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .Relaxed)
+                == CLOTMON_STATE_ARMED
+        {
+            // Monotonic clock returned 0 while armed (for example after leaving `DISARMED`); cap
+            // each sleep to one epoch instead of parking indefinitely as `ARMED`.
+            cm_sleep = POOL_CLOTMON_EPOCH_BASE_NS
         }
-        if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, std.sync.Ordering.SeqCst) != 0 { continue }
+        if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst) != 0 {
+            pool_clotmon_rearm_if_disarmed(page)
+            continue
+        }
         let r_wait: u64 = pool_rescue_sleep_ns(page);
         let wait_ns: u64 = if r_wait == 0 { cm_sleep } else if cm_sleep == 0 || r_wait < cm_sleep { r_wait } else { cm_sleep };
         if wait_ns == 0 && cm_disarmed {
-            // Dekker re-check paired with `pool_clotmon_nudge_after_seqcst`,
-            // `pool_wake_or_spawn_on`, and `pool_width_nudge_narrow`.
-            std.sync.fence(std.sync.Ordering.SeqCst);
+            // Best-effort refresh (not an exact atomic snapshot of `ST_TAKEN`) so startup
+            // telemetry I/O cannot leave a stale count that turns a later wake into `BACKOFF`.
+            // `fence(.SeqCst)` orders these `.Relaxed` loads before the `SeqCst` Dekker loads
+            // below (preventing ARM64/LLVM from reordering `ldr` past `ldar`) and pairs with
+            // `pool_clotmon_nudge_after_seqcst`, `pool_wake_or_spawn_on`, and
+            // `pool_width_nudge_narrow`.
+            let cur_taken = pool_stats_totals(page).1
+            std.sync.fence(.SeqCst)
             if pool_p_held_seqcst(page) != 0u64
                 || pool_any_work_on(page)
                 || (cm_can_probe && pool_narrowed_to_one_on(page)
                     && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, std.sync.Ordering.SeqCst) != 0u32)
             {
-                std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_ARMED, std.sync.Ordering.SeqCst);
+                pool_clotmon_publish(page, CLOTMON_STATE_ARMED)
                 continue
             }
+            last_taken = cur_taken
         } else if (cm_armed_idle || cm_disarmed) && (wait_ns == 0u64 || wait_ns > POOL_PREEMPT_QUANTUM_NS) {
             // Dekker re-check paired with `pool_need_wake_after_seqcst` / `pool_wake_or_spawn_on`
-            // (and `pool_clotmon_nudge_after_seqcst` for timed `DISARMED` sleeps) so newly queued
-            // work wakes Clotmon to clamp sleep to [[POOL_PREEMPT_QUANTUM_NS]].
-            std.sync.fence(std.sync.Ordering.SeqCst);
-            if pool_any_work_on(page) || (cm_disarmed && pool_p_held_seqcst(page) != 0u64) {
-                std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_ARMED, std.sync.Ordering.SeqCst);
+            // (and `pool_clotmon_nudge_after_seqcst` for timed `DISARMED` sleeps, plus
+            // `pool_width_nudge_narrow` on `DISARMED` and `BACKOFF` sleeps) so newly queued work
+            // or a width probe wakes Clotmon promptly. When `cm_disarmed`, `cur_taken` is a
+            // best-effort refresh (not an exact atomic snapshot of `ST_TAKEN`), ordered before
+            // the `SeqCst` loads below by `fence(.SeqCst)`.
+            let cur_taken = if cm_disarmed { pool_stats_totals(page).1 } else { last_taken }
+            std.sync.fence(.SeqCst)
+            let probe_wake = (cm_disarmed || cm_backoff) && cm_can_probe
+                && pool_narrowed_to_one_on(page)
+                && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, .SeqCst) != 0
+            if pool_any_work_on(page)
+                || (cm_disarmed && pool_p_held_seqcst(page) != 0)
+                || probe_wake
+            {
+                pool_clotmon_publish(page, CLOTMON_STATE_ARMED)
                 continue
             }
+            if cm_disarmed { last_taken = cur_taken }
         }
         if wait_ns == 0 { std.rt.park_u32(gen_a, gen) } else { park_u32_timeout(gen_a, gen, wait_ns) }
     }
@@ -4887,6 +5280,19 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
     }
 }
 
+/// Probes host limits before claiming `POOL_STARTING`, returning `(cpus, quota_cpus, budget, cap)`
+/// and skipping the Linux `cpu.max` walk when `ROOT_POOL_LIMIT` is already latched.
+@overflow(trap)
+priv fn pool_probe_host_limits() -> (u64, u64, u64, u64) needs { CgroupRead } {
+    let cpus = cpu_count()
+    let limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), .Acquire)
+    let probe: CgroupProbe = if limit == 0 { .PidsAndCpu } else { .PidsOnly }
+    let (pids, quota_cpus) = cgroup_limits_with(probe)
+    let budget = total_os_threads_max_for_pids(cpus, pids)
+    let cap = pool_cap_for_budget(budget)
+    (cpus, quota_cpus, budget, cap)
+}
+
 /// Starts the pool header once per process with zero detached OS threads spawned upfront:
 /// sanitizer flags and slot 0's deque are initialized here, while carriers `1..cap` spawn lazily
 /// on demand in [[pool_fork]] / [[pool_inject_on]]. No token is held yet: slot 0 takes one at a fork
@@ -4894,23 +5300,26 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
 /// Answers the token target, at most the carrier cap, and `1` when no carrier can ever start.
 @overflow(trap)
 priv fn pool_start() -> u64 {
-    let page: u64 = pool_page();
+    provide { CgroupRead.Live } { pool_start_with_cgroup() }
+}
+
+/// [[pool_start]]'s body over the active [[CgroupRead]] layer so tests can count per-path reads
+/// and inject deterministic cgroup fixtures without modifying production startup logic.
+@overflow(trap)
+priv fn pool_start_with_cgroup() -> u64 needs { CgroupRead } {
+    let page = pool_page()
     if page == 0 { return 1 }
     let _ = rt_sanitize_flags()
     // Host limits are read before claiming `POOL_STARTING`, so a trap while probing them never
     // leaves the page wedged for other threads.
-    let idle = std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) == POOL_IDLE
-    let cpus: u64 = if idle { cpu_count() } else { 0 }
-    let quota_cpus: u64 = if idle { cgroup_cpu_quota_cpus() } else { 0 }
-    let budget: u64 = if idle { total_os_threads_max(cpus) } else { 0 }
-    let cap: u64 = if idle { pool_cap_for_budget(budget) } else { 0 }
-    if idle {
-        let none: (u64, u64, u64) = (0u64, 0u64, 0u64);
-        let started: u64 = pool_start_commit_with(page, cpus, quota_cpus, budget, cap, pool_tid(), none, 0u64);
-        if started != 0u64 { return started }
+    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) == POOL_IDLE {
+        let (cpus, quota_cpus, budget, cap) = pool_probe_host_limits()
+        let none: (u64, u64, u64) = (0, 0, 0)
+        let started = pool_start_commit_with(page, cpus, quota_cpus, budget, cap, pool_tid(), none, 0)
+        if started != 0 { return started }
     }
     loop (spins: u64 = 0) {
-        let s: u32 = std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire);
+        let s = std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire)
         if s == POOL_RUNNING { break pool_effective_width_on(page) }
         if s != POOL_STARTING { break 1 }
         continue(once_spin_or_park(page + POOL_STATE_OFF, POOL_STARTING, spins))

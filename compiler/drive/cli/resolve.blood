@@ -158,36 +158,73 @@ priv fn cli_same_owner_in(flavor: std.path.PathFlavor, lex_owner: str, real_owne
     }
 }
 
-priv fn cli_dot_blood_root_for(flavor: std.path.PathFlavor, db: str) -> Option<str> {
+/// Strip trailing ASCII `.` and `' '` bytes from a Windows path segment to match Win32
+/// normalization (returns `""` for dot/space-only segments such as `.`, `..`, or `"   "`).
+priv fn cli_win_strip_trailing_dots_spaces(seg: str) -> str {
+    let end: u64 = seg.len()
+    while end > 0 && (seg.byte(end - 1) == '.' || seg.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    if end == seg.len() { seg.clone() } else { seg[0..end].clone() }
+}
+
+/// Whether `seg` names the `.blood` store directory (ASCII case-insensitive, stripping trailing
+/// ASCII `.` and `' '` first on Windows to match Win32 path normalization; excludes `.` and `..`).
+priv fn cli_is_dot_blood_segment(flavor: std.path.PathFlavor, seg: str) -> bool {
+    if flavor is .Windows {
+        let stripped = cli_win_strip_trailing_dots_spaces(seg)
+        if stripped == "" { return false }
+        return stripped.eq_ignore_ascii_case(".blood")
+    }
+    seg.eq_ignore_ascii_case(".blood")
+}
+
+/// Split `db` at its first `.blood` component (matched via `cli_is_dot_blood_segment`), returning
+/// `(project_root, tail_segs)` where `tail_segs` starts with the matched segment and omits empty or
+/// harmless `"."` segments inside `.blood/`.
+priv fn cli_dot_blood_split_for(flavor: std.path.PathFlavor, db: str) -> Option<(str, Vec<str>)> {
     let win = flavor is .Windows
     let pr = cli_split_root_in(flavor, db)
     let end = db.len()
     while end > 1 && (if win { blood.drive_core.path_is_sep(db.byte(end - 1)) } else { db.byte(end - 1) == '/' }) {
         end = end - 1
     }
-    let trimmed: view str = db[0u64..end]
+    let trimmed: view str = db[0..end]
     let sep = if win && trimmed.contains("\\") && !trimmed.contains("/") { "\\" } else { "/" }
     let segs: Vec<str> = if win { blood.drive_core.path_split_seps(pr.rest) } else { [s.clone() for s in pr.rest.split("/")] }
     let prefix = ""
     let count: u64 = 0
+    let root_opt: Option<str> = .None
+    let tail: Vec<str> = []
     for seg in segs {
+        if root_opt is .Some(_) {
+            if seg == "" || seg == "." { continue }
+            tail.push(seg.clone())
+            continue
+        }
         if seg == "" || (count == 0 && !pr.is_abs && seg == ".") { continue }
-        if seg == ".blood" {
-            if count == 0 {
-                return if pr.is_abs { Option<str>.Some(pr.root.clone()) } else { Option<str>.Some(".") }
-            }
-            if pr.is_abs {
+        if cli_is_dot_blood_segment(flavor, seg) {
+            let root = if count == 0 {
+                if pr.is_abs { pr.root.clone() } else { "." }
+            } else if pr.is_abs {
                 let root_has_sep = pr.root.len() > 0 && (if win { blood.drive_core.path_is_sep(pr.root.byte(pr.root.len() - 1)) } else { pr.root.byte(pr.root.len() - 1) == '/' })
-                let joined = if root_has_sep { "${pr.root}$prefix" } else { "${pr.root}${sep}$prefix" }
-                return Option<str>.Some(joined)
+                if root_has_sep { "${pr.root}$prefix" } else { "${pr.root}${sep}$prefix" }
+            } else {
+                prefix.clone()
             }
-            return Option<str>.Some(prefix)
+            root_opt = .Some(root)
+            tail.push(seg.clone())
+            continue
         }
         if count > 0 { prefix.push(sep) }
         prefix.push(seg)
         count = count + 1
     }
-    Option<str>.None
+    if root_opt is .Some(root) { .Some((root, tail)) } else { .None }
+}
+
+priv fn cli_dot_blood_root_for(flavor: std.path.PathFlavor, db: str) -> Option<str> {
+    if cli_dot_blood_split_for(flavor, db) is .Some((root, _)) { .Some(root) } else { .None }
 }
 
 /// The directory whose `.blood/` store `db` names: `.` for `.blood/store-main` beside the working
@@ -247,8 +284,9 @@ priv fn render_no_project(root: str, fmt: blood.diag.RenderFormat) -> blood.diag
 priv fn cli_symlinked_store_refusal(disk: blood.drive_core.Disk, db: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
     if !disk.is_system() { return Option<blood.diag.Rendered>.None }
     let flavor = std.path.host_flavor()
-    let Option.Some(lex_raw) = cli_dot_blood_root_for(flavor, db) else { return Option<blood.diag.Rendered>.None }
-    let dot_blood = cli_join_rel_in(flavor, lex_raw, ".blood")
+    let .Some((lex_raw, tail_segs)) = cli_dot_blood_split_for(flavor, db) else { return .None }
+    let dot_blood_seg = if tail_segs.len() > 0 { tail_segs[0].clone() } else { ".blood" }
+    let dot_blood = cli_join_rel_in(flavor, lex_raw, dot_blood_seg)
     let escaped = false
     if ws_kind_at(dot_blood) is .Some(std.sys.FileKind.Symlink) {
         escaped = true
@@ -567,33 +605,54 @@ pub fn resolve_std_store(mut disk: blood.drive_core.Disk, local_db: str) -> Opti
     resolve_std_store_with(mut disk, local_db, env_override, exe)?
 }
 
-/// Base filename stem derived from a build `entry` when `-o` is omitted: strips a trailing `.main`
-/// segment when prefixed (`demo.main` -> `demo`, `app.server.main` -> `server`), then takes the
-/// last non-empty dotted segment. Returns `None` for empty, dot-only, or path-separator strings so
-/// a malformed entry can never direct output outside the working directory.
-priv fn cli_build_default_out_stem(entry: str) -> Option<str> {
+@derive(Copy, Eq)
+priv enum OutStemMode { Plain, StripRaw, BloodFile }
+
+/// Base filename stem derived from a build `entry` when `-o` is omitted:
+/// - `BloodFile`: strips the trailing `.blood` from a single-segment filename (`r#foo.blood` ->
+///   `r#foo`, `foo.blood` -> `foo`), returning `None` if the stem is empty, holds a dot (so files
+///   like `package.blood.blood` require `-o OUT` rather than overwriting a manifest or source file),
+///   or names a Windows reserved DOS device.
+/// - `StripRaw` / `Plain`: optionally strips Blood `r#` raw-identifier prefixes (`StripRaw`),
+///   drops a prefixed trailing `.main` (`demo.main` -> `demo`, `app.server.main` -> `server`),
+///   then takes the last non-empty dotted segment (refusing Windows reserved device names).
+/// Returns `None` for empty, dot-only, bare `.blood`, drive-prefixed (`C:foo.blood`), or
+/// path-separator strings so a malformed entry can never direct output outside the working directory.
+priv fn cli_build_default_out_stem(entry: str, mode: OutStemMode = .StripRaw) -> Option<str> {
     let trimmed = entry.trim()
-    if trimmed == "" || trimmed.contains("/") || trimmed.contains("\\") { return Option<str>.None }
-    let base: str = if trimmed.ends_with(".main") && trimmed.len() > 5u64 {
-        trimmed[0u64..trimmed.len() - 5u64].clone()
+    if trimmed == "" || trimmed == ".blood" || trimmed.contains("/") || trimmed.contains("\\")
+        || blood.drive_core.path_is_drive_prefix(trimmed)
+    {
+        return .None
+    }
+    if mode is .BloodFile {
+        if !trimmed.ends_with(".blood") || trimmed.len() <= 6 { return .None }
+        let stem = trimmed[0..trimmed.len() - 6].trim()
+        return if stem != "" && !stem.contains(".") && new_reserved_win_device(stem) is .None { .Some(stem) } else { .None }
+    }
+    let stem_src = if mode is .Plain { trimmed } else { normalize_raw_ident_path(trimmed) }
+    let base: str = if stem_src.ends_with(".main") && stem_src.len() > 5 {
+        stem_src[0..stem_src.len() - 5].clone()
     } else {
-        trimmed
+        stem_src
     }
     let parts = base.split(".")
     let i = parts.len()
-    while i > 0u64 {
-        i = i - 1u64
+    while i > 0 {
+        i = i - 1
         let seg = parts[i].trim()
-        if seg != "" && seg != "." && seg != ".." { return Option<str>.Some(seg) }
+        if seg != "" && seg != "." && seg != ".." {
+            return if new_reserved_win_device(seg) is .None { .Some(seg) } else { .None }
+        }
     }
-    Option<str>.None
+    .None
 }
 
 /// Default `-o` output path for `blood build` when omitted, reusing `TargetProfile` extensions.
 /// `--emit-ir` exports a directory (removing stale shards and `native/`) and requires an explicit
 /// `-o DIR`, so it never gets an implicit path here.
-priv fn cli_build_default_out(entry: str, kind: blood.drive_core.LinkKind, target: str) -> Option<str> {
-    let stem = cli_build_default_out_stem(entry) ?? return Option<str>.None
+priv fn cli_build_default_out(entry: str, kind: blood.drive_core.LinkKind, target: str, mode: OutStemMode = .StripRaw) -> Option<str> {
+    let stem = cli_build_default_out_stem(entry, mode) ?? return .None
     let prof: compiler.TargetProfile = match (try blood.drive_core.Target.parse_or_host(target)).ok() {
         Option.Some(t) => t.profile()
         Option.None => blood.drive_core.host_target().profile()
@@ -630,12 +689,58 @@ priv fn cli_build_launch_dir(mut disk: blood.drive_core.Disk, root: str) -> str 
     }
 }
 
+/// Whether `path` resolves to an existing regular file (following symlinks on system disks;
+/// rejecting directories and dangling symlinks).
+priv fn cli_disk_is_regular_file(disk: blood.drive_core.Disk, path: str) -> bool needs { std.os.Libc } {
+    if disk.is_system() { return provide { std.sys.SystemFs } { qv2_fs_is_regular_file(path) } }
+    qv2_mem_has_file(disk, path)
+}
+
+/// Whether single-segment `rel` is an active, non-symlink `workspace.blood` member directory
+/// holding a regular (non-symlink) `package.blood` under `base_dir`, matching workspace
+/// discovery's own rules.
+priv fn cli_is_workspace_member_dir(mut disk: blood.drive_core.Disk, base_dir: str, rel: str) -> bool needs { std.os.Libc } {
+    let ws_path = cli_manifest_display_path(base_dir, "workspace.blood")
+    let .Ok(ws) = try blood.drive_core.pkg_read_workspace(mut disk, ws_path) else { return false }
+    let key = qv2_path_key(rel)
+    if key == "" || key == "." || key.contains("/") || !blood.drive_core.pkg_workspace_member_covers(ws.members, key) { return false }
+    let member_dir = cli_manifest_display_path(base_dir, key)
+    let mf_path = cli_manifest_display_path(member_dir, "package.blood")
+    if !disk.is_system() { return qv2_mem_has_file(disk, mf_path) }
+    let is_real_dir = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.lstat(member_dir)).ok() is .Some(st) && st.kind is .Dir
+    }
+    is_real_dir && qv2_has_regular_manifest(disk, mf_path)
+}
+
+/// Normalize an explicit `-o` output path for `blood build`. For a Windows COFF executable link
+/// (not `--emit-ir` and not a library), appends `TargetProfile.exe_ext()` (`.exe`) when the final filename
+/// has no extension so `.\hello` starts the binary on Windows without requiring `-o hello.exe`.
+/// Paths that already have an extension (`hello.exe`, `hello.EXE`, `hello.bin`), trailing
+/// directory separators, bare roots or dot segments, non-executable kinds, non-Windows targets,
+/// and unrecognized targets stay unchanged.
+priv fn cli_build_explicit_out(out: str, kind: blood.drive_core.LinkKind, target: str) -> str {
+    if blood.drive_core.link_is_embedded_library(kind) { return out.clone() }
+    let .Some(parsed) = (try blood.drive_core.Target.parse_or_host(target)).ok() else {
+        return out.clone()
+    }
+    if !parsed.is_windows() { return out.clone() }
+    if out.len() == 0 || blood.drive_core.path_is_sep(out.byte(out.len() - 1)) {
+        return out.clone()
+    }
+    if std.path.file_name_view_in(.Windows, out) is .None { return out.clone() }
+    if std.path.extension_view_in(.Windows, out) is .Some(_) { return out.clone() }
+    "$out${parsed.profile().exe_ext()}"
+}
+
 /// Fill omitted `entry` (from the nearest enclosing `package.blood`, stopping at `workspace.blood`
 /// or a `.git` boundary) and omitted `out` (derived from the resolved `entry`, `kind`, and
 /// `target`) on a `Command.Build`. Refuses `--emit-ir` when `out` is omitted so an IR directory
-/// export never writes to or cleans an implicit path. Leaves explicit values and non-build
-/// commands untouched.
-priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, launch_dir: str) -> Result<Command, str> needs { std.os.Libc } {
+/// export never writes to or cleans an implicit path. Trims explicit entries. For Windows COFF
+/// executable builds (not `--emit-ir`), appends `.exe` to an explicit `-o` filename that has no
+/// extension; leaves paths with an extension, other targets/kinds, and non-build commands
+/// untouched.
+priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, launch_dir: str, root: str = "") -> Result<Command, str> needs { std.os.Libc } {
     let owned = cmd.clone()
     let Command.Build { entry, out, target, dev, symbols, strip_blame, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt } = owned else {
         return Result<Command, str>.Ok { value: cmd.clone() }
@@ -644,7 +749,7 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
         return Result<Command, str>.Err { error: CLI_BUILD_EMIT_IR_NEEDS_OUT }
     }
     let resolved_entry: str = if entry.trim() != "" {
-        entry
+        entry.trim()
     } else {
         match blood.drive_core.pkg_enclosing_package(mut disk, launch_dir) {
             blood.drive_core.EnclosingPkg.Package { dir } => {
@@ -676,12 +781,26 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
             }
         }
     }
-    let resolved_out: str = if out.trim() != "" {
+    let resolved_out: str = if emit_ir {
         out
+    } else if out.trim() != "" {
+        cli_build_explicit_out(out, kind, target)
     } else {
-        match cli_build_default_out(resolved_entry, kind, target) {
-            Option.Some(name) => name
-            Option.None => return Result<Command, str>.Err { error: "cannot derive a default output filename from entry '$resolved_entry'; pass `-o OUT`" }
+        let single_seg = !resolved_entry.contains("/") && !resolved_entry.contains("\\") && !blood.drive_core.path_is_drive_prefix(resolved_entry)
+        let base_dir = if root != "" { root } else { launch_dir }
+        let is_blood_file = single_seg
+            && !blood.drive_core.link_is_library(kind)
+            && resolved_entry != ".blood"
+            && resolved_entry.ends_with(".blood")
+            && cli_disk_is_regular_file(disk, cli_disk_for_rel(base_dir, resolved_entry))
+        let is_member_dir = single_seg
+            && blood.drive_core.link_is_library(kind)
+            && resolved_entry.contains("r#")
+            && cli_is_workspace_member_dir(mut disk, base_dir, resolved_entry)
+        let stem_mode: OutStemMode = if is_blood_file { .BloodFile } else if is_member_dir { .Plain } else { .StripRaw }
+        match cli_build_default_out(resolved_entry, kind, target, stem_mode) {
+            .Some(name) => name
+            .None => return .Err("cannot derive a default output filename from entry '$resolved_entry'; pass `-o OUT`")
         }
     }
     Result<Command, str>.Ok {

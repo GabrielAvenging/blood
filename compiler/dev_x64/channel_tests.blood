@@ -1956,3 +1956,146 @@ test "stale socket sweep refuses regular files and cleans socket sidecars" {
         assert !(std.sys.Fs.exists("$stale.busy") ?? true)
     }
 }
+
+priv fn assert_fd_err(
+    move res: Result<std.os.Fd, blood.dev.Fallback>,
+) needs { std.os.Libc } {
+    match move res {
+        .Err(_) => ()
+        .Ok(fd) => { std.os.close_quiet(move fd); assert false }
+    }
+}
+
+priv fn assert_opt_fd_err(
+    move res: Result<Option<std.os.Fd>, blood.dev.Fallback>,
+) needs { std.os.Libc } {
+    match move res {
+        .Err(_) => ()
+        .Ok(.None) => assert false
+        .Ok(.Some(fd)) => { std.os.close_quiet(move fd); assert false }
+    }
+}
+
+test "private lock helpers enforce DirFd pinning, 0600 mode, and regular-file checks" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, ChanTestPosix } {
+        let base = std.os.temp_dir("/tmp", "blood-x64-priv-lock")?
+        defer { let _ = try std.os.remove_all(base) }
+        let dir = "$base/priv"
+        let moved = "$base/moved"
+        let other = "$base/other"
+        let _ = blood.dev.ensure_private_dir(dir)?
+        let _ = blood.dev.ensure_private_dir(other)?
+        let dfd = blood.dev.open_private_dir(dir)?
+        defer std.os.DirFd.close_quiet(move dfd)
+
+        // Existing lookup returns None on ENOENT; Create makes a 0600 regular file.
+        match open_private_rw_at(dfd, "ep.busy", .Existing, "worker busy")? {
+            .None => ()
+            .Some(fd) => { std.os.close_quiet(move fd); assert false }
+        }
+        let created = open_private_lock_at(dfd, "ep.busy", "worker busy")?
+        std.os.close_quiet(move created)
+        let st = std.os.lstat("$dir/ep.busy")?
+        assert (std.sys.stat_mode(st) & 0xf000u16) == 0x8000u16
+        assert (std.sys.stat_mode(st).to_u32() & 0xfffu32) == PRIVATE_FILE_MODE
+        match open_private_rw_at(dfd, "ep.busy", .Existing, "worker busy")? {
+            .Some(fd) => std.os.close_quiet(move fd)
+            .None => assert false
+        }
+
+        // Group- and world-writable regular files fail fstat checks on both modes.
+        for mode in [0o620u32, 0o602u32] {
+            let _ = ChanTestPosix.chmod("$dir/ep.busy", mode)?
+            assert_opt_fd_err(try open_private_rw_at(dfd, "ep.busy", .Existing, "worker busy"))
+            assert_fd_err(try open_private_lock_at(dfd, "ep.busy", "worker busy"))
+        }
+        let _ = ChanTestPosix.chmod("$dir/ep.busy", PRIVATE_FILE_MODE)?
+
+        // Symlink, directory, socket, and invalid leaf names fail closed.
+        std.sys.Fs.write("$dir/real", std.bytes.of_str("x"))?
+        std.sys.Fs.symlink("$dir/real", "$dir/sym.lock")?
+        assert_opt_fd_err(try open_private_rw_at(dfd, "sym.lock", .Existing, "worker lock"))
+        assert_fd_err(try open_private_lock_at(dfd, "sym.lock", "worker lock"))
+        std.sys.Fs.make_dir_all("$dir/sub.lock")?
+        assert_fd_err(try open_private_lock_at(dfd, "sub.lock", "worker lock"))
+        let sock_l = std.os.unix_listen("$dir/sock.lock", 1)?
+        defer std.os.close_quiet(move sock_l)
+        assert_fd_err(try open_private_lock_at(dfd, "sock.lock", "worker lock"))
+        for bad in ["", ".", "..", "sub.lock/child", "a\0b"] {
+            assert_fd_err(try open_private_lock_at(dfd, bad, "worker lock"))
+        }
+        assert !std.sys.Fs.exists("$dir/sub.lock/child")?
+
+        // open_private_lock_at stays pinned to dfd after dir is renamed and replaced.
+        std.sys.Fs.rename(dir, moved)?
+        std.sys.Fs.rename(other, dir)?
+        let pinned = open_private_lock_at(dfd, "pool.lock", "worker pool lock")?
+        std.os.close_quiet(move pinned)
+        assert std.sys.Fs.exists("$moved/pool.lock")?
+        assert !std.sys.Fs.exists("$dir/pool.lock")?
+
+        // Reject missing parent, trailing slash, symlink parent, and loose 0750 parent.
+        for bad_path in ["", "bare.lock", "$dir/", "$dir/a\0b", "$dir/."] {
+            assert_fd_err(try open_private_lock(bad_path, "worker lock"))
+        }
+        let link_dir = "$base/link-dir"
+        std.sys.Fs.symlink(dir, link_dir)?
+        assert_fd_err(try open_private_lock("$link_dir/ep.lock", "worker lock"))
+        std.os.fchmod(dfd.raw_fd(), 0o750u32)?
+        defer { let _ = try std.os.fchmod(dfd.raw_fd(), blood.dev.PRIVATE_DIR_CREATE_MODE) }
+        assert_fd_err(try open_private_lock("$moved/ep2.lock", "worker lock"))
+    }
+}
+
+test "try_evict_idle and retire_own_endpoint reject loose lock files and create 0600" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, std.sys.ProcSys, ChanTestPosix } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-evict-priv")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+
+        // retire_own_endpoint creates a 0600 .lock file when absent.
+        let sock = "$dir/ep"
+        let listener = std.os.unix_listen(sock, 1)?
+        defer std.os.close_quiet(move listener)
+        let ino = std.sys.stat_ino(std.os.lstat(sock)?)
+        retire_own_endpoint(sock, ino)
+        let lst = std.os.lstat("$sock.lock")?
+        assert (std.sys.stat_mode(lst).to_u32() & 0xfffu32) == PRIVATE_FILE_MODE
+
+        // With a group-writable .lock, retire_own_endpoint unlinks only own_ino.
+        let s2 = "$dir/ep2"
+        let l2 = std.os.unix_listen(s2, 1)?
+        defer std.os.close_quiet(move l2)
+        let ino2 = std.sys.stat_ino(std.os.lstat(s2)?)
+        std.sys.Fs.write("$s2.meta", std.bytes.of_str("m"))?
+        std.sys.Fs.write("$s2.busy", std.bytes.of_str(""))?
+        std.sys.Fs.write("$s2.lock", std.bytes.of_str(""))?
+        let _ = ChanTestPosix.chmod("$s2.lock", 0o620u32)?
+        retire_own_endpoint(s2, ino2)
+        assert !(std.sys.Fs.exists(s2) ?? true)
+        assert std.sys.Fs.exists("$s2.meta") ?? false
+        assert std.sys.Fs.exists("$s2.busy") ?? false
+
+        // try_evict_idle fails closed when .busy is group-writable or parent is 0750.
+        let s3 = "$dir/ep3"
+        let l3 = std.os.unix_listen(s3, 1)?
+        defer std.os.close_quiet(move l3)
+        let ino3 = std.sys.stat_ino(std.os.lstat(s3)?)
+        let meta3 = WorkerMeta {
+            pid: 0u32, uid, sid, start_ticks: 1u64,
+            socket_ino: ino3, cohort: blood.zero_hash(), last_used_ns: 1u64,
+        }
+        std.sys.Fs.write("$s3.busy", std.bytes.of_str(""))?
+        let _ = ChanTestPosix.chmod("$s3.busy", 0o620u32)?
+        assert !try_evict_idle(PoolEntry { sock: s3.clone(), meta: meta3.clone() }, uid, sid)
+        assert std.sys.Fs.exists(s3) ?? false
+        let _ = ChanTestPosix.chmod("$s3.busy", PRIVATE_FILE_MODE)?
+        let _ = ChanTestPosix.chmod(dir, 0o750u32)?
+        defer { let _ = try ChanTestPosix.chmod(dir, blood.dev.PRIVATE_DIR_CREATE_MODE) }
+        assert !try_evict_idle(PoolEntry { sock: s3.clone(), meta: meta3 }, uid, sid)
+        assert std.sys.Fs.exists(s3) ?? false
+    }
+}

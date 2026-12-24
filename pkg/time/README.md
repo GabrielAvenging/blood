@@ -7,7 +7,7 @@ Pure-Blood RFC 8536 / RFC 9636 TZif (v1–v4) reader, POSIX TZ footer evaluator,
 ## Key exports
 
 - `tzif.blood` — `TimeZone`, `ZoneInfo`, `LocalResolve`, `TzError`, `TzErrorKind`, `MAX_TZIF_BYTES`
-  - `TimeZone.parse(bytes)` — strict TZif v1–v4 parser (overflow-checked bounds, `typecnt <= 256`, shared NUL-terminated designation table, strictly increasing transitions, `isut`/`isstd` consistency, and trailing POSIX TZ footers validated against the final explicit transition); leap-second (`right/*`) files with `leapcnt != 0` are rejected with `TzErrorKind.UnsupportedLeapSeconds`
+  - `TimeZone.parse(bytes)` — strict TZif v1–v4 parser (overflow-checked bounds, `typecnt <= 256`, shared NUL-terminated designation table, strictly increasing transitions, `isut`/`isstd` consistency, and trailing POSIX TZ footers validated against the final explicit transition); leap-second (`right/*`) files with `leapcnt != 0` are rejected with `TzErrorKind.UnsupportedLeapSeconds`. For compatibility, v2 footers accept v3+ signed `-167..=167` transition hours (an RFC 8536/9636 section 3.3.2 relaxation).
   - `TimeZone.utc()`, `TimeZone.fixed(offset_secs, abbrev)` — fixed-offset constructors
   - `TimeZone.offset_at(unix_secs)`, `TimeZone.offset_at_timestamp(t)`, `TimeZone.date_time_at(t)` — `O(log N)` transition lookup (time type `0` before the first transition per RFC 8536/9636 §3.2) with exact proleptic-Gregorian POSIX footer evaluation across the full `i64` second range
   - `TimeZone.resolve_local(local_unix_secs)`, `TimeZone.resolve_civil(dt)` — maps a wall-clock time to `Unique`, `Ambiguous` (fall-back fold), or `Gap` (spring-forward skip)

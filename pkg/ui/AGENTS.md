@@ -36,7 +36,7 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
 - `kit/` — reusable `ui.kit` widgets and widget tests
 - `mac/`, `linux/`, `win/`, `ios/` — native shells, renderers, shaders, and accessibility bridges (paired with `ui_host_abi.h`, `ui_host_abi_gen.h`, `ui_clips.h`, `ui_ime.h`)
 - `android/`, `app/`, `terminal/` — separate packages: Android surface driver (`ui.android`) with `AndroidApp.h` and C23 NDK host/Vulkan/JNI sources under `android/host/`, desktop pull-yield application runner (`ui.app`), and embeddable terminal pane widget library (`ui.terminal`)
-- `examples/` — separate package (`ui.examples`, `entry: "ui.smoke.main"`) with `smoke.blood`, `settings_profile.blood`, `motion_lab.blood`, and `motion_lab_views.blood`
+- `examples/`: separate package (`ui.examples`, no default `entry`: `ui.smoke.main`, `ui.checklist.main`, `ui.motion_lab.main`) with `smoke.blood`, `checklist.blood`, `settings_profile.blood`, `motion_lab.blood`, and `motion_lab_views.blood`
 - `*_tests.blood` — unit, integration, and platform-shell tests
 
 ### Conventions & caveats

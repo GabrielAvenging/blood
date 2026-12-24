@@ -6,7 +6,7 @@
 
 - `needs { .. }`: services/bundles the body uses; never layer/value/fn (`effect_kind_mismatch`).
 - `fails { .. }`: error types (struct/enum satisfying `Discard`; else `invalid_error_type`); a `fail` the row doesn't name is `unhandled_failure`.
-- `service S default L` names a layer for an eligible `main`; tests write explicit `provide`.
+- `service S default L`: `main` can't build an `L` that can fail or has params, `let` or `defer`/`errdefer`; tests write `provide`.
 
 ## Services and provide
 

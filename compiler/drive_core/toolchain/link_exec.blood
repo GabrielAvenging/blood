@@ -10,12 +10,13 @@ pub struct LinkReceipt { bin_path: str, objects: u64, link_ms: u64 }
 
 /// Link `plan` with the native objects and library inputs `inputs` names: cc reads the object
 /// list from a PID+nonce response file and writes a PID+nonce temp binary (a macOS image goes in
-/// `<tmp>.d/` under its final basename, which `ld` hashes into `LC_UUID`), renamed onto
-/// `out_path` only after cc succeeds and an Apple image is ad-hoc signed. Publication follows
-/// `[[link_publish_staged]]`: under the publish lock, the staged binary is renamed onto
-/// `out_path` first (preserving existing sidecars if that rename fails), then `.state-abi.json`,
-/// `.pdb`, `implib`, and `.dSYM` are published or retired without short-circuiting, and a
-/// stale file is best-effort unlinked if a staged sidecar rename fails.
+/// `<tmp>.d/` under its final basename, which `ld` hashes into `LC_UUID`; a WebAssembly module
+/// goes in the scratch directory as `module.wasm`, which `wasm-ld` (LLD 18+) records in its `name`
+/// section), renamed onto `out_path` only after cc succeeds and an Apple image is ad-hoc signed.
+/// Publication follows `[[link_publish_staged]]`: under the publish lock, the staged binary is
+/// renamed onto `out_path` first (preserving existing sidecars if that rename fails), then
+/// `.state-abi.json`, `.pdb`, `implib`, and `.dSYM` are published or retired without
+/// short-circuiting, and a stale file is best-effort unlinked if a staged sidecar rename fails.
 pub fn link_objects_with(plan: LinkPlan, inputs: LinkInputs, cc_path: str) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     let started_ns = std.rt.monotonic_ns()
     let target = plan.target
@@ -28,36 +29,65 @@ pub fn link_objects_with(plan: LinkPlan, inputs: LinkInputs, cc_path: str) -> Li
         knobs: link_knobs_for_driver(plan.knobs, link_driver_is_clang(target, plan.kind, resolved_cc, plan.knobs.lto)),
         ..plan.clone()
     }
+    link_sweep_stale_for_output(effective.out_path)
     let pid: i32 = std.os.current_pid().to_i32()
     let nonce: u64 = link_scratch_nonce(pid, effective.out_path)
     link_objects_with_raw_nonce(effective, inputs, raw_cc, resolved_cc, pid, nonce, started_ns)?
 }
 
+priv linear struct LinkScratchLease {
+    priv scratch: PinnedStageDir
+    priv pe: Option<PinnedStageDir>
+}
+
+priv fn link_scratch_lease_cleanup(move lease: LinkScratchLease) needs { std.os.Libc } {
+    let LinkScratchLease { scratch, pe } = lease
+    match move pe {
+        .Some(p) => link_pinned_stage_cleanup(move p)
+        .None => ()
+    }
+    link_pinned_stage_cleanup(move scratch)
+}
+
 /// Exclusively create this attempt's private `0700` scratch directory (and Windows PE stage dir
-/// when targeting COFF) via single `mkdir`, failing `EEXIST` without touching any pre-existing
-/// entry. If creating the PE stage dir fails, removes the freshly created scratch dir only.
-priv fn link_open_scratch(plan: LinkPlan, pid: i32, nonce: u64, inputs: LinkInputs) -> LinkScratch needs { std.os.Libc } fails { std.os.Errno } {
+/// when targeting COFF) through [[link_create_pinned_stage_dir]], pinning empty directories via
+/// `O_NOFOLLOW` + `FileId`, stamping `.blood-stage-owner` leases, and failing `EEXIST` without
+/// touching pre-existing entries.
+priv fn link_open_scratch(plan: LinkPlan, pid: i32, nonce: u64, inputs: LinkInputs) -> (LinkScratch, LinkScratchLease) needs { std.os.Libc } fails { std.os.Errno } {
     ensure_parent_dir(plan.out_path)?
     let scratch_dir = link_scratch_stem(plan.out_path, pid, nonce)
-    std.os.mkdir(scratch_dir.clone(), 448u32)?
+    let scratch_payload: Option<str> = if pid > 0 { link_stage_prepare_payload(.Scratch, pid.to_u32()) } else { .None }
+    let pinned_scratch = link_create_pinned_stage_dir(path_parent_dir(scratch_dir), path_basename(scratch_dir), scratch_dir, scratch_payload)?
     let scratch = LinkScratch.of(path_join_sep(scratch_dir.clone(), "link"), pid, nonce)
-    scratch.scratch_dir = .Some(scratch_dir.clone())
-    if plan.target.obj_format() is compiler.ObjFormat.Coff {
+    scratch.scratch_dir = .Some(scratch_dir)
+    let pinned_pe: Option<PinnedStageDir> = if plan.target.obj_format() is .Coff {
         let pdb_mode = if win_ld_flags_has_pdb(inputs.ld_flags) { WinPdbMode.External } else { WinPdbMode.Managed }
         let st = windows_pe_stage(plan.out_path, plan.kind, pid, nonce, pdb_mode)
-        let mk_err: Option<i32> = try {
-            std.os.mkdir(st.stage_dir.clone(), 448u32)?
-            .None
+        let pe_ok_name = !ascii_eq_ignore_case(link_trim_win_trailing_dots_spaces(path_basename(plan.out_path)), LINK_STAGE_OWNER_FILE)
+        let pe_payload: Option<str> = if pid > 0 && pe_ok_name { link_stage_prepare_payload(.WinPe, pid.to_u32()) } else { .None }
+        let pe_dir = try {
+            link_create_pinned_stage_dir(path_parent_dir(st.stage_dir), path_basename(st.stage_dir), st.stage_dir, pe_payload)?
         } catch {
-            std.os.Errno { code } => .Some(code)
-        }
-        if mk_err is .Some(code) {
-            let _ = try std.os.remove_all(scratch_dir)
-            fail std.os.Errno { code }
+            std.os.Errno { code } => {
+                link_pinned_stage_cleanup(move pinned_scratch)
+                fail std.os.Errno { code }
+            }
         }
         scratch.pe_stage = .Some(st)
+        .Some(move pe_dir)
+    } else {
+        .None
     }
-    scratch
+    (scratch, LinkScratchLease { scratch: move pinned_scratch, pe: move pinned_pe })
+}
+
+/// The `-o` a WebAssembly link hands `wasm-ld`: `module.wasm` inside the attempt's exclusive
+/// scratch directory. `wasm-ld` (LLD 18+) records the `-o` basename as the module name in the
+/// `name` section unless stripped or overridden with `--soname`, so linking to the PID+nonce
+/// `scratch.tmp` name (or to the final output basename) makes distinct cold builds differ. Joins
+/// with `[[join_root_rel]]` so a literal `\` in a POSIX path stays inside the staging directory.
+priv fn link_wasm_stage_out(scratch_dir: str) -> str {
+    join_root_rel(scratch_dir, "module.wasm")
 }
 
 priv fn link_objects_with_nonce(
@@ -70,18 +100,18 @@ priv fn link_objects_with_nonce(
 priv fn link_objects_with_raw_nonce(
     plan: LinkPlan, inputs: LinkInputs, raw_cc: str, resolved_cc: str, pid: i32, nonce: u64, started_ns: u64,
 ) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
-    let scratch = link_open_scratch(plan, pid, nonce, inputs)?
+    let (scratch, lease) = link_open_scratch(plan, pid, nonce, inputs)?
+    let scratch_dir = lease.scratch.path.clone()
     let outcome = try {
-        LinkAttempt.Built { receipt: link_objects_staged(plan, inputs, raw_cc, resolved_cc, scratch, started_ns)? }
+        let receipt = link_objects_staged(
+            plan, inputs, raw_cc, resolved_cc, scratch, scratch_dir, started_ns,
+        )?
+        LinkAttempt.Built { receipt }
     } catch {
         std.os.Errno { code } => LinkAttempt.Io { code }
         fault => LinkAttempt.Failed { fault }
     }
-    // Best effort: the output binary may already be published and a linker's own stderr is the
-    // diagnostic worth reporting, so a transient unlink/rmdir error cannot fail or mask either.
-    // Safe because `link_open_scratch` created `scratch.scratch_dir` (and `pe_stage.stage_dir`)
-    // exclusively via `mkdir` before returning; any `EEXIST` exits before reaching this sweep.
-    link_scratch_sweep(scratch)
+    link_scratch_lease_cleanup(move lease)
     match outcome {
         LinkAttempt.Built { receipt } => receipt
         LinkAttempt.Io { code } => fail std.os.Errno { code }
@@ -95,36 +125,38 @@ priv fn link_scratch_nonce(pid: i32, out_path: str) -> u64 {
 
 priv enum LinkAttempt { Built { receipt: LinkReceipt }, Io { code: i32 }, Failed { fault: LinkFault } }
 
-/// Clang's Linux driver can pick the host's glibc even with a musl triple. Only accept
-/// musl-specific multiarch directories or a native sysroot with musl's loader. Pin both
-/// the CRT search (-B) and the archive search (-L) ahead of the driver's defaults.
-fn musl_link_args(t: Target, kind: LinkKind) -> Vec<str> needs { std.os.Libc } fails { LinkFault } {
+/// Clang's Linux driver can pick the host's glibc even with a musl triple. Resolve the
+/// target's validated musl layout via [[musl_resolve_layout_with]] and pin its correlated CRT
+/// search (`-B`) and archive search (`-L`) ahead of the driver's defaults.
+priv fn musl_link_args_with(
+    t: Target,
+    kind: LinkKind,
+    q: MuslSysrootQuery,
+) -> Vec<str> needs { std.os.Libc } fails { LinkFault } {
     let triple = t.triple()
-    if !(kind is LinkKind.Executable) {
-        fail LinkFault.Cc { at: "link $triple", exit: 1, stderr: "musl targets support static executables only" }
+    if !(kind is .Executable) {
+        fail .Cc { at: "link $triple", exit: 1, stderr: "musl targets support static executables only" }
     }
-    let arch = t.arch().llvm_name()
-    let root = env_text("BLOOD_MUSL_SYSROOT")
-    let dirs: Vec<str> = ["$root/usr/lib/$arch-linux-musl"]
-    if link_path_exists("$root/lib/ld-musl-$arch.so.1") {
-        dirs.push("$root/usr/lib")
-        dirs.push("$root/lib")
-    }
-    for dir in dirs {
-        if link_path_exists("$dir/crt1.o") && link_path_exists("$dir/crti.o") && link_path_exists("$dir/crtn.o")
-            && link_path_exists("$dir/libc.a") && link_path_exists("$dir/libm.a") {
-            let args: Vec<str> = ["-static", "-B$dir/", "-L$dir"]
-            if root != "" {
-                args.push("--sysroot=$root")
+    if musl_resolve_layout_with(t, q) is .Some(layout) {
+        if layout.lib_dir is .Some(lib_dir) {
+            let b_dir = musl_dir_with_trailing_sep(lib_dir, host_path_style())
+            let args: Vec<str> = ["-static", "-B$b_dir", "-L$lib_dir"]
+            if layout.sysroot is .Some(sysroot) {
+                args.push("--sysroot=$sysroot")
                 args.push("--gcc-toolchain=/usr")
             }
             return args
         }
     }
-    fail LinkFault.Cc {
+    let arch = t.arch().llvm_name()
+    fail .Cc {
         at: "link $triple", exit: 1,
         stderr: "missing musl CRT or static libc for $triple: install musl-dev (Debian/Ubuntu) or set BLOOD_MUSL_SYSROOT to a musl sysroot containing usr/lib/$arch-linux-musl/crt1.o and libc.a",
     }
+}
+
+priv fn musl_link_args(t: Target, kind: LinkKind) -> Vec<str> needs { std.os.Libc } fails { LinkFault } {
+    musl_link_args_with(t, kind, MuslSysrootQuery { sysroot: env_text("BLOOD_MUSL_SYSROOT") })?
 }
 
 /// Whether `target` and `kind` link an x86-64 ELF image (`Executable`, `HostExport`, `Dylib`, or
@@ -410,7 +442,7 @@ pub fn stderr_has_stack_frame_overflow(stderr: str) -> bool {
 
 /// Exit-0 linker warnings go strictly to stderr so stdout (`--json`) is never perturbed.
 /// `out_path` is a diagnostic label for the final publish path; the linker writes to a staged
-/// scratch file cleaned up by `link_scratch_sweep` on failure, so `out_path` is never unlinked here.
+/// scratch file cleaned up by `link_scratch_lease_cleanup` on failure, so `out_path` is never unlinked here.
 fn run_link_command(cmd: std.sys.Command, target: Target, out_path: str) needs { std.os.Libc } fails { LinkFault } {
     link_run_tool(cmd, "link $out_path", Option.Some(target))?
 }
@@ -524,11 +556,12 @@ priv fn link_thinlto_dir_matches_path(expected_id: std.sys.FileId, path: str) ->
     id == expected_id
 }
 
-/// Ensures the per-DB ThinLTO partition `cache_dir` exists under a shared flock on its sibling
-/// `<name>.lock`, returning the held lock descriptor. On Wasm the best-effort `mkdir_all` stays
-/// with the caller (`Unlocked`). Rejects unsafe leaf names and returns `DisableCache` when the
-/// parent and partition cannot be verified as euid-owned real directories, when the sibling
-/// `<name>.lock` cannot be created or opened, or is not an euid-owned regular file (`FileKind.File`), or when the
+/// Ensures the per-DB ThinLTO partition `cache_dir` exists under a non-blocking shared flock on
+/// its sibling `<name>.lock`, returning the held lock descriptor. On Wasm the best-effort
+/// `mkdir_all` stays with the caller (`Unlocked`). Rejects unsafe leaf names and returns
+/// `DisableCache` when the parent and partition cannot be verified as euid-owned real directories,
+/// when the sibling `<name>.lock` cannot be created or opened, is multiply linked (`nlink != 1`),
+/// is not an euid-owned regular file (`FileKind.File`), is contended by an exclusive lock, or when the
 /// parent or leaf is no longer the directory opened at its path; every check avoids following
 /// symlinks. The euid ownership checks apply only on POSIX hosts. Path aliasing is handled
 /// upstream (`cc.blood` / `artifacts.blood`); on POSIX `tc_ensure_real_dir_fd` handles missing
@@ -543,7 +576,7 @@ priv fn link_acquire_per_db_thinlto_lock_with_hook(
     cache_dir: str,
     after_lock: |u64| -> (),
 ) -> PerDbThinLtoLock needs { std.os.Libc } {
-    match move link_acquire_per_db_thinlto_lock_with_mode(cache_dir, std.os.FlockMode.Shared, true, after_lock) {
+    match move link_acquire_per_db_thinlto_lock_with_mode(cache_dir, .SharedNonBlocking, true, after_lock) {
         PerDbThinLtoAcquired.Locked { lock_fd, leaf_fd } => {
             std.os.DirFd.close_quiet(move leaf_fd)
             PerDbThinLtoLock.Locked(move lock_fd)
@@ -639,7 +672,7 @@ priv fn link_acquire_per_db_thinlto_lock_with_mode(
             break PerDbThinLtoAcquired.DisableCache
         }
         let lmeta = std.sys.stat_meta(lst)
-        if !(lmeta.kind is std.sys.FileKind.File) || !link_thinlto_owned_by_euid(lst) {
+        if !(lmeta.kind is .File) || std.sys.stat_nlink(lst) != 1 || !link_thinlto_owned_by_euid(lst) {
             std.os.close_quiet(move lock_fd)
             break PerDbThinLtoAcquired.DisableCache
         }
@@ -749,7 +782,15 @@ pub fn link_purge_thinlto_cache_on_overflow(cache_dir: str, stderr: str) needs {
     }
 }
 
-priv fn link_objects_staged(plan: LinkPlan, inputs: LinkInputs, raw_cc: str, resolved_cc: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+priv fn link_objects_staged(
+    plan: LinkPlan,
+    inputs: LinkInputs,
+    raw_cc: str,
+    resolved_cc: str,
+    scratch: LinkScratch,
+    scratch_dir: str,
+    started_ns: u64,
+) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     if link_is_archive(plan.kind) { return link_static_archive(plan, inputs, resolved_cc, scratch, started_ns)? }
     let target = plan.target
     let fmt = target.obj_format()
@@ -770,25 +811,38 @@ priv fn link_objects_staged(plan: LinkPlan, inputs: LinkInputs, raw_cc: str, res
     let musl: Vec<str> = if elf && target.env() is compiler.ParsedEnv.Musl {
         musl_link_args(target, plan.kind)?
     } else { [] }
-    let non_lld_override = ld_flags_linker_non_lld(inputs.ld_flags) is Option.Some(true)
+    let non_lld_override = ld_flags_linker_non_lld(inputs.ld_flags) is .Some(true)
     let lto = plan.knobs.lto
-    if elf && is_clang && plan.purpose is EmitPurpose.Release && non_lld_override && !(lto is LtoMode.Off) && !(link_elf_lld_for_with_raw(target, raw_cc, cc_prog) is LinkLld.Absent) {
-        // The compile side emitted LTO bitcode because this host has `ld.lld`; a package that
-        // then asks for `-fuse-ld=bfd` would hand GNU ld an object it cannot read, so say why.
-        fail LinkFault.Cc {
-            at: "link ${plan.out_path}",
-            exit: 1u32,
-            stderr: "Release objects are LTO bitcode: GNU ld cannot link them. Drop the -fuse-ld/--ld-path override, or set BLOOD_NO_LTO=1 and rebuild.",
-        }
-    }
     // Reuse caller-probed `lld` / `lld_tlsdesc` when supplied (e.g. `link_package` after taking a
     // shared ThinLTO partition lock) so a re-probe across a blocking `flock` wait cannot diverge.
     let lld: LinkLld = if !elf || !is_clang || non_lld_override {
-        LinkLld.Absent
+        .Absent
     } else {
         match plan.knobs.probed_lld {
-            Option.Some(p) => p.clone()
-            Option.None => link_elf_lld_for_with_raw(target, raw_cc, cc_prog)
+            .Some(p) => p.clone()
+            .None => link_elf_lld(ElfLldRequest {
+                target, cc_path: cc_prog.clone(), raw_cc: .Some(raw_cc.clone()),
+                ld_flags: inputs.ld_flags.clone(),
+            })
+        }
+    }
+    if elf && is_clang && plan.purpose is .Release && !(lto is .Off) && lld is .Absent {
+        let may_diverge = non_lld_override || inputs.ld_flags.len() > 0 || plan.knobs.probed_lld is .Some(_)
+        if may_diverge {
+            let compile_lld = link_elf_lld(ElfLldRequest {
+                target, cc_path: cc_prog.clone(), raw_cc: .Some(raw_cc.clone()),
+            })
+            if !(compile_lld is .Absent) {
+                let detail = if non_lld_override {
+                    "GNU ld cannot link them. Drop the -fuse-ld/--ld-path override"
+                } else if inputs.ld_flags.len() > 0 {
+                    "no compatible ld.lld matches these ld_flags. Adjust ld_flags"
+                } else {
+                    "no compatible ld.lld is available for this link"
+                }
+                let stderr = "Release objects are LTO bitcode: $detail, or set BLOOD_NO_LTO=1 and rebuild."
+                fail LinkFault.Cc { at: "link ${plan.out_path}", exit: 1, stderr }
+            }
         }
     }
     // Only a gnu2 LTO link asks the linker it runs for its version; every other link spawns nothing
@@ -815,7 +869,8 @@ priv fn link_objects_staged(plan: LinkPlan, inputs: LinkInputs, raw_cc: str, res
         knobs: LinkKnobs { lld_tlsdesc, ..plan.knobs.clone() },
         ..plan.clone()
     }
-    let elf_can_direct = elf && is_clang && musl.len() == 0 && !target.is_android()
+    let elf_has_linker_override = elf && ld_flags_have_linker_override(inputs.ld_flags)
+    let elf_can_direct = elf && is_clang && musl.len() == 0 && !target.is_android() && !elf_has_linker_override
         && direct_ld_enabled() && link_can_use_direct_ld(target, cc_prog, lld)
     let want_mold = elf_can_direct && elf_mold_eligible(
         elf_mold_mode(), std.os.linux(), target == physical_host_target(), target, linked.kind, linked.purpose, linked.knobs,
@@ -850,6 +905,8 @@ priv fn link_objects_staged(plan: LinkPlan, inputs: LinkInputs, raw_cc: str, res
         st.pe_tmp.clone()
     } else if apple {
         link_apple_stage_out(scratch.tmp.clone(), plan.out_path)?
+    } else if wasm {
+        link_wasm_stage_out(scratch_dir)
     } else {
         scratch.tmp.clone()
     }
@@ -895,7 +952,9 @@ priv fn link_objects_staged(plan: LinkPlan, inputs: LinkInputs, raw_cc: str, res
         }
         let outcome: LinkRunOutcome = {
             // The direct ELF recipe uses the host's dynamic PIE CRT, never musl's static CRT or Android NDK's.
-            let direct: Option<(std.sys.Command, bool)> = if !wasm && is_clang && musl.len() == 0 && !target.is_android() {
+            let can_direct_cmd = !wasm && is_clang && musl.len() == 0
+                && !target.is_android() && !elf_has_linker_override
+            let direct: Option<(std.sys.Command, bool)> = if can_direct_cmd {
                 let paths = DirectLinkPaths { rsp: scratch.rsp.clone(), ver_path: scratch.ver.clone(), link_out: link_out.clone(), cc_prog: cc_prog.clone() }
                 direct_link_command(linked, eff_inputs, paths, lld, mold_spec)
             } else { Option.None }

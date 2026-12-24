@@ -8,7 +8,7 @@ C build: `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link` wi
 
 `extern service Name { fn op(p: T) -> R = "c_symbol"; }`
 
-- `[T]`/`mut [T]`: `(ptr, size_t)`; `@ptr`: one pointer (flat `T`; `NULL` for `Option<[T]>`).
+- `[T]`/`mut [T]`: `(ptr, size_t)`; `@ptr [T]`/`Option<[T]>`: flat `T *` (`None` -> `NULL`).
 - Flat `@repr(C)` structs/tagged enums: `s: S` is `const S *`, `mut s: S` `S *`, `move s: S` `S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (also `@export`).
 - `std.ffi.CStr`: NUL-terminated `const char *`; `c"..."` static; `from_str`/`from_bytes` need `std.mem.Arena`, fail `std.Malformed` on NUL.
 - `fails { std.os.Errno }`: negative result fails with errno.

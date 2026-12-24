@@ -1,0 +1,1080 @@
+/// Tests for analytic glyph rasterization, stem darkening, subpixel bins, and `Atlas`.
+namespace font
+
+priv const SENTINEL: [u8; 5] = [0xDE, 0xAD, 0xBE, 0xEF, 0x42]
+
+@derive(Copy, Eq)
+priv enum RingWinding { Cw, Ccw }
+
+priv fn font_from_glyphs(glyphs: Vec<Vec<u8>>, upem: u16) -> Vec<u8> {
+    let ng = glyphs.len().to_u16()
+    build_font(
+        glyphs,
+        .Long,
+        upem,
+        80,
+        -20,
+        0,
+        ng,
+        zero_hmtx(ng),
+        make_cmap_one(3, 1, make_fmt6_sub(65, [0])),
+    )
+}
+
+/// Builds a simple clockwise (Y-up) axis-aligned rectangle glyph.
+priv fn rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+    simple_glyph([x0, x0, x1, x1], [y0, y1, y1, y0], [1, 1, 1, 1])
+}
+
+/// Builds a square hollow ring `[0, outer]^2` with opposite-winding hole `[ilo, ihi]^2`.
+priv fn ring_glyph(outer: i16, ilo: i16, ihi: i16, winding: RingWinding) -> Vec<u8> {
+    let on: [u8; 8] = [1, 1, 1, 1, 1, 1, 1, 1]
+    match winding {
+        .Cw => multi_glyph(
+            [3, 7],
+            [0, 0, outer, outer, ilo, ihi, ihi, ilo],
+            [0, outer, outer, 0, ilo, ilo, ihi, ihi],
+            on[0..8],
+        ),
+        .Ccw => multi_glyph(
+            [3, 7],
+            [0, outer, outer, 0, ilo, ilo, ihi, ihi],
+            [0, 0, outer, outer, ilo, ihi, ihi, ilo],
+            on[0..8],
+        ),
+    }
+}
+
+priv fn ink_sum(mask: [u8]) -> u64 {
+    let total: u64 = 0
+    for b in mask {
+        total += b.to_u64()
+    }
+    total
+}
+
+priv fn partial_pixel_count(mask: [u8]) -> u64 {
+    let count: u64 = 0
+    for b in mask {
+        if b > 0 && b < 255 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn is_symmetric(mask: [u8], w: u64, h: u64) -> bool {
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let v = mask[y * w + x]
+            if v != mask[y * w + (w - 1 - x)] {
+                return false
+            }
+            if v != mask[(h - 1 - y) * w + x] {
+                return false
+            }
+            x += 1
+        }
+        y += 1
+    }
+    true
+}
+
+/// Reads the pixel at Y-down world coordinate `(wx, wy)` inside `placed`, or `0` if outside.
+priv fn pixel_at(mask: [u8], placed: Placement, wx: i32, wy: i32) -> u8 {
+    let right = placed.left + placed.width.to_i32()
+    let bottom = placed.top + placed.height.to_i32()
+    if wx < placed.left || wx >= right || wy < placed.top || wy >= bottom {
+        return 0
+    }
+    let lx = (wx - placed.left).to_u64()
+    let ly = (wy - placed.top).to_u64()
+    mask[ly * placed.width.to_u64() + lx]
+}
+
+priv fn raster_fails_preserving_out(
+    mut rasterizer: Rasterizer,
+    face: Face,
+    gid: GlyphId,
+    options: RasterOptions,
+    want: Error.Kind,
+    mut out: Vec<u8>,
+) -> bool {
+    out.clear()
+    out.push_bytes(SENTINEL[0..5])
+    let res = try rasterizer.rasterize_into(face, gid, options, mut out)
+    let matched = match res {
+        .Err(err) => err.kind == want,
+        .Ok(_) => false,
+    }
+    matched && out.view_of().eq(SENTINEL[0..5])
+}
+
+priv fn raster_from_sink(
+    mut rasterizer: Rasterizer,
+    mut out: Vec<u8>,
+) -> Placement fails { Error } {
+    sink_close(mut rasterizer.sink)
+    if rasterizer.sink.err is .Some(err) {
+        fail err
+    }
+    let placed = compute_placement(rasterizer.sink.segs.view_of())?
+    if placed.width == 0 || placed.height == 0 {
+        out.clear()
+        return placed
+    }
+    let w = placed.width.to_u64()
+    let h = placed.height.to_u64()
+    let accum_len = (w + 2) * h
+    prepare_accum(mut rasterizer.accum, mut rasterizer.accum_dirty_len, accum_len)
+    rasterizer.accum_dirty_len = accum_len
+    accumulate_segments(rasterizer.sink.segs.view_of(), mut rasterizer.accum, accum_len, placed)?
+    let out_len = w * h
+    out.resize_u8(out_len, 0)
+    raster_finish(
+        mut rasterizer.accum.slice_mut(0, accum_len),
+        mut out.slice_mut(0, out_len),
+        w,
+        h,
+    )
+    rasterizer.accum_dirty_len = 0
+    placed
+}
+
+priv fn lcg_next(mut state: u32) -> u32 {
+    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+    state
+}
+
+priv fn regions_separated(a: Atlas.Region, b: Atlas.Region, pad: u32) -> bool {
+    if a.page != b.page {
+        return true
+    }
+    let ax0 = a.x.to_u32()
+    let ay0 = a.y.to_u32()
+    let bx0 = b.x.to_u32()
+    let by0 = b.y.to_u32()
+    let ax1 = ax0 + a.width.to_u32() + pad
+    let ay1 = ay0 + a.height.to_u32() + pad
+    let bx1 = bx0 + b.width.to_u32() + pad
+    let by1 = by0 + b.height.to_u32() + pad
+    ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_raster_atlas_zero_alloc(
+    mut rasterizer: Rasterizer,
+    face: Face,
+    gid: GlyphId,
+    mut out: Vec<u8>,
+    mut atlas: Atlas,
+) -> bool fails { Error } {
+    let empty_r = Rasterizer.new()
+    if empty_r.accum_dirty_len != 0 {
+        return false
+    }
+    let crisp = RasterOptions { pixels_per_em: 14.0, mode: .Crisp }
+    let smooth = RasterOptions {
+        pixels_per_em: 14.0,
+        subpixel_phase_x: 15,
+        ink_luminance: 0.25,
+        mode: .Smoothed,
+    }
+    let pc = rasterizer.rasterize_into(face, gid, crisp, mut out)?
+    let ps = rasterizer.rasterize_into(face, gid, smooth, mut out)?
+    if pc.width == 0 || ps.width == 0 {
+        return false
+    }
+    let .Some(r0) = atlas.place(10, 12, 5) else { return false }
+    let .Some(r1) = atlas.place(10, 20, 5) else { return false }
+    let .Some(r2) = atlas.place(10, 20, 5) else { return false }
+    atlas.touch(0, 6)
+    let .Some(pg) = atlas.page(0) else { return false }
+    r0.x == 0 && r1.x == 11 && r2.x == 22 && pg.last_used_frame == 6
+}
+
+test "rasterizes axis-aligned rectangles with exact subpixel phases and bearings" {
+    let gs: Vec<Vec<u8>> = []
+    gs.push(rect_glyph(0, 0, 4, 4))
+    gs.push(rect_glyph(0, -2, 3, 10))
+    gs.push(rect_glyph(1, -6, 5, -2))
+    gs.push(rect_glyph(-3, 0, 1, 2))
+    // L-shape occupying [0, 4] x [0, 4] minus top-right [2, 4] x [2, 4] for exterior-0 check.
+    gs.push(simple_glyph([0, 0, 2, 2, 4, 4], [0, 4, 4, 2, 2, 0], [1, 1, 1, 1, 1, 1]))
+    let raw = font_from_glyphs(gs, 100)
+    let face = Face.from_bytes(raw.view_of())?
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+
+    let p0 = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(0), RasterOptions { pixels_per_em: 100.0, mode: .Crisp }, mut out,
+    )?
+    assert p0 == Placement { left: 0, top: -4, width: 4, height: 4 }
+    assert out.len() == 16
+    assert ink_sum(out.view_of()) == 16 * 255
+
+    let phases: [(u8, u8, u8); 3] = [(15, 191, 64), (30, 128, 128), (45, 64, 191)]
+    for (phase, want_left, want_right) in phases {
+        let opts = RasterOptions { pixels_per_em: 100.0, subpixel_phase_x: phase, mode: .Crisp }
+        let p = rasterizer.rasterize_into(face, GlyphId.from_u16(0), opts, mut out)?
+        assert p == Placement { left: 0, top: -4, width: 5, height: 4 }
+        let row: u64 = 0
+        while row < 4 {
+            let base = row * 5
+            assert out[base] == want_left
+            assert out[base + 1] == 255
+            assert out[base + 2] == 255
+            assert out[base + 3] == 255
+            assert out[base + 4] == want_right
+            row += 1
+        }
+    }
+
+    let asc = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(1), RasterOptions { pixels_per_em: 100.0, mode: .Crisp }, mut out,
+    )?
+    assert asc == Placement { left: 0, top: -10, width: 3, height: 12 }
+    assert ink_sum(out.view_of()) == 36 * 255
+
+    let desc = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(2), RasterOptions { pixels_per_em: 100.0, mode: .Crisp }, mut out,
+    )?
+    assert desc == Placement { left: 1, top: 2, width: 4, height: 4 }
+    assert ink_sum(out.view_of()) == 16 * 255
+
+    let over = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(3), RasterOptions { pixels_per_em: 100.0, mode: .Crisp }, mut out,
+    )?
+    assert over == Placement { left: -3, top: -2, width: 4, height: 2 }
+    let over_sub = rasterizer.rasterize_into(
+        face,
+        GlyphId.from_u16(3),
+        RasterOptions { pixels_per_em: 100.0, subpixel_phase_x: 15, mode: .Crisp },
+        mut out,
+    )?
+    assert over_sub == Placement { left: -3, top: -2, width: 5, height: 2 }
+    assert out[0] == 191
+    assert out[4] == 64
+
+    let ell = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(4), RasterOptions { pixels_per_em: 100.0, mode: .Crisp }, mut out,
+    )?
+    assert ell == Placement { left: 0, top: -4, width: 4, height: 4 }
+    assert pixel_at(out.view_of(), ell, 0, -4) == 255
+    assert pixel_at(out.view_of(), ell, 2, -4) == 0
+    assert pixel_at(out.view_of(), ell, 3, -3) == 0
+    assert pixel_at(out.view_of(), ell, 3, -1) == 255
+    assert ink_sum(out.view_of()) == 12 * 255
+}
+
+test "rasterizes diagonal right triangles and thin subpixel strokes accurately" {
+    let gs: Vec<Vec<u8>> = []
+    gs.push(simple_glyph([0, 0, 16], [0, 12, 0], [1, 1, 1]))
+    gs.push(simple_glyph([0, 0, 12], [0, 3, 0], [1, 1, 1]))
+    gs.push(rect_glyph(0, 0, 1, 6))
+    let raw = font_from_glyphs(gs, 100)
+    let face = Face.from_bytes(raw.view_of())?
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let opts = RasterOptions { pixels_per_em: 100.0, mode: .Crisp }
+
+    let pt = rasterizer.rasterize_into(face, GlyphId.from_u16(0), opts, mut out)?
+    assert pt == Placement { left: 0, top: -12, width: 16, height: 12 }
+    let area = ink_sum(out.view_of()).to_f64() / 255.0
+    assert std.f64.abs(area - 96.0) < 0.1
+    assert partial_pixel_count(out.view_of()) > 10
+
+    let ps = rasterizer.rasterize_into(face, GlyphId.from_u16(1), opts, mut out)?
+    assert ps == Placement { left: 0, top: -3, width: 12, height: 3 }
+    let shallow_area = ink_sum(out.view_of()).to_f64() / 255.0
+    assert std.f64.abs(shallow_area - 18.0) < 0.1
+
+    let p1 = rasterizer.rasterize_into(face, GlyphId.from_u16(2), opts, mut out)?
+    assert p1 == Placement { left: 0, top: -6, width: 1, height: 6 }
+    assert ink_sum(out.view_of()) == 6 * 255
+
+    // upem = 64, ppem = 16 gives exact scale 0.25.
+    let thin_gs: Vec<Vec<u8>> = []
+    thin_gs.push(rect_glyph(1, 0, 2, 16))
+    thin_gs.push(rect_glyph(0, 1, 16, 3))
+    let thin_raw = font_from_glyphs(thin_gs, 64)
+    let thin_face = Face.from_bytes(thin_raw.view_of())?
+    let thin_opts = RasterOptions { pixels_per_em: 16.0, mode: .Crisp }
+
+    let pv = rasterizer.rasterize_into(thin_face, GlyphId.from_u16(0), thin_opts, mut out)?
+    assert pv == Placement { left: 0, top: -4, width: 1, height: 4 }
+    assert out == [64, 64, 64, 64]
+
+    let ph = rasterizer.rasterize_into(thin_face, GlyphId.from_u16(1), thin_opts, mut out)?
+    assert ph == Placement { left: 0, top: -1, width: 4, height: 1 }
+    assert out == [128, 128, 128, 128]
+}
+
+test "rasterizes symmetric quadratic contour with smooth AA and analytic area" {
+    // Four symmetric quadratic arcs inside [0, 20]^2: inner diamond 200 + 4 * (2/3 * 50) = 1000/3.
+    let gs: Vec<Vec<u8>> = []
+    gs.push(simple_glyph(
+        [10, 0, 0, 0, 10, 20, 20, 20],
+        [0, 0, 10, 20, 20, 20, 10, 0],
+        [1, 0, 1, 0, 1, 0, 1, 0],
+    ))
+    let raw = font_from_glyphs(gs, 100)
+    let face = Face.from_bytes(raw.view_of())?
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let p = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(0), RasterOptions { pixels_per_em: 100.0, mode: .Crisp }, mut out,
+    )?
+    assert p == Placement { left: 0, top: -20, width: 20, height: 20 }
+    assert is_symmetric(out.view_of(), 20, 20)
+    assert partial_pixel_count(out.view_of()) > 40
+    assert out[0] == 0
+    assert out[10 * 20 + 10] == 255
+    let area = ink_sum(out.view_of()).to_f64() / 255.0
+    let exact = 1000.0 / 3.0
+    // Inscribed chords at 0.1 px tolerance sit within perimeter * tol (~6.4 px^2) below exact area.
+    assert area <= exact
+    assert exact - area < 4.5
+}
+
+test "flattens cubic contours via private OutlineSink and enforces close and budget rules" {
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let k: f32 = 5.522_847_5
+    sink_reset(mut rasterizer.sink, 1.0, 0.0, .Segments)
+    OutlineSink.move_to(mut rasterizer.sink, 10.0, 0.0)
+    OutlineSink.cubic_to(mut rasterizer.sink, 10.0 - k, 0.0, 0.0, 10.0 - k, 0.0, 10.0)
+    OutlineSink.cubic_to(mut rasterizer.sink, 0.0, 10.0 + k, 10.0 - k, 20.0, 10.0, 20.0)
+    OutlineSink.cubic_to(mut rasterizer.sink, 10.0 + k, 20.0, 20.0, 10.0 + k, 20.0, 10.0)
+    OutlineSink.cubic_to(mut rasterizer.sink, 20.0, 10.0 - k, 10.0 + k, 0.0, 10.0, 0.0)
+    OutlineSink.close(mut rasterizer.sink)
+    assert rasterizer.sink.err is .None
+    assert rasterizer.sink.seg_count > 16
+    let p = raster_from_sink(mut rasterizer, mut out)?
+    assert p == Placement { left: 0, top: -20, width: 20, height: 20 }
+    assert is_symmetric(out.view_of(), 20, 20)
+    assert partial_pixel_count(out.view_of()) > 40
+    let area = ink_sum(out.view_of()).to_f64() / 255.0
+    assert std.f64.abs(area - std.f64.PI * 100.0) < 4.5
+
+    // Collinear cubic emits one segment; zero-length commands emit none; move_to closes implicitly.
+    sink_reset(mut rasterizer.sink, 1.0, 0.0, .Contours)
+    OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
+    OutlineSink.line_to(mut rasterizer.sink, 0.0, 0.0)
+    OutlineSink.line_to(mut rasterizer.sink, 1.0e-6, 0.0)
+    OutlineSink.cubic_to(mut rasterizer.sink, 0.0, 2.0, 0.0, 4.0, 0.0, 6.0)
+    OutlineSink.line_to(mut rasterizer.sink, 6.0, 0.0)
+    OutlineSink.line_to(mut rasterizer.sink, 0.0, 1.0e-6)
+    // Next move_to implicitly closes the first contour; second contour has < 3 verts so is dropped.
+    OutlineSink.move_to(mut rasterizer.sink, 10.0, 0.0)
+    OutlineSink.line_to(mut rasterizer.sink, 12.0, 0.0)
+    OutlineSink.close(mut rasterizer.sink)
+    assert rasterizer.sink.err is .None
+    assert rasterizer.sink.contours.len() == 1
+    assert rasterizer.sink.contours[0].start == 0
+    assert rasterizer.sink.contours[0].end == 3
+
+    // Exceeding remaining MAX_SEGMENTS in cubic_to fails immediately without pushing.
+    sink_reset(mut rasterizer.sink, 1.0, 0.0, .Segments)
+    OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
+    rasterizer.sink.seg_count = MAX_SEGMENTS - 2
+    OutlineSink.cubic_to(mut rasterizer.sink, 0.0, 100.0, 100.0, 100.0, 100.0, 0.0)
+    assert rasterizer.sink.err is .Some(Error { kind: .LimitExceeded, .. })
+    assert rasterizer.sink.segs.is_empty()
+}
+
+test "rasterizes hollow rings identically for CW and CCW and darkens both edges" {
+    // upem = 28, ppem = 14 gives exact scale 0.5: outer [0, 10]^2, inner hole [3, 7]^2.
+    let gs: Vec<Vec<u8>> = []
+    gs.push(ring_glyph(20, 6, 14, .Cw))
+    gs.push(ring_glyph(20, 6, 14, .Ccw))
+    // Two disjoint equal-area opposite-winding squares (total signed area == 0).
+    gs.push(multi_glyph(
+        [3, 7],
+        [0, 0, 8, 8, 12, 20, 20, 12],
+        [0, 8, 8, 0, 0, 0, 8, 8],
+        [1, 1, 1, 1, 1, 1, 1, 1],
+    ))
+    let raw = font_from_glyphs(gs, 28)
+    let face = Face.from_bytes(raw.view_of())?
+    let rasterizer = Rasterizer.new()
+    let cw_crisp: Vec<u8> = []
+    let ccw_crisp: Vec<u8> = []
+    let cw_smooth: Vec<u8> = []
+    let ccw_smooth: Vec<u8> = []
+
+    let crisp = RasterOptions { pixels_per_em: 14.0, mode: .Crisp }
+    let smooth = RasterOptions { pixels_per_em: 14.0, ink_luminance: 0.0, mode: .Smoothed }
+
+    let pcw = rasterizer.rasterize_into(face, GlyphId.from_u16(0), crisp, mut cw_crisp)?
+    let pccw = rasterizer.rasterize_into(face, GlyphId.from_u16(1), crisp, mut ccw_crisp)?
+    assert pcw == Placement { left: 0, top: -10, width: 10, height: 10 }
+    assert pccw == pcw
+    assert cw_crisp == ccw_crisp
+    assert pixel_at(cw_crisp.view_of(), pcw, 5, -5) == 0
+    assert pixel_at(cw_crisp.view_of(), pcw, 3, -5) == 0
+    assert pixel_at(cw_crisp.view_of(), pcw, 6, -5) == 0
+    assert pixel_at(cw_crisp.view_of(), pcw, 5, -7) == 0
+    assert pixel_at(cw_crisp.view_of(), pcw, 5, -4) == 0
+    let crisp_ink = ink_sum(cw_crisp.view_of())
+    assert crisp_ink == (100 - 16) * 255
+
+    let scw = rasterizer.rasterize_into(face, GlyphId.from_u16(0), smooth, mut cw_smooth)?
+    let sccw = rasterizer.rasterize_into(face, GlyphId.from_u16(1), smooth, mut ccw_smooth)?
+    assert scw == Placement { left: -1, top: -11, width: 12, height: 12 }
+    assert sccw == scw
+    assert cw_smooth == ccw_smooth
+    assert ink_sum(cw_smooth.view_of()) > crisp_ink
+    assert ink_sum(ccw_smooth.view_of()) > crisp_ink
+    // Outer edge expanded outward on all four sides.
+    assert pixel_at(cw_smooth.view_of(), scw, -1, -5) > 0
+    assert pixel_at(cw_smooth.view_of(), scw, 10, -5) > 0
+    assert pixel_at(cw_smooth.view_of(), scw, 5, -11) > 0
+    assert pixel_at(cw_smooth.view_of(), scw, 5, 0) > 0
+    // Inner hole shrunk inward on all four sides while center stays empty.
+    assert pixel_at(cw_smooth.view_of(), scw, 3, -5) > 0
+    assert pixel_at(cw_smooth.view_of(), scw, 6, -5) > 0
+    assert pixel_at(cw_smooth.view_of(), scw, 5, -7) > 0
+    assert pixel_at(cw_smooth.view_of(), scw, 5, -4) > 0
+    assert pixel_at(cw_smooth.view_of(), scw, 5, -5) == 0
+
+    // Zero total signed area skips dilation and preserves the crisp bitmap.
+    let zc = rasterizer.rasterize_into(face, GlyphId.from_u16(2), crisp, mut cw_crisp)?
+    let zs = rasterizer.rasterize_into(face, GlyphId.from_u16(2), smooth, mut cw_smooth)?
+    assert zc == zs
+    assert cw_crisp == cw_smooth
+}
+
+test "applies stem darkening curve across luminance and ppem and clamps sharp miters" {
+    let gs: Vec<Vec<u8>> = []
+    gs.push(rect_glyph(0, 0, 20, 20))
+    // Acute ~21.6 deg tip at (10.5, 2) px (denom ~0.07 > 0.05): unclamped 11.09, clamped 10.665.
+    gs.push(simple_glyph([0, 0, 21], [0, 8, 4], [1, 1, 1]))
+    // Exact 180-degree fold at (10, 4) px: n0 + n1 == (0, 0), so tip must not jump outward.
+    gs.push(simple_glyph([0, 0, 20, 8, 8], [0, 8, 8, 8, 0], [1, 1, 1, 1, 1]))
+    let raw = font_from_glyphs(gs, 28)
+    let face = Face.from_bytes(raw.view_of())?
+    let rasterizer = Rasterizer.new()
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+
+    let _ = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(0),
+        RasterOptions { pixels_per_em: 14.0, ink_luminance: 0.0, mode: .Smoothed }, mut a,
+    )?
+    let ink_0 = ink_sum(a.view_of())
+    let _ = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(0),
+        RasterOptions { pixels_per_em: 14.0, ink_luminance: 0.5, mode: .Smoothed }, mut a,
+    )?
+    let ink_half = ink_sum(a.view_of())
+    let _ = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(0),
+        RasterOptions { pixels_per_em: 14.0, ink_luminance: 1.0, mode: .Smoothed }, mut a,
+    )?
+    let ink_1 = ink_sum(a.view_of())
+    let _ = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(0),
+        RasterOptions { pixels_per_em: 14.0, mode: .Crisp }, mut a,
+    )?
+    let ink_crisp = ink_sum(a.view_of())
+    assert ink_0 > ink_half
+    assert ink_half > ink_1
+    assert ink_1 > ink_crisp
+
+    let large_sizes: [f32; 2] = [48.0, 64.0]
+    for ppem in large_sizes {
+        let ps = rasterizer.rasterize_into(
+            face, GlyphId.from_u16(0), RasterOptions { pixels_per_em: ppem, mode: .Smoothed },
+            mut a,
+        )?
+        let pc = rasterizer.rasterize_into(
+            face, GlyphId.from_u16(0), RasterOptions { pixels_per_em: ppem, mode: .Crisp }, mut b,
+        )?
+        assert ps == pc
+        assert a == b
+    }
+
+    // Tiny 2 ppem ramps down to 25% of plateau radius and stays tightly bounded.
+    let (r2x, r2y) = stem_darkening_radius(2.0, 0.0)
+    let (r14x, r14y) = stem_darkening_radius(14.0, 0.0)
+    assert f32_near(r2x, r14x * 0.25)
+    assert f32_near(r2y, r14y * 0.25)
+    let pt_s = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(0), RasterOptions { pixels_per_em: 2.0, mode: .Smoothed }, mut a,
+    )?
+    let pt_c = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(0), RasterOptions { pixels_per_em: 2.0, mode: .Crisp }, mut b,
+    )?
+    assert pt_s.width <= 4 && pt_s.height <= 4
+    assert pt_c.width <= 2 && pt_c.height <= 2
+    assert ink_sum(a.view_of()) > ink_sum(b.view_of())
+
+    // Acute angle miter clamp (denom > 0.05) and exact 180-degree fold (denom == 0).
+    let smooth14 = RasterOptions { pixels_per_em: 14.0, mode: .Smoothed }
+    let pa = rasterizer.rasterize_into(face, GlyphId.from_u16(1), smooth14, mut a)?
+    assert pa.left + pa.width.to_i32() == 11
+    let pf = rasterizer.rasterize_into(face, GlyphId.from_u16(2), smooth14, mut a)?
+    assert pf.left + pf.width.to_i32() == 10
+
+    // Near-180-degree hairpin (denom <= 0.05): upem = 1792, ppem = 14 gives exact scale 1/128.
+    let hp_gs: Vec<Vec<u8>> = []
+    hp_gs.push(simple_glyph([0, 0, 1280], [0, 2, 1], [1, 1, 1]))
+    let hp_raw = font_from_glyphs(hp_gs, 1792)
+    let hp_face = Face.from_bytes(hp_raw.view_of())?
+    let php = rasterizer.rasterize_into(hp_face, GlyphId.from_u16(0), smooth14, mut a)?
+    assert php.left == -1
+    assert php.left + php.width.to_i32() == 11
+    assert php.height <= 2
+}
+
+test "handles compound, empty, degenerate, out-of-range, and non-TrueType glyphs" {
+    let gs: Vec<Vec<u8>> = []
+    gs.push([])
+    gs.push(rect_glyph(0, 0, 10, 10))
+    let comp = comp_header()
+    push_comp_xy(mut comp, COMP_MORE, 1, 0, 0, .Word)
+    push_comp_xy(mut comp, COMP_SCALE | COMP_UNSCALED_OFFSET, 1, 12, 2, .Word)
+    comp.push_u16_be(8192)
+    gs.push(comp.into_vec())
+    let zc = std.bytes.Bytes.new()
+    push_zero_contour_glyph(mut zc, Bounds { x_min: 0, y_min: 0, x_max: 10, y_max: 10 })
+    gs.push(zc.into_vec())
+    gs.push(simple_glyph([0, 5, 10], [0, 0, 0], [1, 1, 1]))
+    gs.push(simple_glyph([1, 1, 1], [0, 5, 10], [1, 1, 1]))
+    let raw = font_from_glyphs(gs, 100)
+    let face = Face.from_bytes(raw.view_of())?
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let crisp = RasterOptions { pixels_per_em: 100.0, mode: .Crisp }
+
+    let pc = rasterizer.rasterize_into(face, GlyphId.from_u16(2), crisp, mut out)?
+    assert pc == Placement { left: 0, top: -10, width: 17, height: 10 }
+    assert ink_sum(out.view_of()) == (100 + 25) * 255
+    assert pixel_at(out.view_of(), pc, 10, -5) == 0
+    assert pixel_at(out.view_of(), pc, 11, -5) == 0
+    assert pixel_at(out.view_of(), pc, 12, -5) == 255
+    assert pixel_at(out.view_of(), pc, 12, -9) == 0
+
+    let empty_coords: [i16] = []
+    let varied = face.with_coordinates(empty_coords)?
+    let out_var: Vec<u8> = []
+    let pv = rasterizer.rasterize_into(varied, GlyphId.from_u16(2), crisp, mut out_var)?
+    assert pv == pc
+    assert out_var == out
+
+    let zero = Placement { left: 0, top: 0, width: 0, height: 0 }
+    let empty_gids: [u16; 5] = [0, 3, 4, 5, 999]
+    let modes: [RenderingMode; 2] = [.Crisp, .Smoothed]
+    for mode in modes {
+        let opts = RasterOptions { pixels_per_em: 14.0, subpixel_phase_x: 30, mode }
+        for gid in empty_gids {
+            out.push_bytes(SENTINEL[0..5])
+            let pe = rasterizer.rasterize_into(face, GlyphId.from_u16(gid), opts, mut out)?
+            assert pe == zero
+            assert out.is_empty()
+        }
+    }
+
+    let otto_raw = outline_class_font(TAG_OTTO, [TAG_CFF])
+    let otto = Face.from_bytes(otto_raw.view_of())?
+    assert raster_fails_preserving_out(
+        mut rasterizer, otto, GlyphId.from_u16(0), crisp, .UnsupportedOutline, mut out,
+    )
+}
+
+test "computes adaptive subpixel bin counts and quantizes X safely" {
+    assert subpixel_bin_count(std.f32.NAN) == 1
+    assert subpixel_bin_count(std.f32.INFINITY) == 1
+    assert subpixel_bin_count(std.f32.NEG_INFINITY) == 1
+    assert subpixel_bin_count(-1.0) == 1
+    assert subpixel_bin_count(0.0) == 1
+    assert subpixel_bin_count(-0.0) == 1
+    assert subpixel_bin_count(12.0) == 4
+    assert subpixel_bin_count(19.99) == 4
+    assert subpixel_bin_count(20.0) == 2
+    assert subpixel_bin_count(39.99) == 2
+    assert subpixel_bin_count(40.0) == 1
+    assert subpixel_bin_count(100.0) == 1
+
+    // 4 bins (step 15).
+    assert quantize_subpixel_x(0.0, 12.0) == .Some((0, 0))
+    assert quantize_subpixel_x(-0.0, 12.0) == .Some((0, 0))
+    assert quantize_subpixel_x(0.125, 12.0) == .Some((0, 15))
+    assert quantize_subpixel_x(0.375, 12.0) == .Some((0, 30))
+    assert quantize_subpixel_x(0.625, 12.0) == .Some((0, 45))
+    assert quantize_subpixel_x(0.875, 12.0) == .Some((1, 0))
+    assert quantize_subpixel_x(0.99, 12.0) == .Some((1, 0))
+    assert quantize_subpixel_x(-0.01, 12.0) == .Some((0, 0))
+    assert quantize_subpixel_x(-1.0e-30, 12.0) == .Some((0, 0))
+    assert quantize_subpixel_x(-0.125, 12.0) == .Some((0, 0))
+    assert quantize_subpixel_x(-0.25, 12.0) == .Some((-1, 45))
+    assert quantize_subpixel_x(-0.375, 12.0) == .Some((-1, 45))
+    assert quantize_subpixel_x(-2.6, 12.0) == .Some((-3, 30))
+
+    // 2 bins (step 30) and 1 bin (step 60).
+    assert quantize_subpixel_x(1.25, 24.0) == .Some((1, 30))
+    assert quantize_subpixel_x(1.75, 24.0) == .Some((2, 0))
+    assert quantize_subpixel_x(-0.5, 24.0) == .Some((-1, 30))
+    assert quantize_subpixel_x(3.5, 40.0) == .Some((4, 0))
+    assert quantize_subpixel_x(-0.5, 40.0) == .Some((0, 0))
+    assert quantize_subpixel_x(1.25, std.f32.NAN) == .Some((1, 0))
+
+    // i32 boundaries and non-finite inputs.
+    assert quantize_subpixel_x(-2_147_483_648.0, 12.0) == .Some((std.i32.MIN, 0))
+    assert quantize_subpixel_x(2_147_483_520.0, 12.0) == .Some((2_147_483_520, 0))
+    assert quantize_subpixel_x(2_147_483_648.0, 12.0) is .None
+    assert quantize_subpixel_x(-2_147_483_904.0, 12.0) is .None
+    assert quantize_subpixel_x(std.f32.MAX, 12.0) is .None
+    assert quantize_subpixel_x(std.f32.MIN, 12.0) is .None
+    assert quantize_subpixel_x(std.f32.NAN, 12.0) is .None
+    assert quantize_subpixel_x(std.f32.INFINITY, 12.0) is .None
+    assert quantize_subpixel_x(std.f32.NEG_INFINITY, 12.0) is .None
+}
+
+test "rejects invalid raster options without touching output buffer" {
+    assert Error.message(Error { kind: .InvalidConfig, at: 0 })
+        == "invalid raster or atlas configuration"
+    let gs: Vec<Vec<u8>> = []
+    gs.push(rect_glyph(0, 0, 10, 10))
+    let raw = font_from_glyphs(gs, 100)
+    let face = Face.from_bytes(raw.view_of())?
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let gid = GlyphId.from_u16(0)
+
+    let bad_sizes: [f32; 7] = [
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        -1.0,
+        0.0,
+        -0.0,
+        std.f32.from_bits(1),
+    ]
+    for ppem in bad_sizes {
+        let opts = RasterOptions { pixels_per_em: ppem }
+        assert raster_fails_preserving_out(mut rasterizer, face, gid, opts, .InvalidSize, mut out)
+    }
+
+    let bad_phases: [u8; 2] = [60, 255]
+    for phase in bad_phases {
+        let opts = RasterOptions { pixels_per_em: 16.0, subpixel_phase_x: phase }
+        assert raster_fails_preserving_out(
+            mut rasterizer, face, gid, opts, .InvalidConfig, mut out,
+        )
+    }
+
+    let bad_lums: [f32; 5] = [
+        -0.01,
+        1.01,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    for lum in bad_lums {
+        let opts = RasterOptions { pixels_per_em: 16.0, ink_luminance: lum }
+        assert raster_fails_preserving_out(
+            mut rasterizer, face, gid, opts, .InvalidConfig, mut out,
+        )
+    }
+}
+
+test "enforces segment, dimension, bitmap, and work caps and clears dirty accumulator" {
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+
+    // 1. MAX_DIMENSION_PIXELS (4097 x 1 and 1 x 4097), MAX_BITMAP_PIXELS (4096 x 1025),
+    //    and MAX_OUTLINE_COORDINATE overflow.
+    let dim_gs: Vec<Vec<u8>> = []
+    dim_gs.push(rect_glyph(0, 0, 4097, 1))
+    dim_gs.push(rect_glyph(0, 0, 1, 4097))
+    dim_gs.push(rect_glyph(0, 0, 4096, 1025))
+    dim_gs.push(rect_glyph(0, 0, 10, 10))
+    let dim_raw = font_from_glyphs(dim_gs, 100)
+    let dim_face = Face.from_bytes(dim_raw.view_of())?
+    let unit = RasterOptions { pixels_per_em: 100.0, mode: .Crisp }
+    assert raster_fails_preserving_out(
+        mut rasterizer, dim_face, GlyphId.from_u16(0), unit, .LimitExceeded, mut out,
+    )
+    assert raster_fails_preserving_out(
+        mut rasterizer, dim_face, GlyphId.from_u16(1), unit, .LimitExceeded, mut out,
+    )
+    assert raster_fails_preserving_out(
+        mut rasterizer, dim_face, GlyphId.from_u16(2), unit, .LimitExceeded, mut out,
+    )
+    assert raster_fails_preserving_out(
+        mut rasterizer,
+        dim_face,
+        GlyphId.from_u16(3),
+        RasterOptions { pixels_per_em: 1.0e10, mode: .Crisp },
+        .LimitExceeded,
+        mut out,
+    )
+
+    // 2. MAX_SEGMENTS: 100 quads of 71 steps each inside [0, 2] x [0, 500] px, repeated 38 times
+    //    (269,800 > 262,144 segments; width, height, area, points, and work all stay under cap).
+    let qx: Vec<i16> = Vec.with_capacity(200)
+    let qy: Vec<i16> = Vec.with_capacity(200)
+    let qon: Vec<u8> = Vec.with_capacity(200)
+    let qi: u64 = 0
+    while qi < 100 {
+        qx.push(if (qi & 1) == 0 { 0 } else { 2 })
+        qy.push(0)
+        qon.push(1)
+        qx.push(1)
+        qy.push(1000)
+        qon.push(0)
+        qi += 1
+    }
+    let seg_gs: Vec<Vec<u8>> = []
+    seg_gs.push(simple_glyph(qx.view_of(), qy.view_of(), qon.view_of()))
+    let seg_comp = comp_header()
+    let ci: u64 = 0
+    while ci < 38 {
+        let flags: u16 = if ci + 1 < 38 { COMP_MORE } else { 0 }
+        push_comp_xy(mut seg_comp, flags, 0, 0, 0, .Byte)
+        ci += 1
+    }
+    seg_gs.push(seg_comp.into_vec())
+    let seg_raw = font_from_glyphs(seg_gs, 1000)
+    let seg_face = Face.from_bytes(seg_raw.view_of())?
+    let seg_opts = RasterOptions { pixels_per_em: 1000.0, mode: .Crisp }
+    assert raster_fails_preserving_out(
+        mut rasterizer, seg_face, GlyphId.from_u16(1), seg_opts, .LimitExceeded, mut out,
+    )
+    assert rasterizer.sink.err is .Some(Error { kind: .LimitExceeded, .. })
+
+    // 3. MAX_RASTER_WORK: 4000 x 10 bitmap (40,000 px), leading box [2, 6] x [0, 10] dirties
+    //    accum, then 21 * 200 single-row 4000-col segments (16,804,200 > 16,777,216 work).
+    let sx: Vec<i16> = Vec.with_capacity(200)
+    let sy: Vec<i16> = Vec.with_capacity(200)
+    let son: Vec<u8> = Vec.with_capacity(200)
+    let si: u64 = 0
+    while si < 100 {
+        sx.push(0)
+        sy.push(0)
+        son.push(1)
+        sx.push(4000)
+        sy.push(1)
+        son.push(1)
+        si += 1
+    }
+    let work_gs: Vec<Vec<u8>> = []
+    work_gs.push(rect_glyph(2, 0, 6, 10))
+    work_gs.push(simple_glyph(sx.view_of(), sy.view_of(), son.view_of()))
+    let work_comp = comp_header()
+    push_comp_xy(mut work_comp, COMP_MORE, 0, 0, 0, .Byte)
+    let wi: u64 = 0
+    while wi < 21 {
+        let flags: u16 = if wi + 1 < 21 { COMP_MORE } else { 0 }
+        push_comp_xy(mut work_comp, flags, 1, 0, 0, .Byte)
+        wi += 1
+    }
+    work_gs.push(work_comp.into_vec())
+    work_gs.push(simple_glyph([0, 0, 10], [0, 10, 0], [1, 1, 1]))
+    let work_raw = font_from_glyphs(work_gs, 100)
+    let work_face = Face.from_bytes(work_raw.view_of())?
+    assert raster_fails_preserving_out(
+        mut rasterizer, work_face, GlyphId.from_u16(2), unit, .LimitExceeded, mut out,
+    )
+    assert rasterizer.accum_dirty_len == 4002 * 10
+    assert rasterizer.accum[2] != 0.0
+    assert rasterizer.accum[4002 + 2] != 0.0
+
+    // Immediately reuse the same Rasterizer on a 10 x 10 triangle (row 0 cols 2..6 must be 0).
+    let fresh = Rasterizer.new()
+    let fresh_out: Vec<u8> = []
+    let p_reused = rasterizer.rasterize_into(work_face, GlyphId.from_u16(3), unit, mut out)?
+    let p_fresh = fresh.rasterize_into(work_face, GlyphId.from_u16(3), unit, mut fresh_out)?
+    assert p_reused == p_fresh
+    assert out == fresh_out
+    assert out[2] == 0 && out[5] == 0
+    assert rasterizer.accum_dirty_len == 0
+    assert rasterizer.accum[4002 + 2] == 0.0
+}
+
+test "warmed rasterizer and atlas perform zero heap allocations" {
+    let gs: Vec<Vec<u8>> = []
+    gs.push(ring_glyph(20, 6, 14, .Cw))
+    let raw = font_from_glyphs(gs, 28)
+    let face = Face.from_bytes(raw.view_of())?
+    let gid = GlyphId.from_u16(0)
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+
+    // Warm both Crisp and Smoothed (with subpixel shift for the wider bitmap).
+    let _ = rasterizer.rasterize_into(
+        face, gid, RasterOptions { pixels_per_em: 14.0, mode: .Crisp }, mut out,
+    )?
+    let _ = rasterizer.rasterize_into(
+        face,
+        gid,
+        RasterOptions {
+            pixels_per_em: 14.0,
+            subpixel_phase_x: 15,
+            ink_luminance: 0.25,
+            mode: .Smoothed,
+        },
+        mut out,
+    )?
+
+    let atlas = Atlas.new(Atlas.Config {
+        width: 256,
+        initial_height: 128,
+        max_height: 256,
+        max_pages: 2,
+        padding: 1,
+    })?
+    let heights: [u16; 8] = [10, 20, 15, 25, 12, 30, 18, 22]
+    for h in heights {
+        assert atlas.place(10, h, 1) is .Some(_)
+    }
+    atlas.reset()
+
+    assert exercise_raster_atlas_zero_alloc(mut rasterizer, face, gid, mut out, mut atlas)?
+}
+
+test "validates atlas defaults, invalid configs, zero-area, and oversized placements" {
+    let def = Atlas.new()?
+    assert def.config() == Atlas.Config {
+        width: 2048,
+        initial_height: 128,
+        max_height: 2048,
+        max_pages: 8,
+        padding: 1,
+    }
+    assert def.page_count() == 1
+    assert def.page(0) == .Some(Atlas.Page {
+        width: 2048,
+        height: 128,
+        generation: 1,
+        last_used_frame: 0,
+    })
+    assert def.page(1) is .None
+
+    let bad: [Atlas.Config; 10] = [
+        Atlas.Config { width: 0 },
+        Atlas.Config { initial_height: 0 },
+        Atlas.Config { initial_height: 128, max_height: 64 },
+        Atlas.Config { max_pages: 0 },
+        Atlas.Config { width: 4097 },
+        Atlas.Config { max_height: 4097 },
+        Atlas.Config { width: 16, padding: 16 },
+        Atlas.Config { width: 16, padding: 20 },
+        Atlas.Config { initial_height: 8, max_height: 16, padding: 16 },
+        Atlas.Config { initial_height: 8, max_height: 16, padding: 17 },
+    ]
+    for cfg in bad {
+        assert (try Atlas.new(cfg)) is .Err(Error { kind: .InvalidConfig, at: 0 })
+    }
+
+    // Valid edge configs: max dimension and padding >= initial_height (still < max_height).
+    let big = Atlas.new(Atlas.Config {
+        width: 4096, initial_height: 4096, max_height: 4096, max_pages: 1, padding: 4095,
+    })?
+    assert big.place(1, 1, 1) == .Some(Atlas.Region { page: 0, x: 0, y: 0, width: 1, height: 1 })
+    let pad_grow = Atlas.new(Atlas.Config {
+        width: 16, initial_height: 2, max_height: 16, max_pages: 1, padding: 4,
+    })?
+    assert pad_grow.place(1, 1, 1) is .Some(_)
+    assert pad_grow.page(0) == .Some(Atlas.Page {
+        width: 16, height: 8, generation: 1, last_used_frame: 1,
+    })
+
+    // Oversized (including width + padding > config.width and u16.MAX) returns .None.
+    let small = Atlas.new(Atlas.Config {
+        width: 16, initial_height: 16, max_height: 32, max_pages: 1, padding: 2,
+    })?
+    assert small.place(15, 1, 1) is .None
+    assert small.place(1, 31, 1) is .None
+    assert small.place(std.u16.MAX, 1, 1) is .None
+    assert small.place(1, std.u16.MAX, 1) is .None
+    assert small.page(0) == .Some(Atlas.Page {
+        width: 16, height: 16, generation: 1, last_used_frame: 0,
+    })
+
+    // Zero-area rects never touch, grow, or evict even on a full page at a newer frame.
+    assert small.place(14, 14, 2) is .Some(_)
+    let z = Atlas.Region { page: 0, x: 0, y: 0, width: 0, height: 0 }
+    assert small.place(0, 0, 99) == .Some(z)
+    assert small.place(0, 100, 99) == .Some(z)
+    assert small.place(100, 0, 99) == .Some(z)
+    assert small.page_count() == 1
+    assert small.page(0) == .Some(Atlas.Page {
+        width: 16, height: 16, generation: 1, last_used_frame: 2,
+    })
+}
+
+test "places 140 varied atlas rectangles without overlap and preserves padding clearance" {
+    let pad: u16 = 2
+    let atlas = Atlas.new(Atlas.Config {
+        width: 128,
+        initial_height: 64,
+        max_height: 256,
+        max_pages: 4,
+        padding: pad,
+    })?
+    let placed: Vec<Atlas.Region> = Vec.with_capacity(140)
+    let state: u32 = 0x1234_5678
+    let i: u64 = 0
+    while i < 140 {
+        let rw = (1 + ((lcg_next(mut state) >> 16) % 28)).to_u16()
+        let rh = (1 + ((lcg_next(mut state) >> 16) % 28)).to_u16()
+        let .Some(rect) = atlas.place(rw, rh, 1) else {
+            assert false
+            return
+        }
+        assert rect.width == rw && rect.height == rh
+        let .Some(pg) = atlas.page(rect.page) else {
+            assert false
+            return
+        }
+        assert rect.x.to_u32() + rw.to_u32() + pad.to_u32() <= pg.width.to_u32()
+        assert rect.y.to_u32() + rh.to_u32() + pad.to_u32() <= pg.height.to_u32()
+        placed.push(rect)
+        i += 1
+    }
+    assert placed.len() == 140
+    assert atlas.page_count() >= 2
+    let a: u64 = 0
+    while a < placed.len() {
+        let b = a + 1
+        while b < placed.len() {
+            assert regions_separated(placed[a], placed[b], pad.to_u32())
+            b += 1
+        }
+        a += 1
+    }
+
+    // Skyline tie-break: lowest y + ph, then narrowest node w, then earliest index; merge both.
+    let tie = Atlas.new(Atlas.Config {
+        width: 100, initial_height: 64, max_height: 64, max_pages: 1, padding: 0,
+    })?
+    let seed_rects: [(u16, u16, u16); 6] = [
+        (20, 10, 0),
+        (10, 20, 20),
+        (10, 10, 30),
+        (10, 20, 40),
+        (10, 10, 50),
+        (40, 20, 60),
+    ]
+    for (rw, rh, wx) in seed_rects {
+        assert tie.place(rw, rh, 1)
+            == .Some(Atlas.Region { page: 0, x: wx, y: 0, width: rw, height: rh })
+    }
+    // Both x=30 and x=50 have y=10, w=10 (narrower than x=0 w=20); earliest index x=30 wins.
+    assert tie.place(10, 10, 1)
+        == .Some(Atlas.Region { page: 0, x: 30, y: 10, width: 10, height: 10 })
+    assert tie.pages[0].nodes.len() == 4
+    assert tie.place(10, 10, 1)
+        == .Some(Atlas.Region { page: 0, x: 50, y: 10, width: 10, height: 10 })
+    assert tie.pages[0].nodes.len() == 2
+    assert tie.place(20, 10, 1)
+        == .Some(Atlas.Region { page: 0, x: 0, y: 10, width: 20, height: 10 })
+    assert tie.pages[0].nodes.len() == 1
+}
+
+test "grows atlas pages vertically by doubling, allocates pages, evicts LRU, and resets" {
+    // Vertical doubling 128 -> 256 -> 512 -> 1024 -> 2048 preserving generation == 1.
+    let grow = Atlas.new(Atlas.Config {
+        width: 64, initial_height: 128, max_height: 2048, max_pages: 1, padding: 0,
+    })?
+    let steps: [(u16, u16, u16); 5] = [
+        (128, 0, 128),
+        (128, 128, 256),
+        (256, 256, 512),
+        (512, 512, 1024),
+        (1024, 1024, 2048),
+    ]
+    for (rh, want_y, want_h) in steps {
+        assert grow.place(64, rh, 1)
+            == .Some(Atlas.Region { page: 0, x: 0, y: want_y, width: 64, height: rh })
+        assert grow.page(0) == .Some(Atlas.Page {
+            width: 64, height: want_h, generation: 1, last_used_frame: 1,
+        })
+    }
+
+    // Do not grow a page when the rect cannot fit even at max_height; new page and evicted
+    // victim both double from their starting height only as far as needed (clamped to max_height).
+    let mp = Atlas.new(Atlas.Config {
+        width: 64, initial_height: 16, max_height: 40, max_pages: 2, padding: 0,
+    })?
+    assert mp.place(64, 16, 1)
+        == .Some(Atlas.Region { page: 0, x: 0, y: 0, width: 64, height: 16 })
+    // 16 + 25 = 41 > 40: page 0 stays at height 16, page 1 starts at 32 (16 doubled).
+    assert mp.place(64, 25, 2)
+        == .Some(Atlas.Region { page: 1, x: 0, y: 0, width: 64, height: 25 })
+    assert mp.page_count() == 2
+    assert mp.page(0) == .Some(Atlas.Page {
+        width: 64, height: 16, generation: 1, last_used_frame: 1,
+    })
+    assert mp.page(1) == .Some(Atlas.Page {
+        width: 64, height: 32, generation: 1, last_used_frame: 2,
+    })
+    // Frame 3: neither page fits 64 x 25; page 0 is oldest (1 < 2 < 3), evicts and grows 16 -> 32.
+    assert mp.place(64, 25, 3)
+        == .Some(Atlas.Region { page: 0, x: 0, y: 0, width: 64, height: 25 })
+    assert mp.page(0) == .Some(Atlas.Page {
+        width: 64, height: 32, generation: 2, last_used_frame: 3,
+    })
+    // Clamp to non-power-of-two max_height 40 when growing page 0 (25 + 15 = 40).
+    assert mp.place(64, 15, 3)
+        == .Some(Atlas.Region { page: 0, x: 0, y: 25, width: 64, height: 15 })
+    assert mp.page(0) == .Some(Atlas.Page {
+        width: 64, height: 40, generation: 2, last_used_frame: 3,
+    })
+
+    // Frame-pinned LRU: tie-break lowest index, touch protection, non-regressing touch, all pinned.
+    let lru = Atlas.new(Atlas.Config {
+        width: 32, initial_height: 32, max_height: 32, max_pages: 3, padding: 0,
+    })?
+    assert lru.place(32, 32, 0) is .Some(_)
+    assert lru.place(32, 32, 0) is .Some(_)
+    assert lru.place(32, 32, 0) is .Some(_)
+    // All 3 pages pinned at frame 0.
+    assert lru.place(32, 32, 0) is .None
+    // Tie at frame 0 -> lowest index (page 0) evicted on frame 5.
+    assert lru.place(32, 32, 5)
+        == .Some(Atlas.Region { page: 0, x: 0, y: 0, width: 32, height: 32 })
+    assert lru.page(0) == .Some(Atlas.Page {
+        width: 32, height: 32, generation: 2, last_used_frame: 5,
+    })
+    // Protect page 1 with touch; out-of-order lower frame and out-of-range index are ignored.
+    lru.touch(1, 5)
+    lru.touch(1, 2)
+    lru.touch(99, 100)
+    assert lru.page(1) == .Some(Atlas.Page {
+        width: 32, height: 32, generation: 1, last_used_frame: 5,
+    })
+    // Page 2 (frame 0) is now the only unpinned page.
+    assert lru.place(32, 32, 5)
+        == .Some(Atlas.Region { page: 2, x: 0, y: 0, width: 32, height: 32 })
+    assert lru.page(2) == .Some(Atlas.Page {
+        width: 32, height: 32, generation: 2, last_used_frame: 5,
+    })
+    // All pages pinned at frame 5 (also blocks an older frame 4).
+    assert lru.place(1, 1, 5) is .None
+    assert lru.place(1, 1, 4) is .None
+
+    // Reset keeps page count, heights, and node capacity, bumps generations, clears frames to 0.
+    let cap0 = mp.pages[0].nodes.cap()
+    mp.reset()
+    assert mp.page_count() == 2
+    assert mp.pages[0].nodes.cap() == cap0
+    assert mp.page(0) == .Some(Atlas.Page {
+        width: 64, height: 40, generation: 3, last_used_frame: 0,
+    })
+    assert mp.page(1) == .Some(Atlas.Page {
+        width: 64, height: 32, generation: 2, last_used_frame: 0,
+    })
+    assert mp.place(64, 20, 7)
+        == .Some(Atlas.Region { page: 0, x: 0, y: 0, width: 64, height: 20 })
+    assert mp.place(64, 20, 2)
+        == .Some(Atlas.Region { page: 0, x: 0, y: 20, width: 64, height: 20 })
+    assert mp.page(0) == .Some(Atlas.Page {
+        width: 64, height: 40, generation: 3, last_used_frame: 7,
+    })
+}

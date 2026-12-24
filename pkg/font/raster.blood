@@ -1,0 +1,919 @@
+/// Analytic signed-area glyph rasterizer, parametric stem darkening, and subpixel quantization.
+namespace font
+
+/// Maximum flattened line segments accepted for one glyph across all contours and curves.
+pub const MAX_SEGMENTS: u32 = 262_144
+/// Maximum rasterized bitmap width or height (and atlas page dimension) in pixels.
+pub const MAX_DIMENSION_PIXELS: u32 = 4096
+/// Maximum rasterized bitmap area (`width * height`) in pixels (4 MiB at 1 byte per pixel).
+pub const MAX_BITMAP_PIXELS: u64 = 4_194_304
+/// Maximum scanline row and cell-crossing steps executed for one glyph.
+pub const MAX_RASTER_WORK: u64 = 16_777_216
+/// Denominator for horizontal subpixel phases (exact for 1, 2, 3, 4 and 5 bins).
+pub const SUBPIXEL_PHASE_DENOM: u8 = 60
+
+priv const FLAT_TOL: f64 = 0.1
+priv const WANG_QUAD_COEFF: f64 = 1.0 / (4.0 * FLAT_TOL)
+priv const WANG_CUBIC_COEFF: f64 = 3.0 / (4.0 * FLAT_TOL)
+priv const VERTEX_DEDUP_EPS_SQ: f64 = 1.0e-10
+
+// Clean-room parametric stem darkening grounded in published CFF stem-darkening magnitudes:
+// ramps from 0 at 0 ppem to full per-side radius at 8 ppem, holds through 18 ppem, and tapers
+// linearly back to 0 at 48 ppem.
+priv const DARKEN_RAMP_PPEM: f32 = 8.0
+priv const DARKEN_PLATEAU_PPEM: f32 = 18.0
+priv const DARKEN_END_PPEM: f32 = 48.0
+priv const DARKEN_BASE_X: f32 = 0.11
+priv const DARKEN_BASE_Y: f32 = 0.08
+priv const DARKEN_LUMINANCE_DROP: f32 = 0.6
+priv const MITER_LIMIT: f64 = 1.5
+priv const MITER_MIN_DENOM: f64 = 0.05
+priv const HAIRPIN_NORMAL_EPS: f64 = 1.0e-6
+
+/// Outline rendering mode controlling parametric geometric stem darkening.
+@derive(Copy, Eq, Hash, Show)
+pub enum RenderingMode {
+    /// Applies parametric geometric outline dilation below 48 ppem.
+    Smoothed,
+    /// Rasterizes the scaled outline directly without stem darkening.
+    Crisp,
+}
+
+/// Per-call options for `Rasterizer.rasterize_into`.
+@derive(Copy, Eq, Show)
+pub struct RasterOptions {
+    /// Target size in pixels per em; must be finite and strictly positive.
+    pub pixels_per_em: f32,
+    /// Horizontal subpixel offset in `1 / SUBPIXEL_PHASE_DENOM` (`1/60`) pixels (`0..60`).
+    pub subpixel_phase_x: u8 = 0,
+    /// Linear foreground ink luminance in `[0.0, 1.0]` (`0.0` dark ink, `1.0` light ink).
+    pub ink_luminance: f32 = 0.0,
+    /// Outline rendering mode.
+    pub mode: RenderingMode = .Smoothed,
+}
+
+/// Bitmap placement in Y-down pixel coordinates relative to the glyph's baseline origin.
+///
+/// For example, a glyph rising 10 px above the baseline and descending 2 px below it has
+/// `top = -10` and `height = 12`. Drawn at integer baseline `(pen_x, pen_y)`, its top-left pixel
+/// lands at `(pen_x + left, pen_y + top)` and spans rows `pen_y - 10` through `pen_y + 1`.
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    /// Y-down pixel X of the bitmap's left edge relative to the baseline origin.
+    pub left: i32,
+    /// Y-down pixel Y of the bitmap's top edge relative to the baseline origin; negative for
+    /// ascenders above the baseline, so `pen_y + top` is the top row.
+    pub top: i32,
+    /// Bitmap width in pixels.
+    pub width: u32,
+    /// Bitmap height in pixels.
+    pub height: u32,
+}
+
+@derive(Copy, Eq)
+priv enum CollectMode { Segments, Contours }
+
+@derive(Copy, Eq)
+priv enum ContourState { Closed, Open }
+
+@derive(Copy)
+priv struct Point2 {
+    priv x: f32,
+    priv y: f32,
+}
+
+@derive(Copy)
+priv struct LineSeg {
+    priv x0: f32,
+    priv y0: f32,
+    priv x1: f32,
+    priv y1: f32,
+}
+
+@derive(Copy)
+priv struct ContourSpan {
+    priv start: u32,
+    priv end: u32,
+}
+
+/// Flattening `OutlineSink` that scales Y-up font units into Y-down pixel space and reuses its
+/// owned segment and contour buffers across calls.
+priv struct FlattenSink {
+    priv scale: f32,
+    priv phase_x: f32,
+    priv mode: CollectMode,
+    priv state: ContourState,
+    priv start: Point2,
+    priv cur: Point2,
+    priv contour_start: u32,
+    priv seg_count: u32,
+    priv err: Option<Error>,
+    priv segs: Vec<LineSeg>,
+    priv verts: Vec<Point2>,
+    priv contours: Vec<ContourSpan>,
+}
+
+/// Reusable scratch buffers for allocation-free steady-state glyph rasterization.
+pub struct Rasterizer {
+    priv outline: Scratch,
+    priv sink: FlattenSink,
+    priv dilated: Vec<Point2>,
+    priv accum: Vec<f32>,
+    priv accum_dirty_len: u64,
+}
+
+/// Returns the adaptive horizontal subpixel bin count for `pixels_per_em`: `4` below `20.0`,
+/// `2` below `40.0`, and `1` at `40.0` or above (or when non-finite or `<= 0.0`).
+pub fn subpixel_bin_count(pixels_per_em: f32) -> u8 {
+    if !std.f32.is_finite(pixels_per_em) || pixels_per_em <= 0.0 {
+        return 1
+    }
+    if pixels_per_em < 20.0 {
+        4
+    } else if pixels_per_em < 40.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Rounds `x` to the nearest `1 / bins` pixel (with `bins = subpixel_bin_count(pixels_per_em)`),
+/// returning `(pixel_x, phase)` where `phase < SUBPIXEL_PHASE_DENOM` is a multiple of `60 / bins`.
+///
+/// Exact halfway ties round toward `+infinity` so integer-pixel shifts keep the same bin, and
+/// `bin == bins` carries into `(pixel_x + 1, 0)`. Returns `.None` when `x` is non-finite or the
+/// resulting `pixel_x` falls outside `i32`.
+pub fn quantize_subpixel_x(x: f32, pixels_per_em: f32) -> Option<(i32, u8)> {
+    if !std.f32.is_finite(x) {
+        return .None
+    }
+    let bins = subpixel_bin_count(pixels_per_em)
+    let x64 = x.to_f64()
+    let base = std.f64.floor(x64)
+    // frac is in [0.0, 1.0]; tiny negative x can round x64 - (-1.0) to 1.0 and carry to 0.
+    let frac = x64 - base
+    let bin_raw = std.f64.round(frac * bins.to_f64()).to_u8()
+    let (pixel_f, bin): (f64, u8) = if bin_raw >= bins {
+        (base + 1.0, 0)
+    } else {
+        (base, bin_raw)
+    }
+    if pixel_f < std.i32.MIN.to_f64() || pixel_f > std.i32.MAX.to_f64() {
+        return .None
+    }
+    let step = SUBPIXEL_PHASE_DENOM / bins
+    .Some((pixel_f.to_i32(), bin * step))
+}
+
+/// Creates a rasterizer with empty scratch buffers and no heap allocation.
+pub fn Rasterizer.new() -> Rasterizer {
+    let origin = Point2 { x: 0.0, y: 0.0 }
+    Rasterizer {
+        outline: Scratch.new(),
+        sink: FlattenSink {
+            scale: 1.0,
+            phase_x: 0.0,
+            mode: .Segments,
+            state: .Closed,
+            start: origin,
+            cur: origin,
+            contour_start: 0,
+            seg_count: 0,
+            err: .None,
+            segs: Vec.new(),
+            verts: Vec.new(),
+            contours: Vec.new(),
+        },
+        dilated: Vec.new(),
+        accum: Vec.new(),
+        accum_dirty_len: 0,
+    }
+}
+
+priv fn stem_darkening_radius(ppem: f32, ink_luminance: f32) -> (f32, f32) {
+    if ppem >= DARKEN_END_PPEM {
+        return (0.0, 0.0)
+    }
+    let size_scale: f32 = if ppem < DARKEN_RAMP_PPEM {
+        ppem / DARKEN_RAMP_PPEM
+    } else if ppem <= DARKEN_PLATEAU_PPEM {
+        1.0
+    } else {
+        (DARKEN_END_PPEM - ppem) / (DARKEN_END_PPEM - DARKEN_PLATEAU_PPEM)
+    }
+    let lum_scale = 1.0 - DARKEN_LUMINANCE_DROP * ink_luminance
+    let factor = size_scale * lum_scale
+    (DARKEN_BASE_X * factor, DARKEN_BASE_Y * factor)
+}
+
+@inline
+priv fn points_close(a: Point2, b: Point2) -> bool {
+    let dx = a.x.to_f64() - b.x.to_f64()
+    let dy = a.y.to_f64() - b.y.to_f64()
+    dx * dx + dy * dy < VERTEX_DEDUP_EPS_SQ
+}
+
+priv fn sink_reset(mut sink: FlattenSink, scale: f32, phase_x: f32, mode: CollectMode) {
+    let origin = Point2 { x: 0.0, y: 0.0 }
+    sink.scale = scale
+    sink.phase_x = phase_x
+    sink.mode = mode
+    sink.state = .Closed
+    sink.start = origin
+    sink.cur = origin
+    sink.contour_start = 0
+    sink.seg_count = 0
+    sink.err = .None
+    sink.segs.clear()
+    sink.verts.clear()
+    sink.contours.clear()
+}
+
+@inline
+priv fn sink_map_point(mut sink: FlattenSink, x: f32, y: f32) -> Option<Point2> {
+    let px = x * sink.scale + sink.phase_x
+    let py = -y * sink.scale
+    if !coord_ok(px) || !coord_ok(py) {
+        sink.err = .Some(Error { kind: .LimitExceeded, at: 0 })
+        return .None
+    }
+    .Some(Point2 { x: px, y: py })
+}
+
+@inline
+priv fn sink_reserve(mut sink: FlattenSink, extra: u64) {
+    match sink.mode {
+        .Segments => sink.segs.reserve(extra),
+        .Contours => sink.verts.reserve(extra),
+    }
+}
+
+@inline
+priv fn sink_push_step(mut sink: FlattenSink, p: Point2) {
+    let prev = sink.cur
+    match sink.mode {
+        .Segments => {
+            if p.y != prev.y {
+                sink.segs.push(LineSeg { x0: prev.x, y0: prev.y, x1: p.x, y1: p.y })
+            }
+        }
+        .Contours => {
+            let last = sink.verts[sink.verts.len() - 1]
+            if !points_close(last, p) {
+                sink.verts.push(p)
+            }
+        }
+    }
+    sink.cur = p
+}
+
+priv fn sink_emit_line(mut sink: FlattenSink, p: Point2) {
+    if p.x == sink.cur.x && p.y == sink.cur.y {
+        return
+    }
+    if sink.seg_count >= MAX_SEGMENTS {
+        sink.err = .Some(Error { kind: .LimitExceeded, at: 0 })
+        return
+    }
+    sink.seg_count += 1
+    sink_push_step(mut sink, p)
+}
+
+priv fn sink_close(mut sink: FlattenSink) {
+    if (sink.err is .Some(_)) || (sink.state is .Closed) {
+        return
+    }
+    let start = sink.start
+    sink_emit_line(mut sink, start)
+    sink.state = .Closed
+    if sink.err is .Some(_) {
+        return
+    }
+    if sink.mode is .Contours {
+        let cstart = sink.contour_start.to_u64()
+        let first = sink.verts[cstart]
+        while sink.verts.len() > cstart + 1 {
+            let last = sink.verts[sink.verts.len() - 1]
+            if !points_close(last, first) {
+                break
+            }
+            sink.verts.truncate(sink.verts.len() - 1)
+        }
+        let end = sink.verts.len()
+        if end - cstart >= 3 {
+            sink.contours.push(ContourSpan { start: sink.contour_start, end: end.to_u32() })
+        } else {
+            sink.verts.truncate(cstart)
+        }
+    }
+}
+
+/// Computes Wang's uniform subdivision count in `f64` from the squared maximum second-difference
+/// norm `m2`. Returns `.Some(1)` for flat curves (callers still check `MAX_SEGMENTS` for
+/// non-degenerate chords via `sink_emit_line`), and `.None` when non-finite or `> remaining`.
+priv fn wang_steps(m2: f64, coeff: f64, remaining: u32) -> Option<u32> {
+    if !std.f64.is_finite(m2) {
+        return .None
+    }
+    let scaled = std.f64.sqrt(m2) * coeff
+    if !std.f64.is_finite(scaled) {
+        return .None
+    }
+    if scaled <= 1.0 {
+        return .Some(1)
+    }
+    let nf = std.f64.ceil(std.f64.sqrt(scaled))
+    if nf > remaining.to_f64() {
+        return .None
+    }
+    .Some(nf.to_u32())
+}
+
+impl OutlineSink for FlattenSink {
+    fn move_to(mut sink: FlattenSink, x: f32, y: f32) {
+        sink_close(mut sink)
+        if sink.err is .Some(_) {
+            return
+        }
+        let .Some(p) = sink_map_point(mut sink, x, y) else { return }
+        sink.start = p
+        sink.cur = p
+        sink.state = .Open
+        if sink.mode is .Contours {
+            sink.contour_start = sink.verts.len().to_u32()
+            sink.verts.push(p)
+        }
+    }
+
+    fn line_to(mut sink: FlattenSink, x: f32, y: f32) {
+        if (sink.err is .Some(_)) || (sink.state is .Closed) {
+            return
+        }
+        let .Some(p) = sink_map_point(mut sink, x, y) else { return }
+        sink_emit_line(mut sink, p)
+    }
+
+    fn quad_to(mut sink: FlattenSink, cx: f32, cy: f32, x: f32, y: f32) {
+        if (sink.err is .Some(_)) || (sink.state is .Closed) {
+            return
+        }
+        let .Some(c) = sink_map_point(mut sink, cx, cy) else { return }
+        let .Some(p2) = sink_map_point(mut sink, x, y) else { return }
+        let p0 = sink.cur
+        let x0 = p0.x.to_f64()
+        let y0 = p0.y.to_f64()
+        let cx64 = c.x.to_f64()
+        let cy64 = c.y.to_f64()
+        let x2 = p2.x.to_f64()
+        let y2 = p2.y.to_f64()
+        let ddx = x0 - 2.0 * cx64 + x2
+        let ddy = y0 - 2.0 * cy64 + y2
+        let remaining = MAX_SEGMENTS - sink.seg_count
+        let .Some(steps) = wang_steps(ddx * ddx + ddy * ddy, WANG_QUAD_COEFF, remaining) else {
+            sink.err = .Some(Error { kind: .LimitExceeded, at: 0 })
+            return
+        }
+        if steps == 1 {
+            sink_emit_line(mut sink, p2)
+            return
+        }
+        sink.seg_count += steps
+        sink_reserve(mut sink, steps.to_u64())
+        let inv_n = 1.0 / steps.to_f64()
+        let i: u32 = 1
+        while i < steps {
+            let t = i.to_f64() * inv_n
+            let u = (steps - i).to_f64() * inv_n
+            let uu = u * u
+            let tt = t * t
+            let ut2 = 2.0 * (u * t)
+            let nx = ((uu * x0 + tt * x2) + ut2 * cx64).to_f32()
+            let ny = ((uu * y0 + tt * y2) + ut2 * cy64).to_f32()
+            sink_push_step(mut sink, Point2 { x: nx, y: ny })
+            i += 1
+        }
+        sink_push_step(mut sink, p2)
+    }
+
+    fn cubic_to(
+        mut sink: FlattenSink,
+        c1x: f32,
+        c1y: f32,
+        c2x: f32,
+        c2y: f32,
+        x: f32,
+        y: f32,
+    ) {
+        if (sink.err is .Some(_)) || (sink.state is .Closed) {
+            return
+        }
+        let .Some(c1) = sink_map_point(mut sink, c1x, c1y) else { return }
+        let .Some(c2) = sink_map_point(mut sink, c2x, c2y) else { return }
+        let .Some(p3) = sink_map_point(mut sink, x, y) else { return }
+        let p0 = sink.cur
+        let x0 = p0.x.to_f64()
+        let y0 = p0.y.to_f64()
+        let c1x64 = c1.x.to_f64()
+        let c1y64 = c1.y.to_f64()
+        let c2x64 = c2.x.to_f64()
+        let c2y64 = c2.y.to_f64()
+        let x3 = p3.x.to_f64()
+        let y3 = p3.y.to_f64()
+        let d0x = x0 - 2.0 * c1x64 + c2x64
+        let d0y = y0 - 2.0 * c1y64 + c2y64
+        let d1x = c1x64 - 2.0 * c2x64 + x3
+        let d1y = c1y64 - 2.0 * c2y64 + y3
+        let m2 = std.f64.maximum(d0x * d0x + d0y * d0y, d1x * d1x + d1y * d1y)
+        let remaining = MAX_SEGMENTS - sink.seg_count
+        let .Some(steps) = wang_steps(m2, WANG_CUBIC_COEFF, remaining) else {
+            sink.err = .Some(Error { kind: .LimitExceeded, at: 0 })
+            return
+        }
+        if steps == 1 {
+            sink_emit_line(mut sink, p3)
+            return
+        }
+        sink.seg_count += steps
+        sink_reserve(mut sink, steps.to_u64())
+        let inv_n = 1.0 / steps.to_f64()
+        let i: u32 = 1
+        while i < steps {
+            let t = i.to_f64() * inv_n
+            let u = (steps - i).to_f64() * inv_n
+            let u3 = u * u * u
+            let t3 = t * t * t
+            let ut3 = 3.0 * (u * t)
+            let nx = ((u3 * x0 + t3 * x3) + ut3 * (u * c1x64 + t * c2x64)).to_f32()
+            let ny = ((u3 * y0 + t3 * y3) + ut3 * (u * c1y64 + t * c2y64)).to_f32()
+            sink_push_step(mut sink, Point2 { x: nx, y: ny })
+            i += 1
+        }
+        sink_push_step(mut sink, p3)
+    }
+
+    fn close(mut sink: FlattenSink) {
+        sink_close(mut sink)
+    }
+}
+
+/// Outward unit normal in Y-down space for a deduplicated edge (`|b - a| >= 1e-5`).
+/// `sign` is `+1.0` when total signed double-area is positive (`(dy, -dx) / len`) and `-1.0`
+/// when negative (`(-dy, dx) / len`).
+@inline
+priv fn edge_normal(a: Point2, b: Point2, sign: f64) -> (f64, f64) {
+    let dx = b.x.to_f64() - a.x.to_f64()
+    let dy = b.y.to_f64() - a.y.to_f64()
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    (sign * dy / len, -sign * dx / len)
+}
+
+@inline
+priv fn miter_offset(n0x: f64, n0y: f64, n1x: f64, n1y: f64) -> (f64, f64) {
+    let sx = n0x + n1x
+    let sy = n0y + n1y
+    let denom = 1.0 + n0x * n1x + n0y * n1y
+    if denom > MITER_MIN_DENOM {
+        let mx = sx / denom
+        let my = sy / denom
+        let mlen = std.f64.sqrt(mx * mx + my * my)
+        if mlen > MITER_LIMIT {
+            let k = MITER_LIMIT / mlen
+            return (mx * k, my * k)
+        }
+        return (mx, my)
+    }
+    let slen = std.f64.sqrt(sx * sx + sy * sy)
+    if slen > HAIRPIN_NORMAL_EPS {
+        (sx / slen, sy / slen)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+priv fn emit_ring_segments(ring: [Point2], mut segs: Vec<LineSeg>) {
+    let n = ring.len()
+    let prev = ring[n - 1]
+    let i: u64 = 0
+    while i < n {
+        let cur = ring[i]
+        if cur.y != prev.y {
+            segs.push(LineSeg { x0: prev.x, y0: prev.y, x1: cur.x, y1: cur.y })
+        }
+        prev = cur
+        i += 1
+    }
+}
+
+priv fn signed_double_area(verts: [Point2], contours: [ContourSpan]) -> f64 {
+    let total: f64 = 0.0
+    for span in contours {
+        let s = span.start.to_u64()
+        let e = span.end.to_u64()
+        // Anchor each closed contour at its first vertex to avoid cancellation far from origin.
+        let ox = verts[s].x.to_f64()
+        let oy = verts[s].y.to_f64()
+        let px = verts[e - 1].x.to_f64() - ox
+        let py = verts[e - 1].y.to_f64() - oy
+        let i = s
+        while i < e {
+            let cx = verts[i].x.to_f64() - ox
+            let cy = verts[i].y.to_f64() - oy
+            total += px * cy - cx * py
+            px = cx
+            py = cy
+            i += 1
+        }
+    }
+    total
+}
+
+priv fn dilate_contours_into(
+    verts: [Point2],
+    contours: [ContourSpan],
+    rx: f32,
+    ry: f32,
+    mut dilated: Vec<Point2>,
+    mut segs: Vec<LineSeg>,
+) fails { Error } {
+    if contours.is_empty() {
+        return
+    }
+    segs.reserve(verts.len())
+    let total_area = signed_double_area(verts, contours)
+    if total_area == 0.0 {
+        for span in contours {
+            emit_ring_segments(verts[span.start.to_u64()..span.end.to_u64()], mut segs)
+        }
+        return
+    }
+    let sign: f64 = if total_area > 0.0 { 1.0 } else { -1.0 }
+    let rx64 = rx.to_f64()
+    let ry64 = ry.to_f64()
+    for span in contours {
+        let s = span.start.to_u64()
+        let e = span.end.to_u64()
+        dilated.clear()
+        dilated.reserve(e - s)
+        let n0 = edge_normal(verts[e - 1], verts[s], sign)
+        let i = s
+        while i < e {
+            let next_i = if i + 1 < e { i + 1 } else { s }
+            let cur = verts[i]
+            let n1 = edge_normal(cur, verts[next_i], sign)
+            let (mx, my) = miter_offset(n0.0, n0.1, n1.0, n1.1)
+            let dx = (cur.x.to_f64() + mx * rx64).to_f32()
+            let dy = (cur.y.to_f64() + my * ry64).to_f32()
+            if !coord_ok(dx) || !coord_ok(dy) {
+                fail Error { kind: .LimitExceeded, at: 0 }
+            }
+            dilated.push(Point2 { x: dx, y: dy })
+            n0 = n1
+            i += 1
+        }
+        emit_ring_segments(dilated.view_of(), mut segs)
+    }
+}
+
+priv fn compute_placement(segs: [LineSeg]) -> Placement fails { Error } {
+    if segs.is_empty() {
+        return Placement { left: 0, top: 0, width: 0, height: 0 }
+    }
+    let first = segs[0]
+    let min_x = std.f32.min(first.x0, first.x1)
+    let max_x = std.f32.max(first.x0, first.x1)
+    let min_y = std.f32.min(first.y0, first.y1)
+    let max_y = std.f32.max(first.y0, first.y1)
+    let i: u64 = 1
+    while i < segs.len() {
+        let s = segs[i]
+        min_x = std.f32.min(min_x, std.f32.min(s.x0, s.x1))
+        max_x = std.f32.max(max_x, std.f32.max(s.x0, s.x1))
+        min_y = std.f32.min(min_y, std.f32.min(s.y0, s.y1))
+        max_y = std.f32.max(max_y, std.f32.max(s.y0, s.y1))
+        i += 1
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return Placement { left: 0, top: 0, width: 0, height: 0 }
+    }
+    let x0 = std.f64.floor(min_x.to_f64())
+    let x1 = std.f64.ceil(max_x.to_f64())
+    let y0 = std.f64.floor(min_y.to_f64())
+    let y1 = std.f64.ceil(max_y.to_f64())
+    let min_i32 = std.i32.MIN.to_f64()
+    let max_i32 = std.i32.MAX.to_f64()
+    if x0 < min_i32 || x0 > max_i32 || y0 < min_i32 || y0 > max_i32 {
+        fail Error { kind: .LimitExceeded, at: 0 }
+    }
+    let wf = x1 - x0
+    let hf = y1 - y0
+    let max_dim = MAX_DIMENSION_PIXELS.to_f64()
+    if wf > max_dim || hf > max_dim {
+        fail Error { kind: .LimitExceeded, at: 0 }
+    }
+    let w = wf.to_u64()
+    let h = hf.to_u64()
+    if w * h > MAX_BITMAP_PIXELS {
+        fail Error { kind: .LimitExceeded, at: 0 }
+    }
+    Placement {
+        left: x0.to_i32(),
+        top: y0.to_i32(),
+        width: w.to_u32(),
+        height: h.to_u32(),
+    }
+}
+
+priv fn prepare_accum(mut accum: Vec<f32>, mut dirty_len: u64, needed: u64) {
+    if dirty_len > 0 {
+        let zero: f32 = 0.0
+        std.slice.fill(mut accum.slice_mut(0, dirty_len), zero)
+        dirty_len = 0
+    }
+    let cur = accum.len()
+    if cur < needed {
+        accum.reserve(needed - cur)
+        let i = cur
+        while i < needed {
+            accum.push(0.0)
+            i += 1
+        }
+    }
+}
+
+@inline
+priv fn accum_multi_col(
+    mut accum: [f32],
+    row_base: u64,
+    c0: u64,
+    c1: u64,
+    lo_x: f32,
+    hi_x: f32,
+    sh: f32,
+) {
+    // Since c0 < c1 <= w, hi_x >= 1.0 and hi_x - lo_x >= 2^-24, so step_h stays finite in f32.
+    let step_h = sh / (hi_x - lo_x)
+    let first_f = (c0 + 1).to_f32() - lo_x
+    let h0 = first_f * step_h
+    let area0 = 0.5 * first_f * h0
+    let rem0 = h0 - area0
+    let i0 = row_base + c0
+    accum[i0] += area0
+
+    let last_f = hi_x - c1.to_f32()
+    let hl = last_f * step_h
+    let reml = 0.5 * last_f * hl
+    let areal = hl - reml
+
+    if c1 == c0 + 1 {
+        accum[i0 + 1] += rem0 + areal
+        accum[i0 + 2] += reml
+    } else {
+        let half_step = 0.5 * step_h
+        accum[i0 + 1] += rem0 + half_step
+        let c = i0 + 2
+        let c_end = row_base + c1
+        while c < c_end {
+            accum[c] += step_h
+            c += 1
+        }
+        accum[c_end] += half_step + areal
+        accum[c_end + 1] += reml
+    }
+}
+
+/// Accumulates one row slice of signed height `sh` into `accum` (stride `w + 2`, so `c1 == w`
+/// writes safely into the two trailing sentinel columns `w` and `w + 1`).
+@inline
+priv fn accum_row_span(
+    mut accum: [f32],
+    row_base: u64,
+    w_f: f32,
+    rx0: f32,
+    rx1: f32,
+    sh: f32,
+    mut work_left: u64,
+) fails { Error } {
+    let (lo_raw, hi_raw) = if rx0 <= rx1 { (rx0, rx1) } else { (rx1, rx0) }
+    let lo_x = std.f32.clamp(lo_raw, 0.0, w_f)
+    let hi_x = std.f32.clamp(hi_raw, 0.0, w_f)
+    let c0 = lo_x.to_u64()
+    let c1 = hi_x.to_u64()
+    if c0 == c1 {
+        let mid = 0.5 * (lo_x + hi_x) - c0.to_f32()
+        let area = (1.0 - mid) * sh
+        let idx = row_base + c0
+        accum[idx] += area
+        accum[idx + 1] += sh - area
+    } else {
+        charge_work(mut work_left, c1 - c0, 0)?
+        accum_multi_col(mut accum, row_base, c0, c1, lo_x, hi_x, sh)
+    }
+}
+
+/// Rasterizes one shifted segment with endpoints in `[0, w] x [0, h]` into `accum` (stride
+/// `w + 2`), debiting every crossed row and extra column cell from `work_left`.
+priv fn raster_line(
+    mut accum: [f32],
+    w: u64,
+    h: u64,
+    w_f: f32,
+    seg: LineSeg,
+    mut work_left: u64,
+) fails { Error } {
+    if seg.y0 == seg.y1 {
+        return
+    }
+    let (sx, sy, ex, ey, dir): (f32, f32, f32, f32, f32) = if seg.y0 < seg.y1 {
+        (seg.x0, seg.y0, seg.x1, seg.y1, 1.0)
+    } else {
+        (seg.x1, seg.y1, seg.x0, seg.y0, -1.0)
+    }
+    let y_first = sy.to_u64()
+    let y_lim = std.num.min(std.f32.ceil(ey).to_u64(), h)
+    if y_first >= y_lim {
+        return
+    }
+    charge_work(mut work_left, y_lim - y_first, 0)?
+    let stride = w + 2
+    if y_first + 1 == y_lim {
+        accum_row_span(mut accum, y_first * stride, w_f, sx, ex, (ey - sy) * dir, mut work_left)?
+        return
+    }
+    let last_row = y_lim - 1
+    if sx == ex {
+        let cx = std.f32.clamp(sx, 0.0, w_f)
+        let c0 = cx.to_u64()
+        let frac_l = cx - c0.to_f32()
+        let a_unit = (1.0 - frac_l) * dir
+        let r_unit = frac_l * dir
+        let top_h = (y_first + 1).to_f32() - sy
+        let idx = y_first * stride + c0
+        accum[idx] += a_unit * top_h
+        accum[idx + 1] += r_unit * top_h
+        let row = y_first + 1
+        idx += stride
+        while row < last_row {
+            accum[idx] += a_unit
+            accum[idx + 1] += r_unit
+            row += 1
+            idx += stride
+        }
+        let bot_h = ey - last_row.to_f32()
+        accum[idx] += a_unit * bot_h
+        accum[idx + 1] += r_unit * bot_h
+        return
+    }
+    let sx64 = sx.to_f64()
+    let sy64 = sy.to_f64()
+    let x_slope = (ex.to_f64() - sx64) / (ey.to_f64() - sy64)
+    let cur_y = sy
+    let cur_x = sx
+    let row = y_first
+    let row_base = row * stride
+    while row < last_row {
+        let next_y = (row + 1).to_f32()
+        let row_h = next_y - cur_y
+        let next_x = (sx64 + (next_y.to_f64() - sy64) * x_slope).to_f32()
+        accum_row_span(mut accum, row_base, w_f, cur_x, next_x, row_h * dir, mut work_left)?
+        cur_y = next_y
+        cur_x = next_x
+        row += 1
+        row_base += stride
+    }
+    let final_h = ey - cur_y
+    accum_row_span(mut accum, row_base, w_f, cur_x, ex, final_h * dir, mut work_left)?
+}
+
+priv fn accumulate_segments(
+    segs: [LineSeg],
+    mut accum: Vec<f32>,
+    accum_len: u64,
+    placement: Placement,
+) fails { Error } {
+    let w = placement.width.to_u64()
+    let h = placement.height.to_u64()
+    let w_f = w.to_f32()
+    let origin_x = placement.left.to_f64()
+    let origin_y = placement.top.to_f64()
+    let work_left = MAX_RASTER_WORK
+    let grid = accum.slice_mut(0, accum_len)
+    for seg in segs {
+        let shifted = LineSeg {
+            x0: (seg.x0.to_f64() - origin_x).to_f32(),
+            y0: (seg.y0.to_f64() - origin_y).to_f32(),
+            x1: (seg.x1.to_f64() - origin_x).to_f32(),
+            y1: (seg.y1.to_f64() - origin_y).to_f32(),
+        }
+        raster_line(mut grid, w, h, w_f, shifted, mut work_left)?
+    }
+}
+
+/// Fused row prefix-sum, 8-bit coverage quantization, and in-place zeroing of `accum`
+/// (stride `w + 2`, including both trailing sentinel columns).
+priv fn raster_finish(mut accum: [f32], mut out: [u8], w: u64, h: u64) {
+    let stride = w + 2
+    let a_base: u64 = 0
+    let o_base: u64 = 0
+    let y: u64 = 0
+    while y < h {
+        let acc: f32 = 0.0
+        let cur_b: u8 = 0
+        let x: u64 = 0
+        while x < w {
+            let ax = a_base + x
+            let d = accum[ax]
+            if d != 0.0 {
+                accum[ax] = 0.0
+                acc += d
+                let cov = std.f32.clamp(std.f32.abs(acc), 0.0, 1.0)
+                cur_b = (cov * 255.0 + 0.5).to_u8()
+            }
+            out[o_base + x] = cur_b
+            x += 1
+        }
+        accum[a_base + w] = 0.0
+        accum[a_base + w + 1] = 0.0
+        a_base += stride
+        o_base += w
+        y += 1
+    }
+}
+
+/// Rasterizes `glyph` from `face` into row-major 8-bit grayscale coverage bytes in `out`
+/// (`placement.width * placement.height` bytes, Y-down, reusing `out`'s existing capacity).
+///
+/// Empty, out-of-range, and degenerate zero-area glyphs clear `out` and return a zeroed
+/// `Placement`. Non-TrueType faces fail with `Error.Kind.UnsupportedOutline`. Any failure leaves
+/// `out` completely untouched, and a failed accumulation never leaks dirty state into later calls.
+pub fn Rasterizer.rasterize_into(
+    mut rasterizer: Rasterizer,
+    face: Face,
+    glyph: GlyphId,
+    options: RasterOptions,
+    mut out: Vec<u8>,
+) -> Placement fails { Error } {
+    if !std.f32.is_finite(options.pixels_per_em) || options.pixels_per_em <= 0.0 {
+        fail Error { kind: .InvalidSize, at: 0 }
+    }
+    if options.subpixel_phase_x >= SUBPIXEL_PHASE_DENOM {
+        fail Error { kind: .InvalidConfig, at: 0 }
+    }
+    if !std.f32.is_finite(options.ink_luminance)
+        || options.ink_luminance < 0.0
+        || options.ink_luminance > 1.0 {
+        fail Error { kind: .InvalidConfig, at: 0 }
+    }
+    // units_per_em is validated to 16..=16_384, so dividing a finite ppem cannot overflow.
+    let scale = options.pixels_per_em / face.metrics().units_per_em.to_f32()
+    if scale <= 0.0 {
+        fail Error { kind: .InvalidSize, at: 0 }
+    }
+    let phase_x = options.subpixel_phase_x.to_f32() / SUBPIXEL_PHASE_DENOM.to_f32()
+    let (rx, ry): (f32, f32) = match options.mode {
+        .Smoothed => stem_darkening_radius(options.pixels_per_em, options.ink_luminance),
+        .Crisp => (0.0, 0.0),
+    }
+    let collect_mode: CollectMode = if rx == 0.0 && ry == 0.0 { .Segments } else { .Contours }
+    sink_reset(mut rasterizer.sink, scale, phase_x, collect_mode)
+    face.outline_into(glyph, mut rasterizer.outline, mut rasterizer.sink)?
+    sink_close(mut rasterizer.sink)
+    if rasterizer.sink.err is .Some(err) {
+        fail err
+    }
+    if collect_mode is .Contours {
+        dilate_contours_into(
+            rasterizer.sink.verts.view_of(),
+            rasterizer.sink.contours.view_of(),
+            rx,
+            ry,
+            mut rasterizer.dilated,
+            mut rasterizer.sink.segs,
+        )?
+    }
+    let placement = compute_placement(rasterizer.sink.segs.view_of())?
+    if placement.width == 0 || placement.height == 0 {
+        out.clear()
+        return placement
+    }
+    let w = placement.width.to_u64()
+    let h = placement.height.to_u64()
+    let accum_len = (w + 2) * h
+    prepare_accum(mut rasterizer.accum, mut rasterizer.accum_dirty_len, accum_len)
+    rasterizer.accum_dirty_len = accum_len
+    accumulate_segments(
+        rasterizer.sink.segs.view_of(),
+        mut rasterizer.accum,
+        accum_len,
+        placement,
+    )?
+    let out_len = w * h
+    out.resize_u8(out_len, 0)
+    raster_finish(
+        mut rasterizer.accum.slice_mut(0, accum_len),
+        mut out.slice_mut(0, out_len),
+        w,
+        h,
+    )
+    rasterizer.accum_dirty_len = 0
+    placement
+}

@@ -1,9 +1,11 @@
 # font
 
-Early pre-alpha TrueType and OpenType parsing in pure Blood: zero FFI, zero `unsafe`, `caps: []`,
-no dependencies beyond `std`. `Face.from_bytes` is zero-copy over the caller's `[u8]`, and
-`Scratch` holds reusable buffers for steady-state outline extraction. Verification of
-zero-allocation paths uses `@budget(max_heap_allocs: 0)` in `font_tests.blood`.
+Early pre-alpha TrueType and OpenType parsing, analytic grayscale glyph rasterization, and
+multi-page atlas allocation in pure Blood: zero FFI, zero `unsafe`, `caps: []`, no dependencies
+beyond `std`. `Face.from_bytes` is zero-copy over the caller's `[u8]`, while `Scratch` and
+`Rasterizer` hold reusable buffers for steady-state outline extraction and rasterization.
+Zero-allocation paths are verified with `@budget(max_heap_allocs: 0)` in `font_tests.blood` and
+`raster_tests.blood`.
 
 ## Usage
 
@@ -65,6 +67,46 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 - `AppleHvgl` for faces carrying an `hvgl` table.
 - `BitmapOnly` for faces with bitmap tables (`sbix`, `CBDT`, `EBDT`, `bdat`) and no outlines.
 
+## Rasterization and atlas
+
+```blood
+let rasterizer = font.Rasterizer.new()
+let mask: Vec<u8> = []
+let atlas = font.Atlas.new()?
+if font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
+    let options = font.RasterOptions { pixels_per_em: 14.0, subpixel_phase_x: phase }
+    let placed = rasterizer.rasterize_into(face, gid, options, mut mask)?
+    let slot = atlas.place(placed.width.to_u16(), placed.height.to_u16(), frame)
+}
+```
+
+- **Analytic AA (`Rasterizer`):** flattens quadratic and cubic `OutlineSink` curves with Wang's
+  formula (`0.1` px tolerance) into Y-down pixel space, accumulates exact signed trapezoidal area
+  into a reusable `f32` grid, and runs a fused row prefix-sum, `u8` quantization
+  (`clamp(|acc|, 0, 1) * 255 + 0.5`), and zeroing pass. `Placement` is Y-down relative to the
+  baseline origin (`top` is negative for ascenders, so `pen_y + placed.top` is the top row). Empty,
+  out-of-range, and degenerate zero-area glyphs clear `out` and return a zeroed `Placement`; any
+  error leaves `out` untouched and never leaks a dirty accumulator into later calls.
+- **Stem darkening (`RenderingMode`):** `.Crisp` rasterizes the scaled outline directly.
+  `.Smoothed` (default) applies clean-room parametric geometric outline dilation using the glyph's
+  global signed-area winding (expanding outer contours and shrinking opposite-winding holes, with
+  miters clamped to `1.5` and near-180-degree hairpins guarded). The per-side radius ramps from
+  `0` at `0` ppem to `(0.11, 0.08)` px on `8..=18` ppem, tapers linearly to `0` at `48` ppem, and
+  scales by `1.0 - 0.6 * ink_luminance` for linear `ink_luminance` in `[0.0, 1.0]`.
+- **Subpixel bins:** `subpixel_bin_count` selects `4` bins below `20` ppem, `2` below `40` ppem,
+  and `1` at `40` ppem or above (or for non-finite/`<= 0` sizes). `quantize_subpixel_x` rounds in
+  `f64` (ties toward `+infinity`, carrying `bin == bins` into `pixel_x + 1`) to `(pixel_x, phase)`
+  with `phase` in `1 / SUBPIXEL_PHASE_DENOM` (`1/60`) px, returning `.None` for non-finite inputs
+  or `i32` overflow.
+- **Atlas (`Atlas`):** metadata-only, growable, multi-page skyline bottom-left allocator (defaults:
+  `2048 x 128` initial page, `2048` max height, `8` max pages, `1` px right/bottom padding;
+  invalid `Atlas.Config` fails with `Error.Kind.InvalidConfig`). `Atlas.place` fits existing pages,
+  doubles a page vertically up to `max_height` only when the rectangle fits at `max_height`
+  (preserving `generation`), appends new pages up to `max_pages`, and then evicts the
+  least-recently-used page with `last_used_frame < frame` (lowest index on ties, bumping
+  `generation`). `Atlas.touch` pins a page without regressing `last_used_frame`; `Atlas.reset`
+  clears skylines while keeping page heights and node capacity and bumps each `generation`.
+
 ## Resource limits
 
 - `MAX_FONT_BYTES = 268_435_456` (256 MiB input; accommodates large color-emoji and CJK collections)
@@ -84,7 +126,11 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 - `MAX_COMPOUND_DEPTH = 32`
 - `MAX_COMPOUND_COMPONENTS = 1024`
 - `MAX_OUTLINE_POINTS = 65_536`
-- `MAX_OUTLINE_COORDINATE = 67_108_864.0`
+- `MAX_OUTLINE_COORDINATE = 67_108_864.0` (also enforced on scaled and dilated raster coordinates)
+- `MAX_SEGMENTS = 262_144` (flattened line segments per glyph across all contours and curves)
+- `MAX_DIMENSION_PIXELS = 4096` (max bitmap width/height and max `Atlas.Config` width/max height)
+- `MAX_BITMAP_PIXELS = 4_194_304` (max `width * height`, 4 MiB R8)
+- `MAX_RASTER_WORK = 16_777_216` (max scanline row and cell-crossing steps per glyph)
 
 ## Current gaps
 
@@ -94,7 +140,8 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
   fail with `Error.Kind.UnsupportedOutline`.
 - No variable font support (no `fvar`/`gvar` instancing).
 - No `GSUB` or `GPOS` shaping.
-- No rasterization, antialiasing or atlas packing.
+- No hinting, subpixel LCD (RGB) rendering, or signed-distance-field output (grayscale R8 analytic
+  AA only).
 - No vertical metrics (`vhea`/`vmtx`), `MATH` table or `ROUND_XY_TO_GRID` pixel-grid
   rounding (`outline_into` emits unscaled design-unit coordinates).
 

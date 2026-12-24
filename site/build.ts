@@ -1,4 +1,5 @@
 import {benchmarks} from "./timings"
+import {loadReleases, renderChangelogPage} from "./changelog"
 import {cp,mkdir,rm} from "node:fs/promises"
 import {resolve} from "node:path"
 const work="./dist/home-src",out="./dist/assets",workerOut="./dist/worker"
@@ -37,18 +38,6 @@ async function adapt(file:string, transform:(text:string)=>string){
  const src=await Bun.file(landing+file).text()
  await Bun.write(landing+file,transform(src))
 }
-await adapt("sheet.tsx",text=>text.replaceAll('href={t.href}','href={"https://blood-lang.org"+t.href}')
- .replace('window.location.href = t.href','window.location.href = "https://blood-lang.org"+t.href')
- .replace(/ +const s = SPEEDS\[i\]!\n/,"")
- .replace(/ +<span className="bs-d2-x">.*\n/,"")
- .replace(/ +<span className="bs-d2-vs">[\s\S]*?(?=              <span className="bs-d2-spec">)/,"              </span>\n")
- .replace(/  \/\/ Kawaii: Hemo-chan's equip menu\.[\s\S]*?(?=  return \(\n    <div className="bs-corner")/,"")
- .replace("(kawaii ? equipMenu : specGrid)","specGrid")
- .replace("next week","more tools")
- .replaceAll('href="/"','href="#top"').replaceAll('href="/llms.txt"','href="./llms.txt"')
- .replaceAll('href="/changelog"','href="https://blood-lang.org/changelog"')
- .replace('github<OutArrow /></a>\n        <a href="./llms.txt"','github<OutArrow /></a>\n        <a href="https://discord.gg/blood-lang" {...out} onClick={close}>discord<OutArrow /></a>\n        <a href="./llms.txt"')
- .replace('rel="noopener">github</a>\n','rel="noopener">github</a> · <a href="https://discord.gg/blood-lang" target="_blank" rel="noopener">discord</a>\n'))
 // Narrow the archived Node readFile declaration for TypeScript 6.
 await adapt("requiemDsp.ts",text=>text.replace("Promise<Uint8Array>","Promise<Uint8Array<ArrayBuffer>>"))
 function mustReplace(src:string, from:string, to:string, label:string){
@@ -321,6 +310,15 @@ if(watch){
  await rm(out+"/build.txt",{force:true})
 }
 await Bun.write(out+"/index.html",page)
+const changelogCss = await Bun.file("./changelog.css").text()
+const changelogJs = await Bun.file("./changelog.js").text()
+await Bun.write(out+"/changelog.css", changelogCss)
+await Bun.write(out+"/changelog.js", changelogJs)
+const releases = await loadReleases(resolve("../releases"))
+await Bun.write(out+"/changelog.html", renderChangelogPage(releases, {
+  cssHref: "./changelog.css?v=" + hash(changelogCss),
+  jsHref: "./changelog.js?v=" + hash(changelogJs),
+}))
 for (const file of ["apple-touch-icon.png", "favicon-32.png", "icon-512.png"]) {
   if (await Bun.file("./public/" + file).exists()) await cp("./public/" + file, out + "/" + file)
 }

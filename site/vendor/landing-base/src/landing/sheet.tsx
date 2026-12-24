@@ -4,11 +4,10 @@
  * moving parts (a wave of bars stirs the hero's ink water), and the footer with its colophon.
  */
 
-import { type CSSProperties, useEffect, useRef, useState, useSyncExternalStore } from "react"
-import { isSfxMuted, playSfx, subscribeSfx, toggleSfxMuted } from "./bloodSfx"
+import { type CSSProperties, useSyncExternalStore } from "react"
+import { isSfxMuted, subscribeSfx, toggleSfxMuted } from "./bloodSfx"
 import { GROOVE_BPM } from "./grooveSynth"
 import { BGREP_LAUNCH } from "./launchMode"
-import { LIVE_TOOLS, TOOL_GROUP_LABEL, toolSpeedup } from "./toolRegistry"
 
 /* ------------------------------------------------------------------ one sheet, one ink medium */
 
@@ -193,258 +192,21 @@ const stampCaps = (word: StampWord) => 0.24 + (stampWidth(word) / STAMP_H) * 1.1
  * water lies behind the lockup (InkFieldBg, which watches for a press on .bs-lockup-drop) the
  * press pushes the water out from the drop.
  */
-/** The repository, linked from the tools drawer and the footer. */
+/** The repository and community links shared by the corner nav and the footer. */
 const REPO_URL = "https://github.com/anomalyco/blood"
-
-// Kawaii Mode (hemoKawaiiMode.ts) marks the root `data-hemo-mode="1"`; the drawer reads it so it
-// can draw Hemo-chan's equip menu instead of the spec grid.
-function subscribeHemoMode(fn: () => void): () => void {
-  if (typeof MutationObserver === "undefined") return () => {}
-  const mo = new MutationObserver(fn)
-  mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-hemo-mode"] })
-  return () => mo.disconnect()
-}
-const hemoModeOn = () => document.documentElement.dataset.hemoMode === "1"
-
-/** The equip menu's bar colours, one pastel per row in order. */
-const CANDY = ["#ff9ab8", "#ffe484", "#9be2ff", "#a8f0c8", "#cdb6ff", "#ffc29a"] as const
-/** Every tool's speedup, and the fastest, which the equip menu's log-scale bars run to. */
-const SPEEDS = LIVE_TOOLS.map(toolSpeedup)
-const SPEED_TOP = Math.max(...SPEEDS.map(s => s.hi))
-const logPct = (v: number) => Math.max(10, Math.round((Math.log(v) / Math.log(SPEED_TOP)) * 100))
-const timePct = (v: number) => Math.max(1.5, 100 / v)
-
-/** Hemo-chan's face for the equip menu's dialogue line. */
-function HemoFace() {
-  return (
-    <svg width={26} height={28.6} viewBox="0 0 40 44" aria-hidden="true">
-      <path d="M6 22 L2 17" stroke="#532431" strokeWidth={2.5} strokeLinecap="round" />
-      <path d="M34 22 L38 17" stroke="#532431" strokeWidth={2.5} strokeLinecap="round" />
-      <path d="M20 3 C 23 9, 34 18, 34 28 A 14 14 0 1 1 6 28 C 6 18, 17 9, 20 3 Z" fill="#ff5a7e" stroke="#532431" strokeWidth={2.5} strokeLinejoin="round" />
-      <ellipse cx={14.5} cy={27} rx={2.6} ry={3.4} fill="#2a1626" />
-      <ellipse cx={25.5} cy={27} rx={2.6} ry={3.4} fill="#2a1626" />
-      <circle cx={15.4} cy={25.6} r={1} fill="#fff" />
-      <circle cx={26.4} cy={25.6} r={1} fill="#fff" />
-      <ellipse cx={11} cy={32} rx={2.6} ry={1.5} fill="#ffb3c9" />
-      <ellipse cx={29} cy={32} rx={2.6} ry={1.5} fill="#ffb3c9" />
-      <path d="M17.5 32 Q 20 35 22.5 32" fill="none" stroke="#2a1626" strokeWidth={1.8} strokeLinecap="round" />
-      <ellipse cx={14} cy={14} rx={2.5} ry={4} fill="#fff" opacity={0.55} transform="rotate(30 14 14)" />
-    </svg>
-  )
-}
+const DISCORD_URL = "https://discord.gg/blood-lang"
 
 /**
- * Whisper-subtle top-right utility: on a subpage the blood drop back to "/", then the tools
- * index (`tools [5]`, the count set as a quiet bracketed index, not a badge), a hairline, and the
- * sound toggle. Under the speaker sits the groove's tempo, a dot and a number that show only while the
- * arrow-key groove is playing (landing.css, html[data-groove]). The page ships one bank, the
- * reese sub, so there is nothing here to switch.
- *
- * The index opens a drawer. On the dark sheet it is a spec grid of hairline cards, each with a
- * two-line race against its rival (Blood's time over the rival's, so the shorter bar is faster).
- * In Kawaii Mode it is Hemo-chan's equip menu: a ▸ cursor, log-scale SPD bars and her line for
- * the chosen tool. Either way ↑/↓ choose, ↵ opens and esc closes, and while it is open those keys
- * belong to the drawer, not the page's charts.
+ * Whisper-subtle top-right utility: on a subpage the blood drop back to "/", then a direct link
+ * to the changelog, a hairline, and the sound toggle. Under the speaker sits the groove's tempo,
+ * a dot and a number that show only while the arrow-key groove is playing (landing.css,
+ * html[data-groove]).
  */
 function SheetCorner({ homeHref }: { homeHref?: string }) {
   const muted = useSyncExternalStore(subscribeSfx, isSfxMuted, () => false)
-  const kawaii = useSyncExternalStore(subscribeHemoMode, hemoModeOn, () => false)
-  const [open, setOpen] = useState(false)
-  const wrapRef = useRef<HTMLDivElement>(null)
-  const triggerRef = useRef<HTMLButtonElement>(null)
-  const rowRefs = useRef<(HTMLAnchorElement | null)[]>([])
-  const here = typeof window === "undefined" ? "" : (window.location.pathname.replace(/\/+$/, "") || "/")
-  const hereIdx = LIVE_TOOLS.findIndex(t => t.href === here)
-  // The chosen row: the cursor's row in Kawaii Mode, and on the dark sheet the keyboard's (shown
-  // only once a key has moved it, so a mouse user never sees a second highlight).
-  const [sel, setSel] = useState(Math.max(0, hereIdx))
-  const [keyed, setKeyed] = useState(false)
-  const [hop, setHop] = useState(0)
-  const selRef = useRef(sel)
-  selRef.current = sel
-
-  useEffect(() => {
-    if (!open) return
-    setSel(Math.max(0, hereIdx))
-    setKeyed(false)
-    const onDown = (e: PointerEvent) => {
-      if (wrapRef.current && e.target instanceof Node && !wrapRef.current.contains(e.target)) setOpen(false)
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return
-      if (e.key === "Escape") {
-        e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation()
-        setOpen(false)
-        triggerRef.current?.focus({ preventScroll: true })
-        return
-      }
-      const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0
-      if (step) {
-        e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation()
-        const n = (selRef.current + step + LIVE_TOOLS.length) % LIVE_TOOLS.length
-        selRef.current = n
-        setKeyed(true)
-        setHop(h => h + 1)
-        setSel(n)
-        rowRefs.current[n]?.focus({ preventScroll: true })
-        playSfx("tick")
-        return
-      }
-      if (e.key === "Enter") {
-        // ↵ on another link in the drawer (home, github) follows that link.
-        const a = document.activeElement
-        if (a instanceof HTMLAnchorElement && wrapRef.current?.contains(a) && !rowRefs.current.includes(a)) return
-        e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation()
-        const t = LIVE_TOOLS[selRef.current]
-        if (t) window.location.href = t.href
-      }
-    }
-    document.addEventListener("pointerdown", onDown, true)
-    window.addEventListener("keydown", onKey, true)
-    return () => {
-      document.removeEventListener("pointerdown", onDown, true)
-      window.removeEventListener("keydown", onKey, true)
-    }
-  }, [open, hereIdx])
-
-  const many = LIVE_TOOLS.length > 6
-  const close = () => setOpen(false)
-  const choose = (i: number) => { setSel(i); setHop(h => h + 1) }
-  const out = { target: "_blank", rel: "noopener" } as const
-
-  // Dark: the spec grid. Cells left over in the last row hold one quiet card about the repo.
-  const cols = many ? 3 : 2
-  const fills = (cols - (LIVE_TOOLS.length % cols)) % cols
-  const specGrid = (
-    <nav className="bs-tools-panel bs-d2" data-many={many ? "" : undefined} aria-label="Blood CLI tools">
-      <div className="bs-d2-head">
-        <b>blood cli</b>
-        <span>{LIVE_TOOLS.length} live</span>
-      </div>
-      <div className="bs-d2-grid">
-        {LIVE_TOOLS.map((t, i) => {
-          const s = SPEEDS[i]!
-          return (
-            <a
-              key={t.href}
-              ref={el => { rowRefs.current[i] = el }}
-              href={t.href}
-              className="bs-d2-card"
-              aria-current={i === hereIdx ? "page" : undefined}
-              data-on={keyed && i === sel ? "" : undefined}
-              onPointerEnter={() => setSel(i)}
-              onClick={close}
-            >
-              <span className="bs-d2-top">
-                <b>{t.slug}</b>
-                <span className="bs-d2-x">{s.label}</span>
-              </span>
-              <span className="bs-d2-mid">
-                <span className="bs-d2-role">{t.role}</span>
-                <span className="bs-d2-vs">vs {t.vs}</span>
-              </span>
-              <span
-                className="bs-d2-race"
-                role="img"
-                aria-label={`${t.slug} takes ${s.lo === s.hi ? "" : "between "}${(100 / s.hi).toFixed(0)}${s.lo === s.hi ? "" : `–${(100 / s.lo).toFixed(0)}`}% of ${t.vs}'s time`}
-                style={{ "--b": `${timePct(s.hi)}%`, "--r": `${timePct(s.lo)}%` } as CSSProperties}
-              >
-                <i className="bs-d2-blood" data-range={s.lo === s.hi ? undefined : ""} />
-                <i className="bs-d2-rival" />
-              </span>
-              <span className="bs-d2-spec">
-                <span>{String(i + 1).padStart(2, "0")}</span>
-                <span>{TOOL_GROUP_LABEL[t.group]}</span>
-                {i === hereIdx && <span className="bs-d2-here">here</span>}
-              </span>
-            </a>
-          )
-        })}
-        {Array.from({ length: fills }, (_, i) => (
-          <div className="bs-d2-card bs-d2-fill" key={`fill-${i}`} aria-hidden={i < fills - 1 ? true : undefined}>
-            {i === fills - 1 && (
-              <>
-                <em>compiler &amp; docs</em>
-                <span>next week</span>
-                <a href={REPO_URL} {...out} onClick={close}>github<OutArrow /></a>
-              </>
-            )}
-          </div>
-        ))}
-      </div>
-      <div className="bs-d2-foot">
-        <a href="/" onClick={close}>home</a>
-        <a href="/changelog" onClick={close}>changelog</a>
-        <a href={REPO_URL} {...out} onClick={close}>github<OutArrow /></a>
-        <a href="/llms.txt" onClick={close}>llms.txt</a>
-      </div>
-    </nav>
-  )
-
-  // Kawaii: Hemo-chan's equip menu.
-  const cur = LIVE_TOOLS[sel] ?? LIVE_TOOLS[0]!
-  const curSpeed = SPEEDS[sel] ?? SPEEDS[0]!
-  const equipMenu = (
-    <nav className="bs-tools-panel bs-k4" data-many={many ? "" : undefined} aria-label="Blood CLI tools">
-      <span className="bs-k4-tag" aria-hidden="true">TOOLS ♡</span>
-      <span className="bs-k4-lv">{LIVE_TOOLS.length} LIVE ★</span>
-      <div className="bs-k4-hint" aria-hidden="true">
-        <span>EQUIP A TOOL</span>
-        <span>↑↓ choose · ↵ equip</span>
-      </div>
-      <div className="bs-k4-list">
-        {LIVE_TOOLS.map((t, i) => {
-          const s = SPEEDS[i]!
-          const on = i === sel
-          return (
-            <a
-              key={t.href}
-              ref={el => { rowRefs.current[i] = el }}
-              href={t.href}
-              className="bs-k4-row"
-              aria-current={i === hereIdx ? "page" : undefined}
-              data-on={on ? "" : undefined}
-              style={{ "--c": CANDY[i % CANDY.length] } as CSSProperties}
-              onPointerEnter={() => { if (!on) choose(i) }}
-              onFocus={() => { if (!on) setSel(i) }}
-              onClick={close}
-            >
-              {on && <span className="bs-k4-cursor" key={hop} aria-hidden="true"><span>▸</span></span>}
-              <b>{t.slug}</b>
-              <span className="bs-k4-spd" aria-hidden="true">SPD</span>
-              <span className="bs-k4-bar" aria-hidden="true">
-                {s.lo === s.hi ? (
-                  <i style={{ "--w": `${logPct(s.hi)}%` } as CSSProperties} />
-                ) : (
-                  <>
-                    <i className="bs-k4-range" style={{ "--w": `${logPct(s.hi)}%` } as CSSProperties} />
-                    <i style={{ "--w": `${logPct(s.lo)}%` } as CSSProperties} />
-                  </>
-                )}
-              </span>
-              <span className="bs-k4-x">{s.label}</span>
-            </a>
-          )
-        })}
-      </div>
-      <div className="bs-k4-say" aria-live="polite">
-        <span className="bs-k4-face"><HemoFace /></span>
-        <span className="bs-k4-line">
-          <span className="bs-k4-role">{cur.role} · {curSpeed.label} vs {cur.vs}</span>
-          <span className="bs-k4-who">{cur.slug}:</span> {cur.quip}
-        </span>
-        <span className="bs-k4-caret" aria-hidden="true">▼</span>
-      </div>
-      <div className="bs-k4-foot">
-        <a href="/" onClick={close}>home</a>
-        <a href="/changelog" onClick={close}>changelog</a>
-        <a href={REPO_URL} {...out} onClick={close}>github<OutArrow /></a>
-      </div>
-    </nav>
-  )
 
   return (
-    <div className="bs-corner" ref={wrapRef}>
+    <div className="bs-corner">
       {homeHref && (
         <a className="bs-corner-btn bs-corner-drop" href={homeHref} aria-label="Back to Blood" title="blood-lang.org">
           <svg viewBox={DROP_BOX} width={11} height={15} fill="currentColor" aria-hidden="true">
@@ -452,20 +214,7 @@ function SheetCorner({ homeHref }: { homeHref?: string }) {
           </svg>
         </a>
       )}
-      <div className="bs-tools-wrap">
-        <button
-          ref={triggerRef}
-          type="button"
-          className="bs-corner-btn bs-tools-trigger"
-          aria-expanded={open}
-          aria-haspopup="true"
-          onClick={() => { playSfx("tick"); setOpen(v => !v) }}
-        >
-          <span>tools</span>
-          <span className="bs-tools-count">{LIVE_TOOLS.length}</span>
-        </button>
-        {open && (kawaii ? equipMenu : specGrid)}
-      </div>
+      <a className="bs-corner-btn bs-tools-trigger" href="./changelog">changelog</a>
       <span className="bs-corner-rule" aria-hidden="true" />
       <button
         type="button"
@@ -531,7 +280,7 @@ export function SheetFooter({ home: _home = false }: { home?: boolean }) {
           <span className="bs-sig-mark" aria-hidden="true" />
         </a>
         <p className="bs-colophon">
-          ©2026 <a href="https://anoma.ly">anomaly</a> · <a href={REPO_URL} target="_blank" rel="noopener">github</a>
+          ©2026 <a href="https://anoma.ly">anomaly</a> · <a href="./changelog">changelog</a> · <a href={REPO_URL} target="_blank" rel="noopener">github</a> · <a href={DISCORD_URL} target="_blank" rel="noopener">discord</a> · <a href="./llms.txt">llms.txt</a>
         </p>
       </div>
     </footer>

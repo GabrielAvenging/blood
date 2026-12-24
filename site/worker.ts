@@ -9,6 +9,14 @@ const INSTALL_SCRIPTS: Record<string, string> = {
   "/install.ps1": "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1",
 }
 
+const TOOL_REDIRECTS: Record<string, string> = {
+  "/bgrep": "https://github.com/anomalyco/blood/tree/dev/apps/bgrep",
+  "/bfd": "https://github.com/anomalyco/blood/tree/dev/apps/bfd",
+  "/bdu": "https://github.com/anomalyco/blood/tree/dev/apps/bdu",
+  "/bjq": "https://github.com/anomalyco/blood/tree/dev/apps/bjq",
+  "/bawk": "https://github.com/anomalyco/blood/tree/dev/apps/bawk2",
+}
+
 const SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "strict-origin-when-cross-origin",
@@ -48,6 +56,18 @@ export default {
 
     if (!env.ANY_HOST && (url.hostname !== env.CANONICAL_HOST || url.protocol !== "https:")) {
       return redirectToCanonical(url, env.CANONICAL_HOST)
+    }
+
+    const normalizedPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname
+    const toolTarget = TOOL_REDIRECTS[normalizedPath]
+    if (toolTarget) {
+      return Response.redirect(toolTarget, 301)
+    }
+
+    if (normalizedPath === "/changelog" && url.pathname !== "/changelog") {
+      const next = new URL(url.toString())
+      next.pathname = "/changelog"
+      return Response.redirect(next.toString(), 301)
     }
 
     const upstream = INSTALL_SCRIPTS[url.pathname]

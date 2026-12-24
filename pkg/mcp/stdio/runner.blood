@@ -1,0 +1,239 @@
+/// Bounded newline-delimited JSON-RPC stdio runner for `mcp.Session`.
+namespace mcp.stdio
+
+/// Default maximum byte count requested per `std.sys.Stdio.read_in_max` call (64 KiB).
+pub const DEFAULT_READ_CHUNK_BYTES: u64 = 65_536
+
+/// Configuration for `Runner`.
+///
+/// The maximum inbound line length is read from `session.max_message_bytes()` so framing and
+/// protocol validation share one source of truth.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// Maximum bytes requested per stdin read; must be greater than 0 (checked by `Runner.next`).
+    pub read_chunk_bytes: u64 = DEFAULT_READ_CHUNK_BYTES
+}
+
+/// Returns the default `Config`.
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+/// Category of a `mcp.stdio.Error`.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Io
+    EmbeddedNewline
+    InvalidConfig
+}
+
+/// Transport error raised by `Runner.next` or `Runner.flush`.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+}
+
+/// Current lifecycle state of a `Runner`.
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    Running
+    Eof
+    BrokenPipe
+}
+
+/// Drives an `mcp.Session` over `std.sys.Stdio` using newline-delimited JSON-RPC.
+///
+/// Never writes to stderr. On POSIX, callers should call `std.sys.Process.ignore_sigpipe()`
+/// before running so a closed stdout pipe yields `StopReason.BrokenPipe` instead of `SIGPIPE`.
+pub struct Runner {
+    priv framer: Option<mcp.LineFramer>
+    priv read_buf: std.bytes.Bytes
+    priv read_pos: u64
+    priv line_buf: std.bytes.Bytes
+    priv write_buf: std.bytes.Bytes
+    priv stop: StopReason
+    priv config: Config
+}
+
+/// Creates a `Runner` with `config` (defaults to `Config {}`).
+pub fn Runner.new(config: Config = Config {}) -> Runner {
+    Runner {
+        framer: .None,
+        read_buf: std.bytes.Bytes.new(),
+        read_pos: 0,
+        line_buf: std.bytes.Bytes.new(),
+        write_buf: std.bytes.Bytes.new(),
+        stop: .Running,
+        config,
+    }
+}
+
+/// Returns why the runner stopped, or `StopReason.Running` while active.
+pub fn Runner.stop_reason(r: Runner) -> StopReason {
+    r.stop
+}
+
+/// Flushes all queued outbound frames from `session` to stdout, each terminated by `\n`.
+///
+/// Rejects any frame containing `\r` or `\n` with `Error.Kind.EmbeddedNewline` before writing.
+/// Returns `false` and records `StopReason.BrokenPipe` when stdout reports a broken pipe.
+pub fn Runner.flush(
+    mut r: Runner,
+    mut session: mcp.Session,
+) -> bool needs { std.sys.Stdio } fails { Error } {
+    if r.stop is .BrokenPipe {
+        return false
+    }
+    if !session.has_outbound() {
+        return true
+    }
+    let frames = session.take_outbound()
+    for i in 0..frames.len() {
+        if has_embedded_newline(frames[i].bytes.view_of()) {
+            fail Error {
+                kind: .EmbeddedNewline,
+                message: "outbound MCP frame contains an embedded CR or LF byte",
+            }
+        }
+    }
+    for i in 0..frames.len() {
+        if !write_frame(frames[i].bytes.view_of(), mut r.write_buf)? {
+            r.stop = .BrokenPipe
+            return false
+        }
+    }
+    true
+}
+
+/// Flushes queued outbound frames, then reads and feeds stdin until the next application `Event`,
+/// EOF, or broken pipe.
+pub fn Runner.next(
+    mut r: Runner,
+    mut session: mcp.Session,
+) -> Option<mcp.Event> needs { std.sys.Stdio } fails { Error } {
+    if r.config.read_chunk_bytes == 0 {
+        fail Error { kind: .InvalidConfig, message: "read_chunk_bytes must be greater than 0" }
+    }
+    let framer = take_framer(mut r, session.max_message_bytes())?
+    let result = run_until_event(mut r, mut framer, mut session) catch {
+        err => {
+            r.framer = .Some(move framer)
+            fail err
+        }
+    }
+    r.framer = .Some(move framer)
+    result
+}
+
+priv fn take_framer(mut r: Runner, max_line_bytes: u64) -> mcp.LineFramer fails { Error } {
+    let existing = std.mem.replace<Option<mcp.LineFramer>>(mut r.framer, .None)
+    if move existing is .Some(f) {
+        if f.max_line_bytes() == max_line_bytes {
+            return f
+        }
+    }
+    mcp.LineFramer.new(max_line_bytes) catch {
+        mcp.Error { message, .. } => fail Error { kind: .InvalidConfig, message },
+    }
+}
+
+priv fn run_until_event(
+    mut r: Runner,
+    mut framer: mcp.LineFramer,
+    mut session: mcp.Session,
+) -> Option<mcp.Event> needs { std.sys.Stdio } fails { Error } {
+    loop {
+        if !r.flush(mut session)? {
+            return .None
+        }
+        if !(r.stop is .Running) {
+            return .None
+        }
+        if r.read_pos < r.read_buf.len() {
+            let step = framer.feed(
+                r.read_buf.view_range(r.read_pos, r.read_buf.len()),
+                mut r.line_buf,
+            )
+            match step {
+                .Line(consumed) => {
+                    advance_read_buf(mut r, consumed)
+                    if session.feed(r.line_buf.view_of()) is .Some(event) {
+                        if !r.flush(mut session)? {
+                            return .None
+                        }
+                        return .Some(event)
+                    }
+                    continue
+                }
+                .TooLong(consumed) => {
+                    advance_read_buf(mut r, consumed)
+                    session.reject_oversized()
+                    continue
+                }
+                .NeedMore => {
+                    r.read_buf.clear()
+                    r.read_pos = 0
+                }
+            }
+        }
+        r.read_buf.clear()
+        r.read_pos = 0
+        let n = std.sys.Stdio.read_in_max(mut r.read_buf, r.config.read_chunk_bytes) catch {
+            std.sys.IoError { kind, path } => {
+                fail Error { kind: .Io, message: "${path}: ${kind.message()}" }
+            }
+        }
+        if n == 0 {
+            r.stop = .Eof
+            match framer.end(mut r.line_buf) {
+                .Line => {
+                    let event = session.feed(r.line_buf.view_of())
+                    if !r.flush(mut session)? {
+                        return .None
+                    }
+                    return event
+                }
+                .TooLong => {
+                    session.reject_oversized()
+                    let _ = r.flush(mut session)?
+                    return .None
+                }
+                .Empty => return .None,
+            }
+        }
+    }
+}
+
+priv fn advance_read_buf(mut r: Runner, consumed: u64) {
+    r.read_pos += consumed
+    if r.read_pos >= r.read_buf.len() {
+        r.read_buf.clear()
+        r.read_pos = 0
+    }
+}
+
+priv fn has_embedded_newline(bytes: [u8]) -> bool {
+    std.bytes.find_byte2(bytes, 0, bytes.len(), '\r', '\n') < bytes.len()
+}
+
+priv fn write_frame(
+    bytes: [u8],
+    mut scratch: std.bytes.Bytes,
+) -> bool needs { std.sys.Stdio } fails { Error } {
+    if has_embedded_newline(bytes) {
+        fail Error {
+            kind: .EmbeddedNewline,
+            message: "outbound MCP frame contains an embedded CR or LF byte",
+        }
+    }
+    scratch.clear()
+    scratch.reserve(bytes.len() + 1)
+    scratch.push_bytes(bytes)
+    scratch.push_byte('\n')
+    std.sys.Stdio.write_out_or_broken_pipe(scratch.view_of()) catch {
+        std.sys.IoError { kind, path } => {
+            fail Error { kind: .Io, message: "${path}: ${kind.message()}" }
+        }
+    }
+}

@@ -27,11 +27,12 @@ Zero bespoke cryptography and zero `std.Unsafe` in Blood code: TLS 1.3 handshake
   ```blood
   Package {
       name: "h3"
-      caps: [.Net, .Clock]
-      deps: [Dep { name: "quic", allow_ffi: true, caps: [.Net, .Clock] }]
+      caps: [.Net, .Clock, .Fs]
+      deps: [Dep { name: "quic", allow_ffi: true, caps: [.Net, .Clock, .Fs] }]
   }
   ```
   Program roots wire `provide { quic.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live }`.
+  The `.Fs` grant is required by `pkg/tls`, which supplies the service-free reference-name parser.
 - **ALPN:** Configure `alpn: ["h3"]` on `ClientConfig` and `ServerConfig`; inspect `negotiated_alpn()` after handshake completion.
 - **Stream mapping (RFC 9114 §6):**
   - Open unidirectional control + QPACK encoder/decoder streams via `open_uni_stream()` (`2, 6, 10, ...` on client; `3, 7, 11, ...` on server) and classify peer streams via `stream_id.is_unidirectional()` / `stream_id.is_bidirectional()`.

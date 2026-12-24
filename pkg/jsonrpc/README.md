@@ -44,9 +44,10 @@ Pure-Blood, zero-`unsafe`, zero-FFI, transport-independent JSON-RPC 2.0 implemen
   `Request`, `Notification`, `Outcome`, `Response`, `Message`, `IncomingItem`, `Incoming`,
   `ResponsePacket`, `RequestView`, `ResponseView`, `IncomingViewItem`.
 - **Parsing:** `parse_request_view*`, `parse_incoming*`, `parse_response_view*`, `parse_response*`,
-  `parse_response_packet*`, `parse_message*`, `parse_id*` (optional `Options`),
-  `validate_json_value_bytes`,
-  `validate_params_bytes`.
+  `parse_response_packet*`, `parse_message*`, `parse_id*` (optional `Options`; `parse_id` and
+  `parse_id_bytes` now default to the 16 MiB `DEFAULT_MAX_PAYLOAD_BYTES` limit, tightened from
+  `MAX_SAFE_PAYLOAD_BYTES` only, and clamp explicit limits to `MAX_SAFE_PAYLOAD_BYTES`),
+  `validate_json_value_bytes`, `validate_params_bytes`.
 - **Encoding:** `encode_id_into`, `encode_id_view_into`, `encode_rpc_error_object_into`,
   `encode_request*`, `encode_notification*`, `encode_result*`, `encode_error*`, `encode_response*`,
   `encode_response_batch_into`, `encode_message*`, `write_json_value_into`.

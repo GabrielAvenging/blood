@@ -733,6 +733,10 @@ try {
     Assert-True (-not (Test-BloodUninstallBloodBinaryRelPath -RelativePath "bin\.bdev.old-20261212T010203456Z.exe")) "Blood binary classifier rejects bdev tombstone"
     Assert-True (-not (Test-BloodUninstallBloodBinaryRelPath -RelativePath "bin\.notes.old-draft")) "Blood binary classifier rejects unrelated dotfile"
     Assert-True (-not (Test-BloodUninstallBloodBinaryRelPath -RelativePath "")) "Blood binary classifier rejects empty path"
+    Assert-True (Test-BloodUninstallBloodBinaryTombstoneRelPath -RelativePath "bin\.blood.old-20261212T010203456Z.exe") "Blood binary tombstone classifier accepts blood.exe tombstone"
+    Assert-True (Test-BloodUninstallBloodBinaryTombstoneRelPath -RelativePath "bin\.blood-0.0.21.old-20261212T010203456Z-abcdef.exe") "Blood binary tombstone classifier accepts suffixed versioned tombstone"
+    Assert-True (-not (Test-BloodUninstallBloodBinaryTombstoneRelPath -RelativePath "bin\blood.exe")) "Blood binary tombstone classifier rejects live bin\blood.exe"
+    Assert-True (-not (Test-BloodUninstallBloodBinaryTombstoneRelPath -RelativePath "bin\.bdev.old-20261212T010203456Z.exe")) "Blood binary tombstone classifier rejects bdev tombstone"
 
     Assert-True (Test-BloodUninstallStdStoreDirRelPath -RelativePath "share\blood\std-store") "Std-store dir classifier accepts legacy share\blood\std-store"
     Assert-True (Test-BloodUninstallStdStoreDirRelPath -RelativePath "share\blood\std-store-0.0.21-abcdef012345") "Std-store dir classifier accepts versioned slot"
@@ -918,25 +922,50 @@ try {
             Assert-True ($bsSnap.Value.IndexOf($badSlotBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Malformed std_store_slot='$badSlotVal' left seeded isolated PATH untouched"
         }
 
-        # Null/non-object manifest and non-string product fail with clean Refusing to uninstall
-        foreach ($badJson in @("null", "[]", '[{"product":"blood"}]', '{"product":["blood"]}')) {
-            [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), $badJson)
+        # Null/non-object manifest and non-string product fail with exact preflight errors before mutating PATH
+        foreach ($badJsonCase in @(
+            @{ Json = "null"; Pattern = 'is empty or not a JSON object' },
+            @{ Json = "[]"; Pattern = 'is empty or not a JSON object' },
+            @{ Json = '[{"product":"blood"}]'; Pattern = 'is empty or not a JSON object' },
+            @{ Json = "123"; Pattern = 'is empty or not a JSON object' },
+            @{ Json = '"blood"'; Pattern = 'is empty or not a JSON object' },
+            @{ Json = "true"; Pattern = 'is empty or not a JSON object' },
+            @{ Json = '{"product":["blood"]}'; Pattern = 'unexpected manifest product' }
+        )) {
+            [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), $badJsonCase.Json)
             $badJsonThrew = $false
             try {
-                [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -NoPathUpdate)
+                [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -EnvRegistrySubKey $badSlotRegSubKey)
             } catch {
-                if ($_.Exception.Message -match 'Refusing to uninstall') { $badJsonThrew = $true }
+                if ($_.Exception.Message -match $badJsonCase.Pattern) { $badJsonThrew = $true }
             }
-            Assert-True $badJsonThrew "Invoke-BloodUninstall rejects malformed manifest JSON '$badJson'"
+            Assert-True $badJsonThrew "Invoke-BloodUninstall rejects malformed manifest JSON '$($badJsonCase.Json)'"
+            $bjSnap = Get-RegistryPathSnapshot -SubKey $badSlotRegSubKey
+            Assert-True ($bjSnap.Value.IndexOf($badSlotBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Malformed manifest JSON '$($badJsonCase.Json)' left seeded isolated PATH untouched"
         }
-        [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), '{"product":"blood","std_store_slot":["std-store-ok"]}')
-        $badSlotArrThrew = $false
+        foreach ($nonStrSlotCase in @(
+            @{ Label = "array"; Json = '{"product":"blood","path_updated":true,"std_store_slot":["std-store-ok"],"owned_files":["bin\\blood.exe"],"owned_dirs":[],"owned_tombstones":[]}' },
+            @{ Label = "null"; Json = '{"product":"blood","path_updated":true,"std_store_slot":null,"owned_files":["bin\\blood.exe"],"owned_dirs":[],"owned_tombstones":[]}' }
+        )) {
+            [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), $nonStrSlotCase.Json)
+            $badSlotNonStrThrew = $false
+            try {
+                [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -EnvRegistrySubKey $badSlotRegSubKey)
+            } catch {
+                if ($_.Exception.Message -match 'Refusing unsafe manifest std_store_slot') { $badSlotNonStrThrew = $true }
+            }
+            Assert-True $badSlotNonStrThrew "Invoke-BloodUninstall rejects non-string ($($nonStrSlotCase.Label)) std_store_slot in preflight"
+            Assert-True ((Test-Path -LiteralPath (Join-Path $badSlotBin "blood.exe")) -and (Test-Path -LiteralPath (Join-Path $badSlotShare "keep.txt"))) "Non-string ($($nonStrSlotCase.Label)) std_store_slot left bin\blood.exe and share\blood\keep.txt untouched"
+            $bsNonStrSnap = Get-RegistryPathSnapshot -SubKey $badSlotRegSubKey
+            Assert-True ($bsNonStrSnap.Value.IndexOf($badSlotBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Non-string ($($nonStrSlotCase.Label)) std_store_slot left seeded isolated PATH untouched"
+        }
+        $planNullSlotThrew = $false
         try {
-            [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -NoPathUpdate)
+            [void](New-BloodUninstallPlan -Root $badSlotRoot -Manifest (ConvertFrom-Json -InputObject '{"product":"blood","std_store_slot":null}'))
         } catch {
-            if ($_.Exception.Message -match 'std_store_slot') { $badSlotArrThrew = $true }
+            if ($_.Exception.Message -match 'Refusing unsafe manifest std_store_slot') { $planNullSlotThrew = $true }
         }
-        Assert-True $badSlotArrThrew "Invoke-BloodUninstall rejects non-string array std_store_slot"
+        Assert-True $planNullSlotThrew "New-BloodUninstallPlan rejects explicit null std_store_slot"
 
         # Unexpected non-empty directory at an owned_files path fails closed before mutating PATH
         $unexpectedDir = Join-Path $badSlotBin "bdev.exe"
@@ -1008,8 +1037,11 @@ try {
             @{ Dirs = @("share"); Tombs = @(); Label = "owned_dirs=share" },
             @{ Dirs = @("share\blood"); Tombs = @(); Label = "owned_dirs=share\blood" },
             @{ Dirs = @("bin"); Tombs = @(); Label = "owned_dirs=bin" },
+            @{ Dirs = @(); Tombs = @("bin"); Label = "owned_tombstones=bin" },
             @{ Dirs = @(); Tombs = @("share\blood"); Label = "owned_tombstones=share\blood" },
-            @{ Dirs = @(); Tombs = @("share"); Label = "owned_tombstones=share" }
+            @{ Dirs = @(); Tombs = @("share"); Label = "owned_tombstones=share" },
+            @{ Dirs = @("bin\.blood.old-20261212T010203456Z.exe"); Tombs = @(); Label = "owned_dirs=blood-tombstone" },
+            @{ Dirs = @("bin\bdev.exe"); Tombs = @("bin\bdev.exe"); Label = "owned_dirs+owned_tombstones=bin\bdev.exe" }
         )) {
             $ancManifest = [ordered]@{
                 schema_version = 1
@@ -1032,6 +1064,47 @@ try {
             Assert-True (Test-Path -LiteralPath (Join-Path $badSlotShare "$ancSlot\sysroot.k2")) "Ancestor refusal ($($ancCase.Label)) preserved std-store slot"
             $ancSnap = Get-RegistryPathSnapshot -SubKey $badSlotRegSubKey
             Assert-True ($ancSnap.Value.IndexOf($badSlotBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Ancestor refusal ($($ancCase.Label)) left isolated PATH untouched"
+        }
+
+        # Trailing spaces/dot-runs before a separator and root-collapsing entries fail cleanly before mutating PATH
+        [System.IO.File]::WriteAllText((Join-Path $badSlotRoot "uninstall.ps1"), "# sentinel")
+        foreach ($unsafeEntryCase in @(
+            @{ Prop = "owned_dirs"; Entry = "share \" },
+            @{ Prop = "owned_dirs"; Entry = "share\blood \" },
+            @{ Prop = "owned_dirs"; Entry = "share\blood\...\" },
+            @{ Prop = "owned_dirs"; Entry = "share..\" },
+            @{ Prop = "owned_dirs"; Entry = "bin \" },
+            @{ Prop = "owned_dirs"; Entry = "share\blood\$ancSlot \" },
+            @{ Prop = "owned_files"; Entry = "share\blood\std-store.current \" },
+            @{ Prop = "owned_files"; Entry = "uninstall.ps1 \" },
+            @{ Prop = "owned_files"; Entry = "bin\blood.exe \" },
+            @{ Prop = "owned_tombstones"; Entry = "bin \" },
+            @{ Prop = "owned_files"; Entry = ".\" },
+            @{ Prop = "owned_dirs"; Entry = ".\" },
+            @{ Prop = "owned_files"; Entry = "bin\..\" },
+            @{ Prop = "owned_dirs"; Entry = "bin\..\" }
+        )) {
+            $ueFiles = @("bin\blood.exe", "share\blood\std-store.current", "uninstall.ps1")
+            $ueDirs = @("share\blood\$ancSlot")
+            $ueTombs = @()
+            if ($unsafeEntryCase.Prop -eq "owned_files") { $ueFiles = @($ueFiles + @($unsafeEntryCase.Entry)) }
+            elseif ($unsafeEntryCase.Prop -eq "owned_dirs") { $ueDirs = @($ueDirs + @($unsafeEntryCase.Entry)) }
+            else { $ueTombs = @($unsafeEntryCase.Entry) }
+            $ueManifest = [ordered]@{
+                schema_version = 1; product = "blood"; version = "0.0.1"; std_store_slot = $ancSlot; path_updated = $true
+                owned_files = $ueFiles; owned_dirs = $ueDirs; owned_tombstones = $ueTombs
+            }
+            [System.IO.File]::WriteAllText((Join-Path $badSlotRoot ".blood-install-manifest.json"), ($ueManifest | ConvertTo-Json -Depth 4))
+            $ueThrew = $false
+            try {
+                [void](Invoke-BloodUninstall -InstallRoot $badSlotRoot -EnvRegistrySubKey $badSlotRegSubKey)
+            } catch {
+                if ($_.Exception.Message -match 'Refusing unsafe manifest') { $ueThrew = $true }
+            }
+            Assert-True $ueThrew "Invoke-BloodUninstall rejects unsafe $($unsafeEntryCase.Prop) entry '$($unsafeEntryCase.Entry)' in preflight"
+            Assert-True ((Test-Path -LiteralPath (Join-Path $badSlotBin "blood.exe")) -and (Test-Path -LiteralPath (Join-Path $badSlotShare "$ancSlot\sysroot.k2")) -and (Test-Path -LiteralPath (Join-Path $badSlotShare "std-store.current")) -and (Test-Path -LiteralPath (Join-Path $badSlotRoot "uninstall.ps1"))) "Unsafe entry '$($unsafeEntryCase.Entry)' left installed files and std-store intact"
+            $ueSnap = Get-RegistryPathSnapshot -SubKey $badSlotRegSubKey
+            Assert-True ($ueSnap.Value.IndexOf($badSlotBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Unsafe entry '$($unsafeEntryCase.Entry)' left seeded isolated PATH untouched"
         }
 
         # Non-Environment subkey removal omits WM_SETTINGCHANGE from log message
@@ -2314,7 +2387,7 @@ function Remove-BloodFileNonRecursive {
         "-File", (Join-Path $portableDir "uninstall.ps1"),
         "-NoPathUpdate"
     )
-    Assert-True ($portRun.ExitCode -ne 0 -and ($portRun.Stdout + $portRun.Stderr) -match 'portable archive') "uninstall.ps1 refuses portable-zip non-fallthrough instead of targeting LOCALAPPDATA"
+    Assert-True ($portRun.ExitCode -ne 0 -and (ConvertTo-NormalizedProcessOutput ($portRun.Stdout + $portRun.Stderr)) -match 'portable archive') "uninstall.ps1 refuses portable-zip non-fallthrough instead of targeting LOCALAPPDATA"
     Assert-True (Test-Path -LiteralPath (Join-Path $portableDir "bin\blood.exe")) "Portable-zip refusal left portable bin\blood.exe untouched"
 
     # Prove path_updated=false gating: pre-existing PATH entry is NOT removed on uninstall
@@ -2744,6 +2817,118 @@ function Remove-BloodFileNonRecursive {
 
         $ovUn2 = Invoke-PwshSubprocess -Arguments @("-File", $ovUninstall, "-InstallRoot", $ovRoot, "-NoPathUpdate")
         Assert-True ($ovUn2.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $ovRoot)) "Retry uninstall with overlapping manifest removes root after blood.exe exits"
+
+        # Running-executable regressions: conflicting bin\blood.exe dir/tombstone roles and executable tombstone in owned_files
+        $rcRoot = Join-Path $WorkDir "install-bin-role-conflict"
+        $rcRegSubKey = "Software\BloodInstallerRoleConflict-" + [guid]::NewGuid().ToString('N')
+        $rcInst = Invoke-PwshSubprocess -Arguments @(
+            "-File", $installScript,
+            "-ArchivePath", $pkg2.ArchivePath,
+            "-ChecksumsPath", $pkg2.ChecksumsPath,
+            "-InstallRoot", $rcRoot,
+            "-SkipDoctor",
+            "-NoPathUpdate"
+        )
+        Assert-True ($rcInst.ExitCode -eq 0) "Binary role conflict test install exits 0"
+        $rcBin = Join-Path $rcRoot "bin"
+        $rcBlood = Join-Path $rcBin "blood.exe"
+        $rcPtr = Join-Path $rcRoot "share\blood\std-store.current"
+        $rcSysroot = Join-Path $rcRoot "share\blood\$v2Slot\sysroot.k2"
+        $rcManifestPath = Join-Path $rcRoot ".blood-install-manifest.json"
+        $rcUninstall = Join-Path $rcRoot "uninstall.ps1"
+        $rcOrigManifest = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($rcManifestPath))
+        try {
+            $rck = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($rcRegSubKey)
+            try {
+                $rck.SetValue("Path", "%SystemRoot%\system32;$rcBin", [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            } finally {
+                $rck.Dispose()
+            }
+            $rcReady1 = Join-Path $WorkDir "rc-blood1.ready"
+            $rcStop1 = Join-Path $WorkDir "rc-blood1.stop"
+            $rcPsi1 = New-Object System.Diagnostics.ProcessStartInfo
+            $rcPsi1.FileName = $rcBlood
+            $rcPsi1.Arguments = "--hold-lock `"$rcReady1`" `"$rcStop1`""
+            $rcPsi1.WorkingDirectory = $WorkDir
+            $rcPsi1.UseShellExecute = $false
+            $rcPsi1.CreateNoWindow = $true
+            $retryProc = [System.Diagnostics.Process]::Start($rcPsi1)
+            for ($w = 0; $w -lt 100 -and -not (Test-Path -LiteralPath $rcReady1); $w++) { Start-Sleep -Milliseconds 25 }
+            Assert-True ((Test-Path -LiteralPath $rcReady1) -and (-not $retryProc.HasExited)) "Role conflict mock blood.exe is running"
+
+            foreach ($rcTombs in @(@("bin\blood.exe"), @())) {
+                $rcManifestObj = [ordered]@{
+                    schema_version = 1; product = "blood"; version = "0.0.2"; std_store_slot = $v2Slot; path_updated = $true
+                    owned_files = @("share\blood\std-store.current", "uninstall.ps1")
+                    owned_dirs = @("bin\blood.exe", $ovSlotRel)
+                    owned_tombstones = $rcTombs
+                }
+                [System.IO.File]::WriteAllText($rcManifestPath, ($rcManifestObj | ConvertTo-Json -Depth 4))
+                $rcRun = Invoke-PwshSubprocess -Arguments @("-File", $rcUninstall, "-InstallRoot", $rcRoot, "-EnvRegistrySubKey", $rcRegSubKey)
+                $rcOut = ConvertTo-NormalizedProcessOutput ($rcRun.Stdout + $rcRun.Stderr)
+                Assert-True ($rcRun.ExitCode -ne 0 -and ($rcOut -match 'conflicting manifest')) "Conflicting owned_dirs=bin\blood.exe (tombs=$($rcTombs.Count)) is refused while blood.exe runs"
+                Assert-True ((Test-Path -LiteralPath $rcBlood) -and (Test-Path -LiteralPath $rcPtr) -and (Test-Path -LiteralPath $rcSysroot) -and (Test-Path -LiteralPath $rcManifestPath) -and (Test-Path -LiteralPath $rcUninstall)) "Conflicting owned_dirs=bin\blood.exe (tombs=$($rcTombs.Count)) preserved running binary, std-store, manifest, and uninstall.ps1"
+                $rcSnap = Get-RegistryPathSnapshot -SubKey $rcRegSubKey
+                Assert-True ($rcSnap.Value.IndexOf($rcBin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "Conflicting owned_dirs=bin\blood.exe (tombs=$($rcTombs.Count)) left seeded isolated PATH untouched"
+            }
+
+            [System.IO.File]::WriteAllText($rcStop1, "stop")
+            $rcExited1 = $retryProc.WaitForExit(5000)
+            if (-not $rcExited1) { try { $retryProc.Kill() } catch {} }
+            $retryProc.Dispose()
+            $retryProc = $null
+            Assert-True $rcExited1 "Role conflict mock blood.exe exited cleanly"
+
+            # Recognized executable tombstone listed in owned_files must not be renamed a second time
+            $rcTombName = ".blood.old-20261212T010203456Z.exe"
+            $rcTombRel = "bin\$rcTombName"
+            $rcTombPath = Join-Path $rcBin $rcTombName
+            [System.IO.File]::Move($rcBlood, $rcTombPath)
+            $rcBaseFiles = @($rcOrigManifest.owned_files | Where-Object { $_ -ne "bin\blood.exe" })
+            $rcBaseDirs = @($rcOrigManifest.owned_dirs)
+            $rcTombManifest = [ordered]@{
+                schema_version = 1; product = "blood"; version = "0.0.2"; std_store_slot = $v2Slot; path_updated = $true
+                owned_files = @(@($rcTombRel) + $rcBaseFiles)
+                owned_dirs = $rcBaseDirs
+                owned_tombstones = @()
+            }
+            [System.IO.File]::WriteAllText($rcManifestPath, ($rcTombManifest | ConvertTo-Json -Depth 4))
+            $rcReady2 = Join-Path $WorkDir "rc-blood2.ready"
+            $rcStop2 = Join-Path $WorkDir "rc-blood2.stop"
+            $rcPsi2 = New-Object System.Diagnostics.ProcessStartInfo
+            $rcPsi2.FileName = $rcTombPath
+            $rcPsi2.Arguments = "--hold-lock `"$rcReady2`" `"$rcStop2`""
+            $rcPsi2.WorkingDirectory = $WorkDir
+            $rcPsi2.UseShellExecute = $false
+            $rcPsi2.CreateNoWindow = $true
+            $retryProc = [System.Diagnostics.Process]::Start($rcPsi2)
+            for ($w = 0; $w -lt 100 -and -not (Test-Path -LiteralPath $rcReady2); $w++) { Start-Sleep -Milliseconds 25 }
+            Assert-True ((Test-Path -LiteralPath $rcReady2) -and (-not $retryProc.HasExited)) "Running executable tombstone mock is running"
+
+            $rcTombUn1 = Invoke-PwshSubprocess -Arguments @("-File", $rcUninstall, "-InstallRoot", $rcRoot, "-EnvRegistrySubKey", $rcRegSubKey)
+            Assert-True ($rcTombUn1.ExitCode -eq 0) "Uninstall with running executable tombstone in owned_files exits 0"
+            $rcDouble1 = @(Get-ChildItem -LiteralPath $rcBin -Filter "..blood*" -Force -ErrorAction SilentlyContinue)
+            Assert-True ((Test-Path -LiteralPath $rcTombPath) -and ($rcDouble1.Count -eq 0)) "Running executable tombstone in owned_files stays at its original name (no double rename)"
+            Assert-True ((Test-Path -LiteralPath $rcPtr) -and (Test-Path -LiteralPath $rcSysroot) -and (Test-Path -LiteralPath $rcManifestPath) -and (Test-Path -LiteralPath $rcUninstall)) "Running executable tombstone in owned_files preserves std-store, manifest, and uninstall.ps1 on run 1"
+
+            $rcTombUn2 = Invoke-PwshSubprocess -Arguments @("-File", $rcUninstall, "-InstallRoot", $rcRoot, "-NoPathUpdate")
+            Assert-True ($rcTombUn2.ExitCode -eq 0) "Retry uninstall with running executable tombstone in owned_files exits 0"
+            $rcDouble2 = @(Get-ChildItem -LiteralPath $rcBin -Filter "..blood*" -Force -ErrorAction SilentlyContinue)
+            Assert-True ((Test-Path -LiteralPath $rcTombPath) -and ($rcDouble2.Count -eq 0)) "Retry keeps running executable tombstone at its original name"
+            Assert-True ((Test-Path -LiteralPath $rcPtr) -and (Test-Path -LiteralPath $rcSysroot) -and (Test-Path -LiteralPath $rcManifestPath) -and (Test-Path -LiteralPath $rcUninstall)) "Retry preserves std-store, manifest, and uninstall.ps1 while executable tombstone still runs"
+
+            [System.IO.File]::WriteAllText($rcStop2, "stop")
+            $rcExited2 = $retryProc.WaitForExit(5000)
+            if (-not $rcExited2) { try { $retryProc.Kill() } catch {} }
+            $retryProc.Dispose()
+            $retryProc = $null
+            Assert-True $rcExited2 "Running executable tombstone mock exited cleanly"
+
+            $rcTombUn3 = Invoke-PwshSubprocess -Arguments @("-File", $rcUninstall, "-InstallRoot", $rcRoot, "-NoPathUpdate")
+            Assert-True ($rcTombUn3.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $rcRoot)) "Uninstall removes executable tombstone and install root after process exits"
+        } finally {
+            try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($rcRegSubKey, $false) } catch {}
+        }
     } finally {
         if ($null -ne $retryProc) {
             if (-not $retryProc.HasExited) { try { $retryProc.Kill() } catch {} }

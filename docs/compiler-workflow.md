@@ -52,10 +52,7 @@ blood load --stage-only .
 - **New syntax waits for a release.** `std/` and `compiler/` must build with the older compiler pinned
   in `.github/release/seed.json`, so a feature you add today can't be used there until the next
   release is pinned.
-- **Compile-time code** runs in the interpreter by default. On Linux x86-64, macOS arm64 and Windows
-  x86-64, `BLOOD_COMPTIME_NATIVE=1` runs supported code natively (reusing or building a cached
-  library), `BLOOD_COMPTIME_NATIVE=0` (or any value other than `1`) interprets, and
-  `BLOOD_COMPTIME_DIFF=1` (which wins) runs supported code both ways and rejects mismatched outcomes.
+- **Compile-time code** runs on the BIR VM (both `const` initializers and `@derive` expansion).
 - **Numbers need context.** Give the compiler version and the machine with every measurement.
 - **Something annoyed you?** File a GitHub issue labelled `pain` before you work around it.
 

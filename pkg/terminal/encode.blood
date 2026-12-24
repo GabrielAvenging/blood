@@ -19,7 +19,7 @@ namespace terminal;
 priv const MODE_SYNC: u64 = 2026;
 
 /// What the terminal holds between frames, as far as the encoder knows: the SGR pen (`attr` bits
-/// `0..8` and the packed `fg|bg` lane), the cursor position and visibility, and whether frames are
+/// `0..=9` and the packed `fg|bg` lane), the cursor position and visibility, and whether frames are
 /// bracketed in DEC mode 2026. An unknown part is set once on the next frame, never reset per frame.
 ///
 /// What the terminal can do is set by the caller, from the look and the probe's replies:
@@ -40,6 +40,8 @@ pub struct Encoder {
     pub rows_clamped: bool = false,
     /// When true (tmux, GNU screen, Alacritty), emit explicit cursor placement after non-ASCII cells.
     pub explicit_cursor_pos: bool = false,
+    /// Wrap non-ASCII, wide, or pooled glyphs in OSC 66 explicit width, bypassing it for width-1 Kitty placeholders.
+    pub explicit_width: bool = false,
     pub stats: EncoderStats = EncoderStats {},
     pub depth: ColorDepth = ColorDepth.Truecolor,
     pub palette: CapPalette = cap_palette(),
@@ -56,6 +58,8 @@ pub struct Encoder {
     /// A frame closes any link it opened before it ends.
     pub osc8: bool = false,
     pub pen_link: u64 = 0,
+    /// Add the link slot as `id=<slot>` in OSC 8 openers for link-pool grouping.
+    pub emit_link_ids: bool = false,
     /// Palette mode (`color_caps.blood`): the colours by slot from 16 (`pal_colors`) and the table
     /// from colour to slot; `pal_on` once the terminal confirmed them, `pal_sent` once the host set
     /// them, and the slot below which the host has registered a reset on exit.
@@ -297,17 +301,100 @@ pub fn write_cursor_color_reset(mut out: std.bytes.Bytes) {
     out.push_str("\u{1b}]112\u{7}")
 }
 
-/// Appends OSC 66 explicit-width text (`ESC ] 66 ; w=N ; text ST`), clamping `w` to 7 and padding
-/// with trailing spaces when `width > 7` (kitty/foot contract).
-pub fn write_explicit_width(mut out: std.bytes.Bytes, width: u32, text: str) {
-    let clamped: u64 = if width > 7u32 { 7u64 } else { width.to_u64() }
+/// How `tenc_push_osc66_bytes` handles payloads whose sanitized text is empty.
+@derive(Copy)
+priv enum Osc66Empty {
+    AllowEmpty,
+    PaintSpaces,
+}
+
+/// How `tenc_push_osc66_bytes` handles invalid UTF-8 bytes in its input slice.
+@derive(Copy)
+priv enum Osc66Invalid {
+    ReplaceChar,
+    FallbackGlyph,
+}
+
+/// Appends the OSC 66 explicit-width header (`ESC ] 66 ; w=<width> ;`).
+priv fn tenc_push_osc66_open(mut out: std.bytes.Bytes, width: u64) {
     out.push_str("\u{1b}]66;w=")
-    td_decimal(mut out, clamped)
+    td_decimal(mut out, width)
     out.push_byte(';')
-    push_sanitized(mut out, text, false)
+}
+
+/// Appends `b` wrapped in OSC 66 (`ESC ] 66 ; w=<width> ; <sanitized> ST`) in a single UTF-8
+/// decode pass while bounding the sanitized payload to `OSC66_MAX_TEXT_BYTES` without growing
+/// `out` past the cap. Replaces any payload exceeding the cap (or containing invalid UTF-8 when
+/// `invalid is .FallbackGlyph`) with `STALE_POOL_GLYPH`.
+priv fn tenc_push_osc66_bytes(
+    mut out: std.bytes.Bytes,
+    width: u64,
+    b: [u8],
+    empty: Osc66Empty,
+    invalid: Osc66Invalid,
+) {
+    let frame_start = out.len()
+    tenc_push_osc66_open(mut out, width)
+    let payload_start = out.len()
+    let at: u64 = 0
+    while at < b.len() {
+        let (c, n, ok) = tsan_decode(b, at)
+        let add_len: u64 = if !ok {
+            if invalid is .FallbackGlyph {
+                out.truncate(frame_start)
+                tenc_push_osc66_scalar(mut out, width, STALE_POOL_GLYPH)
+                return
+            }
+            3
+        } else if ansi.is_control(b, at) {
+            at = ansi.sequence_end(b, at)
+            continue
+        } else if c == 0x0D {
+            at += n
+            continue
+        } else if c == 0x0A || c == 0x09 {
+            1
+        } else if is_term_hazard(c) {
+            at += n
+            continue
+        } else {
+            n
+        }
+        if out.len() - payload_start + add_len > OSC66_MAX_TEXT_BYTES {
+            out.truncate(frame_start)
+            tenc_push_osc66_scalar(mut out, width, STALE_POOL_GLYPH)
+            return
+        }
+        if !ok {
+            out.push_byte(0xEF)
+            out.push_byte(0xBF)
+            out.push_byte(0xBD)
+            at += 1
+        } else if c == 0x0A || c == 0x09 {
+            out.push_byte(0x20)
+            at += n
+        } else {
+            out.push_bytes(b[at..(at + n)])
+            at += n
+        }
+    }
+    if out.len() == payload_start && empty is .PaintSpaces {
+        out.truncate(frame_start)
+        out.resize(out.len() + width, 32)
+        return
+    }
     out.push_str("\u{1b}\\")
-    if width > 7u32 {
-        out.resize(out.len() + (width - 7u32).to_u64(), 32u8)
+}
+
+/// Appends OSC 66 explicit-width text (`ESC ] 66 ; w=N ; text ST`), clamping `w` to 7 and padding
+/// with trailing spaces when `width > 7` (kitty/foot contract). Payloads whose sanitized form
+/// exceeds `OSC66_MAX_TEXT_BYTES` fall back to `STALE_POOL_GLYPH` without growing `out` past the cap.
+pub fn write_explicit_width(mut out: std.bytes.Bytes, width: u32, text: str) {
+    let clamped: u64 = if width > 7 { 7 } else { width.to_u64() }
+    let tb: [u8] = text
+    tenc_push_osc66_bytes(mut out, clamped, tb, .AllowEmpty, .ReplaceChar)
+    if width > 7 {
+        out.resize(out.len() + (width - 7).to_u64(), 32)
     }
 }
 
@@ -326,48 +413,210 @@ priv fn tenc_push_notify_text(mut out: std.bytes.Bytes, s: str, replace_semi: bo
     }
 }
 
-priv fn tenc_push_osc99_chunk(mut out: std.bytes.Bytes, id: u64, kind: str, payload: str, done: bool, end: str) {
-    let b64: str = "";
-    {
-        let raw: [u8] = payload
-        std.enc.push_base64(mut b64, raw, raw.len, std.enc.Base64.Standard)
-    }
-    out.push_str("\u{1b}]99;i=blood-")
-    td_decimal(mut out, id)
-    out.push_str(":p=")
-    out.push_str(kind)
-    out.push_str(if done { ":e=1:d=1;" } else { ":e=1:d=0;" })
-    out.push_str(b64)
-    out.push_str(end)
+/// Appends standard base64 of `raw` directly into `out`.
+priv fn term_push_base64(mut out: std.bytes.Bytes, raw: [u8]) {
+    if raw.len() == 0 { return }
+    let n = std.enc.base64_encoded_len(raw.len(), .Standard)
+    let base = out.len()
+    out.resize(base + n, 0)
+    let dst: [u8] = out.slice_mut(base, base + n)
+    let written = std.enc.base64_encode_into(raw, .Standard, mut dst)
+    out.truncate(base + written)
 }
 
-/// Appends a sanitized desktop notification (`OSC 9`, `OSC 777`, or `OSC 99`) wrapped for `mux`.
-/// Replaces C0/DEL/C1 controls (and `;` in OSC 777) with spaces, degrades non-ASCII to spaces
-/// inside GNU screen (which truncates wide scalars to their low byte), and prepends a space when
-/// OSC 9 text starts with an ASCII digit so ConEmu-compatible parsers do not treat it as a command.
-pub fn write_notification(mut out: std.bytes.Bytes, proto: NotifyProto, mux: Mux, title: str, body: str, id: u64) -> bool {
-    if proto is NotifyProto.None { return false }
-    let end: str = if mux is Mux.Screen { "\u{7}" } else { "\u{1b}\\" }
-    let ascii: bool = mux is Mux.Screen
-    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(title.len + body.len + 64u64)
+/// Appends `s` keeping only printable ASCII bytes outside OSC key-value delimiters (`;`, `:`, `=`).
+/// Dropping non-ASCII bytes also prevents GNU Screen 8-bit scalar truncation (e.g. U+011B -> ESC).
+priv fn tenc_push_osc_token(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    for b in bytes {
+        if b >= 32 && b < 127 && b != ';' && b != ':' && b != '=' {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Whether every byte of `s` is a valid OSC token byte (printable ASCII outside `;`, `:`, `=`).
+priv fn tenc_is_valid_osc_token(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes {
+        if !(b >= 32 && b < 127 && b != ';' && b != ':' && b != '=') {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether every byte of `s` is an ASCII hexadecimal digit.
+priv fn tenc_is_ascii_hex(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes {
+        if !std.text.is_ascii_hexdigit(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Maximum byte length of a Kitty OSC 99 notification identifier (`i=<id>`).
+priv const OSC99_MAX_ID_BYTES: u64 = 99
+/// Maximum raw payload bytes per Kitty OSC 99 chunk (`3072` raw bytes -> `4096` base64 bytes).
+priv const OSC99_MAX_CHUNK_RAW: u64 = 3072
+/// Maximum text payload bytes accepted in a single OSC 66 explicit-width sequence.
+priv const OSC66_MAX_TEXT_BYTES: u64 = 4096
+
+/// Builds the sanitized Kitty OSC 99 identifier (`[<prefix>-]<id>`, capped to `OSC99_MAX_ID_BYTES`)
+/// once per notification so multi-chunk notifications never rescan `prefix`.
+priv fn tenc_make_osc99_id(prefix: str, id: u64) -> std.bytes.Bytes {
+    let id_digits = std.text.decimal_len(id)
+    let max_prefix = if id_digits + 1 < OSC99_MAX_ID_BYTES {
+        OSC99_MAX_ID_BYTES - id_digits - 1
+    } else {
+        0
+    }
+    let out = std.bytes.Bytes.with_capacity(OSC99_MAX_ID_BYTES)
+    let bytes: [u8] = prefix
+    let written: u64 = 0
+    for b in bytes {
+        if written >= max_prefix { break }
+        let ok = std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '+' || b == '.'
+        if ok {
+            out.push_byte(b)
+            written += 1
+        }
+    }
+    if written > 0 {
+        out.push_byte('-')
+    }
+    td_decimal(mut out, id)
+    out
+}
+
+/// Appends `style` for an OSC 22 mouse-pointer payload: strips complete ANSI escape sequences and
+/// keeps only valid pointer-name characters (`[a-zA-Z0-9_-]` and `,` fallback separators) so
+/// untrusted names cannot break out of OSC 22 or inject queries (`?`), extra parameters (`;`), or
+/// Kitty pointer-stack operators (`<`, `>`, `=`).
+priv fn tenc_push_mouse_pointer(mut out: std.bytes.Bytes, style: str) {
+    let b: [u8] = style
+    let at: u64 = 0
+    while at < b.len() {
+        if ansi.is_control(b, at) {
+            let next = ansi.sequence_end(b, at)
+            at = if next > at { next } else { at + 1 }
+        } else {
+            let c = b[at]
+            if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == ',' {
+                out.push_byte(c)
+            }
+            at += 1
+        }
+    }
+}
+
+/// Appends one raw OSC 99 sequence frame to `dst`.
+priv fn tenc_push_osc99_frame(
+    mut dst: std.bytes.Bytes,
+    osc99_id: [u8],
+    kind: str,
+    chunk: [u8],
+    done: bool,
+    end: str,
+) {
+    dst.push_str("\u{1b}]99;i=")
+    dst.push_bytes(osc99_id)
+    dst.push_str(":p=")
+    dst.push_str(kind)
+    dst.push_str(if done { ":e=1:d=1;" } else { ":e=1:d=0;" })
+    term_push_base64(mut dst, chunk)
+    dst.push_str(end)
+}
+
+/// Appends Kitty OSC 99 chunks for `payload`, splitting at UTF-8 scalar boundaries within
+/// `OSC99_MAX_CHUNK_RAW` raw bytes and wrapping each chunk independently for `mux` so multi-chunk
+/// notifications stay well within multiplexer DCS buffers.
+priv fn tenc_push_osc99_chunks(
+    mut out: std.bytes.Bytes,
+    mux: Mux,
+    osc99_id: [u8],
+    kind: str,
+    payload: str,
+    done: bool,
+    end: str,
+) {
+    let raw: [u8] = payload
+    let direct = mux is .None | .Zellij
+    let scratch = if direct {
+        std.bytes.Bytes.new()
+    } else {
+        std.bytes.Bytes.with_capacity(std.num.min<u64>(raw.len(), OSC99_MAX_CHUNK_RAW) * 4 / 3 + 140)
+    }
+    let at: u64 = 0
+    loop {
+        let take = std.num.min<u64>(raw.len() - at, OSC99_MAX_CHUNK_RAW)
+        if at + take < raw.len() {
+            let back: u64 = 0
+            while back < 3 && (raw[at + take - back] & 0xC0) == 0x80 {
+                back += 1
+            }
+            if (raw[at + take - back] & 0xC0) != 0x80 {
+                take -= back
+            }
+        }
+        let last = at + take >= raw.len()
+        let chunk = raw[at..(at + take)]
+        if direct {
+            tenc_push_osc99_frame(mut out, osc99_id, kind, chunk, done && last, end)
+        } else {
+            scratch.clear()
+            tenc_push_osc99_frame(mut scratch, osc99_id, kind, chunk, done && last, end)
+            write_passthrough(mut out, scratch.view_of(), mux)
+        }
+        at += take
+        if last { break }
+    }
+}
+
+/// Shared notification encoder using borrowed `title` and an explicit `has_title` flag so
+/// `write_notification` avoids cloning `title`.
+priv fn tenc_write_notification(
+    mut out: std.bytes.Bytes,
+    proto: NotifyProto,
+    mux: Mux,
+    prefix: str,
+    has_title: bool,
+    title: str,
+    body: str,
+    id: u64,
+) -> bool {
+    if proto is .None { return false }
+    let end: str = if mux is .Screen { "\u{7}" } else { "\u{1b}\\" }
+    let ascii = mux is .Screen
+    if proto is .Osc99 {
+        let osc99_id = tenc_make_osc99_id(prefix, id)
+        let id_bytes = osc99_id.view_of()
+        if title.len() > 0 { tenc_push_osc99_chunks(mut out, mux, id_bytes, "title", title, false, end) }
+        tenc_push_osc99_chunks(mut out, mux, id_bytes, "body", body, true, end)
+        return true
+    }
+    let raw = std.bytes.Bytes.with_capacity(title.len() + body.len() + 64)
     match proto {
-        NotifyProto.None => return false,
-        NotifyProto.Osc99 => {
-            if title.len > 0u64 { tenc_push_osc99_chunk(mut raw, id, "title", title, false, end); }
-            tenc_push_osc99_chunk(mut raw, id, "body", body, true, end)
-        },
-        NotifyProto.Osc777 => {
+        .None | .Osc99 => return false,
+        .Osc777 => {
             raw.push_str("\u{1b}]777;notify;")
-            tenc_push_notify_text(mut raw, title, true, ascii)
-            raw.push_byte(';')
-            tenc_push_notify_text(mut raw, body, true, ascii)
+            if has_title {
+                tenc_push_notify_text(mut raw, title, true, ascii)
+                raw.push_byte(';')
+                tenc_push_notify_text(mut raw, body, true, ascii)
+            } else {
+                tenc_push_notify_text(mut raw, body, true, ascii)
+                raw.push_byte(';')
+            }
             raw.push_str(end)
         },
-        NotifyProto.Osc9 => {
-            let lead: str = if title.len > 0u64 { title } else { body }
-            let starts_digit: bool = lead.len > 0u64 && lead.byte(0u64) >= 48u8 && lead.byte(0u64) <= 57u8
+        .Osc9 => {
+            let lead = if title.len() > 0 { title } else { body }
+            let starts_digit = lead.len() > 0 && std.text.is_ascii_digit(lead.byte(0))
             raw.push_str(if starts_digit { "\u{1b}]9; " } else { "\u{1b}]9;" })
-            if title.len > 0u64 {
+            if title.len() > 0 {
                 tenc_push_notify_text(mut raw, title, false, ascii)
                 raw.push_str(": ")
             }
@@ -379,12 +628,258 @@ pub fn write_notification(mut out: std.bytes.Bytes, proto: NotifyProto, mux: Mux
     true
 }
 
+/// Appends a desktop notification (`OSC 9`, `OSC 777`, or `OSC 99`) wrapped for `mux` with
+/// `prefix` (filtered to `[a-zA-Z0-9_\-+.]` and capped to preserve the 99-byte Kitty OSC 99
+/// identifier budget) before the numeric id in OSC 99. For `OSC 9` and `OSC 777`, replaces
+/// C0/DEL/C1 controls (and `;` in OSC 777) with spaces, degrades non-ASCII to spaces inside GNU
+/// screen (which truncates wide scalars to their low byte), and prepends a space when OSC 9 text
+/// starts with an ASCII digit so ConEmu-compatible parsers do not treat it as a command. For
+/// `OSC 99`, base64-encodes UTF-8 chunks (`<= 3072` raw bytes on scalar boundaries) so wire
+/// framing stays ASCII-safe without mutating payload bytes. A `None` title places `body` in the
+/// first OSC 777 field with an empty second field (`ESC ] 777 ; notify ; <body> ; ST`), emits no
+/// OSC 99 title chunk, and is treated as an empty title for OSC 9.
+pub fn write_notification_with_prefix(
+    mut out: std.bytes.Bytes,
+    proto: NotifyProto,
+    mux: Mux,
+    prefix: str,
+    title: Option<str>,
+    body: str,
+    id: u64,
+) -> bool {
+    match title {
+        .Some(value) => tenc_write_notification(mut out, proto, mux, prefix, true, value, body, id),
+        .None => tenc_write_notification(mut out, proto, mux, prefix, false, "", body, id),
+    }
+}
+
+/// Appends a sanitized desktop notification using the `blood` OSC 99 id prefix.
+pub fn write_notification(
+    mut out: std.bytes.Bytes,
+    proto: NotifyProto,
+    mux: Mux,
+    title: str,
+    body: str,
+    id: u64,
+) -> bool {
+    tenc_write_notification(mut out, proto, mux, "blood", true, title, body, id)
+}
+
 /// Appends OSC 2 (window title) with `title` sanitized through `push_sanitized`, terminated by
 /// ST, so no control or escape can end the string or inject another sequence.
 pub fn write_title(mut out: std.bytes.Bytes, title: str) {
     out.push_str("\u{1b}]2;")
     push_sanitized(mut out, title, false)
     out.push_str("\u{1b}\\")
+}
+
+/// Appends sanitized OSC 0 window title terminated by BEL (`title` sanitized through
+/// `push_sanitized`, matching `write_title`; for direct terminal output rather than GNU Screen
+/// DCS passthrough).
+pub fn write_title_osc0(mut out: std.bytes.Bytes, title: str) {
+    out.push_str("\u{1b}]0;")
+    push_sanitized(mut out, title, false)
+    out.push_byte(7)
+}
+
+/// Appends sanitized OSC 22 mouse-pointer style (`ESC ] 22 ; style ST`), stripping escape
+/// sequences and keeping only `[a-zA-Z0-9_-]` and `,` so pointer names cannot inject OSC 22
+/// queries (`?`), extra parameters (`;`), or pointer-stack operators (`<`, `>`, `=`).
+pub fn write_mouse_pointer(mut out: std.bytes.Bytes, style: str) {
+    out.push_str("\u{1b}]22;")
+    tenc_push_mouse_pointer(mut out, style)
+    out.push_str("\u{1b}\\")
+}
+
+/// Appends OSC 22 mouse-pointer reset (`ESC ] 22 ; ST`).
+pub fn write_mouse_pointer_reset(mut out: std.bytes.Bytes) {
+    out.push_str("\u{1b}]22;\u{1b}\\")
+}
+
+/// Fields for an OSC 7501 program status report (`write_program_status`).
+pub struct ProgramStatus {
+    pub state: str = "",
+    pub id: str = "",
+    pub kind: str = "",
+    pub progress: Option<u8> = .None,
+    pub app: str = "",
+    pub title: str = "",
+    pub message: str = "",
+}
+
+/// Appends an OSC 7501 program status report: required `state`, optional `id`, optional `kind`,
+/// optional `progress` (clamped to `0..100`), optional `app`, optional base64 `title`, and
+/// optional base64 `msg`. `state`, `kind`, and `app` strip controls, non-ASCII bytes, and
+/// `;`/`:`/`=`, omitting empty optional keys. Emits nothing (leaving `out` untouched) if `state`
+/// sanitizes to empty or if `id` contains any disallowed byte (preventing key collisions or
+/// misdirected root-record updates).
+pub fn write_program_status(mut out: std.bytes.Bytes, status: ProgramStatus) {
+    if !tenc_is_valid_osc_token(status.id) { return }
+    let start = out.len()
+    out.push_str("\u{1b}]7501;state=")
+    let state_start = out.len()
+    tenc_push_osc_token(mut out, status.state)
+    if out.len() == state_start {
+        out.truncate(start)
+        return
+    }
+    if status.id.len() != 0 {
+        out.push_str(":id=")
+        out.push_str(status.id)
+    }
+    if status.kind.len() != 0 {
+        let before = out.len()
+        out.push_str(":kind=")
+        let val_start = out.len()
+        tenc_push_osc_token(mut out, status.kind)
+        if out.len() == val_start { out.truncate(before) }
+    }
+    if status.progress is .Some(pct) {
+        out.push_str(":progress=")
+        td_decimal(mut out, tenc_progress_pct(pct))
+    }
+    if status.app.len() != 0 {
+        let before = out.len()
+        out.push_str(":app=")
+        let val_start = out.len()
+        tenc_push_osc_token(mut out, status.app)
+        if out.len() == val_start { out.truncate(before) }
+    }
+    if status.title.len() != 0 {
+        out.push_str(":title=")
+        let tb: [u8] = status.title
+        term_push_base64(mut out, tb)
+    }
+    if status.message.len() != 0 {
+        out.push_str(":msg=")
+        let mb: [u8] = status.message
+        term_push_base64(mut out, mb)
+    }
+    out.push_str("\u{1b}\\")
+}
+
+/// Appends an OSC 7501 clear report for `id` (root record when `id` is empty). Emits nothing if
+/// `id` contains any disallowed byte so an invalid child id cannot clear the root or another record.
+pub fn write_program_status_clear(mut out: std.bytes.Bytes, id: str) {
+    write_program_status(mut out, ProgramStatus { id: id.clone(), state: "clear" })
+}
+
+/// Appends the OSC 7501 support query (`ESC ] 7501 ; ? ST`).
+pub fn write_program_status_query(mut out: std.bytes.Bytes) {
+    out.push_str("\u{1b}]7501;?\u{1b}\\")
+}
+
+/// Payload for an OSC 7577 program resume report (`write_program_resume_body` /
+/// `write_program_resume`).
+pub enum ProgramResume {
+    Clear,
+    Resume { cwd: str, argv: [str] },
+}
+
+/// Appends the OSC 7577 program resume body without framing or `mac`: `pid` and `time`,
+/// then `clear=1` for `ProgramResume.Clear`, else comma-separated base64 `argv` and optional
+/// base64 `cwd`. Callers compute a keyed authentication tag (for example, HMAC or a session-keyed
+/// digest over these exact body bytes) before passing the hex tag as `mac_hex` to
+/// `write_program_resume`.
+pub fn write_program_resume_body(
+    mut out: std.bytes.Bytes,
+    pid: u64,
+    time: u64,
+    resume: ProgramResume,
+) {
+    out.push_str("pid=")
+    td_decimal(mut out, pid)
+    out.push_str(":time=")
+    td_decimal(mut out, time)
+    match resume {
+        .Clear => out.push_str(":clear=1"),
+        .Resume { cwd, argv } => {
+            if argv.len() > 0 {
+                out.push_str(":argv=")
+                for i in 0..argv.len() {
+                    if i != 0 { out.push_byte(',') }
+                    let ab: [u8] = argv[i]
+                    term_push_base64(mut out, ab)
+                }
+            }
+            if cwd.len() != 0 {
+                out.push_str(":cwd=")
+                let cb: [u8] = cwd
+                term_push_base64(mut out, cb)
+            }
+        },
+    }
+}
+
+/// Appends an OSC 7577 program resume report: `pid` and `time`, then `clear=1` or base64
+/// `argv`/`cwd`, and optional caller-computed keyed authentication tag `mac_hex` (any non-empty
+/// ASCII hex digest; length is chosen by the caller's MAC scheme), terminated by ST. An empty
+/// `mac_hex` emits an unsigned report; a non-empty `mac_hex` containing any non-hex byte emits
+/// nothing (leaving `out` untouched) so malformed MACs are never silently stripped or downgraded.
+pub fn write_program_resume(
+    mut out: std.bytes.Bytes,
+    pid: u64,
+    time: u64,
+    resume: ProgramResume,
+    mac_hex: str,
+) {
+    if !tenc_is_ascii_hex(mac_hex) { return }
+    out.push_str("\u{1b}]7577;")
+    write_program_resume_body(mut out, pid, time, resume)
+    if mac_hex.len() != 0 {
+        out.push_str(":mac=")
+        out.push_str(mac_hex)
+    }
+    out.push_str("\u{1b}\\")
+}
+
+/// Appends an OSC 8 hyperlink sequence (`ESC ] 8 ; [id=<id>] ; <clean_url> ST`) using an already
+/// sanitized URL.
+priv fn tenc_push_osc8(mut out: std.bytes.Bytes, id: u64, clean_url: str) {
+    out.push_str("\u{1b}]8;")
+    if id != 0 {
+        out.push_str("id=")
+        td_decimal(mut out, id)
+    }
+    out.push_byte(';')
+    if clean_url.len() != 0 { out.push_str(clean_url) }
+    out.push_str("\u{1b}\\")
+}
+
+/// Appends an OSC 8 hyperlink opener with optional `id=<id>` parameter and sanitized URL.
+pub fn write_link_open(mut out: std.bytes.Bytes, id: u32, url: str) {
+    tenc_push_osc8(mut out, id.to_u64(), osc8_url_clean(url))
+}
+
+/// Appends the OSC 8 hyperlink closer (`ESC ] 8 ; ; ST`).
+pub fn write_link_close(mut out: std.bytes.Bytes) {
+    tenc_push_osc8(mut out, 0, "")
+}
+
+/// Nearest ANSI-256 palette index for RGB `(r, g, b)` by exact squared Euclidean distance over
+/// the fixed ANSI-16, 6x6x6 cube, and grayscale ramp palette (`cap_rgb`), keeping the lowest
+/// index on ties.
+pub fn rgb_to_ansi256_euclidean(r: u8, g: u8, b: u8) -> u8 {
+    let ru = r.to_u64()
+    let gu = g.to_u64()
+    let bu = b.to_u64()
+    let best: u64 = 0
+    let best_d: u64 = std.u64.MAX
+    for idx in 0..256 {
+        let packed = cap_rgb(idx.to_u32())
+        let cr = ((packed >> 16) & 255).to_u64()
+        let cg = ((packed >> 8) & 255).to_u64()
+        let cb = (packed & 255).to_u64()
+        let dr = if ru >= cr { ru - cr } else { cr - ru }
+        let dg = if gu >= cg { gu - cg } else { cg - gu }
+        let db = if bu >= cb { bu - cb } else { cb - bu }
+        let dist = dr * dr + dg * dg + db * db
+        if dist < best_d {
+            best_d = dist
+            best = idx
+        }
+    }
+    best.to_u8()
 }
 
 /// OSC 9;4 progress state and percentage (`0..100` on the wire).
@@ -417,6 +912,90 @@ pub fn write_progress(mut out: std.bytes.Bytes, state: ProgressState) {
     out.push_byte(59)
     td_decimal(mut out, pct)
     out.push_str("\u{1b}\\")
+}
+
+/// XTerm OSC 52 clipboard selection target and wire letter: `Clipboard` (`'c'`), `Primary` (`'p'`),
+/// `Secondary` (`'q'`), or `Select` (`'s'`).
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum ClipboardTarget {
+    Clipboard,
+    Primary,
+    Secondary,
+    Select,
+}
+
+/// Wire letter for an OSC 52 `ClipboardTarget` (`'c'`, `'p'`, `'q'`, or `'s'`).
+priv fn clipboard_target_byte(target: ClipboardTarget) -> u8 {
+    match target {
+        .Clipboard => 'c',
+        .Primary => 'p',
+        .Secondary => 'q',
+        .Select => 's',
+    }
+}
+
+/// Wrapped byte length for a non-empty `write_passthrough` sequence containing one leading ESC
+/// byte and no interior ESC bytes (such as OSC 52 with base64 payload and BEL terminator).
+priv fn tenc_passthrough_len_single_esc(raw_len: u64, mux: Mux) -> u64 {
+    match mux {
+        .Tmux => raw_len + 10,
+        .Screen => {
+            let chunk_count = (raw_len - 1) / SCREEN_PASSTHROUGH_CHUNK + 1
+            raw_len + chunk_count * 4
+        },
+        .None | .Zellij => raw_len,
+    }
+}
+
+/// Appends the unwrapped OSC 52 write sequence (`ESC ] 52 ; <target> ; <base64> BEL`) to `out`.
+priv fn tenc_push_osc52_payload(mut out: std.bytes.Bytes, target: ClipboardTarget, payload: [u8]) {
+    out.push_str("\u{1b}]52;")
+    out.push_byte(clipboard_target_byte(target))
+    out.push_byte(';')
+    term_push_base64(mut out, payload)
+    out.push_byte(7)
+}
+
+/// Framing overhead of `ESC ] 52 ; <target> ; <base64> BEL` (`5 + 1 + 1 + 1 = 8` bytes).
+priv const OSC52_FRAME_BYTES: u64 = 8
+
+/// Exact OSC 52 write sequence size for raw payload bytes `payload_len`, wrapped for `mux`.
+/// Every `ClipboardTarget` emits a single non-ESC wire letter, so the size depends only on
+/// `payload_len` and `mux`. Returns `None` beyond the `u32` FFI payload limit.
+pub fn clipboard_sequence_size(payload_len: u64, mux: Mux) -> Option<u64> {
+    if payload_len > std.u32.MAX.to_u64() { return .None }
+    // Bounded by u32.MAX: encoded <= ~5.73e9, sequence_len <= ~5.73e9, wrapped <= ~5.82e9 << u64.MAX.
+    let encoded = std.enc.base64_encoded_len(payload_len, .Standard)
+    let sequence_len = encoded + OSC52_FRAME_BYTES
+    .Some(tenc_passthrough_len_single_esc(sequence_len, mux))
+}
+
+/// Appends an OSC 52 clipboard write sequence for raw `payload` bytes, standard-base64 encoding
+/// them on the wire and wrapping for `mux`. Writes directly to `out` when passthrough is inactive
+/// (`Mux.None` / `Mux.Zellij`). Returns `false` when `payload` exceeds the `u32` limit.
+pub fn write_clipboard_target(
+    mut out: std.bytes.Bytes,
+    target: ClipboardTarget,
+    payload: [u8],
+    mux: Mux,
+) -> bool {
+    let .Some(total) = clipboard_sequence_size(payload.len(), mux) else { return false }
+    out.reserve(total)
+    if mux is .None | .Zellij {
+        tenc_push_osc52_payload(mut out, target, payload)
+    } else {
+        let raw_cap = std.enc.base64_encoded_len(payload.len(), .Standard) + OSC52_FRAME_BYTES
+        let raw = std.bytes.Bytes.with_capacity(raw_cap)
+        tenc_push_osc52_payload(mut raw, target, payload)
+        write_passthrough(mut out, raw.view_of(), mux)
+    }
+    true
+}
+
+/// Appends an OSC 52 clipboard read query (`ESC ] 52 ; <target> ; ? BEL`) wrapped for `mux`.
+pub fn write_clipboard_query(mut out: std.bytes.Bytes, target: ClipboardTarget, mux: Mux) {
+    let raw: [u8; 9] = [27, ']', '5', '2', ';', clipboard_target_byte(target), ';', '?', 7]
+    write_passthrough(mut out, raw[0..9], mux)
 }
 
 priv fn td_param(mut out: std.bytes.Bytes, mut first: bool, n: u64) {
@@ -572,16 +1151,22 @@ priv fn td_attr_params(mut out: std.bytes.Bytes, mut first: bool, bits: u64, off
         if (bits & TD_ATTR_INTENSITY_MASK) != 0 { td_param(mut out, mut first, TD_SGR_RESET_INTENSITY) }
         if (bits & ui.tokens.ATTR_ITALIC.to_u64()) != 0 { td_param(mut out, mut first, 23) }
         if (bits & TD_ATTR_UNDERLINE_MASK) != 0 { td_param(mut out, mut first, TD_SGR_RESET_UNDERLINE) }
+        if (bits & ui.tokens.ATTR_BLINK.to_u64()) != 0 { td_param(mut out, mut first, 25) }
         if (bits & ui.tokens.ATTR_REVERSE.to_u64()) != 0 { td_param(mut out, mut first, 27) }
+        if (bits & ui.tokens.ATTR_HIDDEN.to_u64()) != 0 { td_param(mut out, mut first, 28) }
         if (bits & ui.tokens.ATTR_STRIKE.to_u64()) != 0 { td_param(mut out, mut first, 29) }
+        if (bits & ui.tokens.ATTR_OVERLINE.to_u64()) != 0 { td_param(mut out, mut first, 55) }
         return
     }
     if (bits & ui.tokens.ATTR_BOLD.to_u64()) != 0 { td_param(mut out, mut first, 1) }
     if (bits & ui.tokens.ATTR_DIM.to_u64()) != 0 { td_param(mut out, mut first, 2) }
     if (bits & ui.tokens.ATTR_ITALIC.to_u64()) != 0 { td_param(mut out, mut first, 3) }
     if (bits & ui.tokens.ATTR_UNDERLINE.to_u64()) != 0 { td_param(mut out, mut first, 4) }
+    if (bits & ui.tokens.ATTR_BLINK.to_u64()) != 0 { td_param(mut out, mut first, 5) }
     if (bits & ui.tokens.ATTR_REVERSE.to_u64()) != 0 { td_param(mut out, mut first, 7) }
+    if (bits & ui.tokens.ATTR_HIDDEN.to_u64()) != 0 { td_param(mut out, mut first, 8) }
     if (bits & ui.tokens.ATTR_STRIKE.to_u64()) != 0 { td_param(mut out, mut first, 9) }
+    if (bits & ui.tokens.ATTR_OVERLINE.to_u64()) != 0 { td_param(mut out, mut first, 53) }
     if (bits & ui.tokens.ATTR_UNDERCURL.to_u64()) != 0 {
         if !first { out.push_byte(59); }
         out.push_str("4:3")
@@ -757,9 +1342,85 @@ priv fn td_glyph_len(gl: u32) -> u64 {
     if gl < 0x80 { 1 } else if gl < 0x800 { 2 } else if gl < 0x10000 { 3 } else { 4 }
 }
 
-/// `a` is an unlinked width-1 space without underline, reverse, strike or undercurl (`0x1a8`): it
-/// looks the same in any foreground and with bold, dim or italic, so only its background has to
-/// match the pen. Linked spaces stay un-erased and keep their link across `EL`/`ECH`/`REP`.
+/// Whether `bytes` is a valid Kitty Unicode placeholder cluster: `U+10EEEE` optionally followed
+/// by at most 3 zero-width, non-hazard combining diacritics (row, column, and extra image-id byte;
+/// tabs, controls, trailing printable text, or oversized diacritic runs never bypass OSC 66).
+priv fn tenc_is_kitty_placeholder(bytes: [u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xF4 || bytes[1] != 0x8E || bytes[2] != 0xBB || bytes[3] != 0xAE {
+        return false
+    }
+    let at: u64 = 4
+    let diacritics: u64 = 0
+    while at < bytes.len() {
+        if diacritics >= 3 { return false }
+        let (c, n, ok) = tsan_decode(bytes, at)
+        if !ok || is_term_hazard(c) || ui.tokens.scalar_width(c) != 0 {
+            return false
+        }
+        diacritics += 1
+        at += n
+    }
+    true
+}
+
+/// Appends one Unicode scalar wrapped in an OSC 66 explicit-width frame.
+priv fn tenc_push_osc66_scalar(mut out: std.bytes.Bytes, width: u64, scalar: u32) {
+    tenc_push_osc66_open(mut out, width)
+    let _ = out.push_scalar(scalar)
+    out.push_str("\u{1b}\\")
+}
+
+/// Appends a cell's glyph bytes without temporary heap allocation, wrapping non-ASCII, wide, or
+/// pooled glyphs in OSC 66 explicit width when `e.explicit_width` is set. A width-1 Kitty
+/// placeholder is emitted plainly. Hazard scalars or clusters that sanitize to empty paint `w`
+/// spaces so the physical cursor advances by `w` cells and overwrites stale screen content;
+/// invalid pooled UTF-8 falls back to `STALE_POOL_GLYPH`. Returns `true` when the emitted bytes
+/// guarantee an exact `w`-cell cursor advance (an OSC 66 frame or `w` ASCII spaces).
+priv fn tenc_write_glyph(g: Grid, a: u64, e: Encoder, mut out: std.bytes.Bytes) -> bool {
+    let gl = unpack_glyph(a)
+    let w = unpack_width(a).to_u64()
+    if w == 0 { return false }
+    // `GLYPH_POOL_BIT` is bit 31, so `gl < 0x80` implies inline ASCII.
+    let plain = gl >= 0x20 && gl < 0x7f && w == 1
+    if !e.explicit_width || plain {
+        if gl < 0x80 {
+            out.push_byte(gl.to_u8())
+        } else {
+            write_cell_utf8(g, a, mut out)
+        }
+        return false
+    }
+    if !is_pooled_glyph(gl) {
+        if w == 1 && gl == 0x10EEEE {
+            let _ = out.push_scalar(gl)
+            return false
+        }
+        if is_term_hazard(gl) {
+            out.resize(out.len() + w, 32)
+            return true
+        }
+        tenc_push_osc66_scalar(mut out, w, gl)
+        return true
+    }
+    let idx = pooled_glyph_index(gl)
+    if idx.to_u64() >= pool_len(g.pool) {
+        tenc_push_osc66_scalar(mut out, w, STALE_POOL_GLYPH)
+        return true
+    }
+    let raw = pool_slice(g.pool, idx)
+    if w == 1 && tenc_is_kitty_placeholder(raw) {
+        out.push_bytes(raw)
+        false
+    } else {
+        tenc_push_osc66_bytes(mut out, w, raw, .PaintSpaces, .FallbackGlyph)
+        true
+    }
+}
+
+/// `a` is an unlinked width-1 space without underline, reverse, strike, undercurl, or overline
+/// (`0x3a8`): it looks the same in any foreground and with bold, dim, italic, blink, or hidden, so
+/// only its background has to match the pen. Linked spaces stay un-erased and keep their link
+/// across `EL`/`ECH`/`REP`.
 priv fn plain_blank(a: u64) -> bool {
     (a & GLYPH_MASK) == 32 && ((a >> WIDTH_SHIFT) & WIDTH_MASK) == 1
         && ((a >> ATTR_SHIFT) & BLANK_ATTR_MASK) == 0 && cell_link(a) == 0
@@ -849,9 +1510,6 @@ priv fn td_hop(at: u64, from: u64, fa: [u64], na: [u64], fb: [u64], nb: [u64], c
 /// or the rest of the row with EL when `c` starts a blank tail longer than EL's 3 bytes. An erase
 /// leaves the cursor where it is. A run is measured only when the cell could be erased or
 /// repeated, so text costs no look-ahead.
-///
-/// At `if gl < 0x80 {`: Keep the single-byte case inline; the general writer also handles
-/// multi-byte scalars and pooled clusters and is too large to inline.
 priv fn td_cell(g: Grid, mut e: Encoder, c: TdCell, fa: [u64], na: [u64], fb: [u64], nb: [u64], mut out: std.bytes.Bytes) -> u64 {
     let cols: u64 = g.cols
     let d: u64 = c.d
@@ -888,11 +1546,7 @@ priv fn td_cell(g: Grid, mut e: Encoder, c: TdCell, fa: [u64], na: [u64], fb: [u
         } else {
             if e.osc8 { td_link(g, mut e, cell_link(c.a), mut out); }
             let glyph_from: u64 = out.len()
-            if gl < 0x80 {
-                out.push_byte(gl.to_u8())
-            } else {
-                write_cell_utf8(g, c.a, mut out)
-            }
+            let used_osc66 = tenc_write_glyph(g, c.a, e, mut out)
             e.stats.cells = e.stats.cells + 1
             e.stats.cell_bytes = e.stats.cell_bytes + (out.len() - glyph_from)
             let end: u64 = if rep < print {
@@ -906,7 +1560,8 @@ priv fn td_cell(g: Grid, mut e: Encoder, c: TdCell, fa: [u64], na: [u64], fb: [u
                 d + w
             }
             e.col = end
-            e.pos_known = end < cols && !is_pooled_glyph(gl) && !(e.explicit_cursor_pos && gl >= 0x80u32)
+            e.pos_known = end < cols
+                && (used_osc66 || (!is_pooled_glyph(gl) && !(e.explicit_cursor_pos && gl >= 0x80)))
             end
         }
     }
@@ -919,9 +1574,9 @@ priv fn td_link(g: Grid, mut e: Encoder, slot: u64, mut out: std.bytes.Bytes) {
     let eff: u64 = if slot != 0 && slot <= g.links.len() { slot } else { 0 }
     if eff != e.pen_link {
         let from: u64 = out.len()
-        out.push_str("\u{1b}]8;;")
-        if eff != 0 { out.push_str(g.links[eff - 1]); }
-        out.push_str("\u{1b}\\")
+        let id: u64 = if e.emit_link_ids && eff != 0 { eff } else { 0 }
+        let url: str = if eff != 0 { g.links[eff - 1] } else { "" }
+        tenc_push_osc8(mut out, id, url)
         e.pen_link = eff
         e.stats.links = e.stats.links + 1
         e.stats.link_bytes = e.stats.link_bytes + (out.len() - from)
@@ -1011,9 +1666,11 @@ priv fn td_encode_row(g: Grid, mut e: Encoder, row: u64, mut out: std.bytes.Byte
                 } else if glyph {
                     if !(e.pos_known && e.col == d && e.row == row) { td_move(g, mut e, d, row, mut out); }
                     if !e.pen_known || ((a >> ATTR_SHIFT) & ATTR_SGR) != e.pen_attr || b != eb { write_sgr(mut e, a, b, mut out); }
-                    let len: u64 = out.push_scalar(gl.to_u32())
+                    let glyph_from: u64 = out.len()
+                    let used_osc66 = tenc_write_glyph(g, a, e, mut out)
+                    let len: u64 = out.len() - glyph_from
                     e.col = d + 1
-                    e.pos_known = d + 1 < cols && !e.explicit_cursor_pos
+                    e.pos_known = d + 1 < cols && (used_osc66 || !e.explicit_cursor_pos)
                     continue(d + 1, n + 1, gb + len)
                 } else if unpack_width(a) == 0 {
                     continue(d + 1, n, gb)
@@ -1197,7 +1854,7 @@ priv fn td_through_cost(g: Grid, e: Encoder, base: u64, from: u64, to: u64, room
             let w: u64 = unpack_width(a).to_u64()
             let gl: u32 = unpack_glyph(a)
             let bytes: u64 = cost + td_glyph_len(gl)
-            if w == 0 || is_pooled_glyph(gl) || (e.explicit_cursor_pos && gl >= 0x80u32) || bytes > room || !td_pen_draws(e, a, g.next_b.get(base + i)) {
+            if (e.explicit_width && (gl < 0x20 || gl >= 0x7f || w != 1)) || w == 0 || is_pooled_glyph(gl) || (e.explicit_cursor_pos && gl >= 0x80) || bytes > room || !td_pen_draws(e, a, g.next_b.get(base + i)) {
                 break Option<u64>.None
             }
             continue(i + w, bytes)
@@ -1208,7 +1865,7 @@ priv fn td_through_cost(g: Grid, e: Encoder, base: u64, from: u64, to: u64, room
 /// Prints the cells `from..to` of the row at `base`; `td_through_cost` said they can be.
 priv fn td_print_through(g: Grid, mut e: Encoder, base: u64, from: u64, to: u64, mut out: std.bytes.Bytes) {
     for i in from..to {
-        write_cell_utf8(g, g.next_a.get(base + i), mut out)
+        let _ = tenc_write_glyph(g, g.next_a.get(base + i), e, mut out)
     }
     e.stats.move_through = e.stats.move_through + 1
     e.stats.through_cells = e.stats.through_cells + (to - from)

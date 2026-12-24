@@ -126,18 +126,6 @@ priv fn addr_has_aot(addr: [AddrPart]) -> bool {
     false
 }
 
-priv fn ends_with_blank_line(src: [u8], end: u64) -> bool {
-    if end == 0 { return false }
-    if end >= 4 && src[end - 4] == '\r' && src[end - 3] == '\n' && src[end - 2] == '\r' && src[end - 1] == '\n' {
-        return true
-    }
-    end >= 2 && src[end - 2] == '\n' && src[end - 1] == '\n'
-}
-
-priv fn starts_with_blank_line(src: [u8], at: u64) -> bool {
-    at < src.len && (src[at] == '\n' || (src[at] == '\r' && at + 1 < src.len && src[at + 1] == '\n'))
-}
-
 /// Boundary between a section's attached content and a trailing blank-line-separated comment tail.
 @derive(Copy)
 priv struct DetachedTail {
@@ -174,22 +162,15 @@ priv fn section_detached_tail(section: CstSection) -> Option<DetachedTail> {
             break
         }
     }
-    let saw_blank: bool = false
+    // Every entry and contiguous trailing comment is now behind `cursor`, so the next item (if any)
+    // is a blank line and any subsequent comment starts a detached tail.
     while cursor < count {
         match section.items[cursor] {
-            .Blank => {
-                saw_blank = true
-                cursor += 1
-            },
-            .Comment { line_span, .. } => {
-                if saw_blank {
-                    return .Some(DetachedTail {
-                        attached_end,
-                        first_comment_start: line_span.start,
-                    })
-                }
-                return .None
-            },
+            .Blank => cursor += 1,
+            .Comment { line_span, .. } => return .Some(DetachedTail {
+                attached_end,
+                first_comment_start: line_span.start,
+            }),
             .Entry => return .None,
         }
     }
@@ -224,18 +205,14 @@ priv fn splice_section_block(src: [u8], insert_at: u64, block: [u8], eol: [u8]) 
     if insert_at > 0 {
         if src[insert_at - 1] != '\n' {
             leading_eols = if only_hws(src, line_start_of(src, insert_at), insert_at) { 1 } else { 2 }
-        } else if !ends_with_blank_line(src, insert_at) && prev_blank_line_start(src, insert_at) is .None {
+        } else if prev_blank_line_start(src, insert_at) is .None {
             leading_eols = 1
         }
     }
-    let trailing_eol: bool = false
-    if insert_at < src.len()
-        && !starts_with_blank_line(src, insert_at)
-        && !ends_with_blank_line(block, block.len())
-        && prev_blank_line_start(block, block.len()) is .None
-    {
-        let next_end: u64 = line_end_of(src, insert_at)
-        let next_content_end: u64 = strip_line_ending(src, next_end)
+    let trailing_eol = false
+    if insert_at < src.len() && prev_blank_line_start(block, block.len()) is .None {
+        let next_end = line_end_of(src, insert_at)
+        let next_content_end = strip_line_ending(src, next_end)
         if !(next_content_end < next_end && only_hws(src, insert_at, next_content_end)) {
             trailing_eol = true
         }
@@ -486,6 +463,71 @@ priv fn apply_set_doc(
     apply_set_parsed(src, doc, path, segs.view_of(), move val_buf, mode)?
 }
 
+/// Classification of a target path against a document's sections and entries.
+@derive(Copy)
+priv enum DocTarget {
+    ExactEntry { section_index: u64, item_index: u64 },
+    EntryPrefix { section_index: u64, item_index: u64, consumed: u64 },
+    DottedTable,
+    ExactSection,
+    ArrayTable,
+    ImplicitSection,
+    IndexedTable,
+    Missing { best_section: u64, best_consumed: u64 },
+}
+
+/// Resolve `segs` against `doc` in one pass over sections and entries.
+/// In valid TOML, an invalid or out-of-bounds `[[array_of_tables]]` index cannot match any entry,
+/// section, or plain-table prefix, so callers run `check_aot_conflicts` on `.Missing`.
+priv fn resolve_doc_target(doc: CstDoc, segs: [PathSeg]) -> DocTarget {
+    let best_section: u64 = 0
+    let best_consumed: u64 = 0
+    let has_exact_section = false
+    let has_child_section = false
+    for si in 0..doc.sections.len() {
+        let consumed = match classify_section_addr(doc, doc.sections[si].addr.view_of(), segs) {
+            .Full(count) => count,
+            .UnderTarget => {
+                has_child_section = true
+                continue
+            },
+            .IndexedTable => return .IndexedTable,
+            .Disjoint => continue,
+        }
+        if consumed == segs.len() {
+            has_exact_section = true
+            continue
+        }
+        if consumed >= best_consumed {
+            best_consumed = consumed
+            best_section = si
+        }
+        let remaining = segs[consumed..segs.len()]
+        if remaining[0] is .Index {
+            return .IndexedTable
+        }
+        for item_index in 0..doc.sections[si].items.len() {
+            let .Entry(entry) = doc.sections[si].items[item_index] else { continue }
+            match match_entry_keys(entry.keys.view_of(), remaining) {
+                .Exact => return .ExactEntry { section_index: si, item_index },
+                .Prefix => return .EntryPrefix {
+                    section_index: si,
+                    item_index,
+                    consumed: consumed + entry.keys.len(),
+                },
+                .DottedTable => return .DottedTable,
+                .IndexedTable => return .IndexedTable,
+                .Disjoint => {},
+            }
+        }
+    }
+    if has_exact_section { return .ExactSection }
+    if has_child_section {
+        return if is_existing_array_table(doc, segs) { .ArrayTable } else { .ImplicitSection }
+    }
+    .Missing { best_section, best_consumed }
+}
+
 priv fn apply_set_parsed(
     src: [u8],
     doc: CstDoc,
@@ -494,75 +536,57 @@ priv fn apply_set_parsed(
     move val_buf: std.bytes.Bytes,
     mode: ApplyMode,
 ) -> OpStep fails { EditError } {
-    // 1. Look for existing entry or descent into an array / inline table value.
-    let best_si: u64 = 0u64
-    let best_consumed: u64 = 0u64
-    let exact_section: Option<u64> = .None
-    for si in 0..doc.sections.len() {
-        let .Some(consumed) = match_section_addr(doc, doc.sections[si].addr.view_of(), segs) else {
-            continue
-        }
-        if consumed == segs.len {
-            exact_section = .Some(si)
-            continue
-        }
-        if consumed >= best_consumed {
-            best_consumed = consumed
-            best_si = si
-        }
-        let rem: [PathSeg] = segs[consumed..segs.len]
-        for item in doc.sections[si].items {
-            let .Entry(entry) = item else { continue }
-            let ek: [KeySegment] = entry.keys.view_of()
-            if ek.len == rem.len && keys_match_prefix(ek, rem) {
-                return match mode {
-                    .Immediate => .Applied(splice_one(src, entry.value_span.start, entry.value_span.end, val_buf.view_of())),
-                    .BatchFresh | .Batch => .Replace {
-                        start: entry.value_span.start,
-                        end: entry.value_span.end,
-                        repl: move val_buf,
-                    },
-                }
+    // 1. Resolve existing entry, nested value, or conflicting table/section target.
+    let (best_si, best_consumed) = match resolve_doc_target(doc, segs) {
+        .ExactEntry { section_index, item_index } => {
+            let .Entry(entry) = doc.sections[section_index].items[item_index] else {
+                fail .Conflict { path: path.clone(), msg: "path '$path' is not an entry" }
             }
-            if ek.len < rem.len && keys_match_prefix(ek, rem) {
-                return match set_in_value(src, entry.value, rem[ek.len..rem.len], val_buf.view_of(), doc.crlf, path, mode)? {
-                    .Replace(sp) => match mode {
-                        .Immediate => .Applied(splice_one(src, sp.start, sp.end, val_buf.view_of())),
-                        .BatchFresh | .Batch => .Replace { start: sp.start, end: sp.end, repl: move val_buf },
-                    },
-                    .Applied(edited) => .Applied(move edited),
-                    .Fallback => .Fallback,
-                }
+            return match mode {
+                .Immediate => .Applied(splice_one(src, entry.value_span.start, entry.value_span.end, val_buf.view_of())),
+                .BatchFresh | .Batch => .Replace {
+                    start: entry.value_span.start,
+                    end: entry.value_span.end,
+                    repl: move val_buf,
+                },
             }
-            if rem.len < ek.len && segs_match_key_prefix(rem, ek) {
-                fail EditError.Conflict {
-                    path: path.clone(),
-                    msg: "path '$path' is an existing table; set a key inside it or delete it first",
-                }
+        },
+        .EntryPrefix { section_index, item_index, consumed } => {
+            let .Entry(entry) = doc.sections[section_index].items[item_index] else {
+                fail .Conflict { path: path.clone(), msg: "path '$path' is not an entry" }
             }
-        }
-    }
-
-    // 2. Reject overwriting an existing [table] / [[aot]] section directly unless deleted first.
-    if exact_section is .Some { .. } {
-        fail EditError.Conflict {
+            return match set_in_value(src, entry.value, segs[consumed..segs.len()], val_buf.view_of(), doc.crlf, path, mode)? {
+                .Replace(sp) => match mode {
+                    .Immediate => .Applied(splice_one(src, sp.start, sp.end, val_buf.view_of())),
+                    .BatchFresh | .Batch => .Replace { start: sp.start, end: sp.end, repl: move val_buf },
+                },
+                .Applied(edited) => .Applied(move edited),
+                .Fallback => .Fallback,
+            }
+        },
+        .DottedTable => fail .Conflict {
+            path: path.clone(),
+            msg: "path '$path' is an existing table; set a key inside it or delete it first",
+        },
+        .ExactSection => fail .Conflict {
             path: path.clone(),
             msg: "path '$path' is an existing table section; set a key inside it or delete it first",
-        }
-    }
-    for si in 1..doc.sections.len() {
-        if section_under_target(doc, doc.sections[si].addr.view_of(), segs) {
-            fail EditError.Conflict {
-                path: path.clone(),
-                msg: "path '$path' is an existing table or array of tables; set a key inside it or delete it first",
-            }
-        }
+        },
+        .ArrayTable | .ImplicitSection => fail .Conflict {
+            path: path.clone(),
+            msg: "path '$path' is an existing table or array of tables; set a key inside it or delete it first",
+        },
+        .IndexedTable => fail .Conflict {
+            path: path.clone(),
+            msg: "cannot index table as an array",
+        },
+        .Missing { best_section, best_consumed } => (best_section, best_consumed),
     }
 
-    // 3. Check for out-of-bounds or non-integer index into an existing [[array_of_tables]].
+    // 2. Check for out-of-bounds or non-integer index into an existing [[array_of_tables]].
     check_aot_conflicts(doc, segs, path)?
 
-    // 4. Insert new key (into existing section, dotted table in existing section, or new [table]).
+    // 3. Insert new key (into existing section, dotted table in existing section, or new [table]).
     let rem: [PathSeg] = segs[best_consumed..segs.len]
     let rem_names: Vec<str> = collect_key_names(rem, path)?
     if rem_names.len() == 1u64 {
@@ -594,25 +618,63 @@ priv enum SectionPosition {
     Trailing,
 }
 
+/// Compute the deletion range for a section with a preserved detached comment tail by walking
+/// backward from `run_start` over adjoining sorted, non-overlapping `deleted_before` line ranges
+/// and blank lines. Leaves zero blank lines at BOF and exactly one blank line after surviving
+/// non-blank content.
+priv fn detached_tail_delete_range(
+    src: [u8],
+    section_start: u64,
+    run_start: u64,
+    detached: DetachedTail,
+    deleted_before: [ByteRange],
+) -> ByteRange {
+    let cursor = run_start
+    let deleted_index = deleted_before.len()
+    let first_blank_end: Option<u64> = .None
+    while cursor > 0 {
+        if deleted_index > 0 && deleted_before[deleted_index - 1].end >= cursor {
+            if deleted_before[deleted_index - 1].start < cursor {
+                cursor = deleted_before[deleted_index - 1].start
+            }
+            deleted_index -= 1
+            continue
+        }
+        if prev_blank_line_start(src, cursor) is .Some(prev_start) {
+            first_blank_end = .Some(cursor)
+            cursor = prev_start
+            continue
+        }
+        break
+    }
+    if cursor == 0 {
+        return ByteRange { start: 0, end: detached.first_comment_start }
+    }
+    match first_blank_end {
+        .Some(blank_end) => ByteRange { start: blank_end, end: detached.first_comment_start },
+        .None => ByteRange {
+            start: section_start,
+            end: prev_blank_line_start(src, detached.first_comment_start) ?? detached.attached_end,
+        },
+    }
+}
+
 /// Compute deletion range for a `[table]` / `[[aot]]` section, preserving any trailing
 /// blank-line-separated detached comments and tidying blank separator lines. `run_start` is the
 /// byte offset where the current contiguous run of deleted sections begins (with no surviving
-/// detached comment inside it), so preceding-blank checks inspect the real surviving neighbor.
+/// detached comment inside it), and `deleted_before` holds sorted, non-overlapping deleted entry
+/// line ranges starting before `run_start`.
 priv fn section_delete_range(
     src: [u8],
     section: CstSection,
     run_start: u64,
     tail: Option<DetachedTail>,
     position: SectionPosition,
+    deleted_before: [ByteRange],
 ) -> ByteRange {
-    let start: u64 = section.start_offset
+    let start = section.start_offset
     if tail is .Some(detached) {
-        let end: u64 = if run_start == 0 || prev_blank_line_start(src, run_start) is .Some(_) {
-            detached.first_comment_start
-        } else {
-            prev_blank_line_start(src, detached.first_comment_start) ?? detached.attached_end
-        }
-        return ByteRange { start, end }
+        return detached_tail_delete_range(src, start, run_start, detached, deleted_before)
     }
     if position is .Trailing && start > 0 {
         // Trim one preceding blank line before the deleted trailing section.
@@ -695,7 +757,7 @@ priv fn prepare_table_block(
     } catch {
         error => {
             let in_body: u64 = if error.offset >= prefix_len { error.offset - prefix_len } else { 0 }
-            fail EditError.Parse(err_at(body_bytes, in_body, error.msg))
+            fail .Parse(err_at(body_bytes, in_body, error.msg))
         },
     }
     if probe_doc_opt is .Some(probe_doc) {
@@ -705,7 +767,7 @@ priv fn prepare_table_block(
             if section_address.len() <= target_address.len()
                 || !addr_starts_with(section_address, target_address)
             {
-                fail EditError.Conflict {
+                fail .Conflict {
                     path: path.clone(),
                     msg: "table body for '$path' contains a header outside the inserted element",
                 }
@@ -744,7 +806,7 @@ priv fn resolve_array_table_target(
     while pi < segs.len() {
         let key: str = match segs[pi] {
             .Key(name) => name.clone(),
-            .Index(index) => fail EditError.Conflict {
+            .Index(index) => fail .Conflict {
                 path: path.clone(),
                 msg: "cannot create array element [$index] under non-existent container",
             },
@@ -761,7 +823,7 @@ priv fn resolve_array_table_target(
                 parent_address.push(AddrPart { key: move key, aot_index: .Some(index) })
                 pi += 2
                 if pi == segs.len() {
-                    fail EditError.Conflict {
+                    fail .Conflict {
                         path: path.clone(),
                         msg: "path '$path' names an existing array-of-tables element, not an array of tables",
                     }
@@ -774,7 +836,7 @@ priv fn resolve_array_table_target(
             },
         }
     }
-    fail EditError.Conflict { path: path.clone(), msg: "array-of-tables path cannot be empty" }
+    fail .Conflict { path: path.clone(), msg: "array-of-tables path cannot be empty" }
 }
 
 priv fn find_array_table_section(
@@ -799,83 +861,51 @@ priv fn find_array_table_section(
     .None
 }
 
-@derive(Copy)
-priv enum ValueEncoding {
-    Raw,
-    BasicString,
-}
-
 priv fn apply_insert_value_doc(
     src: [u8],
     doc: CstDoc,
     path: str,
+    segs: [PathSeg],
     position: InsertPosition,
-    raw_text: str,
-    encoding: ValueEncoding,
-    spec: Spec,
+    value_bytes: [u8],
 ) -> OpStep fails { EditError } {
-    let segs_vec: Vec<PathSeg> = try { parse_segments_with(path, spec)? } catch { e => fail EditError.Parse(e) }
-    let segs: [PathSeg] = segs_vec.view_of()
-    let prepared: std.bytes.Bytes = prepare_value_bytes(raw_text, encoding is .BasicString, spec)?
-    let value_bytes: [u8] = prepared.view_of()
-    let eol: [u8] = eol_bytes(doc.crlf)
-    let exact_section: Option<u64> = .None
-    for si in 0..doc.sections.len() {
-        let .Some(consumed) = match_section_addr(doc, doc.sections[si].addr.view_of(), segs) else {
-            continue
-        }
-        if consumed == segs.len() {
-            exact_section = .Some(si)
-            continue
-        }
-        let remaining: [PathSeg] = segs[consumed..segs.len()]
-        if remaining[0] is .Index { .. } {
-            fail EditError.Conflict { path: path.clone(), msg: "cannot index table as an array" }
-        }
-        for item in doc.sections[si].items {
-            let .Entry(entry) = item else { continue }
-            let entry_keys: [KeySegment] = entry.keys.view_of()
-            if entry_keys.len() <= remaining.len() && keys_match_prefix(entry_keys, remaining) {
-                return .Applied(insert_in_value(
-                    src,
-                    entry.value,
-                    remaining[entry_keys.len()..remaining.len()],
-                    position,
-                    value_bytes,
-                    eol,
-                    path,
-                )?)
-            }
-            if remaining.len() < entry_keys.len() && segs_match_key_prefix(remaining, entry_keys) {
-                fail EditError.Conflict {
-                    path: path.clone(),
-                    msg: "path '$path' is an existing table, not an array",
-                }
-            }
-        }
-    }
-    if exact_section is .Some(_) {
-        fail EditError.Conflict {
+    let (section_index, item_index, consumed) = match resolve_doc_target(doc, segs) {
+        .ExactEntry { section_index, item_index } => (section_index, item_index, segs.len()),
+        .EntryPrefix { section_index, item_index, consumed } => (section_index, item_index, consumed),
+        .DottedTable => fail .Conflict {
+            path: path.clone(),
+            msg: "path '$path' is an existing table, not an array",
+        },
+        .ExactSection => fail .Conflict {
             path: path.clone(),
             msg: "path '$path' is an existing table section, not a value array",
-        }
-    }
-    if is_existing_array_table(doc, segs) {
-        fail EditError.Conflict {
+        },
+        .ArrayTable => fail .Conflict {
             path: path.clone(),
             msg: "path '$path' is an array of tables; use EditOp.Value.Table",
-        }
+        },
+        .ImplicitSection => fail .Conflict {
+            path: path.clone(),
+            msg: "path '$path' is an existing table, not a value array",
+        },
+        .IndexedTable => fail .Conflict { path: path.clone(), msg: "cannot index table as an array" },
+        .Missing => {
+            check_aot_conflicts(doc, segs, path)?
+            fail .NotFound(path.clone())
+        },
     }
-    for si in 1..doc.sections.len() {
-        if section_under_target(doc, doc.sections[si].addr.view_of(), segs) {
-            fail EditError.Conflict {
-                path: path.clone(),
-                msg: "path '$path' is an existing table, not a value array",
-            }
-        }
+    let .Entry(entry) = doc.sections[section_index].items[item_index] else {
+        fail .NotFound(path.clone())
     }
-    check_aot_conflicts(doc, segs, path)?
-    fail EditError.NotFound { path: path.clone() }
+    .Applied(insert_in_value(
+        src,
+        entry.value,
+        segs[consumed..segs.len()],
+        position,
+        value_bytes,
+        eol_bytes(doc.crlf),
+        path,
+    )?)
 }
 
 priv fn apply_insert_table_doc(
@@ -888,85 +918,58 @@ priv fn apply_insert_table_doc(
 ) -> OpStep fails { EditError } {
     let path_bytes: [u8] = path
     if only_hws(path_bytes, 0, path_bytes.len()) {
-        fail EditError.Conflict { path: path.clone(), msg: "array-of-tables path cannot be empty" }
+        fail .Conflict { path: path.clone(), msg: "array-of-tables path cannot be empty" }
     }
-    let segs_vec: Vec<PathSeg> = try { parse_segments_with(path, spec)? } catch { e => fail EditError.Parse(e) }
-    let segs: [PathSeg] = segs_vec.view_of()
-    if segs.len() == 0 || segs[segs.len() - 1] is .Index { .. } {
-        fail EditError.Conflict {
+    let segs_vec = try { parse_segments_with(path, spec)? } catch { e => fail .Parse(e) }
+    let segs = segs_vec.view_of()
+    if segs.len() == 0 || segs[segs.len() - 1] is .Index {
+        fail .Conflict {
             path: path.clone(),
             msg: "array-of-tables path '$path' cannot end with an array index",
         }
     }
-    check_aot_conflicts(doc, segs, path)?
-
-    let best_section: u64 = 0
-    let best_consumed: u64 = 0
-    let exact_section: Option<u64> = .None
-    for si in 0..doc.sections.len() {
-        let .Some(consumed) = match_section_addr(doc, doc.sections[si].addr.view_of(), segs) else {
-            continue
-        }
-        if consumed == segs.len() {
-            exact_section = .Some(si)
-            continue
-        }
-        if consumed >= best_consumed {
-            best_consumed = consumed
-            best_section = si
-        }
-        let remaining: [PathSeg] = segs[consumed..segs.len()]
-        if remaining[0] is .Index { .. } {
-            fail EditError.Conflict { path: path.clone(), msg: "cannot index table as an array" }
-        }
-        for item in doc.sections[si].items {
-            let .Entry(entry) = item else { continue }
-            let entry_keys: [KeySegment] = entry.keys.view_of()
-            if entry_keys.len() == remaining.len() && keys_match_prefix(entry_keys, remaining) {
-                let msg: str = match entry.value {
-                    .Array => "path '$path' is a value array; use EditOp.Value.Raw or EditOp.Value.String",
-                    .InlineTable => "path '$path' is an inline table, not an array of tables",
-                    .Scalar => "path '$path' is a scalar value, not an array of tables",
-                }
-                fail EditError.Conflict { path: path.clone(), msg }
+    let owner_section: Option<u64> = match resolve_doc_target(doc, segs) {
+        .ExactEntry { section_index, item_index } => {
+            let .Entry(entry) = doc.sections[section_index].items[item_index] else {
+                fail .Conflict { path: path.clone(), msg: "path '$path' is not an array of tables" }
             }
-            if entry_keys.len() < remaining.len() && keys_match_prefix(entry_keys, remaining) {
-                let msg: str = match entry.value {
-                    .Array => "cannot add array of tables under a value array",
-                    .InlineTable => "cannot add array of tables under an inline table",
-                    .Scalar => "cannot traverse through scalar value",
-                }
-                fail EditError.Conflict { path: path.clone(), msg }
+            let msg = match entry.value {
+                .Array => "path '$path' is a value array; use EditOp.Value.Raw or EditOp.Value.String",
+                .InlineTable => "path '$path' is an inline table, not an array of tables",
+                .Scalar => "path '$path' is a scalar value, not an array of tables",
             }
-            if remaining.len() < entry_keys.len() && segs_match_key_prefix(remaining, entry_keys) {
-                fail EditError.Conflict {
-                    path: path.clone(),
-                    msg: "path '$path' is an existing table, not an array of tables",
-                }
+            fail .Conflict { path: path.clone(), msg }
+        },
+        .EntryPrefix { section_index, item_index, .. } => {
+            let .Entry(entry) = doc.sections[section_index].items[item_index] else {
+                fail .Conflict { path: path.clone(), msg: "path '$path' is not an array of tables" }
             }
-        }
-    }
-    if exact_section is .Some(_) {
-        fail EditError.Conflict {
+            let msg = match entry.value {
+                .Array => "cannot add array of tables under a value array",
+                .InlineTable => "cannot add array of tables under an inline table",
+                .Scalar => "cannot traverse through scalar value",
+            }
+            fail .Conflict { path: path.clone(), msg }
+        },
+        .DottedTable | .ImplicitSection => fail .Conflict {
+            path: path.clone(),
+            msg: "path '$path' is an existing table, not an array of tables",
+        },
+        .ExactSection => fail .Conflict {
             path: path.clone(),
             msg: "path '$path' is an existing table section, not an array of tables",
-        }
+        },
+        .IndexedTable => fail .Conflict { path: path.clone(), msg: "cannot index table as an array" },
+        .ArrayTable => .None,
+        .Missing { best_section, .. } => {
+            check_aot_conflicts(doc, segs, path)?
+            .Some(best_section)
+        },
     }
 
-    let target: ArrayTableTarget = resolve_array_table_target(doc, segs, path)?
-    if target.existing_count is .None {
-        for si in 1..doc.sections.len() {
-            if section_under_target(doc, doc.sections[si].addr.view_of(), segs) {
-                fail EditError.Conflict {
-                    path: path.clone(),
-                    msg: "path '$path' is an existing table, not an array of tables",
-                }
-            }
-        }
-    }
-
-    let eol: [u8] = eol_bytes(doc.crlf)
-    let block: std.bytes.Bytes = prepare_table_block(
+    let target = resolve_array_table_target(doc, segs, path)?
+    let eol = eol_bytes(doc.crlf)
+    let block = prepare_table_block(
         body,
         target.header_keys.view_of(),
         target.parent_address.view_of(),
@@ -974,22 +977,22 @@ priv fn apply_insert_table_doc(
         eol,
         path,
     )?
-    let count: u64 = target.existing_count ?? 0
-    let index: u64 = resolve_insert_index(position, count, path)?
-    let insert_at: u64 = if count == 0 {
-        let anchor_section: u64 = if best_section > 0 && addr_has_aot(doc.sections[best_section].addr.view_of()) {
-            last_owned_section(doc, best_section)
-        } else {
-            doc.sections.len() - 1
+    let count = target.existing_count ?? 0
+    let index = resolve_insert_index(position, count, path)?
+    let insert_at = if count == 0 {
+        let anchor_section = match owner_section {
+            .Some(best_section) if best_section > 0 && addr_has_aot(doc.sections[best_section].addr.view_of()) =>
+                last_owned_section(doc, best_section),
+            .Some | .None => doc.sections.len() - 1,
         }
         section_insert_after(doc.sections[anchor_section])
     } else {
-        let want_index: u64 = if index < count { index } else { count - 1 }
-        let target_key: str = target.header_keys[target.header_keys.len() - 1]
+        let want_index = if index < count { index } else { count - 1 }
+        let target_key = target.header_keys[target.header_keys.len() - 1]
         let .Some(section_index) = find_array_table_section(
             doc, target.parent_address.view_of(), target_key, want_index,
         ) else {
-            fail EditError.Conflict { path: path.clone(), msg: "array index $index out of bounds (length $count)" }
+            fail .Conflict { path: path.clone(), msg: "array index $index out of bounds (length $count)" }
         }
         if index < count {
             doc.sections[section_index].start_offset
@@ -1012,11 +1015,14 @@ priv fn apply_insert_doc(
     // Flush pending batched splices first so array/section shifts, CRLF detection, and error
     // ordering stay identical to sequential single-op execution.
     if mode is .Batch { return .Fallback }
-    match value {
-        .Raw(raw_value) => apply_insert_value_doc(src, doc, path, position, raw_value, .Raw, spec)?,
-        .String(text_value) => apply_insert_value_doc(src, doc, path, position, text_value, .BasicString, spec)?,
-        .Table(body) => apply_insert_table_doc(src, doc, path, position, body, spec)?,
+    let (raw_text, as_string): (view str, bool) = match value {
+        .Raw(raw_value) => (raw_value, false),
+        .String(text_value) => (text_value, true),
+        .Table(body) => return apply_insert_table_doc(src, doc, path, position, body, spec)?,
     }
+    let segs = try { parse_segments_with(path, spec)? } catch { e => fail .Parse(e) }
+    let prepared = prepare_value_bytes(raw_text, as_string, spec)?
+    apply_insert_value_doc(src, doc, path, segs.view_of(), position, prepared.view_of())?
 }
 
 priv fn apply_del_doc(
@@ -1083,23 +1089,30 @@ priv fn apply_del_doc(
             break
         }
     }
-    let in_run: bool = false
-    let run_anchor: u64 = 0
+    let entry_count = dotted_del.len()
+    let entry_end: u64 = 0
+    let run_anchor: Option<u64> = .None
     for si in 1..nsec {
         if !section_under_target(doc, doc.sections[si].addr.view_of(), segs.view_of()) {
-            in_run = false
+            run_anchor = .None
             continue
         }
-        let run_start: u64 = if in_run { run_anchor } else { doc.sections[si].start_offset }
-        let tail: Option<DetachedTail> = section_detached_tail(doc.sections[si])
-        let position: SectionPosition = if si > last_surviving { .Trailing } else { .Interior }
-        dotted_del.push(section_delete_range(src, doc.sections[si], run_start, tail, position))
-        if tail is .Some(_) {
-            in_run = false
-        } else {
-            in_run = true
-            run_anchor = run_start
+        let run_start = run_anchor ?? doc.sections[si].start_offset
+        while entry_end < entry_count && dotted_del[entry_end].start < run_start {
+            entry_end += 1
         }
+        let tail = section_detached_tail(doc.sections[si])
+        let position: SectionPosition = if si > last_surviving { .Trailing } else { .Interior }
+        let range = section_delete_range(
+            src,
+            doc.sections[si],
+            run_start,
+            tail,
+            position,
+            dotted_del.view_of()[0..entry_end],
+        )
+        dotted_del.push(range)
+        run_anchor = if tail is .Some { .None } else { .Some(run_start) }
     }
 
     if dotted_del.len() > 0 {

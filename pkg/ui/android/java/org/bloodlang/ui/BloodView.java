@@ -398,6 +398,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     // a frame that includes the Tab installs the new Editable on this thread.
     private final ArrayDeque<KeyEvent> pendingKeys = new ArrayDeque<>();
     private boolean changingFocus;
+    private long lastNavigationKey;
 
     void tab(boolean reverse) {
         navigate(reverse ? 2 : 0, System.nanoTime());
@@ -410,6 +411,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void resumeKeys() {
+        lastNavigationKey = android.os.SystemClock.uptimeMillis();
         changingFocus = false;
         while (!changingFocus && !pendingKeys.isEmpty()) dispatchKeyEvent(pendingKeys.removeFirst());
     }
@@ -471,8 +473,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     @Override public boolean dispatchKeyEventPreIme(KeyEvent e) {
-        // Keep physical keys out of the old input connection while Tab changes fields.
-        if (changingFocus && e.getKeyCode() != KeyEvent.KEYCODE_BACK) {
+        // restartInput is asynchronous. Keep a rapid sequence of navigation
+        // keys and the following keystroke together in the new EditText.
+        boolean burst = editor.hasFocus() && e.getEventTime() - lastNavigationKey < ViewConfiguration.getDoubleTapTimeout();
+        if (burst && !e.isPrintingKey()) lastNavigationKey = e.getEventTime();
+        if (e.getKeyCode() == KeyEvent.KEYCODE_TAB ||
+                ((changingFocus || burst) && e.getKeyCode() != KeyEvent.KEYCODE_BACK)) {
             return dispatchKeyEvent(e);
         }
         return super.dispatchKeyEventPreIme(e);

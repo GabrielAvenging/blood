@@ -336,11 +336,13 @@ priv fn fs_refuse_symlink(path: str) needs { std.sys.Fs } fails { Error } {
 priv const READ_REGULAR_CHUNK: u64 = 65536u64
 priv const READ_REGULAR_HINT_CAP: u64 = 16_777_216u64
 
-/// An open regular file descriptor paired with its `stat_fd` byte length and optional identity.
+/// An open regular file descriptor paired with its `stat_fd` byte length, optional identity,
+/// and hard-link count (zero when unavailable or unlinked).
 priv struct OpenedRegular {
     priv fd: std.os.Fd,
     priv len: u64,
     priv file_id: Option<std.sys.FileId>,
+    priv nlink: u64,
 }
 
 /// Opens `path` read-only with `ReadNonBlockNoFollow` (never following a final symlink or blocking
@@ -359,16 +361,16 @@ priv fn fs_open_regular_read_opt(path: str) -> Option<OpenedRegular> needs { std
             _ => fail Error.Io
         }
     }
-    let checked: std.Result<(u64, Option<std.sys.FileId>), Error> = try {
+    let checked: std.Result<std.sys.Stat, Error> = try {
         let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
         match st.kind {
-            std.sys.FileKind.File => .Ok((st.len, st.file_id()))
+            .File => .Ok(st)
             std.sys.FileKind.Symlink => .Err(Error.Io)
             std.sys.FileKind.Dir | std.sys.FileKind.Other => .Err(Error.Corrupt)
         }
     } catch { _ => .Err(Error.Io) }
     match checked {
-        .Ok((len, file_id)) => Option<OpenedRegular>.Some { value: OpenedRegular { fd, len, file_id } }
+        .Ok(st) => .Some(OpenedRegular { fd, len: st.len, file_id: st.file_id(), nlink: st.nlink })
         .Err(error) => {
             let _ = (try std.sys.Fs.close(move fd)).ok()
             fail error
@@ -386,7 +388,7 @@ priv fn fs_read_regular_id_opt(path: str, max_bytes: u64) -> Option<(Vec<u8>, Op
         .Some(value) => value
         .None => return Option<(Vec<u8>, Option<std.sys.FileId>)>.None
     }
-    let OpenedRegular { fd, len, file_id } = move opened
+    let OpenedRegular { fd, len, file_id, .. } = move opened
     let limit: u64 = if max_bytes < std.sys.MAX_FILE_LEN { max_bytes } else { std.sys.MAX_FILE_LEN }
     if len > limit {
         let _ = (try std.sys.Fs.close(move fd)).ok()
@@ -445,38 +447,35 @@ priv fn fs_read_regular(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs
     bytes
 }
 
-/// Opens `path` read-write without following a final symlink (`ReadWriteNoFollow` when
-/// `must_exist` is `true`, so an unlink race fails without creating a stray file; otherwise
-/// `ReadWriteCreateNoFollow`) and verifies via `stat_fd` that the descriptor is a regular file.
-/// When `expected_id` is `Some` (or the pre-open `stat` found an existing regular file with an
-/// id), opens without `O_CREAT` and requires `stat_fd` to return the exact same `file_id`, failing
-/// closed with `Io` if absent, unlinked, or changed.
+/// Adopts only a singly linked regular file. Existing paths open without `O_CREAT` or following
+/// a final symlink; an absent path may only be created exclusively, never adopted after the probe.
+/// Rechecks the link count and any known `file_id` on the opened descriptor before mutation.
 priv fn fs_open_rw_nofollow(
     path: str, must_exist: bool, expected_id: Option<std.sys.FileId>,
 ) -> OpenedRegular needs { std.sys.Fs } fails { Error } {
     let before_id: Option<std.sys.FileId> = Option<std.sys.FileId>.None
+    let how: std.sys.OpenHow = .ReadWriteNoFollow
     let probed: std.Result<std.sys.Stat, std.sys.IoError> = try {
         .Ok(std.sys.Fs.stat(path)?)
     } catch { e => .Err(e) }
     match probed {
         .Ok(st) => match st.kind {
-            std.sys.FileKind.File => { before_id = st.file_id() }
+            .File => {
+                if st.nlink != 1 { fail .Io }
+                before_id = st.file_id()
+            }
             std.sys.FileKind.Symlink => fail Error.Io
             std.sys.FileKind.Dir | std.sys.FileKind.Other => fail Error.Corrupt
         }
         .Err(error) => {
             if !(error.kind is std.sys.IoKind.NotFound) { fail Error.Io }
-            if must_exist { fail Error.Io }
+            if must_exist || expected_id is .Some(_) { fail .Io }
+            how = .ReadWriteCreateNew
         }
     }
     let pin_id: Option<std.sys.FileId> = match expected_id {
         .Some(id) => Option<std.sys.FileId>.Some { value: id }
         .None => before_id
-    }
-    let how: std.sys.OpenHow = if must_exist || pin_id is .Some(_) {
-        std.sys.OpenHow.ReadWriteNoFollow
-    } else {
-        std.sys.OpenHow.ReadWriteCreateNoFollow
     }
     let fd: std.os.Fd = try {
         std.sys.Fs.open(path, how)?
@@ -484,15 +483,19 @@ priv fn fs_open_rw_nofollow(
         std.sys.IoError { kind: std.sys.IoKind.IsDir, .. } => fail Error.Corrupt
         _ => fail Error.Io
     }
-    let checked: std.Result<(u64, Option<std.sys.FileId>), Error> = try {
+    let checked: std.Result<std.sys.Stat, Error> = try {
         let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
         match st.kind {
-            std.sys.FileKind.File => {
-                let got_id: Option<std.sys.FileId> = st.file_id()
-                match (pin_id, got_id) {
-                    (.None, _) => .Ok((st.len, got_id))
-                    (.Some(a), .Some(b)) => if a == b { .Ok((st.len, got_id)) } else { .Err(Error.Io) }
-                    (.Some(_), .None) => .Err(Error.Io)
+            .File => {
+                if st.nlink != 1 {
+                    .Err(.Io)
+                } else {
+                    let got_id: Option<std.sys.FileId> = st.file_id()
+                    match (pin_id, got_id) {
+                        (.None, _) => .Ok(st)
+                        (.Some(a), .Some(b)) => if a == b { .Ok(st) } else { .Err(.Io) }
+                        (.Some(_), .None) => .Err(.Io)
+                    }
                 }
             }
             std.sys.FileKind.Symlink => .Err(Error.Io)
@@ -500,7 +503,7 @@ priv fn fs_open_rw_nofollow(
         }
     } catch { _ => .Err(Error.Io) }
     match checked {
-        .Ok((len, file_id)) => OpenedRegular { fd, len, file_id }
+        .Ok(st) => OpenedRegular { fd, len: st.len, file_id: st.file_id(), nlink: st.nlink }
         .Err(error) => {
             let _ = (try std.sys.Fs.close(move fd)).ok()
             fail error

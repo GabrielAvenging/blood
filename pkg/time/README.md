@@ -14,7 +14,7 @@ Pure-Blood RFC 8536 / RFC 9636 TZif (v1–v4) reader, POSIX TZ footer evaluator,
   - `TimeZone.version()`, `TimeZone.transition_count()`, `TimeZone.footer()` — metadata accessors
 - `load.blood` — `DEFAULT_ZONEINFO_DIR`, `is_valid_zone_name`, `load_from_dir`, `load_system`
   - Validates zone names against path traversal (non-empty, `<= 255` bytes, printable ASCII, no leading/trailing `/`, no empty/`./..` segment, no `\` or `:`)
-  - Reads through `std.sys.Fs.read_regular_bounded_nofollow` capped at `MAX_TZIF_BYTES` (1 MiB); final-component symlinks (such as alias links in some system `zoneinfo` trees) are refused
+  - `load_from_dir` reads through `std.sys.Fs.read_regular_bounded_nofollow` capped at `MAX_TZIF_BYTES` (1 MiB) and refuses final-component symlinks; `load_system` resolves symlinks via `std.sys.Fs.resolve`, requires the final resolved target to lie strictly inside the canonical `DEFAULT_ZONEINFO_DIR` (failing `IoKind.Denied` otherwise, while propagating earlier resolution errors such as `ELOOP`), and reads the resolved file with `read_regular_bounded_nofollow`
 
 ## Tests
 

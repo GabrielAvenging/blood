@@ -127,8 +127,9 @@ and body. Only the selected example should appear. With reduced motion,
 code fades in place and the benchmark chart shows the final values.
 
 `timings.ts` pins the `anomalyco/blood-benchmarks` receipts by commit and
-SHA-256, checks parity, lock, hardware, run-count, and both time and CPU-cycle
-verdicts, caches them outside the served directory, and writes `results.json`.
+SHA-256, checks parity, lock, hardware, run count (`>= 10`), interleaved order
+(`ABBA`/`random`), `0 < max_load <= 0.5`, and both time and CPU-cycle verdicts,
+caches them outside the served directory, and writes `results.json`.
 A receipt whose command repeats the work has a pass pattern, and its median
 wall time is divided by that count. The `size` tab
 reads gzipped module byte counts from `wasm-sizes.json`. Check workload, flags,
@@ -138,4 +139,4 @@ The chart reserves space for the tallest result. Keep the same WebGL program
 and section height across benchmark tabs. The song uses all six stems.
 Before publication, remove the `noindex,nofollow` meta tag from `index.html`
 and check the installer, skill and benchmark links from a signed-out browser.
-The receipts are private.
+The pinned receipts live in the public `anomalyco/blood-benchmarks` repository.

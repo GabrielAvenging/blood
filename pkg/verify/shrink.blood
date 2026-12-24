@@ -47,6 +47,13 @@ priv enum ShrinkPlan { Frames, Tapes }
 @derive(Copy)
 priv enum ShrinkPhase { Seed, TrimHeader, Spans, Ddmin, Zero, Halve, Swap, Scan, Reframe, Done }
 
+/// Candidate metadata held between `ShrinkCursor.next_candidate` and `record_tape`/`record_reject`
+/// so handed-out tapes start with empty `spans` while unexecuted candidates keep remapped spans.
+priv struct PendingOffer {
+    priv draws_len: u64,
+    priv spans: Vec<std.tape.Span>,
+}
+
 /// One closure-free, pull-based shrink of a failing `std.Tape`: `next_candidate` hands out a
 /// strictly simpler tape, the caller replays it, and calls `record_tape` when it still fails or
 /// `record_reject` otherwise.
@@ -60,7 +67,7 @@ pub struct ShrinkCursor {
     priv steps: u64,
     priv accepted: u64,
     priv stopped: bool,
-    priv pending: bool,
+    priv pending: Option<PendingOffer>,
     priv moved: bool,
     priv framed: bool,
     priv i: u64,
@@ -116,7 +123,7 @@ priv fn ShrinkCursor.plan_of(plan: ShrinkPlan, move failing_tape: std.Tape, max_
         steps: 0,
         accepted: 0,
         stopped: false,
-        pending: false,
+        pending: .None,
         moved: false,
         framed: false,
         i: 0,
@@ -157,14 +164,11 @@ priv fn ShrinkCursor.at_seed(c: ShrinkCursor) -> bool {
 }
 
 /// The next candidate, or `None` at the fixpoint or when the replay budget is spent. Every
-/// candidate is a strict replay tape carrying candidate `spans` and bounded by
-/// `max(1, best().draws.len())`. Drivers that execute the candidate against a fresh tape should
-/// construct it via `std.Tape.replaying_strict(cand.draws)` followed by
-/// `set_draw_limit(max(1, best().draws.len()))` (so fresh `mark()` calls never append onto
-/// inherited candidate `spans` and the draw ceiling is kept) and
-/// record the consumed prefix via `t.used_draws()`; if replaying the
-/// handed tape directly, clear `spans` first if calling `mark()`, then report the result with
-/// `record_tape` or `record_reject`.
+/// candidate is a strict replay tape starting with empty `spans` and bounded by
+/// `max(1, best().draws.len())`, so callers may replay the handed tape directly (including calling
+/// `mark()`) without clearing `spans` first. Drivers that rebuild a fresh tape from `t.used_draws()`
+/// should set `at = draws.len()` so an executed replay that marks zero spans is not treated as
+/// unexecuted. Report the result with `record_tape` or `record_reject`.
 ///
 /// The opening `Seed` replay is the one candidate that is not strictly smaller: it hands the
 /// failing tape back exactly once so the driver's replay reports the run's marked spans, and it is
@@ -400,35 +404,49 @@ pub fn ShrinkCursor.next_candidate(mut c: ShrinkCursor) -> Option<std.Tape> {
 
 /// Rejects the candidate just handed out and advances the pass cursor past it.
 pub fn ShrinkCursor.record_reject(mut c: ShrinkCursor) {
-    if !c.pending { return }
-    c.pending = false
+    if std.mem.replace<Option<PendingOffer>>(mut c.pending, .None) is .None { return }
     ShrinkCursor.reject(mut c)
 }
 
+/// Refunds an offered candidate that the driver declined to start because an external budget was
+/// already spent, without calling `reject` or counting the unexecuted offer in `stats().steps`.
+priv fn ShrinkCursor.cancel_pending(mut c: ShrinkCursor) {
+    if std.mem.replace<Option<PendingOffer>>(mut c.pending, .None) is .None { return }
+    if c.steps > 0 { c.steps = c.steps - 1 }
+    c.left = c.left + 1
+    c.phase = .Done
+    ShrinkCursor.trim_tail(mut c)
+}
+
 /// Adopts the tape a driver actually replayed when it still failed, refreshing the cursor's marked
-/// spans from that run (never from a stale candidate or a pre-filled span list). This is the one
-/// path the seed capture and all drivers use, so `next_candidate`'s contract holds even though
-/// the opening seed replay is an equal tape. Rejects tapes with `rejected`,
-/// `draw_limit_triggered`, or drift (`bad is .Some`). On flat (non-framed) cursors, if the caller
-/// replayed the tape directly and stopped early (`t.at > 0 && t.at < t.draws.len()`), any unread
-/// suffix (and spans reaching past it) is trimmed before ShortLex comparison so `best().draws`
-/// remains strictly replayable; unexecuted tapes (`t.at == 0`, such as fresh `used_draws()` tapes
-/// or raw candidate predicates) keep their draws verbatim. Returns whether the tape was kept.
+/// spans from that run. This is the one path the seed capture and all drivers use, so
+/// `next_candidate`'s contract holds even though the opening seed replay is an equal tape. Rejects
+/// tapes with `rejected`, `draw_limit_triggered`, or drift (`bad is .Some`). On flat (non-framed)
+/// cursors, if the caller replayed the tape directly and stopped early
+/// (`t.at > 0 && t.at < t.draws.len()`), any unread suffix (and spans reaching past it) is trimmed
+/// before ShortLex comparison so `best().draws` remains strictly replayable. Unexecuted candidates
+/// (`t.at == 0`, empty `spans`, and `t.draws.len()` matching the offered candidate) keep their
+/// draws verbatim and inherit the cursor's remapped spans for that offer. Returns whether the tape
+/// was kept.
 pub fn ShrinkCursor.record_tape(mut c: ShrinkCursor, move t: std.Tape) -> bool {
-    if !c.pending { return false }
     ShrinkCursor.adopt(mut c, t)
 }
 
 /// Keeps the tape a driver actually replayed. The driver passes the run's own tape, so its marked
-/// spans and read-trimmed draws (never a stale candidate) become the next pass's baseline. Both the
-/// opening `Seed` and the closing `Reframe` accept an equal `draws` sequence as a refresh without
-/// counting it as an accepted shrink. Returns whether the tape was kept.
+/// spans and read-trimmed draws become the next pass's baseline; unexecuted candidates with empty
+/// `spans` and matching length restore the pending offer's remapped spans. Both the opening `Seed`
+/// and the closing `Reframe` accept an equal `draws` sequence as a refresh without counting it as
+/// an accepted shrink. Returns whether the tape was kept.
 priv fn ShrinkCursor.adopt(mut c: ShrinkCursor, move t: std.Tape) -> bool {
-    if !c.pending { return false }
-    c.pending = false
+    let .Some(offer) = std.mem.replace<Option<PendingOffer>>(mut c.pending, .None) else {
+        return false
+    }
     if t.rejected || t.draw_limit_triggered || !(t.bad is .None) {
         ShrinkCursor.reject(mut c)
         return false
+    }
+    if t.at == 0 && t.spans.is_empty() && t.draws.len() == offer.draws_len {
+        t.spans = move offer.spans
     }
     if !(c.plan is ShrinkPlan.Frames) && t.at > 0u64 && t.at < t.draws.len() {
         t.draws.truncate(t.at)
@@ -475,10 +493,10 @@ priv fn ShrinkCursor.offer(mut c: ShrinkCursor, move draws: Vec<u64>, move spans
         ShrinkCursor.trim_tail(mut c)
         return .None
     }
+    let draws_len = draws.len()
     let t: std.Tape = strict_replay_bounded(draws, c.best.draws.len())
-    t.spans = spans
-    c.pending = true
-    Option.Some { value: t }
+    c.pending = .Some(PendingOffer { draws_len, spans })
+    return .Some(t)
 }
 
 /// Moves the pass cursor past a refused candidate, following that pass's own rule.
@@ -559,21 +577,20 @@ priv fn ShrinkCursor.span_ok(c: ShrinkCursor, sp: std.tape.Span) -> bool {
 }
 
 /// Number of leading draws a framed run read or framed, covering zero-frame initial-state failures
-/// via `at` while preserving `last.end` when a framed judge reported a larger span end.
+/// via `at` while preserving the largest framed span end when a framed judge reported unsorted spans.
 priv fn frames_keep_end(at: u64, spans: Vec<std.tape.Span>) -> u64 {
     let keep: u64 = at
-    if spans.len() > 0 {
-        let last: std.tape.Span = spans[spans.len() - 1]
-        if last.start >= 1 && last.end >= last.start && last.end > keep {
-            keep = last.end
+    for sp in spans {
+        if sp.start >= 1 && sp.end >= sp.start && sp.end > keep {
+            keep = sp.end
         }
     }
     keep
 }
 
 /// The model runner trims the unread tail on completion or exhaustion: every draw up to `at` (and
-/// `last.end` when framed) is kept, including zero-frame failures, while an unexecuted `budget == 0`
-/// seed (`at == 0`) is left untouched.
+/// the largest framed span end when framed) is kept, including zero-frame failures, while an
+/// unexecuted `budget == 0` seed (`at == 0`) is left untouched.
 priv fn ShrinkCursor.trim_tail(mut c: ShrinkCursor) {
     if !(c.plan is ShrinkPlan.Frames) { return }
     let keep: u64 = frames_keep_end(c.best.at, c.best.spans)
@@ -761,6 +778,10 @@ priv struct ShrinkHit {
 priv enum JudgeStep {
     Skip,
     Hit(ShrinkHit),
+    /// External budget was already spent before starting the offered replay; refund the offer.
+    StopBeforeReplay,
+    /// External budget ran out during the replay; keep the started replay charged.
+    Stop,
     TapeError,
 }
 
@@ -809,10 +830,11 @@ priv fn shrink_fixpoint(
     let detail: str = ""
     let has_hit: bool = false
     let tape_error: bool = false
+    let budget_stopped: bool = false
     let secondary: Vec<FailureId> = []
     let seed_max_planned: u64 = 0u64
     loop {
-        if tape_error { break }
+        if tape_error || budget_stopped { break }
         let .Some(candidate) = ShrinkCursor.next_candidate(mut c) else { break }
         let draws = candidate.draws
         let at_seed: bool = ShrinkCursor.at_seed(c)
@@ -820,15 +842,26 @@ priv fn shrink_fixpoint(
         let draw_limit: u64 = c.best.draws.len()
         let max_planned: u64 = if at_seed || at_reframe { 0u64 } else { seed_max_planned }
         loop (fixes: u64 = 0, extended: bool = false) {
-            let got: JudgeStep = JudgeStep.Skip
+            let got: JudgeStep = .Skip
             replay(draws, draw_limit, max_planned, mut got)
             let run: ShrinkHit = match move got {
-                JudgeStep.Hit(r) => r,
-                JudgeStep.Skip => {
+                .Hit(r) => r,
+                .Skip => {
                     ShrinkCursor.record_reject(mut c)
                     break
                 },
-                JudgeStep.TapeError => {
+                .StopBeforeReplay => {
+                    budget_stopped = true
+                    ShrinkCursor.cancel_pending(mut c)
+                    break
+                },
+                .Stop => {
+                    budget_stopped = true
+                    ShrinkCursor.record_reject(mut c)
+                    ShrinkCursor.trim_tail(mut c)
+                    break
+                },
+                .TapeError => {
                     tape_error = true
                     ShrinkCursor.record_reject(mut c)
                     break
@@ -888,7 +921,7 @@ priv fn shrink_fixpoint(
     let stats = ShrinkCursor.stats(c)
     let internal_error: Option<str> = if tape_error { Option.Some(TAPE_MISSING_DETAIL.clone()) } else { Option.None }
     ShrinkOut {
-        shrunk: Shrunk { draws: cursor_best_draws(c), frames, replays: stats.steps, stopped: stats.exhausted || tape_error, secondary, internal_error },
+        shrunk: Shrunk { draws: cursor_best_draws(c), frames, replays: stats.steps, stopped: stats.exhausted || tape_error || budget_stopped, secondary, internal_error },
         steps,
         detail,
         has_hit,
@@ -924,7 +957,7 @@ priv fn strict_replay_drift(t: std.Tape, limit: u64) -> Option<str> {
     }
 }
 
-priv fn judge_hit<J: Judge>(judge: J, suite: str, max_steps: u64, max_draws: u64, max_planned: u64, draws: Vec<u64>) -> JudgeStep {
+priv fn begin_judge_trial(draws: Vec<u64>, max_steps: u64, max_draws: u64, max_planned: u64) -> Option<Trial> {
     let tr: Trial = trial_replaying_strict(draws, max_steps)
     trial_set_draw_limit(mut tr, strict_draw_ceiling(max_draws))
     // Never mutate `tr.planned`: doing so can trigger a synthetic failure (e.g. `tr.planned == 3`)
@@ -932,9 +965,12 @@ priv fn judge_hit<J: Judge>(judge: J, suite: str, max_steps: u64, max_draws: u64
     // unmodified `tr.planned` exceeds `max_planned` so custom judges looping `0..tr.planned()`
     // without calling `tr.draw_limit_hit()` cannot spin or OOM.
     if max_planned > 0u64 && tr.planned > max_planned {
-        return JudgeStep.Skip
+        return .None
     }
-    let chk: Check = Judge.run(judge, mut tr)
+    return .Some(tr)
+}
+
+priv fn finish_judge_trial(mut tr: Trial, suite: str, max_draws: u64, move chk: Check) -> JudgeStep {
     let limit_hit: bool = tr.draw_limit_triggered
     match trial_finish(mut tr, suite, chk) {
         TrialOutcome.TapeError => JudgeStep.TapeError,
@@ -953,9 +989,21 @@ priv fn judge_hit<J: Judge>(judge: J, suite: str, max_steps: u64, max_draws: u64
     }
 }
 
+priv fn judge_hit<J: Judge>(judge: J, suite: str, max_steps: u64, max_draws: u64, max_planned: u64, draws: Vec<u64>) -> JudgeStep {
+    let .Some(tr) = begin_judge_trial(draws, max_steps, max_draws, max_planned) else {
+        return .Skip
+    }
+    let chk: Check = Judge.run(judge, mut tr)
+    finish_judge_trial(mut tr, suite, max_draws, move chk)
+}
+
+priv fn framed_shrink_cursor(move draws: Vec<u64>, budget: u64, max_steps: u64) -> ShrinkCursor {
+    ShrinkCursor.for_frames(std.Tape.replaying_strict(draws), budget, max_steps)
+}
+
 priv fn shrink_inner<J: Judge>(judge: J, lock: FailureId, max_steps: u64, budget: u64, move draws: Vec<u64>) -> ShrinkOut {
     let suite: str = lock.suite_name() ?? ""
-    let c = ShrinkCursor.for_frames(std.Tape.replaying_strict(draws), budget, max_steps)
+    let c = framed_shrink_cursor(move draws, budget, max_steps)
     shrink_fixpoint(c, lock, |xs: Vec<u64>, max_draws: u64, max_planned: u64, mut out: JudgeStep| {
         out = judge_hit<J>(judge, suite, max_steps, max_draws, max_planned, xs)
     })

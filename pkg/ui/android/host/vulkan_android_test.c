@@ -162,7 +162,9 @@ static jint g_created_paint_flags = 0;
 static jint g_bounds_left = 0;
 static jint g_bounds_right_overhang = 0;
 static int g_last_ink_x = -1;
+static jint g_ink_rgb = 0xffffff;
 static int g_live_objects = 0;
+static int g_width_calls = 0;
 
 static FakeObject *fake_new(FakeKind kind) {
     FakeObject *o = (FakeObject *)calloc(1u, sizeof(*o));
@@ -404,7 +406,7 @@ static void fake_draw_text(FakeObject *canvas, jstring string, float x, FakeObje
     for (jint y = 0; y < bitmap->as.bitmap.height; ++y) {
         for (int px = clipped_x0; px < clipped_x1; ++px) {
             jint alpha = px == x1 - 1 ? 0x20000000 : 0x40000000;
-            bitmap->as.bitmap.pixels[(size_t)y * (size_t)bitmap->as.bitmap.width + (size_t)px] = alpha;
+            bitmap->as.bitmap.pixels[(size_t)y * (size_t)bitmap->as.bitmap.width + (size_t)px] = alpha | g_ink_rgb;
         }
     }
 }
@@ -461,6 +463,7 @@ static jfloat fake_CallFloatMethod(JNIEnv *env, jobject obj, jmethodID mid, ...)
     jfloat result = 0.0f;
     if ((FakeMethod)(uintptr_t)mid == FM_PAINT_MEASURE_TEXT) {
         FakeObject *string = va_arg(ap, FakeObject *);
+        g_width_calls++;
         result = fake_measure(obj, string);
     } else if ((FakeMethod)(uintptr_t)mid == FM_PAINT_GET_FONT_METRICS) {
         FakeObject *metrics = va_arg(ap, FakeObject *);
@@ -580,10 +583,26 @@ static int run_android_text_tests(void) {
     float old_measure = blood_android_text_measure(text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u);
     BloodAndroidTextBitmap old_bmp;
     CHECK(blood_android_text_rasterize(
-        text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, 2.625f, &old_bmp));
+        text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, 2.625f, UINT32_MAX, &old_bmp));
     CHECK(old_bmp.advance_dp * 2.625f > old_measure * 2.625f + 1.0f);
     blood_android_text_free_bitmap(&old_bmp);
-    g_fake_paint->as.paint.flags |= BLOOD_PAINT_LINEAR_TEXT_FLAG;
+    /* Discard measurements made with deliberately different Paint flags. */
+    blood_android_text_destroy(text);
+    text = blood_android_text_create(&g_fake_vm);
+    CHECK(text != NULL);
+    CHECK((g_fake_paint->as.paint.flags & BLOOD_PAINT_LINEAR_TEXT_FLAG) != 0);
+
+    // A second frame reuses the quantized width. Changing the face, size,
+    // or even one byte must go back to Paint.
+    int calls = g_width_calls;
+    const uint8_t word[] = "one";
+    CHECK(blood_android_text_measure(text, word, 3, 14, 0, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, word, 3, 14.01f, 0, NULL, 0) > 0);
+    CHECK(g_width_calls == calls + 1);
+    CHECK(blood_android_text_measure(text, word, 3, 14, 1, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, word, 3, 15, 1, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, (const uint8_t *)"ony", 3, 15, 1, NULL, 0) > 0);
+    CHECK(g_width_calls == calls + 4);
 
     const float scales[] = { 1.0f, 2.0f, 2.625f, 2.75f, 3.0f };
     for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
@@ -591,7 +610,8 @@ static int run_android_text_tests(void) {
         float measured = blood_android_text_measure(text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u);
         BloodAndroidTextBitmap bmp;
         CHECK(blood_android_text_rasterize(
-            text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, scale, &bmp));
+            text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, scale, UINT32_MAX, &bmp));
+        CHECK(bmp.alpha && !bmp.argb);
         CHECK(nearf(measured, bmp.advance_dp));
         CHECK(g_last_ink_x >= 0 && (uint32_t)g_last_ink_x < bmp.width);
         // A TextRun using the measured advance as its tight right clip contains all ink.
@@ -601,13 +621,22 @@ static int run_android_text_tests(void) {
         blood_android_text_free_bitmap(&bmp);
     }
 
+    g_ink_rgb = 0xffb520;
+    BloodAndroidTextBitmap emoji;
+    CHECK(blood_android_text_rasterize(
+        text, (const uint8_t *)"😀", 4u, 19.5f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &emoji));
+    CHECK(emoji.argb && !emoji.alpha);
+    CHECK(emoji.argb[(size_t)(emoji.height / 2u) * emoji.width] == 0x40ffb520u);
+    blood_android_text_free_bitmap(&emoji);
+    g_ink_rgb = 0xffffff;
+
     // Italic-style negative left and positive right bearings must not trim either edge.
     g_bounds_left = -1;
     g_bounds_right_overhang = 2;
     float measured = blood_android_text_measure(text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u);
     BloodAndroidTextBitmap overhang;
     CHECK(blood_android_text_rasterize(
-        text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, 2.625f, &overhang));
+        text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, 2.625f, UINT32_MAX, &overhang));
     CHECK(nearf(measured, overhang.advance_dp));
     CHECK(overhang.offset_x == -1);
     CHECK((uint32_t)g_last_ink_x == overhang.width - 1u);
@@ -640,7 +669,7 @@ static int run_android_text_tests(void) {
     CHECK(blood_android_text_font_metrics(text, 14, 16, metrics));
     CHECK(applied == loaded);
     applied = NULL;
-    CHECK(blood_android_text_rasterize(text, sample, sizeof sample - 1, 14, 16, NULL, 0, 1, &overhang));
+    CHECK(blood_android_text_rasterize(text, sample, sizeof sample - 1, 14, 16, NULL, 0, 1, UINT32_MAX, &overhang));
     CHECK(applied == loaded);
     blood_android_text_free_bitmap(&overhang);
     blood_android_text_destroy(text);
@@ -773,6 +802,9 @@ static bool g_shape_ok = true;
 static uint32_t g_shape_base = 0u;
 static uint32_t g_shape_ov = 0u;
 static bool g_shape_emit = false;
+static BloodAndroidTextAtlas g_color;
+static bool g_color_enabled, g_color_dirty;
+static uint8_t g_color_pixels[256u * 256u * 4u];
 static int g_shape_calls = 0;
 static const TextRun *g_shape_runs = NULL;
 static uint32_t g_shape_run_count = 0u;
@@ -882,8 +914,8 @@ bool blood_android_text_font_metrics(
 bool blood_android_text_rasterize(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len, float scale,
-    BloodAndroidTextBitmap *out) {
-    (void)family; (void)family_len;
+    uint32_t ink, BloodAndroidTextBitmap *out) {
+    (void)ink; (void)family; (void)family_len;
     g_rasterize_calls++;
     g_rasterize_t = t;
     g_rasterize_text = text;
@@ -906,6 +938,7 @@ bool blood_android_text_rasterize(
 void blood_android_text_free_bitmap(BloodAndroidTextBitmap *bmp) {
     if (bmp == NULL) return;
     free(bmp->alpha);
+    free(bmp->argb);
     memset(bmp, 0, sizeof(*bmp));
 }
 
@@ -984,6 +1017,7 @@ bool blood_android_text_atlas_shape(
         out[1].clip_radii[2] = 4.0f; out[1].clip_radii[3] = 5.0f;
         out[1].fade_y = 19.5f;
         out[1].fade_clip_y[0] = 20.5f; out[1].fade_clip_y[1] = 21.5f;
+        out[1].colored = g_color_enabled;
         out[1].overlay = 1u; out[1].band = 5u;
     }
     if (out_base_count != NULL) *out_base_count = g_shape_base;
@@ -991,9 +1025,21 @@ bool blood_android_text_atlas_shape(
     return true;
 }
 
+BloodAndroidTextAtlas *blood_android_text_atlas_color(BloodAndroidTextAtlas *a, uint32_t *height) {
+    (void)a;
+    *height = g_color_enabled ? 256u : 0u;
+    return g_color_enabled ? &g_color : NULL;
+}
+
 bool blood_android_text_atlas_take_dirty(
     BloodAndroidTextAtlas *a, uint32_t *out_y0, uint32_t *out_y1) {
-    (void)a;
+    if (a == &g_color) {
+        if (!g_color_dirty) return false;
+        *out_y0 = 0;
+        *out_y1 = 256;
+        g_color_dirty = false;
+        return true;
+    }
     g_take_dirty_calls++;
     if (!g_dirty_enabled) return false;
     if (out_y0 != NULL) *out_y0 = g_dirty_y0;
@@ -1006,7 +1052,7 @@ const uint8_t *blood_android_text_atlas_pixels(
     const BloodAndroidTextAtlas *a, uint32_t *out_dim) {
     (void)a;
     if (out_dim != NULL) *out_dim = 256u;
-    return g_pixels_return;
+    return a == &g_color ? g_color_pixels : g_pixels_return;
 }
 
 uint64_t blood_android_text_atlas_generation(const BloodAndroidTextAtlas *a) {
@@ -1427,7 +1473,7 @@ static int run_text_tests(void) {
     memset(&bmp, 0, sizeof(bmp));
     const uint8_t sample_text[2] = { 'h', 'i' };
     CHECK(g_atlas_create_src.rasterize(
-        g_atlas_create_src.ctx, sample_text, 2u, 14.0f, 2u, 1.25f, &bmp) == true);
+        g_atlas_create_src.ctx, sample_text, 2u, 14.0f, 2u, 1.25f, UINT32_MAX, &bmp) == true);
     CHECK(g_rasterize_calls == 1);
     CHECK(g_rasterize_t == fake_text);
     CHECK(g_rasterize_text == sample_text && g_rasterize_len == 2u);
@@ -1627,8 +1673,8 @@ static int run_text_tests(void) {
     CHECK(g_take_dirty_calls == dirty_before);
 
     // 8. Non-empty quads with uninitialized atlas and no pending rows fails.
-    CHECK(vt->atlas_initialized == false);
-    CHECK(vt->pending_y0 == vt->dim && vt->pending_y1 == 0u);
+    CHECK(vt->mask.atlas_initialized == false);
+    CHECK(vt->mask.pending_y0 == vt->dim && vt->mask.pending_y1 == 0u);
     g_shape_base = 1u;
     g_shape_ov = 0u;
     g_dirty_enabled = false;
@@ -1638,8 +1684,8 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_is_zero(&prep));
     CHECK(g_take_dirty_calls == dirty_before + 1);
-    CHECK(vt->atlas_initialized == false);
-    CHECK(vt->pending_y0 == vt->dim && vt->pending_y1 == 0u);
+    CHECK(vt->mask.atlas_initialized == false);
+    CHECK(vt->mask.pending_y0 == vt->dim && vt->mask.pending_y1 == 0u);
 
     // 9. Dirty-row clamp and retention across each failure path.
     g_shape_base = 1u;
@@ -1653,8 +1699,8 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_is_zero(&prep));
     CHECK(g_dirty_enabled == false);
-    CHECK(vt->pending_y0 == 10u && vt->pending_y1 == 256u);
-    CHECK(vt->atlas_initialized == false);
+    CHECK(vt->mask.pending_y0 == 10u && vt->mask.pending_y1 == 256u);
+    CHECK(vt->mask.atlas_initialized == false);
 
     g_pixels_return = g_pixels_data;
     g_create_buffer_rc = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1663,8 +1709,8 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_is_zero(&prep));
     CHECK(g_dirty_enabled == false);
-    CHECK(vt->pending_y0 == 10u && vt->pending_y1 == 256u);
-    CHECK(vt->frames[0].staging.buf == VK_NULL_HANDLE);
+    CHECK(vt->mask.pending_y0 == 10u && vt->mask.pending_y1 == 256u);
+    CHECK(vt->mask.staging[0].buf == VK_NULL_HANDLE);
     g_create_buffer_rc = VK_SUCCESS;
 
     g_alloc_rc = VK_ERROR_DEVICE_LOST;
@@ -1673,8 +1719,8 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_only_device_lost(&prep));
     CHECK(g_dirty_enabled == false);
-    CHECK(vt->pending_y0 == 10u && vt->pending_y1 == 256u);
-    CHECK(vt->frames[0].staging.buf == VK_NULL_HANDLE);
+    CHECK(vt->mask.pending_y0 == 10u && vt->mask.pending_y1 == 256u);
+    CHECK(vt->mask.staging[0].buf == VK_NULL_HANDLE);
     g_alloc_rc = VK_SUCCESS;
 
     int buf_calls_before = g_create_buffer_calls;
@@ -1685,10 +1731,10 @@ static int run_text_tests(void) {
     CHECK(prep_is_zero(&prep));
     CHECK(g_dirty_enabled == false);
     CHECK(g_create_buffer_calls == buf_calls_before + 2);
-    CHECK(vt->frames[0].staging.buf != VK_NULL_HANDLE);
-    CHECK(vt->frames[0].staging.mapped != NULL);
+    CHECK(vt->mask.staging[0].buf != VK_NULL_HANDLE);
+    CHECK(vt->mask.staging[0].mapped != NULL);
     CHECK(vt->frames[0].vb.buf == VK_NULL_HANDLE);
-    CHECK(vt->pending_y0 == 10u && vt->pending_y1 == 256u);
+    CHECK(vt->mask.pending_y0 == 10u && vt->mask.pending_y1 == 256u);
     g_create_buffer_fail_at = 0;
 
     g_map_rc = VK_ERROR_DEVICE_LOST;
@@ -1697,10 +1743,10 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_only_device_lost(&prep));
     CHECK(g_dirty_enabled == false);
-    CHECK(vt->frames[0].staging.buf != VK_NULL_HANDLE);
+    CHECK(vt->mask.staging[0].buf != VK_NULL_HANDLE);
     CHECK(vt->frames[0].vb.buf == VK_NULL_HANDLE);
-    CHECK(vt->pending_y0 == 10u && vt->pending_y1 == 256u);
-    CHECK(vt->atlas_initialized == false);
+    CHECK(vt->mask.pending_y0 == 10u && vt->mask.pending_y1 == 256u);
+    CHECK(vt->mask.atlas_initialized == false);
     g_map_rc = VK_SUCCESS;
     blood_vk_text_destroy(vt, true);
     CHECK(g_live_host_allocs == 0);
@@ -1714,8 +1760,8 @@ static int run_text_tests(void) {
     CHECK(g_text_create_calls == 4);
     CHECK(vtup != NULL && dl_up == false);
     CHECK(vtup->dim == 256u);
-    CHECK(vtup->pending_y0 == 256u && vtup->pending_y1 == 0u);
-    CHECK(vtup->atlas_initialized == false);
+    CHECK(vtup->mask.pending_y0 == 256u && vtup->mask.pending_y1 == 0u);
+    CHECK(vtup->mask.atlas_initialized == false);
 
     g_shape_ok = true;
     g_shape_base = 1u;
@@ -1735,11 +1781,11 @@ static int run_text_tests(void) {
     CHECK(prep.band_counts[3] == 1u);
     CHECK(prep.band_counts[256u + 5u] == 1u);
     CHECK(prep.device_lost == false);
-    CHECK(vtup->frames[0].staging.mapped != NULL);
+    CHECK(vtup->mask.staging[0].mapped != NULL);
     CHECK(vtup->frames[0].vb.mapped != NULL);
-    CHECK(memcmp(vtup->frames[0].staging.mapped,
+    CHECK(memcmp(vtup->mask.staging[0].mapped,
                  g_pixels_data + 4u * 256u, 4u * 256u) == 0);
-    CHECK(((uint8_t *)vtup->frames[0].staging.mapped)[4u * 256u] == 0xCCu);
+    CHECK(((uint8_t *)vtup->mask.staging[0].mapped)[4u * 256u] == 0xCCu);
     const VkTextQuadGpu *gpu = (const VkTextQuadGpu *)vtup->frames[0].vb.mapped;
     const float exp_rect0[4] = { 1.0f, 2.0f, 30.0f, 40.0f };
     const float exp_uv0[4] = { 0.125f, 0.25f, 0.375f, 0.5f };
@@ -1765,13 +1811,13 @@ static int run_text_tests(void) {
     CHECK(f4_eq(gpu[1].clip_radii, exp_rad1));
     CHECK(gpu[1].fade[0] == 19.5f && gpu[1].fade[1] == 20.5f);
     CHECK(gpu[1].fade[2] == 21.5f && gpu[1].pad == 0.0f);
-    CHECK(vtup->atlas_initialized == false);
-    CHECK(vtup->pending_y0 == 4u && vtup->pending_y1 == 8u);
+    CHECK(vtup->mask.atlas_initialized == false);
+    CHECK(vtup->mask.pending_y0 == 4u && vtup->mask.pending_y1 == 8u);
 
     // 11. Pending rows union before commit (asymmetric spans); record_upload keeps UNDEFINED.
     blood_vk_text_commit_submit(vtup, false);
-    CHECK(vtup->atlas_initialized == false);
-    CHECK(vtup->pending_y0 == 4u && vtup->pending_y1 == 8u);
+    CHECK(vtup->mask.atlas_initialized == false);
+    CHECK(vtup->mask.pending_y0 == 4u && vtup->mask.pending_y1 == 8u);
     g_shape_base = 1u;
     g_shape_ov = 1u;
     g_shape_emit = true;
@@ -1785,11 +1831,11 @@ static int run_text_tests(void) {
     CHECK(prep.has_upload == true);
     CHECK(prep.upload_y0 == 2u && prep.upload_y1 == 8u);
     CHECK(prep.total_quads == 2u);
-    CHECK(vtup->atlas_initialized == false);
-    CHECK(vtup->pending_y0 == 2u && vtup->pending_y1 == 8u);
-    CHECK(memcmp(vtup->frames[0].staging.mapped,
+    CHECK(vtup->mask.atlas_initialized == false);
+    CHECK(vtup->mask.pending_y0 == 2u && vtup->mask.pending_y1 == 8u);
+    CHECK(memcmp(vtup->mask.staging[0].mapped,
                  g_pixels_data + 2u * 256u, 6u * 256u) == 0);
-    CHECK(((uint8_t *)vtup->frames[0].staging.mapped)[6u * 256u] == 0xCCu);
+    CHECK(((uint8_t *)vtup->mask.staging[0].mapped)[6u * 256u] == 0xCCu);
 
     g_dirty_enabled = true;
     g_dirty_y0 = 6u;
@@ -1801,11 +1847,11 @@ static int run_text_tests(void) {
     CHECK(prep.has_upload == true);
     CHECK(prep.upload_y0 == 2u && prep.upload_y1 == 12u);
     CHECK(prep.total_quads == 2u);
-    CHECK(vtup->atlas_initialized == false);
-    CHECK(vtup->pending_y0 == 2u && vtup->pending_y1 == 12u);
-    CHECK(memcmp(vtup->frames[0].staging.mapped,
+    CHECK(vtup->mask.atlas_initialized == false);
+    CHECK(vtup->mask.pending_y0 == 2u && vtup->mask.pending_y1 == 12u);
+    CHECK(memcmp(vtup->mask.staging[0].mapped,
                  g_pixels_data + 2u * 256u, 10u * 256u) == 0);
-    CHECK(((uint8_t *)vtup->frames[0].staging.mapped)[10u * 256u] == 0xCCu);
+    CHECK(((uint8_t *)vtup->mask.staging[0].mapped)[10u * 256u] == 0xCCu);
 
     VkCommandBuffer cmd = FAKE_HANDLE(VkCommandBuffer, 77u);
     g_barrier_count = 0;
@@ -1813,8 +1859,8 @@ static int run_text_tests(void) {
     blood_vk_text_record_upload(vtup, cmd, 0u, 2u, 12u);
     CHECK(g_barrier_count == 2);
     CHECK(g_copy_valid == true);
-    CHECK(g_copy_src == vtup->frames[0].staging.buf);
-    CHECK(g_copy_dst == vtup->atlas_img);
+    CHECK(g_copy_src == vtup->mask.staging[0].buf);
+    CHECK(g_copy_dst == vtup->mask.atlas_img);
     CHECK(g_copy_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     CHECK(g_copy_region.imageOffset.x == 0);
     CHECK(g_copy_region.imageOffset.y == 2);
@@ -1832,13 +1878,13 @@ static int run_text_tests(void) {
     CHECK(g_barriers[1].newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     CHECK(g_barriers[1].srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
     CHECK(g_barriers[1].dstAccessMask == VK_ACCESS_SHADER_READ_BIT);
-    CHECK(vtup->atlas_initialized == false);
+    CHECK(vtup->mask.atlas_initialized == false);
 
     // 12. Commit clears pending rows and switches later barriers to read layout.
     blood_vk_text_commit_submit(vtup, true);
-    CHECK(vtup->atlas_initialized == true);
-    CHECK(vtup->pending_y0 == vtup->dim);
-    CHECK(vtup->pending_y1 == 0u);
+    CHECK(vtup->mask.atlas_initialized == true);
+    CHECK(vtup->mask.pending_y0 == vtup->dim);
+    CHECK(vtup->mask.pending_y1 == 0u);
 
     g_dirty_enabled = false;
     g_shape_base = 1u;
@@ -1852,8 +1898,8 @@ static int run_text_tests(void) {
     CHECK(prep.total_quads == 2u);
     CHECK(prep.band_counts[3] == 1u);
     CHECK(prep.band_counts[256u + 5u] == 1u);
-    CHECK(vtup->atlas_initialized == true);
-    CHECK(vtup->pending_y0 == vtup->dim && vtup->pending_y1 == 0u);
+    CHECK(vtup->mask.atlas_initialized == true);
+    CHECK(vtup->mask.pending_y0 == vtup->dim && vtup->mask.pending_y1 == 0u);
 
     g_dirty_enabled = true;
     g_dirty_y0 = 20u;
@@ -1864,9 +1910,9 @@ static int run_text_tests(void) {
     CHECK(prep.has_upload == true);
     CHECK(prep.upload_y0 == 20u && prep.upload_y1 == 24u);
     CHECK(g_dirty_enabled == false);
-    CHECK(vtup->atlas_initialized == true);
-    CHECK(vtup->pending_y0 == 20u && vtup->pending_y1 == 24u);
-    CHECK(memcmp(vtup->frames[0].staging.mapped,
+    CHECK(vtup->mask.atlas_initialized == true);
+    CHECK(vtup->mask.pending_y0 == 20u && vtup->mask.pending_y1 == 24u);
+    CHECK(memcmp(vtup->mask.staging[0].mapped,
                  g_pixels_data + 20u * 256u, 4u * 256u) == 0);
     g_barrier_count = 0;
     g_copy_valid = false;
@@ -1878,6 +1924,34 @@ static int run_text_tests(void) {
     CHECK(g_copy_valid == true);
     CHECK(g_copy_region.imageOffset.y == 20);
     CHECK(g_copy_region.imageExtent.height == 4u);
+
+    // Lazily attach the second plane. Color-only uploads survive a missed
+    // submit and keep mask and color quads in their original bands.
+    blood_vk_text_commit_submit(vtup, true);
+    CHECK(!vtup->color.atlas_img && !vtup->mixed_set && !vtup->color.staging[0].buf);
+    CHECK(g_live_host_allocs == 2);
+    g_color_enabled = g_color_dirty = true;
+    g_color_pixels[0] = 0x91;
+    g_create_buffer_fail_at = g_create_buffer_calls + 1;
+    CHECK(blood_vk_text_prepare(vtup, 0u, &g_run_zero, 2u, NULL, 0u, NULL, 0u, &prep));
+    CHECK(!prep.has_upload && gpu[0].color[3] > 0 && gpu[1].color[3] == 0);
+    g_create_buffer_fail_at = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        CHECK(blood_vk_text_prepare(vtup, 0u, &g_run_zero, 2u, NULL, 0u, NULL, 0u, &prep));
+        CHECK(prep.has_upload && prep.upload_y0 == 0 && prep.upload_y1 == 0);
+        CHECK(prep.band_counts[3] == 1 && prep.band_counts[261] == 1);
+        CHECK(vtup->mixed_set && vtup->mixed_set != vtup->desc_set);
+        CHECK(vtup->mask.atlas_initialized && !vtup->color.atlas_initialized);
+        CHECK(((uint8_t *)vtup->color.staging[0].mapped)[0] == 0x91);
+        CHECK(gpu[0].color[3] > 0 && gpu[1].color[3] == -0.8f);
+        g_barrier_count = 0;
+        blood_vk_text_record_upload(vtup, cmd, 0u, prep.upload_y0, prep.upload_y1);
+        CHECK(g_barrier_count == 2 && g_barriers[0].image == vtup->color.atlas_img);
+        CHECK(g_copy_region.imageExtent.height == 256u);
+    }
+    blood_vk_text_commit_submit(vtup, true);
+    CHECK(vtup->color.atlas_initialized && !vtup->color.pending_y1);
+    g_color_enabled = false;
 
     // 13. Pipeline rebuild device-lost latch; destroy order and GPU cleanup.
     g_seq = 0;
@@ -1897,7 +1971,7 @@ static int run_text_tests(void) {
     CHECK(g_destroy_shader_module_calls == 2);
     g_create_graphics_rc = VK_SUCCESS;
 
-    CHECK(g_live_host_allocs == 2);
+    CHECK(g_live_host_allocs == 3);
     int gpu_before = g_gpu_destroy_calls;
     blood_vk_text_destroy(vtup, true);
     CHECK(g_atlas_destroy_calls == 1);

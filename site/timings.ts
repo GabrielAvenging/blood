@@ -22,7 +22,7 @@ export type Arm = {
 }
 export type Run = {
   host: {os: string, arch: string}, parity_checked: boolean, parity_ok: boolean,
-  config: {runs: number, locked: boolean, hw: boolean}, results: Arm[],
+  config: {runs: number, locked: boolean, hw: boolean, order: string, max_load: number | null}, results: Arm[],
 }
 export type Row = {label: string, blood: number, rival: number, tie: boolean}
 
@@ -62,8 +62,10 @@ export function passesFrom(command: string | undefined, pattern: RegExp, label: 
 export function versus(label: string, run: Run, blood: string, rival: string, pattern?: RegExp): Row {
   const arm = (name: string) => run.results.find(r => r.name === name)
   const b = arm(blood), r = arm(rival)
+  const {runs, locked, hw, order, max_load} = run.config
   if (!b || !r || b.disqualified || r.disqualified || !run.parity_checked || !run.parity_ok ||
-      run.results.some(a => !a.parity.matches_baseline) || run.config.runs !== 10 || !run.config.locked || !run.config.hw ||
+      run.results.some(a => !a.parity.matches_baseline) || !Number.isInteger(runs) || runs < 10 || !locked || !hw ||
+      !["ABBA", "random"].includes(order) || typeof max_load !== "number" || !Number.isFinite(max_load) || max_load <= 0 || max_load > 0.5 ||
       run.host.os !== "Linux" || run.host.arch !== "x86_64" || b.is_baseline === r.is_baseline) throw Error(`Gate: ${label}`)
   const [verdict] = Object.entries((b.is_baseline ? r : b).speedup ?? {})
   const faster = b.stats.median_s < r.stats.median_s
@@ -82,9 +84,22 @@ export function versus(label: string, run: Run, blood: string, rival: string, pa
 export async function benchmarks(cache: string) {
   const [zlib, json, image, floats, cli, tools] = await Promise.all((["zlib","json","image","float-parse","cli-suite","film-cli6"] as const).map(n => read(n,cache)))
   const sizes = zlib.parity.sizes as Record<string,number>
+  const sizePct = (level: number) => {
+    const blood = sizes[`l${level}_blood_bytes`], rival = sizes[`l${level}_libdeflate_bytes`]
+    if (typeof blood !== "number" || typeof rival !== "number" || !Number.isFinite(blood) || !Number.isFinite(rival) || blood <= 0 || rival <= 0)
+      throw Error(`zlib size: l${level}`)
+    return 100*(blood/rival-1)
+  }
+  const roundTenth = (pct: number) => Math.round(pct * 10) / 10
   const change = (level: number) => {
-    const pct = 100*(sizes[`l${level}_blood_bytes`]!/sizes[`l${level}_libdeflate_bytes`]!-1)
-    return `level ${level}, ${pct>0?"+":"−"}${Math.abs(pct).toFixed(1)}%`
+    const pct = roundTenth(sizePct(level))
+    const sign = pct > 0 ? "+" : pct < 0 ? "−" : ""
+    return `level ${level}, ${sign}${Math.abs(pct).toFixed(1)}%`
+  }
+  const sizePhrase = (level: number) => {
+    const pct = roundTenth(sizePct(level))
+    if (pct === 0) return "the same size"
+    return `${Math.abs(pct).toFixed(1)}% ${pct < 0 ? "smaller" : "larger"}`
   }
   if (!image.parity.decode_all_6_maxd0_sse0) throw Error("image parity")
   const pictures = (label: string, id: string, rival: string) => versus(label, image.runs[id], "blood-image", rival, passPatterns.image)
@@ -104,7 +119,7 @@ export async function benchmarks(cache: string) {
       tool("sum a column, gawk", "bawk_tsv_sum", "bawk", "gawk"),
       tool("sum a column, mawk", "bawk_tsv_sum", "bawk", "mawk"),
     ]},
-    compression: {rows:[
+    compression: {l6Size: sizePhrase(6), rows:[
       ...[1,6,9].map(n => versus(change(n), zlib.runs[`zlib_compress_l${n}`], "blood-deflate", "libdeflate", passPatterns.zlib)),
       versus("decompress", zlib.runs.zlib_decompress, "blood-deflate", "libdeflate", passPatterns.zlib),
     ]},

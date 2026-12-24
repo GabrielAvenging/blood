@@ -6,6 +6,7 @@ import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.ViewConfiguration;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -16,6 +17,7 @@ import android.widget.FrameLayout;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 
 /** Android owns the live Editable, including its composing spans and undo history. */
 final class BloodEditor extends EditText {
@@ -54,7 +56,34 @@ final class BloodEditor extends EditText {
         return connection;
     }
 
+    // Gboard may still have edits in transit when Android delivers a tap
+    // or Ctrl+Enter. Keep the action behind a short burst of edits.
+    private long lastEdit;
+    private final ArrayDeque<Runnable> pending = new ArrayDeque<>();
+
+    void afterTyping(Runnable action) {
+        if (pending.isEmpty()) {
+            long elapsed = android.os.SystemClock.uptimeMillis() - lastEdit;
+            long delay = ViewConfiguration.getTapTimeout() - elapsed;
+            if (field == 0 || delay <= 0) {
+                action.run();
+                return;
+            }
+            postDelayed(() -> {
+                while (!pending.isEmpty()) pending.removeFirst().run();
+            }, delay);
+        }
+        pending.addLast(action);
+    }
+
     private void submit() {
+        long id = field, version = revision;
+        afterTyping(() -> {
+            if (isAttachedToWindow() && field == id && revision == version) submitCurrent();
+        });
+    }
+
+    private void submitCurrent() {
         publish();
         owner.editorEvent(261, action, 0, header(0).array());
         if (action == 1) owner.tab(false);
@@ -75,6 +104,7 @@ final class BloodEditor extends EditText {
 
     @Override protected void onTextChanged(CharSequence text, int start, int before, int count) {
         super.onTextChanged(text, start, before, count);
+        if (field != 0 && !updating) lastEdit = android.os.SystemClock.uptimeMillis();
         if (field != 0 && kind == 1) requestLayout();
         publish();
     }

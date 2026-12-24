@@ -208,4 +208,4 @@ TLS 1.3 comes from `pkg/tls` and `pkg/tls/io`, used by `ClientFetch`, `HttpStrea
 blood test pkg/http/
 ```
 
-Caveats: TLS and cryptography are pre-alpha and unaudited; WebSocket handshakes use `std.crypto` even without TLS. `ClientFetch` is single-hop; the dialer is IPv4-only. gRPC framing and compression live outside `pkg/http`.
+Caveats: TLS and cryptography are pre-alpha and unaudited; WebSocket handshakes use `std.crypto` even without TLS. `ClientFetch` is single-hop and dials IPv4 only. gRPC framing and compression live outside `pkg/http`.

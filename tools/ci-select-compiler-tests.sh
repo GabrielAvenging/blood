@@ -12,10 +12,14 @@
 #     (dir/foo.blood -> dir/<basename>_{tests,test,spec}.blood and dir/tests.blood), plus
 #     folded prefix-family suites along plain-subfolder ancestors (stopping before a nested
 #     `package.blood`/`workspace.blood` manifest or a non-package root `pkg`/`apps`).
-#   - Full-package expansion for any .blood edit under std/crypto/, pkg/tls/, or
-#     pkg/http/tls/.
-#   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood) and std/sys/*tls_roots*
-#     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood).
+#   - Full-package expansion for any .blood edit under std/crypto/, pkg/tls/,
+#     pkg/http/tls/, compiler/own/, or compiler/prove/, and for any non-test .blood edit
+#     under pkg/verify/.
+#   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood), std/sys/*tls_roots*
+#     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), and non-test
+#     .blood edits under std/sync/ (pkg/verify/sync_linear_tests.blood).
+#   - compiler/codegen/hot_sizes_tests.blood for any non-test .blood edit under compiler/, std/,
+#     or pkg/core/.
 #   - Host-input manifest entries from `tools/ci-host-test-inputs.tsv` (read from HEAD, format
 #     `test<TAB>required_os<TAB>input_roots`): selected when any changed, added, deleted, or
 #     renamed path (including non-.blood files) matches one of `input_roots`, or when
@@ -463,11 +467,21 @@ while IFS= read -r f; do
   case $f in
     std/crypto/*) printf 'std/crypto/\n' >> "$tmp/prefixes"; expanded=1 ;;
     std/os/ktls*) pick "std/os/ktls_tests.blood" ;;
+    std/sync/*)
+      if ! is_test_file "$f"; then
+        pick "pkg/verify/sync_linear_tests.blood"
+      fi
+      ;;
     std/sys/*tls_roots*) pick "std/sys/tls_roots_tests.blood"; pick "std/sys/pal/win/tls_roots_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
     pkg/http/tls/*) printf 'pkg/http/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
+    compiler/own/*) printf 'compiler/own/\n' >> "$tmp/prefixes"; expanded=1 ;;
+    compiler/prove/*) printf 'compiler/prove/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
     compiler/drive/session/execute.blood) pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
+    compiler/query/stage/entry_needs.blood|compiler/drive/profile/query_prove.blood)
+      pick "compiler/drive/session/prepare_readonly_tests.blood"
+      ;;
     compiler/drive/test_plan_k2.blood) pick "compiler/drive/test_run/plan_tests.blood" ;; # drop once test_plan_k2.blood moves to test_run/plan.blood
     compiler/drive/test_run/exec/entry.blood|compiler/drive/test_run/exec/lock.blood) pick "compiler/drive/test_run/concurrent_tests.blood"; pick "compiler/drive/test_run/plan_tests.blood" ;;
     compiler/drive/test_run/exec/run.blood|compiler/drive/test_run/exec/batch.blood) pick "compiler/drive/test_run/concurrent_tests.blood" ;;
@@ -536,8 +550,16 @@ while IFS= read -r f; do
     compiler/lint/*_tests.blood|compiler/lint/*_test.blood|compiler/lint/*_spec.blood|compiler/lint/*/tests.blood|compiler/lint/tests.blood) ;;
     compiler/lint/rules/*) pick "compiler/lint/lint_tests.blood"; pick "compiler/drive/cli/eval_dx_tests.blood" ;;
     compiler/lint/*) pick "compiler/drive/cli/eval_dx_tests.blood" ;;
-    # pkg/verify/conc.blood is exercised by conc_models_tests.blood (non-stem name; expanded stays 0).
-    pkg/verify/conc.blood) pick "pkg/verify/conc_models_tests.blood" ;;
+    # pkg/verify/ suites do not all match module stems (e.g. shrink_cursor_tests,
+    # sweep_tests, walk_tests, conc_models_tests); expand any
+    # non-test .blood edit (including verify_walks.blood and package.blood) to the whole
+    # package, while keeping test-only edits direct.
+    pkg/verify/*)
+      if ! is_test_file "$f"; then
+        printf 'pkg/verify/\n' >> "$tmp/prefixes"
+        expanded=1
+      fi
+      ;;
   esac
   if is_test_file "$f"; then
     pick_direct "$f"
@@ -604,6 +626,25 @@ while IFS= read -r f; do
       fi
   fi
 done < "$tmp/changed"
+
+# compiler/codegen/hot_sizes_tests.blood pins 64-bit byte-size ceilings across compiler/,
+# std/meta/, and pkg/core/ (plus their transitive field types and layout rules). Scan
+# all_changed separately so pkg/core/ triggers it without joining the `set --` test roots,
+# existing per-file `case $f in` arms are never shadowed, and transitive edits cannot drift
+# past a hand-maintained subdirectory list.
+while IFS= read -r hf; do
+  case $hf in
+    *.blood|*.blood\") ;;
+    *) continue ;;
+  esac
+  if is_test_file "$hf"; then continue; fi
+  case $hf in
+    compiler/*|std/*|pkg/core/*|\"pkg/core/*)
+      pick "compiler/codegen/hot_sizes_tests.blood"
+      break
+      ;;
+  esac
+done < "$tmp/all_changed"
 
 if [ -s "$tmp/prefixes" ]; then
   sort -u "$tmp/prefixes" > "$tmp/prefixes.u"

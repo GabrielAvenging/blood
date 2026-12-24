@@ -13,8 +13,8 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 - `host/bootstrap_android.c` — opt-in `__attribute__((constructor))` translation unit that auto-registers `blood_android_vulkan_renderer_ops()` during `dlopen` for zero-Java `android:hasCode="false"` `NativeActivity` APKs (list it in `c_sources` so `.init_array` is retained; omit for headless or custom registration)
 - `host/vulkan_android.{h,c}`, `host/vulkan_text_android.{h,c}`, `host/shaders_spv.h`, `host/shaders_text_spv.h`, and `host/shaders/{quad,text}.{vert,frag}` — C23 Vulkan 1.1 `VK_KHR_android_surface` renderer. It loads `libvulkan.so` dynamically and draws quads, triangles, images, strokes, icons, then text within each layer and draw band. Call `blood_android_vulkan_set_jvm(vm)` before renderer creation for text and icons. Icons use the Linux Unicode fallbacks in `ui_icons.h` and the density-scaled Android text atlas.
 - `host/image_store.h` — the activity retains up to 1,024 straight-alpha RGBA8 uploads totaling 16 MiB. Upload and release through the active event handle. Each Vulkan frame slot copies the pixels after a change or surface replacement; release unused images to reclaim space.
-- `host/text_android.{h,c}` — C23 JNI text measurement, font metrics, and R8 alpha rasterization backend for Android API 28+ (`android.graphics.{Paint,Typeface,Rect,Bitmap,Canvas}`); strictly decodes RFC 3629 UTF-8 to UTF-16 and requires no `-ljnigraphics` link dependency
-- `host/text_atlas_android.{h,c}` — C23 shelf-packed R8 text-run atlas, collision-free run cache, and single-line `TextRun` quad emitter with single mid-frame reset recovery
+- `host/text_android.{h,c}` — C23 JNI text measurement, font metrics, and ARGB rasterization backend for Android API 28+ (`android.graphics.{Paint,Typeface,Rect,Bitmap,Canvas}`); strictly decodes RFC 3629 UTF-8 to UTF-16 and requires no `-ljnigraphics` link dependency
+- `host/text_atlas_android.{h,c}` — Shelf-packed R8 masks for ordinary text. The first line with intrinsic color creates a separate RGBA8 atlas. Android shapes whole lines so mixed text, flags and joined emoji retain their original placement. The color cache keys on foreground RGB; opacity, clipping and selection backgrounds remain independent. Both samplers share one draw in the original run order. At the default width the mask is 2048×2048 (4 MiB) and color is 2048×1024 (8 MiB), each with one CPU copy, one GPU image and up to two staging copies. The color atlas keeps full line width and evicts independently.
 
 ## Embedding in an Activity
 
@@ -47,10 +47,35 @@ setContentView(view);
 
 Each View serializes `AndroidApp.h` callbacks on its own render thread. Keep
 state there. Route inputs as usual, then call `surface.frame` only on `EV_TICK`.
-Return `surface.requests` after every event. For external work, call
-`view.requestFrame()` on Android's main thread and drain the app's queue on
-the next tick. Use `blood_android_snapshot` to save app state for activity
-recreation. Losing the Surface alone keeps the same app and images.
+Return `surface.requests` after every event. Use `blood_android_snapshot` to
+save app state for activity recreation. Losing the Surface alone keeps the
+same app and images.
+
+The View refreshes the `reduce_motion` argument at attachment and whenever
+the window regains focus. When it is true, use instant transitions.
+
+Pass `dirty = true` to `surface.requests` when restorable state changes.
+The worker caches a snapshot on that request. During Activity save the View
+allows the worker up to 16 ms for a newer snapshot, then uses the last
+completed one. Close runs asynchronously on the worker after detach.
+
+### Callbacks from other threads
+
+Call `view.postEvent(code, data)` from any thread while the View is attached.
+For example, a permission callback can use `view.postEvent(MIC_PERMISSION,
+new byte[] { (byte)(granted ? 1 : 0) })`. Use your own integer codes. Pass
+`null` for no data. The View copies the bytes before returning.
+
+Handle `kind == ui.android.EV_EXTERNAL` in `blood_android_event` before
+routing ordinary input. `a` is your code and `text` contains the bytes.
+The app thread processes these events in the same queue as input, including
+while the screen is off or the Surface is gone. Process work there. Invalidate
+the scene if its appearance changed and keep drawing only on `EV_TICK`.
+`view.requestFrame()` is a main-thread request for a visible tick.
+
+A false return means the event could not be queued. Keep work that must
+survive Activity destruction in the app or service and reconnect it to the
+new View. Posting an event does not keep the process alive or wake the device.
 
 For edge-to-edge content, let the window draw behind the bars and pass insets
 through to the View. On `ui.android.EV_EDGES`, decode the byte payload with
@@ -58,16 +83,53 @@ through to the View. On `ui.android.EV_EDGES`, decode the byte payload with
 can use `edges.combined()` or handle each source separately. API 30+ reports
 animated insets. Older releases provide stable bars and a bottom keyboard
 estimate from window insets. `ui.android.EV_PINCH` carries the distance ratio
-as float bits in `mods` and the center in `a,b` (1/16 dp). Handle these two
-events before routing common window events.
+as float bits in `mods` and the center in `a,b` (1/16 dp). A new pair
+starts with an empty payload and ratio 1. On movement, the payload holds the
+signed center displacement since the preceding event as little-endian i32
+x and y (1/16 dp). Apply this even when the ratio is 1. Lifting a finger
+ends the pair; the remaining finger cannot tap. Handle these two events
+before routing common window events.
+
+During a keyboard animation on API 30+, `ui.android.EV_IME` reports each
+Android sample. `a` is the current height, `b` the lower bound and the
+payload a little-endian u32 upper bound, all above navigation in sixteenths
+of a dp. `mods` is 1 during motion and 0 at the end. Follow the current
+height directly, including reversals. Keep using `EV_EDGES` for initial
+layout and changes outside animations.
 
 ## Touch gestures
+
+For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
+with the reply to `EV_DOWN` on the handle. Every move, including vertical
+motion below touch slop, goes to Blood until release or cancellation. Leave
+the bit clear elsewhere so the enclosing list can scroll.
 
 `Surface.requests` reports an active `View.on_drag` gesture (such as `ui.kit.slider`) in `REQ_DRAGGING` (`BLOOD_ANDROID_REQ_DRAGGING`). When that bit is set on press, sideways movement past touch slop stays with the control as `EV_MOVE` / `EV_UP`, while vertical movement still scrolls the enclosing list. Touch-down on a plain text field defers focus until release so starting a scroll on a field never focuses it or opens the soft keyboard.
 
 ## Keys and Back
 
 Arrow keys, Enter, Tab, Escape and Backspace reach the app from a keyboard, a TV remote or a gamepad. A remote's select button (`AKEYCODE_DPAD_CENTER`) and a gamepad's A button arrive as Enter, so they press whatever the arrows focused.
+
+### BloodView
+
+Keep Android's predictive Back handling enabled. In every event reply, OR
+`ui.android.REQ_BACK` into `surface.requests(...)` while a sheet, menu or
+page can close. Handle Escape by dismissing the topmost layer first.
+The keyboard gets Back first. With the keyboard closed, the View queues
+Escape down and up on the app thread. Android can decide where Back goes
+even if that thread is busy. At the root, omit the bit so Android handles
+leaving the Activity with its normal animation.
+
+For interactive previews, return `ui.android.REQ_BACK_PREVIEW` instead of
+`REQ_BACK` until the layer closes. Handle `ui.android.EV_BACK` on the app
+thread. On Android 14+ a swipe sends `BACK_START`, then `BACK_PROGRESS`,
+then `BACK_CANCEL` or `BACK_COMMIT` in `mods`. The progress is
+`a.to_f32() / 10000.0` and `b` is the swipe edge (0 left, 1 right).
+Restore the layer on cancel. Dismiss it only on commit, which can also
+arrive alone with edge -1 for buttons and older Android versions. These
+callbacks replace the Escape pair. Request a frame for each visual update.
+
+### NativeActivity
 
 Back arrives as Escape, so the `v.key(.Escape, ui.Mods {}, .CloseDialog)` that closes a dialog on desktop also closes it here. When no binding or `on_input` handler uses the press, Android gets it and leaves the activity. The answer travels in `REQ_HANDLED`, which `Surface.requests` sets for you; a `blood_android_event` that builds its reply by hand must set it too. A Back that ends in `cmds.quit()` also goes to Android, so the activity closes with the scene. While the soft keyboard is open, Back closes the keyboard first and the app doesn't see it.
 
@@ -178,13 +240,17 @@ blood test pkg/ui/android/
 
 Keep a `ui.android.Editor` per editable value in the model. Set its keyboard
 (Text, Message, Password, Link or Number), action (Done, Send, Next or Newline)
-and style. Scale size and line height from their base values by
-`ev.a.to_f32() / 1000.0` on `EV_EDGES` to follow Android's text setting. For a
-Message, set `max_height`; the editor scrolls past that height.
+and style. On `ui.android.EV_TEXT_SCALE`, convert each base size and
+line height from sp to dp using `ui.android.scaled_size(data, base_sp)`.
+Use the result for both painted text and the editor. The View sends this
+curve on attachment and when text scale changes. On Android 14 and newer,
+larger text can scale less than smaller text. For a
+Message, set `max_height`; the editor scrolls past that height. Use
+`Editor.declare` to keep line breaks when the native editor loses focus.
+`View.field` converts them to spaces.
 
 ```blood
-let spec = s.entry.spec(mut v, ui.Style {})
-v.field("entry", "Message", s.entry.display(), spec) { move value => .Changed { value: move value } }
+s.entry.declare(mut v, "entry", "Message", ui.Style {})
 ```
 
 In the event callback, pass the field id, event and payload to
@@ -209,6 +275,10 @@ saving passwords. Android handles composition, selection handles and clipboard
 shortcuts in the focused field. The Activity keeps its own Back callbacks.
 
 ### Screen readers
+
+Call `v.describe_heading()` immediately after `v.text(...)` or `v.text_box(...)`
+to make that text a TalkBack heading. It keeps the same key, style and
+named actions. It has no default click action.
 
 `BloodView` listens for Android accessibility services. `EV_ACCESS` sets
 `ev.a` to 1 when a service requests the tree and 0 when the last one disconnects.

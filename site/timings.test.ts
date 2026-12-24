@@ -9,18 +9,24 @@ test("the results keep every loss and tie", () => {
   expect(losses).toEqual([[],[],[],[],[],[],[]])
   expect(report.compression.rows.map(r => r.label)).toEqual(
     ["level 1, +4.3%","level 6, −1.1%","level 9, −2.3%","decompress"])
+  expect(report.compression.l6Size).toBe("1.1% smaller")
   for (const {rows} of [...suites, report.size]) for (const {label} of rows) expect(label.length).toBeLessThanOrEqual(22)
 })
 
 const arm = {name:"blood", is_baseline:true, disqualified:false, stats:{median_s:1}, hw:{cycles_median:1}, parity:{matches_baseline:true}, speedup:null}
 const rival = {...arm, name:"c", is_baseline:false, stats:{median_s:2}, hw:{cycles_median:2}, speedup:{Slower:{ratio:.5,ci_lo:.4,ci_hi:.6}}}
-const run: Run = {host:{os:"Linux",arch:"x86_64"}, parity_checked:true, parity_ok:true, config:{runs:10,locked:true,hw:true}, results:[arm,rival]}
+const run: Run = {host:{os:"Linux",arch:"x86_64"}, parity_checked:true, parity_ok:true, config:{runs:10,locked:true,hw:true,order:"ABBA",max_load:0.25}, results:[arm,rival]}
 test("refuse unchecked, unlocked or disqualified results, and call a tie a tie", () => {
   expect(versus("x",run,"blood","c")).toEqual({label:"x",blood:1000,rival:2000,tie:false})
+  for (const cfg of [{runs:12}, {order:"random"}, {max_load:0.5}])
+    expect(versus("x",{...run, config:{...run.config,...cfg}},"blood","c")).toEqual({label:"x",blood:1000,rival:2000,tie:false})
   const inconclusive = {...rival, speedup:{Inconclusive:{ratio:.5,ci_lo:.4,ci_hi:1.1}}}
   const bad: Run[] = [
     {...run, parity_checked:false}, {...run, parity_ok:false}, {...run, config:{...run.config,locked:false}},
-    {...run, config:{...run.config,runs:3}}, 
+    {...run, config:{...run.config,runs:3}}, {...run, config:{...run.config,runs:9}}, {...run, config:{...run.config,runs:10.5}},
+    {...run, config:{...run.config,order:"sequential"}},
+    {...run, config:{...run.config,max_load:null}}, {...run, config:{...run.config,max_load:0.51}},
+    {...run, config:{...run.config,max_load:0}}, {...run, config:{...run.config,max_load:NaN}},
     {...run, results:[arm,{...rival,disqualified:true}]}, {...run, results:[arm,{...rival,stats:{median_s:.5}}]},
   ]
   for (const close of [inconclusive, {...rival, hw:{cycles_median:.9}}])

@@ -6,18 +6,18 @@ controls and a packed uniform buffer, checks the body against a WGSL subset, and
 deterministically on the CPU with a reference interpreter. No GPU is needed for headless images,
 golden tests or previews.
 
-wgpu and WebGPU hosts compile `Shader.wgsl`. They bind `pack_frame` at `@binding(0)` and
+wgpu and WebGPU hosts compile `Shader.wgsl()`. They bind `pack_frame` at `@binding(0)` and
 `pack_params` at `@binding(1)`, then draw the `shader_vs`/`shader_fs` fullscreen triangle.
 Metal hosts can compile `Shader.msl()` directly (see `## Metal (MSL 3.x)` below) using the same
 `pack_frame`/`pack_params` buffers. This package contains no GPU code.
 
 ```blood
 let sh = shader.load("mesh_gradient")?                 // or shader.load_source(id, wgsl)
-let vals = shader.default_values(sh.schema)
+let vals = shader.default_values(sh.schema())
 let rgba: Vec<u8> = []
 sh.render_cpu(vals.clone(), 320, 200, 1.5, mut rgba)?  // straight-alpha RGBA8 at t = 1.5 s
-let uniforms = shader.pack_params(sh.schema, vals)     // little-endian, WGSL uniform layout
-let texts: Vec<str> = [p.default.clone() for p in sh.schema.params]
+let uniforms = shader.pack_params(sh.schema(), vals)   // little-endian, WGSL uniform layout
+let texts: Vec<str> = [p.default.clone() for p in sh.schema().params()]
 let panel = shader.controls_json(sh, vals, texts)      // params, knobs descriptors, leva schema
 ```
 
@@ -121,7 +121,7 @@ An `f32` after a `vec3` packs into the vec3's tail.
   reverseBits firstLeadingBit`.
 
 A body outside the subset fails `load_source` with its line. `load_module` falls back to a
-GPU-only `Shader` (`runs == .GpuOnly`). It keeps the schema and the bounded module for a host,
+GPU-only `Shader` (`runs()` is `.GpuOnly`). It keeps the schema and the bounded module for a host,
 and `render_cpu` refuses it.
 
 For CPU/GPU agreement, hash with integers (the prelude's `pcg3d`), never
@@ -135,7 +135,7 @@ constant bitcasts, abstract integers outside the target 32-bit range, excessive 
 the loop budget).
 
 - **Bindings:** bind `pack_frame` to `[[buffer(0)]]` (`Frame`, 32 bytes) and `pack_params` to
-  `[[buffer(1)]]` (`Params`, matching `schema.size` and field offsets, verified with `static_assert`).
+  `[[buffer(1)]]` (`Params`, matching `Schema.size()` and field offsets, verified with `static_assert`).
 - **Entry points:** `shader_vs` (fullscreen triangle via `[[vertex_id]]`), `shader_fs`
   (straight-alpha `float4`, clamped to `0..1`), and `shader_fs_pm` (premultiplied-alpha `float4`).
 - **Required compile option:** compile emitted MSL with `MTLMathModeSafe` /

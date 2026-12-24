@@ -42,7 +42,8 @@ frame folds its counts and transition/pick state into an observable `sink` check
 Warm-frame loops are additionally enforced at runtime with `@budget(max_heap_allocs: 0)` and
 `ui.Tape.run` `allocs_from(1) == 0`.
 
-The four `*_probe_long` rows belong to `--suite probe` (also included in `--suite all`). They wrap
+The last four rows (`wheel_probe_long`, `on_input_move_long`, `drag_probe_long`, and
+`typing_probe_long`) belong to `--suite probe` (also included in `--suite all`). They wrap
 the 2,505-node `long` tree in the probe shell (`shell` -> `bar` with `search` and `grip`, plus
 `body` with `on_input`), call `Scene.input_with`, and record `last_probe_nodes` in `nodes`.
 

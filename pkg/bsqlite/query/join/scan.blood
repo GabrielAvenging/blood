@@ -285,108 +285,115 @@ priv fn join_next(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: 
         emit_join_row(mut p, q, t, tuple, mut acc, mut out)?
         return
     }
-    let sp: StepPlan = steps[k]
-    let bytes: u64 = tuple.bytes.len()
-    let matched: bool = false
     // `join_try_loaded` is the sole setter of `pending_inner_res` and only sets it when
-    // `k` satisfies `run_guards`. Clear immediately so deeper calls do not inherit it.
+    // `k` enters the TVF guard path. Clear immediately so deeper calls do not inherit it.
     let pending_res: Residual = tuple.pending_inner_res
     tuple.pending_inner_res = .None
-    let run_guards: bool = k >= 1 && k <= tuple.tvf_guard_end && sp.source == k
+    if k >= 1 && k <= tuple.tvf_guard_end && steps[k].source == k {
+        join_next_guarded(mut p, mut q, t, schema, env, ids, scans, steps, k, pending_res, mut tuple, mut probes, mut acc, mut out)?
+        return
+    }
+    join_next_step(mut p, mut q, t, schema, env, ids, scans, steps, k, mut tuple, mut probes, mut acc, mut out)?
+}
+
+/// Runs Pass 3 TVF prefix guards under a scoped `defer` before descending into
+/// `steps[k]`. Kept out of line (rather than `@cold`, since guarded TVF joins
+/// execute it per row) so its unwind-mask TLS updates stay out of `join_next`.
+@inline(never)
+priv fn join_next_guarded(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, pending_res: Residual, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
     let saved_skipped: bool = tuple.guard_skipped
     let committed_q_bytes: u64 = 0
     let committed_vec_bytes: u64 = 0
-    let pinned: PinnedGuardState = if run_guards {
-        new_pinned_guards(q, join_probe_cap(env.retained, acc, 0))
-    } else {
-        PinnedGuardState {}
-    }
+    let pinned: PinnedGuardState = new_pinned_guards(q, join_probe_cap(env.retained, acc, 0))
     defer {
-        if run_guards {
-            // `Query` backing buffers remain allocated across `truncate` until `plan_and_run_relations`
-            // exits, so `q_cap_bytes` stays charged in `acc.tvf_retained`; release only `pinned.exprs`.
-            if pinned.q_cap_bytes > committed_q_bytes {
-                let rem_q: u64 = pinned.q_cap_bytes - committed_q_bytes
-                acc.tvf_retained = if rem_q > std.u64.MAX - acc.tvf_retained { std.u64.MAX } else { acc.tvf_retained + rem_q }
-            }
-            acc.tvf_retained -= committed_vec_bytes
-            restore_pinned_guards(mut q, pinned)
-            tuple.guard_skipped = saved_skipped
+        // `Query` backing buffers remain allocated across `truncate` until `plan_and_run_relations`
+        // exits, so `q_cap_bytes` stays charged in `acc.tvf_retained`; release only `pinned.exprs`.
+        if pinned.q_cap_bytes > committed_q_bytes {
+            let rem_q: u64 = pinned.q_cap_bytes - committed_q_bytes
+            acc.tvf_retained = if rem_q > std.u64.MAX - acc.tvf_retained { std.u64.MAX } else { acc.tvf_retained + rem_q }
         }
+        acc.tvf_retained -= committed_vec_bytes
+        restore_pinned_guards(mut q, pinned)
+        tuple.guard_skipped = saved_skipped
     }
-    if run_guards {
-        // Run Pass 3 for prefix level `lvl = k - 1` as soon as that source row is loaded,
-        // before descending into `steps[k]`, matching SQLite `where.c`:
-        //   Pass 3a: non-split conjuncts at `lvl` (WHERE -> deferred `lvl` INNER ON -> INNER ON for j in k..nsrc, forward).
-        //   Pass 3b: decomposed top-level `=`/`IS` RowListCmp components at `lvl`
-        //            (INNER ON for j in k..nsrc reverse -> deferred `lvl` INNER ON -> WHERE, reverse conjuncts, forward components).
-        // After Pass 3, finish evaluating any deferred `lvl` INNER ON residual (seeing pinned
-        // nondeterministic terms as `.Truth(true)` / `1 = 1` so they are never rolled twice, while
-        // still enforcing any conjunct skipped by Pass 3). Pins stay live across the entire subtree
-        // of `steps[k]` (including LEFT JOIN NULL-padding) and `guard_skipped` carries monotonically
-        // down nested frames. Return immediately on rejection so LEFT JOIN does not NULL-pad.
-        let lvl: u64 = k - 1
-        let fe_opt: Option<ExprId> = if tuple.skip_filter { .None } else { q.filter }
-        let prev_on_opt: Option<ExprId> = match pending_res {
-            .None => .None
-            .One(e) => .Some(e)
-            .All => q.sources[lvl].on
-        }
-        let nsrc: u64 = q.sources.len()
-        let has_clause: bool = fe_opt is .Some || prev_on_opt is .Some
-        if !has_clause {
-            for j in k..nsrc {
-                if q.sources[j].join is .Inner && q.sources[j].on is .Some {
-                    has_clause = true
-                    break
-                }
-            }
-        }
-        if has_clause {
-            let skipped_prior: bool = saved_skipped
-            if fe_opt is .Some(fe) {
-                if !eval_tvf_pre_guards(mut q, t, lvl, fe, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
-            }
-            if prev_on_opt is .Some(pon) {
-                if !eval_tvf_pre_guards(mut q, t, lvl, pon, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
-            }
-            for j in k..nsrc {
-                if q.sources[j].join is .Inner {
-                    if q.sources[j].on is .Some(coe) {
-                        if !eval_tvf_pre_guards(mut q, t, lvl, coe, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
-                    }
-                }
-            }
-            let rj: u64 = nsrc
-            while rj > k {
-                rj -= 1
-                if q.sources[rj].join is .Inner {
-                    if q.sources[rj].on is .Some(coe) {
-                        if !eval_tvf_row_guards(mut q, t, lvl, false, coe, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
-                    }
-                }
-            }
-            if prev_on_opt is .Some(pon) {
-                if !eval_tvf_row_guards(mut q, t, lvl, false, pon, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
-            }
-            if fe_opt is .Some(fe) {
-                if !eval_tvf_row_guards(mut q, t, lvl, false, fe, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
-            }
-            if !(pending_res is .None) {
-                if !eval_residual(q, t, lvl, pending_res, tuple, mut acc.tmp)? { return }
-            }
-            tuple.guard_skipped = skipped_prior
-            if pinned.q_cap_bytes > 0 {
-                acc.tvf_retained = if pinned.q_cap_bytes > std.u64.MAX - acc.tvf_retained { std.u64.MAX } else { acc.tvf_retained + pinned.q_cap_bytes }
-                committed_q_bytes = pinned.q_cap_bytes
-            }
-            if pinned.vec_charged > 0 {
-                let room_v: u64 = std.u64.MAX - acc.tvf_retained
-                committed_vec_bytes = if pinned.vec_charged > room_v { room_v } else { pinned.vec_charged }
-                acc.tvf_retained += committed_vec_bytes
+    // Run Pass 3 for prefix level `lvl = k - 1` as soon as that source row is loaded,
+    // before descending into `steps[k]`, matching SQLite `where.c`:
+    //   Pass 3a: non-split conjuncts at `lvl` (WHERE -> deferred `lvl` INNER ON -> INNER ON for j in k..nsrc, forward).
+    //   Pass 3b: decomposed top-level `=`/`IS` RowListCmp components at `lvl`
+    //            (INNER ON for j in k..nsrc reverse -> deferred `lvl` INNER ON -> WHERE, reverse conjuncts, forward components).
+    // After Pass 3, finish evaluating any deferred `lvl` INNER ON residual (seeing pinned
+    // nondeterministic terms as `.Truth(true)` / `1 = 1` so they are never rolled twice, while
+    // still enforcing any conjunct skipped by Pass 3). Pins stay live across the entire subtree
+    // of `steps[k]` (including LEFT JOIN NULL-padding) and `guard_skipped` carries monotonically
+    // down nested frames. Return immediately on rejection so LEFT JOIN does not NULL-pad.
+    let lvl: u64 = k - 1
+    let fe_opt: Option<ExprId> = if tuple.skip_filter { .None } else { q.filter }
+    let prev_on_opt: Option<ExprId> = match pending_res {
+        .None => .None
+        .One(e) => .Some(e)
+        .All => q.sources[lvl].on
+    }
+    let nsrc: u64 = q.sources.len()
+    let has_clause: bool = fe_opt is .Some(_) || prev_on_opt is .Some(_)
+    if !has_clause {
+        for j in k..nsrc {
+            if q.sources[j].join is .Inner && q.sources[j].on is .Some(_) {
+                has_clause = true
+                break
             }
         }
     }
+    if has_clause {
+        let skipped_prior: bool = saved_skipped
+        if fe_opt is .Some(fe) {
+            if !eval_tvf_pre_guards(mut q, t, lvl, fe, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
+        }
+        if prev_on_opt is .Some(pon) {
+            if !eval_tvf_pre_guards(mut q, t, lvl, pon, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
+        }
+        for j in k..nsrc {
+            if q.sources[j].join is .Inner {
+                if q.sources[j].on is .Some(coe) {
+                    if !eval_tvf_pre_guards(mut q, t, lvl, coe, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
+                }
+            }
+        }
+        let rj: u64 = nsrc
+        while rj > k {
+            rj -= 1
+            if q.sources[rj].join is .Inner {
+                if q.sources[rj].on is .Some(coe) {
+                    if !eval_tvf_row_guards(mut q, t, lvl, false, coe, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
+                }
+            }
+        }
+        if prev_on_opt is .Some(pon) {
+            if !eval_tvf_row_guards(mut q, t, lvl, false, pon, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
+        }
+        if fe_opt is .Some(fe) {
+            if !eval_tvf_row_guards(mut q, t, lvl, false, fe, tuple, mut skipped_prior, mut pinned, mut acc.tmp)? { return }
+        }
+        if !(pending_res is .None) {
+            if !eval_residual(q, t, lvl, pending_res, tuple, mut acc.tmp)? { return }
+        }
+        tuple.guard_skipped = skipped_prior
+        if pinned.q_cap_bytes > 0 {
+            acc.tvf_retained = if pinned.q_cap_bytes > std.u64.MAX - acc.tvf_retained { std.u64.MAX } else { acc.tvf_retained + pinned.q_cap_bytes }
+            committed_q_bytes = pinned.q_cap_bytes
+        }
+        if pinned.vec_charged > 0 {
+            let room_v: u64 = std.u64.MAX - acc.tvf_retained
+            committed_vec_bytes = if pinned.vec_charged > room_v { room_v } else { pinned.vec_charged }
+            acc.tvf_retained += committed_vec_bytes
+        }
+    }
+    join_next_step(mut p, mut q, t, schema, env, ids, scans, steps, k, mut tuple, mut probes, mut acc, mut out)?
+}
+
+priv fn join_next_step(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let sp: StepPlan = steps[k]
+    let bytes: u64 = tuple.bytes.len()
+    let matched: bool = false
     match sp.step {
         .ProbeRowid(key, tidx, res) => {
             matched = join_probe_rowid(mut p, mut q, t, schema, env, ids, scans, steps, k, key, tidx, res, bytes, mut tuple, mut probes, mut acc, mut out)?

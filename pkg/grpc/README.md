@@ -58,9 +58,10 @@ Implement generated `<Service>Server`; pass generated `<Service>Dispatcher` to `
 ```blood
 let dispatcher = buildlog.v1.BuildLogDispatcher.new(BuildLogService.new())
 let conn = grpc.ServerConnection.new(move socket, move dispatcher)
-let until: u64 = std.sys.Clock.now() + 20_000_000
-conn.poll(until)
-if conn.is_closed() { conn.close() }
+while !conn.is_closed() {
+    conn.poll(std.sys.Clock.now() + 20_000_000)
+}
+conn.close()
 ```
 
 The app owns listener, accept loop, TLS identity/config and connection table; the runtime starts no thread/accept loop. `ServerConnection.poll` caps wait at the earliest active call deadline, treats read timeout as non-terminal, never throws to the accept loop. TLS uses `tls.ServerIdentity.from_pem(cert, key, names)`, `tls.TlsServer.from_config(tls.ServerConfig { identities, fallback: ..., alpn: ["h2"] })`, `http.accept_tls(fd, server, http.H2Config.streaming(), deadline)`; h2c uses `http.H2Socket.accept(fd, http.H2Config.streaming())`.

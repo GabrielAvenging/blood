@@ -73,10 +73,23 @@ pub struct Heap {
     priv copy_pools: Vec<u64> = [], priv copy_chain: Vec<u32> = [], priv copy_free: Vec<u32> = [],
     priv frozen: u64 = 0, priv meta_seen: Vec<bool> = [],
     /// Cells that must never be written in place again: sealed en masse by `heap_seal_from` (const
-    /// memoization or static shrink) or individually by `heap_seal_cell` (retired `cap == Some(0)`
-    /// `Prefix` cells on in-place push, set, and truncate, cleared or restored on rollback in
-    /// `interp_seq.blood`, `interp.blood`, and `interp_simd.blood`).
+    /// memoization or static shrink), individually by `heap_seal_cell` (retired `cap == Some(0)`
+    /// `Prefix` cells on in-place push, set, and truncate, sealed old-bank anchors in
+    /// `heap_share_slice`, and flattened locked views in `heap_put_view`, cleared or restored on
+    /// rollback in `interp_seq.blood`, `interp.blood`, and `interp_host.blood`).
     priv sealed: Vec<bool> = [],
+    /// Conservative per-bank hint: `true` if a locked non-empty cell may still reach `banks[b]`;
+    /// `false` or past `len()` while `!bank_locked_unknown` (no locked walk hit a missing target)
+    /// and `frozen == frozen_banks_at` (the frozen floor is folded in) guarantees no locked snapshot
+    /// reaches `b`, keeping `heap_view_mut_bank` and fixed-owner writes O(1) when false; `true`
+    /// falls back to an exact scan so external `h.sealed` rollback clears stay exact.
+    priv bank_locked_hint: Vec<bool> = [],
+    /// Set once a locked snapshot walk hit a missing cell or bank, so the negative fast path in
+    /// `heap_bank_has_locked_scope` (covering both `heap_bank_has_locked` and
+    /// `heap_bank_has_locked_other`) still runs the exact scan if that target later resolves.
+    priv bank_locked_unknown: bool = false,
+    /// Cell watermark already folded into `bank_locked_hint` by `heap_freeze`.
+    priv frozen_banks_at: u64 = 0,
     /// Cells whose address `AtomicAddr` handed out (`heap_expose_cell`): the only cells a
     /// `hi == 0` atomic address may name.
     priv exposed: Vec<bool> = [],
@@ -188,27 +201,132 @@ pub fn heap_copies_bound(mut h: Heap, budget: Budget) {
     }
 }
 @inline pub fn heap_copies_total(h: Heap) -> u64 { h.total_copies }
-@inline fn heap_copies_left(h: Heap) -> u64 {
+@inline priv fn heap_copies_left(h: Heap) -> u64 {
     if h.copies_max == NO_LIMIT { NO_LIMIT } else { std.u64.saturating_sub(h.copies_max, h.copies) }
 }
-fn heap_copies_mark(h: Heap) -> (u64, u64, Vec<u32>) {
+priv fn heap_copies_mark(h: Heap) -> (u64, u64, Vec<u32>) {
     (h.copy_chain.len(), h.copy_pools.len(), if h.copy_free.len() > 0u64 { h.copy_free.clone() } else { [] })
 }
-@inline fn heap_copies_active_holds(h: Heap, p: u32) -> bool { h.copy_chain.contains(p) }
+@inline priv fn heap_copies_active_holds(h: Heap, p: u32) -> bool { h.copy_chain.contains(p) }
 @inline pub fn heap_cell_count(h: Heap) -> u64 { h.cells.len() }
-pub fn heap_freeze(mut h: Heap) -> u64 { let n = h.cells.len(); h.frozen = n; n }
+pub fn heap_freeze(mut h: Heap) -> u64 {
+    let prev = if h.frozen < h.frozen_banks_at { h.frozen } else { h.frozen_banks_at }
+    let n = h.cells.len()
+    h.frozen = n
+    heap_note_locked_range(mut h, prev, n)
+    h.frozen_banks_at = n
+    n
+}
 /// Seals every cell from `mark` up: the cells a const initializer built, once its value is
 /// memoized. A later write through a view of that value copies instead of landing in the aliased
 /// bank, so every read of the const sees the value it returned. Unlike `heap_freeze` it leaves the
 /// running program's own older cells (its writable slices, atomics, arenas) writable in place.
 pub fn heap_seal_from(mut h: Heap, mark: u64) {
     let n = h.cells.len()
-    while h.sealed.len() < n { h.sealed.push(false) }
+    compiler.grow_to(mut h.sealed, n, false)
     for k in mark..n { h.sealed[k] = true }
+    heap_note_locked_range(mut h, mark, n)
 }
 priv fn heap_seal_cell(mut h: Heap, k: u64) {
     compiler.grow_to(mut h.sealed, k + 1u64, false)
     h.sealed[k] = true
+    heap_note_locked_range(mut h, k, k + 1u64)
+}
+priv fn heap_mark_bank_locked(mut h: Heap, bank: BufBank) {
+    let bk = bank.raw.to_u64()
+    if bk < h.banks.len() {
+        compiler.grow_to(mut h.bank_locked_hint, bk + 1u64, false)
+        h.bank_locked_hint[bk] = true
+    } else {
+        h.bank_locked_unknown = true
+    }
+}
+/// Next cell along a snapshot chain (`View.base` or `Diff.next`), shared by hint propagation,
+/// exact bank-snapshot scanning, and slice-detach analysis.
+@inline
+priv fn heap_snapshot_step(h: Heap, k: u64) -> Option<CellId> {
+    match h.cells[k] {
+        .View { base, .. } => .Some(base)
+        .Diff { next, .. } => .Some(next)
+        _ => .None
+    }
+}
+@derive(Copy)
+priv enum SnapshotWalk {
+    Bank { bank: BufBank, cell: u64 },
+    Missing,
+    Cycle,
+    Unresolved,
+}
+/// Walks `View.base` and `Diff.next` links from `start` until a terminal `Prefix`, returning its
+/// item bank and terminal cell, `.Missing` on an out-of-range cell or item bank, `.Cycle` on an
+/// already-visited cell (a true cycle on a fresh set, or a shared tail already resolved by an
+/// earlier root when sharing `visited`), or `.Unresolved` on any terminal without a `Prefix` item
+/// bank (such as `Bytes` or `Plain`). Shared by hint propagation, exact snapshot scanning, and
+/// bank-tip resolution so every caller follows the exact same walk.
+priv fn heap_snapshot_bank(h: Heap, start: CellId, mut visited: Set<u32>) -> SnapshotWalk {
+    let ncells = h.cells.len()
+    loop (at: CellId = start) {
+        let ck = at.raw.to_u64()
+        if ck >= ncells { break .Missing }
+        if !visited.insert(at.raw) { break .Cycle }
+        if h.cells[ck] is .Prefix { bank, .. } {
+            if bank.raw.to_u64() >= h.banks.len() { break .Missing }
+            break .Bank { bank, cell: ck }
+        }
+        match heap_snapshot_step(h, ck) {
+            .Some(next) => continue(next),
+            .None => break .Unresolved,
+        }
+    }
+}
+/// Notes the bank reached from locked cell `k` through its `Prefix`, `View`, or `Diff` entry.
+priv fn heap_note_locked_cell(mut h: Heap, k: u64, mut visited: Set<u32>) {
+    match h.cells[k] {
+        .Prefix { bank, kind } => {
+            let nonempty = match kind { .Fixed { len } => len > 0u64, .Arena | .Writable => true }
+            if nonempty { heap_mark_bank_locked(mut h, bank) }
+        }
+        .View { len, .. } | .Diff { len, .. } if len > 0u64 => {
+            match heap_snapshot_bank(h, CellId { raw: k.to_u32() }, mut visited) {
+                .Bank { bank, .. } => heap_mark_bank_locked(mut h, bank),
+                .Missing => { h.bank_locked_unknown = true }
+                .Cycle | .Unresolved => ()
+            }
+        }
+        _ => ()
+    }
+}
+/// Notes every `banks[b]` a locked cell in `from..to` can reach through `Prefix`, `View`, and
+/// `Diff` chains, sharing one visited set across the range so the walk is amortized O(n).
+priv fn heap_note_locked_range(mut h: Heap, from: u64, to: u64) {
+    let n = h.cells.len()
+    let end = if to < n { to } else { n }
+    if from >= end { return }
+    let visited = Set.new<u32>()
+    for k in from..end {
+        heap_note_locked_cell(mut h, k, mut visited)
+    }
+}
+/// Exclusive scan bound covering every cell that can be locked: the larger of the `sealed`
+/// watermark and the `frozen` floor, clamped to the current cell count.
+priv fn heap_locked_scan_end(h: Heap) -> u64 {
+    let n = h.cells.len()
+    let s = if h.sealed.len() < n { h.sealed.len() } else { n }
+    let f = if h.frozen < n { h.frozen } else { n }
+    if s > f { s } else { f }
+}
+/// Re-walks locked cells after an appended cell may have resolved a forward snapshot reference
+/// or after `heap_rollback` rewinds or truncates cells or banks, clearing the unknown flag when
+/// every locked chain now reaches a bank (or is unresolved).
+priv fn heap_refresh_locked_hint(mut h: Heap) {
+    h.bank_locked_unknown = false
+    let end = heap_locked_scan_end(h)
+    if end == 0u64 { return }
+    let visited = Set.new<u32>()
+    for k in 0u64..end {
+        if heap_locked(h, k) { heap_note_locked_cell(mut h, k, mut visited) }
+    }
 }
 /// Number of `Heap.banks` entries (used to bracket const-bank string cap normalization).
 priv fn heap_bank_count(h: Heap) -> u64 { h.banks.len() }
@@ -260,7 +378,7 @@ priv fn heap_strip_str_caps_from(mut h: Heap, cell_mark: u64, bank_mark: u64) {
 pub fn heap_expose_cell(mut h: Heap, id: CellId) fails { Gap } {
     if id.raw == std.u32.MAX { fail Gap { what: "atomic address of cell ${id.raw} overflows the cell address space" } }
     let k = heap_check_id(h, id)?.raw.to_u64()
-    while h.exposed.len() <= k { h.exposed.push(false) }
+    compiler.grow_to(mut h.exposed, k + 1u64, false)
     h.exposed[k] = true
 }
 /// The cell a `hi == 0` atomic address `raw` names: only one `heap_expose_cell` exposed that still
@@ -274,7 +392,7 @@ pub fn heap_exposed_cell(h: Heap, raw: u64) -> CellId fails { Gap } {
     CellId { raw: k.to_u32() }
 }
 /// Whether a write to `v` lands in place in an aliased (`Writable` / `Arena`) bank.
-fn heap_writes_alias(h: Heap, v: Val) -> bool {
+priv fn heap_writes_alias(h: Heap, v: Val) -> bool {
     if v is Val.Cell { id } && id.raw.to_u64() < h.cells.len() && h.cells[id.raw.to_u64()] is HeapEntry.View { base, .. } { heap_view_mut_bank(h, id, base) is Option.Some } else { false }
 }
 priv fn heap_copies_flush(mut h: Heap) {
@@ -296,7 +414,7 @@ priv fn heap_copies_refresh(mut h: Heap) {
     }
     h.copies_max = m
 }
-fn heap_copies_enter(mut h: Heap, callee_cap: u64) -> u64 {
+priv fn heap_copies_enter(mut h: Heap, callee_cap: u64) -> u64 {
     let keep = h.copy_chain.len()
     if callee_cap >= NO_LIMIT { return keep }
     heap_copies_flush(mut h)
@@ -305,7 +423,7 @@ fn heap_copies_enter(mut h: Heap, callee_cap: u64) -> u64 {
     heap_copies_refresh(mut h)
     keep
 }
-fn heap_copies_pop_many(mut h: Heap, keep: u64) -> Vec<u32> {
+priv fn heap_copies_pop_many(mut h: Heap, keep: u64) -> Vec<u32> {
     if h.copy_chain.len() <= keep { return [] }
     heap_copies_flush(mut h)
     let out: Vec<u32> = [h.copy_chain[i] for i in keep..h.copy_chain.len()]
@@ -313,16 +431,16 @@ fn heap_copies_pop_many(mut h: Heap, keep: u64) -> Vec<u32> {
     heap_copies_refresh(mut h)
     out
 }
-fn heap_copies_release_slot(mut h: Heap, p: u32) {
+priv fn heap_copies_release_slot(mut h: Heap, p: u32) {
     if p.to_u64() < h.copy_pools.len() && !h.copy_free.contains(p) { h.copy_free.push(p) }
 }
-fn heap_copies_truncate(mut h: Heap, new_len: u64) {
+priv fn heap_copies_truncate(mut h: Heap, new_len: u64) {
     if new_len < h.copy_pools.len() {
         h.copy_pools.truncate(new_len)
         if h.copy_free.len() > 0u64 { h.copy_free.retain(|x: u32| x.to_u64() < new_len) }
     }
 }
-fn heap_copies_exit_all(mut h: Heap, keep_chain: u64, keep_pools: u64, move keep_free: Vec<u32>) {
+priv fn heap_copies_exit_all(mut h: Heap, keep_chain: u64, keep_pools: u64, move keep_free: Vec<u32>) {
     heap_copies_flush(mut h)
     if h.copy_chain.len() > keep_chain { h.copy_chain.truncate(keep_chain) }
     if h.copy_pools.len() > keep_pools { h.copy_pools.truncate(keep_pools) }
@@ -331,15 +449,15 @@ fn heap_copies_exit_all(mut h: Heap, keep_chain: u64, keep_pools: u64, move keep
     h.copy_free = keep_free
     heap_copies_refresh(mut h)
 }
-fn heap_copies_chain_snapshot(mut h: Heap) -> Vec<u32> {
+priv fn heap_copies_chain_snapshot(mut h: Heap) -> Vec<u32> {
     heap_copies_flush(mut h)
     h.copy_chain.clone()
 }
-fn heap_copies_chain_restore(mut h: Heap, move chain: Vec<u32>) {
+priv fn heap_copies_chain_restore(mut h: Heap, move chain: Vec<u32>) {
     h.copy_chain = chain
     heap_copies_refresh(mut h)
 }
-fn heap_copies_pool_count(h: Heap) -> u64 { h.copy_pools.len() }
+priv fn heap_copies_pool_count(h: Heap) -> u64 { h.copy_pools.len() }
 
 priv fn bank_check_copy(h: Heap, count: u64) fails { Gap } {
     if count > 0 {
@@ -397,11 +515,12 @@ priv fn heap_byte_tables_aligned(h: Heap) -> bool {
 }
 /// Whether cell `k` is sealed: sealed en masse via `heap_seal_from` (const memoization or static
 /// shrink) or individually via `heap_seal_cell` (retired `cap == Some(0)` `Prefix` cells on
-/// in-place push, set, and truncate), excluding `heap_freeze`.
+/// in-place push, set, and truncate, sealed old-bank anchors in `heap_share_slice`, and
+/// flattened locked views in `heap_put_view`), excluding `heap_freeze`.
 @inline priv fn heap_is_sealed(h: Heap, k: u64) -> bool { k < h.sealed.len() && h.sealed[k] }
 /// Whether cell `k` is locked: below the batch's `frozen` floor, or sealed (`heap_seal_from` or
 /// `heap_seal_cell`). Such a cell's bank is never written in place.
-fn heap_locked(h: Heap, k: u64) -> bool { k < h.frozen || heap_is_sealed(h, k) }
+priv fn heap_locked(h: Heap, k: u64) -> bool { k < h.frozen || heap_is_sealed(h, k) }
 /// Whether `id` is an owned `buf<T>` whose native `cap == 0` (a sealed const/static-shrunk
 /// handle or explicit 0-capacity handle), so native `__blood_retain` returns immediately with
 /// `0` allocs and `0` copies without visiting elements. Does not match `heap_freeze` alone,
@@ -434,9 +553,14 @@ priv fn heap_is_static_buf_cell_cached(h: Heap, id: CellId, mut diff_cache: Map<
     }
     heap_is_static_buf_cell(h, cid)?
 }
+/// The bank a live writable `View` may write in place: neither the view nor its base is locked,
+/// the base is an aliasable `Arena`/`Writable` prefix, and no locked snapshot still reaches the
+/// bank. Non-mutating so callers can use it in planning and write-mode detection.
 priv fn heap_view_mut_bank(h: Heap, id: CellId, base: CellId) -> Option<BufBank> {
     if heap_locked(h, id.raw.to_u64()) || heap_locked(h, base.raw.to_u64()) { return Option<BufBank>.None }
-    heap_mut_bank(h, base)
+    let .Some(bank) = heap_mut_bank(h, base) else { return .None }
+    if heap_bank_has_locked(h, bank) { return .None }
+    .Some(bank)
 }
 @inline
 priv fn heap_note_val(mut h: Heap, v: Val) {
@@ -459,22 +583,28 @@ priv fn heap_val_may_clone_str(h: Heap, v: Val) -> bool {
     }
 }
 
+/// Structural heap mark: rollback restores every tracked length, counter, and `frozen_banks_at`.
 @derive(std.Eq)
-priv struct HeapMark { cells: u64, banks: u64, olders: u64, caps: u64, bytes: u64, byte_newest: u64, byte_olders: u64, rt_headers: u64, undo: u64, copies: u64, total_copies: u64, has_reserved_str: bool, has_enum_cell: bool }
+priv struct HeapMark { priv cells: u64, priv banks: u64, priv olders: u64, priv caps: u64, priv bytes: u64, priv byte_caps: u64, priv byte_newest: u64, priv byte_olders: u64, priv rt_headers: u64, priv undo: u64, priv copies: u64, priv total_copies: u64, priv has_reserved_str: bool, priv has_enum_cell: bool, priv frozen_banks_at: u64 }
 
 priv fn heap_mark(h: Heap) -> HeapMark {
-    HeapMark { cells: h.cells.len(), banks: h.banks.len(), olders: h.olders.len(), caps: h.caps.len(), bytes: h.bytes.len(), byte_newest: h.byte_newest.len(), byte_olders: h.byte_olders.len(), rt_headers: h.rt_headers.len(), undo: h.undo.len(), copies: h.copies, total_copies: h.total_copies, has_reserved_str: h.has_reserved_str, has_enum_cell: h.has_enum_cell }
+    HeapMark { cells: h.cells.len(), banks: h.banks.len(), olders: h.olders.len(), caps: h.caps.len(), bytes: h.bytes.len(), byte_caps: h.byte_caps.len(), byte_newest: h.byte_newest.len(), byte_olders: h.byte_olders.len(), rt_headers: h.rt_headers.len(), undo: h.undo.len(), copies: h.copies, total_copies: h.total_copies, has_reserved_str: h.has_reserved_str, has_enum_cell: h.has_enum_cell, frozen_banks_at: h.frozen_banks_at }
 }
 
 priv fn heap_rollback(mut h: Heap, mk: HeapMark) {
+    let rewound = false
     while h.undo.len() > mk.undo {
         let popped = h.undo.pop() ?? break
         match move popped {
-            HeapUndo.Cell { k, old } => { h.cells[k] = old }
-            HeapUndo.DiffNext { k, old: prev } => {
-                let entry = std.mem.replace<HeapEntry>(mut h.cells[k], HeapEntry.Plain { cell: Cell.Record { fields: [] } })
+            .Cell { k, old } => {
+                rewound = true
+                h.cells[k] = old
+            }
+            .DiffNext { k, old: prev } => {
+                rewound = true
+                let entry = std.mem.replace<HeapEntry>(mut h.cells[k], .Plain { cell: .Record { fields: [] } })
                 match move entry {
-                    HeapEntry.Diff { index, old: ov, len, .. } => { h.cells[k] = HeapEntry.Diff { next: prev, index, old: ov, len } }
+                    .Diff { index, old: ov, len, .. } => { h.cells[k] = .Diff { next: prev, index, old: ov, len } }
                     other => { h.cells[k] = other }
                 }
             }
@@ -484,16 +614,34 @@ priv fn heap_rollback(mut h: Heap, mk: HeapMark) {
             HeapUndo.ByteNewest { b, old } => { h.byte_newest[b] = old }
         }
     }
+    let cells_shrunk = h.cells.len() > mk.cells
+    let banks_shrunk = h.banks.len() > mk.banks
     h.cells.truncate(mk.cells); h.banks.truncate(mk.banks); h.olders.truncate(mk.olders); h.caps.truncate(mk.caps)
-    h.bytes.truncate(mk.bytes); h.byte_newest.truncate(mk.byte_newest); h.byte_olders.truncate(mk.byte_olders); h.byte_caps.truncate(mk.bytes)
+    h.bytes.truncate(mk.bytes); h.byte_newest.truncate(mk.byte_newest); h.byte_olders.truncate(mk.byte_olders); h.byte_caps.truncate(mk.byte_caps)
     if h.rt_headers.len() > mk.rt_headers { h.rt_headers.truncate(mk.rt_headers) }
     if h.sealed.len() > mk.cells { h.sealed.truncate(mk.cells) }
+    if h.exposed.len() > mk.cells { h.exposed.truncate(mk.cells) }
+    if h.bank_locked_hint.len() > mk.banks { h.bank_locked_hint.truncate(mk.banks) }
+    if h.frozen > mk.cells { h.frozen = mk.cells }
+    h.frozen_banks_at = mk.frozen_banks_at
+    if rewound || cells_shrunk || banks_shrunk {
+        // Undoing a cell or diff link can retarget a surviving locked cell back onto an older
+        // bank, and truncating a target can leave a surviving locked snapshot dangling. Re-walk
+        // surviving locked cells so hints and `bank_locked_unknown` match the post-rollback heap;
+        // when nothing rewound or shrank, keep `bank_locked_unknown` intact so newly sealed
+        // pre-mark forward references stay tracked.
+        heap_refresh_locked_hint(mut h)
+    }
     h.copies = mk.copies; h.total_copies = mk.total_copies; h.has_reserved_str = mk.has_reserved_str; h.has_enum_cell = mk.has_enum_cell
 }
 
 priv fn heap_entry(mut h: Heap, move e: HeapEntry) -> Val {
     if !h.has_enum_cell && e is HeapEntry.Plain { cell: Cell.Enum { .. } } { h.has_enum_cell = true }
-    let id = CellId { raw: h.cells.len().to_u32() }; h.cells.push(e); Val.Cell { id }
+    let id = CellId { raw: h.cells.len().to_u32() }
+    let resolves = h.bank_locked_unknown && (e is .Prefix { .. } || e is .View { .. } || e is .Diff { .. })
+    h.cells.push(e)
+    if resolves { heap_refresh_locked_hint(mut h) }
+    .Cell { id }
 }
 priv fn heap_push_bank(mut h: Heap, move items: Vec<Val>) -> (Val, BufBank) {
     let bank = BufBank { raw: h.banks.len().to_u32() }; let n = items.len()
@@ -1186,6 +1334,26 @@ priv fn heap_str_clone_apply(m: compiler.BirModule, mut h: Heap, v: Val, ty: u32
     v.clone()
 }
 
+/// Runs one atomic cost, budget-reserve, and apply pass cloning cell `id` at `ty` under `mode`
+/// (`BC_CLONE_*` bits), rolling back heap and clock if `heap_str_clone_apply` fails after
+/// reserving. Shared by `heap_str_clone_val` and `eval_clone_owned_val_with_str`.
+priv fn heap_clone_cell_mode(m: compiler.BirModule, mut h: Heap, id: CellId, ty: u32, mode: u8, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let cm = Map.new<u64, StrCloneCost>()
+    let cost = heap_str_clone_cost(m, h, .Cell { id }, ty, 0u64, mode, mut cm)?
+    if !cost.changed { return .Cell { id } }
+    if cost.cells > SEQ_MAX_ITEMS { fail Gap { what: "value clone materialization limit" } }
+    let hb = seq_cap_add(cost.cell_bytes, cost.str_bytes)
+    bank_check_copy(h, cost.copies)?
+    let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
+    errdefer { heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk) }
+    if hb > 0u64 || cost.native_allocs > 0u64 {
+        heap_reserve(mut clk, f, Spend { host_bytes: hb, native_allocs: cost.native_allocs })?
+    }
+    let out = heap_str_clone_apply(m, mut h, .Cell { id }, ty, mode, cm)?
+    bank_copied_n(mut h, cost.copies)
+    out
+}
+
 /// Mirrors native `glue_retain` / `std.rt.str_clone_val` for owned reserved-capacity `Val.Str`
 /// values (bare or nested inside owned inline aggregates and buffers). Copy-on-change only
 /// (`BC_CLONE_STR`, plus `BC_CLONE_CELL` when `h.has_enum_cell`; never `BC_CLONE_U8_BUF`):
@@ -1209,18 +1377,7 @@ priv fn heap_str_clone_val(m: compiler.BirModule, mut h: Heap, move v: Val, ty: 
         Val.Cell { id } => {
             if (!h.has_reserved_str && !h.has_enum_cell) || heap_ty_no_str(m, ty) { return Val.Cell { id } }
             let mode = BC_CLONE_STR | (if h.has_enum_cell { BC_CLONE_CELL } else { 0u8 })
-            let cm = Map.new<u64, StrCloneCost>()
-            let cost = heap_str_clone_cost(m, h, Val.Cell { id }, ty, 0u64, mode, mut cm)?
-            if !cost.changed { return Val.Cell { id } }
-            if cost.cells > SEQ_MAX_ITEMS { fail Gap { what: "value clone materialization limit" } }
-            let hb = seq_cap_add(cost.cell_bytes, cost.str_bytes)
-            bank_check_copy(h, cost.copies)?
-            if hb > 0u64 || cost.native_allocs > 0u64 {
-                heap_reserve(mut clk, f, Spend { host_bytes: hb, native_allocs: cost.native_allocs })?
-            }
-            let out = heap_str_clone_apply(m, mut h, Val.Cell { id }, ty, mode, cm)?
-            bank_copied_n(mut h, cost.copies)
-            out
+            heap_clone_cell_mode(m, mut h, id, ty, mode, mut clk, f)?
         }
         other => other
     }
@@ -1497,9 +1654,17 @@ pub fn heap_arena_alloc(mut h: Heap, n: u64, init: Val, mut clk: EvalClock, f: E
 
 pub fn heap_arena_restore(mut h: Heap, mark: u64) -> bool fails { Gap } {
     if mark > h.cells.len() { fail Gap { what: "invalid arena watermark" } }
+    for k in mark..h.cells.len() {
+        if !heap_locked(h, k) && h.cells[k] is .Prefix { bank, kind: .Arena } && bank.raw.to_u64() >= h.banks.len() {
+            fail Gap { what: "missing buffer bank" }
+        }
+    }
     let wiped = false
     for k in mark..h.cells.len() {
-        if !heap_locked(h, k) && h.cells[k] is HeapEntry.Prefix { bank, kind: BankKind.Arena } { h.banks[bank.raw.to_u64()] = Vec.new<Val>(); wiped = true }
+        if !heap_locked(h, k) && h.cells[k] is .Prefix { bank, kind: .Arena } && !heap_bank_has_locked(h, bank) {
+            h.banks[bank.raw.to_u64()] = Vec.new<Val>()
+            wiped = true
+        }
     }
     wiped
 }
@@ -1522,18 +1687,26 @@ pub fn heap_rt_slot_cell(h: Heap, base: u64, off: u64) -> CellId fails { Gap } {
     CellId { raw: idx.to_u32() }
 }
 
+/// Validates `rt_alloc` block size and cell address space, returning `(base, slots)` before
+/// any budget charge or heap mutation.
+priv fn heap_rt_plan(h: Heap, bytes: u64) -> (u64, u64) fails { Gap } {
+    let slots = if bytes < 4 { 2u64 } else { bytes / 4 + 1 }
+    if slots > 65536 { fail Gap { what: "rt_alloc size $bytes exceeds VM limit" } }
+    let base = h.cells.len()
+    let max_cell = std.u32.MAX.to_u64()
+    if base > max_cell || slots > max_cell - base { fail Gap { what: "rt_alloc address exceeds cell address space" } }
+    (base, slots)
+}
+
 pub fn heap_rt_alloc(mut h: Heap, bytes: u64, mut clk: EvalClock, f: EvalFrame) -> u64 fails { Trap, Gap } {
-    if bytes / 4 + 1 > 65536 { fail Gap { what: "rt_alloc size $bytes exceeds VM limit" } }
+    let _ = heap_rt_plan(h, bytes)?
     heap_reserve(mut clk, f, Spend { host_bytes: buf_host_bytes(bytes, bytes), native_allocs: 1 })?
     heap_rt_block(mut h, bytes)?
 }
 
 /// A zeroed `rt_alloc`-shaped block of `bytes`, uncharged: its address, `(header + 1) << 32`.
 pub fn heap_rt_block(mut h: Heap, bytes: u64) -> u64 fails { Gap } {
-    let slots = if bytes < 4 { 2u64 } else { bytes / 4 + 1 }
-    if slots > 65536 { fail Gap { what: "rt_alloc size $bytes exceeds VM limit" } }
-    let base = h.cells.len()
-    if base >= 4294967295u64 { fail Gap { what: "rt_alloc address exceeds cell address space" } }
+    let (base, slots) = heap_rt_plan(h, bytes)?
     compiler.grow_to(mut h.rt_headers, base + 1, false)
     h.rt_headers[base] = true
     h.cells.push(HeapEntry.Plain { cell: Cell.Record { fields: [Val.Bits { bits: slots }, Val.Bits { bits: bytes }] } })
@@ -1651,178 +1824,154 @@ pub fn heap_rt_take_buf(mut h: Heap, raw: u64, elem_size: u64, len: u64, cap: u6
     v
 }
 
-/// Whether a `View` base chain reaches item bank `bank` within one bounded walk over the
-/// heap's cells, so a locked view's dependency on a bank is visible to the sharing check.
-priv fn heap_view_reaches_bank(h: Heap, base: CellId, bank: u32) -> bool {
-    let ncells = h.cells.len()
-    let res: bool = loop (at: CellId = base, steps: u64 = 0u64) {
-        let k = at.raw.to_u64()
-        if k >= ncells || steps >= ncells { break false }
-        match h.cells[k] {
-            HeapEntry.Prefix { bank: b2, .. } => break b2.raw == bank,
-            HeapEntry.Diff { next, .. } => continue(next, steps + 1u64),
-            HeapEntry.View { base: b2, .. } => continue(b2, steps + 1u64),
-            _ => break false,
-        }
+@derive(Copy)
+priv enum SnapshotScope { AnyOther, LockedOnly, LockedOtherAt { at: u64 } }
+
+priv fn heap_snapshot_prefix_hits(h: Heap, bk: u64, cell: u64, kind: BankKind, skip: Option<u64>, scope: SnapshotScope) -> bool {
+    if scope is .LockedOtherAt { .. } && skip is .Some(sk) && cell == sk { return false }
+    let min_idx: u64 = match scope { .LockedOtherAt { at } => at, .AnyOther | .LockedOnly => 0u64 }
+    let len = match kind {
+        .Fixed { len } => len,
+        .Arena | .Writable => if bk < h.banks.len() { h.banks[bk].len() } else { 0u64 },
     }
-    res
+    len > min_idx
 }
 
 /// Whether item bank `bank` is still referenced by any other non-empty fixed `Prefix`, locked
-/// `View`, or `Diff` snapshot besides `k` (including an earlier retained snapshot), so mutating
-/// it in place would corrupt one. Live writable aliases (`Arena` / `Writable`) are skipped, and
-/// diff-chain reachability is memoized so each cell resolves in one bounded pass.
-priv fn heap_bank_shared_other(h: Heap, k: u64, bank: BufBank) -> bool {
+/// `View`, or `Diff` snapshot besides `skip` (including an earlier retained snapshot), so
+/// mutating it in place would corrupt one. Live writable aliases (`Arena` / `Writable`) are
+/// skipped when unlocked, `LockedOnly` considers only locked snapshots, `LockedOtherAt { at }`
+/// considers only locked snapshots whose terminal `Prefix` is distinct from `skip` and covers
+/// index `at`, and chain reachability is memoized so each cell resolves in one bounded pass.
+priv fn heap_bank_has_snapshot(h: Heap, skip: Option<u64>, bank: BufBank, scope: SnapshotScope) -> bool {
     let b = bank.raw
-    let ncells = h.cells.len()
-    for j in 0..ncells {
-        if j == k { continue }
-        match h.cells[j] {
-            HeapEntry.Prefix { bank: b2, kind } if b2.raw == b => {
-                if bank_aliased(kind) && !heap_locked(h, j) { continue }
-                let len = match kind {
-                    BankKind.Fixed { len } => len,
-                    BankKind.Arena | BankKind.Writable => if b.to_u64() < h.banks.len() { h.banks[b.to_u64()].len() } else { 0u64 },
-                }
-                if len > 0u64 { return true }
-            }
-            HeapEntry.View { base, len } if len > 0u64 && heap_locked(h, j) => {
-                if heap_view_reaches_bank(h, base, b) { return true }
-            }
-            _ => (),
+    let bk = b.to_u64()
+    let locked_only = !(scope is .AnyOther)
+    let limit = if locked_only { heap_locked_scan_end(h) } else { h.cells.len() }
+    if limit == 0u64 { return false }
+    for j in 0..limit {
+        let locked = heap_locked(h, j)
+        if skip is .Some(sk) && j == sk { continue }
+        if locked_only && !locked { continue }
+        if h.cells[j] is .Prefix { bank: b2, kind } && b2.raw == b {
+            if bank_aliased(kind) && !locked { continue }
+            if heap_snapshot_prefix_hits(h, bk, j, kind, skip, scope) { return true }
         }
     }
-    let state = Map.new<u32, u8>()
-    for j in 0..ncells {
-        if j == k { continue }
-        match h.cells[j] {
-            HeapEntry.Diff { len, .. } => {
-                if len == 0u64 { continue }
-                if state.get_cloned(j.to_u32()) is Option.Some(known) {
-                    if known == 2u8 { return true }
-                    continue
-                }
-                let path: Vec<u32> = []
-                let result: u8 = loop (cur: CellId = CellId { raw: j.to_u32() }) {
-                    let ck = cur.raw.to_u64()
-                    if ck >= ncells { break 3u8 }
-                    if state.get_cloned(cur.raw) is Option.Some(known) {
-                        if known == 1u8 { break 2u8 }
-                        break known
-                    }
-                    match h.cells[ck] {
-                        HeapEntry.Diff { next, .. } => {
-                            state.insert(cur.raw, 1u8)
-                            path.push(cur.raw)
-                            continue(next)
-                        }
-                        HeapEntry.Prefix { bank: b3, .. } => if b3.raw == b { break 2u8 } else { break 3u8 },
-                        _ => break 3u8,
+    let visited = Set.new<u32>()
+    for j in 0..limit {
+        let locked = heap_locked(h, j)
+        if skip is .Some(sk) && j == sk { continue }
+        if locked_only && !locked { continue }
+        let root = match h.cells[j] {
+            .Diff { len, .. } => len > 0u64,
+            .View { len, .. } => len > 0u64 && locked,
+            _ => false,
+        }
+        if !root { continue }
+        if heap_snapshot_bank(h, CellId { raw: j.to_u32() }, mut visited) is .Bank { bank: b3, cell: tc } && b3.raw == b {
+            match scope {
+                .AnyOther | .LockedOnly => return true,
+                .LockedOtherAt { .. } => {
+                    if h.cells[tc] is .Prefix { kind, .. } && heap_snapshot_prefix_hits(h, bk, tc, kind, skip, scope) {
+                        return true
                     }
                 }
-                for p in path { state.insert(p, result) }
-                if result == 2u8 { return true }
             }
-            _ => (),
         }
     }
     false
 }
 
-/// Number of `Diff` cells that link directly to cell `k`, so replacing `k` needs an old-bank
-/// alias and one logged undo link per chain head.
-priv fn heap_count_diff_targets(h: Heap, k: u64) -> u64 {
-    let count: u64 = 0u64
-    for j in 0..h.cells.len() {
-        match h.cells[j] {
-            HeapEntry.Diff { next, .. } => if next.raw.to_u64() == k { count += 1u64 },
-            _ => (),
-        }
-    }
-    count
+/// Whether item bank `bank` is still referenced by any other non-empty fixed `Prefix`, locked
+/// `View`, or `Diff` snapshot besides `k` (including an earlier retained snapshot), so mutating
+/// it in place would corrupt one.
+priv fn heap_bank_shared_other(h: Heap, k: u64, bank: BufBank) -> bool {
+    heap_bank_has_snapshot(h, .Some(k), bank, .AnyOther)
 }
 
-/// Whether cell `base` is a live base on `bank` that a copy-out to a fresh bank moves: the owner
-/// `skip` itself, or an unlocked aliasable `Prefix` before `limit`.
-priv fn heap_base_moves(h: Heap, base: CellId, bank: u64, skip: u64, limit: u64) -> bool {
-    let k = base.raw.to_u64()
-    if k >= limit || k >= h.cells.len() { return false }
-    if k == skip { return h.cells[k] is HeapEntry.Prefix { bank: b2, .. } && b2.raw == bank }
-    match h.cells[k] {
-        HeapEntry.Prefix { bank: b2, kind } => b2.raw == bank && bank_aliased(kind) && !heap_locked(h, k),
-        _ => false,
+/// Shared O(1) hint guard for locked snapshot scopes: a false hint with the frozen floor folded
+/// in and no unknown target proves no locked snapshot reaches `bank`.
+priv fn heap_bank_has_locked_scope(h: Heap, skip: Option<u64>, bank: BufBank, scope: SnapshotScope) -> bool {
+    let bk = bank.raw.to_u64()
+    if !h.bank_locked_unknown && h.frozen == h.frozen_banks_at && (bk >= h.bank_locked_hint.len() || !h.bank_locked_hint[bk]) { return false }
+    heap_bank_has_snapshot(h, skip, bank, scope)
+}
+
+/// Whether any locked non-empty cell still reaches `bank`. Uses the conservative hint when the
+/// frozen floor is already folded in and no locked walk hit a missing target, and otherwise falls
+/// back to an exact scan so externally cleared `h.sealed` flags or a late-appended target cannot
+/// stay stale.
+priv fn heap_bank_has_locked(h: Heap, bank: BufBank) -> bool {
+    heap_bank_has_locked_scope(h, .None, bank, .LockedOnly)
+}
+
+/// Whether any locked non-empty snapshot reaches `bank` through a terminal `Prefix` other than
+/// `owner` that covers slot `at` (so overwriting `bank[at]` through `owner` and rewriting `owner`
+/// to a `Diff` would corrupt it).
+priv fn heap_bank_has_locked_other(h: Heap, owner: u64, bank: BufBank, at: u64) -> bool {
+    heap_bank_has_locked_scope(h, .Some(owner), bank, .LockedOtherAt { at })
+}
+
+@derive(Copy)
+priv enum DetachScope { PrefixBank { bank: u64 }, SingleCell }
+
+@derive(Copy)
+priv enum AnchorKind { Fixed, Writable, Arena }
+
+@derive(Copy)
+priv struct DetachPlan {
+    priv diff_rewrites: u64 = 0u64,
+    priv view_rewrites: u64 = 0u64,
+    priv bridge_views: u64 = 0u64,
+    priv need_fixed: bool = false,
+    priv need_writable: bool = false,
+    priv need_arena: bool = false,
+}
+
+@derive(Copy)
+priv struct DetachAnchors {
+    priv fixed: Option<CellId> = .None,
+    priv writable: Option<CellId> = .None,
+    priv arena: Option<CellId> = .None,
+}
+
+priv fn heap_anchor_for(anchors: DetachAnchors, kind: AnchorKind) -> CellId fails { Gap } {
+    match kind {
+        .Fixed => (anchors.fixed ?? fail Gap { what: "missing old-bank fixed anchor" }),
+        .Writable => (anchors.writable ?? fail Gap { what: "missing old-bank writable anchor" }),
+        .Arena => (anchors.arena ?? fail Gap { what: "missing old-bank arena anchor" }),
     }
 }
+
+@inline priv fn heap_is_locked_view_root(h: Heap, k: u64) -> bool { h.cells[k] is .View { len, .. } && len > 0u64 && heap_locked(h, k) }
+
+priv fn heap_moving_anchor_kind(h: Heap, k: u64, skip: u64, limit: u64, scope: DetachScope) -> Option<AnchorKind> {
+    if k >= limit || k >= h.cells.len() { return .None }
+    match scope {
+        .SingleCell => if k == skip { .Some(.Fixed) } else { .None },
+        .PrefixBank { bank } => match h.cells[k] {
+            .Prefix { bank: b2, kind } if b2.raw.to_u64() == bank && (k == skip || (bank_aliased(kind) && !heap_locked(h, k))) => match kind {
+                .Fixed { .. } => .Some(.Fixed),
+                .Writable => .Some(.Writable),
+                .Arena => .Some(.Arena),
+            },
+            _ => .None,
+        },
+    }
+}
+
+@derive(Copy)
+priv enum DetachState { Visiting, Unmoved, Moved { kind: AnchorKind } }
 
 /// Counts live aliasable `Prefix` cells on `bank` other than `skip` before `limit` that
 /// [[heap_redirect_live_bases]] moves to a fresh bank and logs in `h.undo`.
 priv fn heap_count_live_bases(h: Heap, bank: u64, skip: u64, limit: u64) -> u64 {
     let count: u64 = 0u64
     for j in 0..limit {
-        if j == skip { continue }
-        if h.cells[j] is HeapEntry.Prefix { bank: b2, kind } && b2.raw == bank && bank_aliased(kind) && !heap_locked(h, j) { count += 1u64 }
+        if j != skip && heap_moving_anchor_kind(h, j, skip, limit, .PrefixBank { bank }) is .Some(_) { count += 1u64 }
     }
     count
-}
-
-@derive(Copy)
-priv struct LockedViewPlan { count: u64 = 0u64, need_fixed: bool = false, need_writable: bool = false, need_arena: bool = false }
-
-/// Counts locked non-empty `View` cells before `limit` whose base moves off `bank`, so a copy-out
-/// must preserve each on an old-bank base and log the rewrite in `h.undo`, and records which
-/// original bank kinds those bases use.
-priv fn heap_count_locked_view_rewrites(h: Heap, bank: u64, skip: u64, limit: u64) -> LockedViewPlan {
-    let plan = LockedViewPlan {}
-    for v in 0..limit {
-        if h.cells[v] is HeapEntry.View { base, len } && len > 0u64 && heap_locked(h, v) && heap_base_moves(h, base, bank, skip, limit) {
-            plan.count += 1u64
-            match h.cells[base.raw.to_u64()] {
-                HeapEntry.Prefix { kind: BankKind.Fixed { .. }, .. } => plan.need_fixed = true,
-                HeapEntry.Prefix { kind: BankKind.Writable, .. } => plan.need_writable = true,
-                HeapEntry.Prefix { kind: BankKind.Arena, .. } => plan.need_arena = true,
-                _ => (),
-            }
-        }
-    }
-    plan
-}
-
-/// Counts locked non-empty `View` cells before `limit` whose base is cell `base_k`.
-priv fn heap_count_locked_views_on_base(h: Heap, base_k: u64, limit: u64) -> u64 {
-    let count: u64 = 0u64
-    for v in 0..limit {
-        if h.cells[v] is HeapEntry.View { base, len } && len > 0u64 && heap_locked(h, v) && base.raw.to_u64() == base_k { count += 1u64 }
-    }
-    count
-}
-
-/// Rewrites locked non-empty `View` cells before `limit` whose base moves off `bank` onto a
-/// locked old-bank anchor matching the base's original `BankKind`, logging each rewrite so
-/// [[heap_rollback]] restores it.
-priv fn heap_rewrite_locked_views_to(mut h: Heap, bank: u64, skip: u64, limit: u64, oid_fixed: Option<CellId>, oid_writable: Option<CellId>, oid_arena: Option<CellId>) fails { Gap } {
-    for v in 0..limit {
-        if h.cells[v] is HeapEntry.View { base, start, len } && len > 0u64 && heap_locked(h, v) && heap_base_moves(h, base, bank, skip, limit) {
-            let target = match h.cells[base.raw.to_u64()] {
-                HeapEntry.Prefix { kind: BankKind.Fixed { .. }, .. } => (oid_fixed ?? fail Gap { what: "missing old-bank fixed anchor" }),
-                HeapEntry.Prefix { kind: BankKind.Writable, .. } => (oid_writable ?? fail Gap { what: "missing old-bank writable anchor" }),
-                HeapEntry.Prefix { kind: BankKind.Arena, .. } => (oid_arena ?? fail Gap { what: "missing old-bank arena anchor" }),
-                _ => fail Gap { what: "missing old-bank view anchor" },
-            }
-            h.undo.push(HeapUndo.Cell { k: v, old: HeapEntry.View { base, start, len } })
-            h.cells[v] = HeapEntry.View { base: target, start, len }
-        }
-    }
-}
-
-/// Rewrites locked non-empty `View` cells before `limit` whose base is cell `base_k` onto
-/// `target` on the old bank, logging each rewrite so [[heap_rollback]] restores it.
-priv fn heap_rewrite_locked_views_on_base(mut h: Heap, base_k: u64, limit: u64, target: CellId) {
-    for v in 0..limit {
-        if h.cells[v] is HeapEntry.View { base, start, len } && len > 0u64 && heap_locked(h, v) && base.raw.to_u64() == base_k {
-            h.undo.push(HeapUndo.Cell { k: v, old: HeapEntry.View { base, start, len } })
-            h.cells[v] = HeapEntry.View { base: target, start, len }
-        }
-    }
 }
 
 /// Redirects every live (unsealed, unfrozen) aliasable `Prefix` cell on `bank` other than
@@ -1832,27 +1981,101 @@ priv fn heap_rewrite_locked_views_on_base(mut h: Heap, base_k: u64, limit: u64, 
 priv fn heap_redirect_live_bases(mut h: Heap, bank: u64, target: BufBank, skip: u64, limit: u64) {
     for j in 0..limit {
         if j == skip { continue }
-        if h.cells[j] is HeapEntry.Prefix { bank: b2, kind } && b2.raw == bank && bank_aliased(kind) && !heap_locked(h, j) {
-            h.undo.push(HeapUndo.Cell { k: j, old: HeapEntry.Prefix { bank: b2, kind } })
-            h.cells[j] = HeapEntry.Prefix { bank: target, kind }
+        if heap_moving_anchor_kind(h, j, skip, limit, .PrefixBank { bank }) is .Some(_) {
+            if h.cells[j] is .Prefix { bank: b2, kind } {
+                h.undo.push(.Cell { k: j, old: .Prefix { bank: b2, kind } })
+                h.cells[j] = .Prefix { bank: target, kind }
+            }
         }
     }
 }
 
-/// Redirects every `Diff` cell whose `next` is cell `k` to `target`, recording each old link
-/// so [[heap_rollback]] can restore pre-mark cells after a failed store.
-priv fn heap_redirect_diffs_to(mut h: Heap, k: u64, target: CellId) {
-    let n = h.cells.len()
-    for j in 0..n {
-        if h.cells[j] is HeapEntry.Diff { next, .. } && next.raw.to_u64() == k {
-            let entry = std.mem.replace<HeapEntry>(mut h.cells[j], HeapEntry.Plain { cell: Cell.Record { fields: [] } })
+priv fn heap_detach_plan(h: Heap, skip: u64, limit: u64, scope: DetachScope) -> (DetachPlan, Map<u32, DetachState>) {
+    let plan = DetachPlan {}
+    let state = Map.new<u32, DetachState>()
+    for j in 0..limit {
+        let is_diff = h.cells[j] is .Diff { .. }
+        if !is_diff && !heap_is_locked_view_root(h, j) { continue }
+        let .Some(start) = heap_snapshot_step(h, j) else { continue }
+        let path: Vec<u32> = []
+        let result: DetachState = loop (at: CellId = start) {
+            let ck = at.raw.to_u64()
+            if ck >= limit || ck >= h.cells.len() { break .Unmoved }
+            if state.get_cloned(at.raw) is .Some(known) {
+                break match known { .Visiting => .Unmoved, _ => known }
+            }
+            if heap_moving_anchor_kind(h, ck, skip, limit, scope) is .Some(ak) { break .Moved { kind: ak } }
+            if h.cells[ck] is .View { base, .. } && !heap_is_locked_view_root(h, ck) {
+                state.insert(at.raw, .Visiting)
+                path.push(at.raw)
+                continue(base)
+            }
+            break .Unmoved
+        }
+        for p in path { state.insert(p, result) }
+        if result is .Moved { kind: ak } {
+            plan.bridge_views += path.len()
+            if is_diff { plan.diff_rewrites += 1u64 } else { plan.view_rewrites += 1u64 }
+            match ak {
+                .Fixed => plan.need_fixed = true,
+                .Writable => plan.need_writable = true,
+                .Arena => plan.need_arena = true,
+            }
+        }
+    }
+    (plan, state)
+}
+
+priv fn heap_detach_bridge(mut h: Heap, start: CellId, skip: u64, limit: u64, scope: DetachScope, anchors: DetachAnchors, mut bridge: Map<u32, CellId>) -> CellId fails { Gap } {
+    let chain: Vec<(u32, u64, u64)> = []
+    let tail: CellId = loop (at: CellId = start) {
+        let ck = at.raw.to_u64()
+        if ck >= limit || ck >= h.cells.len() { fail Gap { what: "missing old-bank view anchor" } }
+        if bridge.get_cloned(at.raw) is .Some(known) { break known }
+        if heap_moving_anchor_kind(h, ck, skip, limit, scope) is .Some(ak) { break heap_anchor_for(anchors, ak)? }
+        match h.cells[ck] {
+            .View { base, start: vs, len: vl } if !heap_is_locked_view_root(h, ck) => {
+                chain.push((at.raw, vs, vl))
+                continue(base)
+            }
+            _ => fail Gap { what: "missing old-bank view anchor" },
+        }
+    }
+    let cur = tail
+    let i = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (raw, vs, vl) = chain[i]
+        cur = heap_id(heap_entry(mut h, .View { base: cur, start: vs, len: vl }))?
+        bridge.insert(raw, cur)
+    }
+    cur
+}
+
+priv fn heap_detach_apply(mut h: Heap, skip: u64, limit: u64, scope: DetachScope, state: Map<u32, DetachState>, anchors: DetachAnchors) fails { Gap } {
+    let bridge = Map.new<u32, CellId>()
+    for j in 0..limit {
+        let is_diff = h.cells[j] is .Diff { .. }
+        if !is_diff && !heap_is_locked_view_root(h, j) { continue }
+        let .Some(start) = heap_snapshot_step(h, j) else { continue }
+        let sk = start.raw.to_u64()
+        let target: CellId = if heap_moving_anchor_kind(h, sk, skip, limit, scope) is .Some(ak) {
+            heap_anchor_for(anchors, ak)?
+        } else if state.get_cloned(start.raw) is .Some(.Moved { .. }) {
+            heap_detach_bridge(mut h, start, skip, limit, scope, anchors, mut bridge)?
+        } else { continue }
+        if is_diff {
+            let entry = std.mem.replace<HeapEntry>(mut h.cells[j], .Plain { cell: .Record { fields: [] } })
             match move entry {
-                HeapEntry.Diff { next, index, old, len } => {
-                    h.undo.push(HeapUndo.DiffNext { k: j, old: next })
-                    h.cells[j] = HeapEntry.Diff { next: target, index, old, len }
+                .Diff { next, index, old, len } => {
+                    h.undo.push(.DiffNext { k: j, old: next })
+                    h.cells[j] = .Diff { next: target, index, old, len }
                 }
                 other => { h.cells[j] = other }
             }
+        } else if h.cells[j] is .View { base, start: vs, len: vl } {
+            h.undo.push(.Cell { k: j, old: .View { base, start: vs, len: vl } })
+            h.cells[j] = .View { base: target, start: vs, len: vl }
         }
     }
 }
@@ -1867,125 +2090,118 @@ priv fn heap_redirect_diffs_to(mut h: Heap, k: u64, target: CellId) {
 /// stay visible to the owner and new views. An older version of a buffer or a baked const has
 /// no items of its own to share, so lending it `mut` is a `Gap`.
 pub fn heap_share_slice(mut h: Heap, v: Val, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
-    let Val.Cell { id } = v else { return v.clone() }
+    let .Cell { id } = v else { return v.clone() }
     let k = heap_check_id(h, id)?.raw.to_u64()
     if heap_locked(h, k) { fail Gap { what: "rt_slice_mut_at lends a slice a const baked" } }
     match h.cells[k] {
-        HeapEntry.View { base, .. } => if heap_view_mut_bank(h, id, base) is Option.Some { Val.Cell { id } } else { fail Gap { what: "rt_slice_mut_at lends a view of a buffer it does not own" } }
-        HeapEntry.Prefix { bank, kind } => {
+        .View { base, .. } => if heap_view_mut_bank(h, id, base) is .Some(_) { .Cell { id } } else { fail Gap { what: "rt_slice_mut_at lends a view of a buffer it does not own" } }
+        .Prefix { bank, kind } => {
             let bk = bank.raw.to_u64()
             if !heap_bank_tables_ok(h, bk) { fail Gap { what: "missing buffer bank" } }
             let n = h.banks[bk].len()
-            let len = match kind { BankKind.Fixed { len } => len, BankKind.Arena | BankKind.Writable => n }
+            let len = match kind { .Fixed { len } => len, .Arena | .Writable => n }
             if len != n { fail Gap { what: "rt_slice_mut_at lends an older version of a buffer" } }
             if !heap_bank_shared_other(h, k, bank) {
                 heap_reserve(mut clk, f, Spend { host_bytes: 2 * DIFF_CELL_BYTES, native_allocs: 0 })?
-                let base = heap_id(heap_entry(mut h, HeapEntry.Prefix { bank, kind: BankKind.Writable }))?
-                heap_entry(mut h, HeapEntry.View { base, start: 0, len })
+                let base = heap_id(heap_entry(mut h, .Prefix { bank, kind: .Writable }))?
+                heap_entry(mut h, .View { base, start: 0, len })
             } else {
                 let extra_str = heap_plan_span_str_bytes(h, v, 0, n)
                 let base_cells = h.cells.len()
-                let diff_rewrites = heap_count_diff_targets(h, k)
-                let redirect = diff_rewrites > 0u64
+                let scope = DetachScope.PrefixBank { bank: bk }
+                let (detach, detach_state) = heap_detach_plan(h, k, base_cells, scope)
                 let live_bases = heap_count_live_bases(h, bk, k, base_cells)
-                let view_plan = heap_count_locked_view_rewrites(h, bk, k, base_cells)
-                let need_fixed = redirect || view_plan.need_fixed
-                let old_base = (if need_fixed { 1u64 } else { 0u64 }) + (if view_plan.need_writable { 1u64 } else { 0u64 }) + (if view_plan.need_arena { 1u64 } else { 0u64 })
-                let new_cells = seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(2u64, old_base))
-                let undo_cells = seq_cap_add(seq_cap_add(live_bases, view_plan.count), diff_rewrites)
+                let old_base = (if detach.need_fixed { 1u64 } else { 0u64 }) + (if detach.need_writable { 1u64 } else { 0u64 }) + (if detach.need_arena { 1u64 } else { 0u64 })
+                let new_cells = seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(2u64, seq_cap_add(old_base, detach.bridge_views)))
+                let undo_cells = seq_cap_add(seq_cap_add(live_bases, detach.view_rewrites), detach.diff_rewrites)
                 let undo_bytes = seq_cap_mul(DIFF_CELL_BYTES, undo_cells)
                 heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(buf_host_bytes(n, seq_cap_add(seq_cap_mul(8, n), extra_str)), seq_cap_add(new_cells, undo_bytes)), native_allocs: 0 })?
                 let old_cap = h.caps[bk]
                 let items: Vec<Val> = h.banks[bk].clone()
                 if old_base > 0u64 {
-                    let oid_fixed: Option<CellId> = if need_fixed {
-                        let oldv = heap_entry(mut h, HeapEntry.Prefix { bank, kind: BankKind.Fixed { len } })
-                        Option<CellId>.Some(heap_id(oldv)?)
-                    } else { Option<CellId>.None }
-                    let oid_writable: Option<CellId> = if view_plan.need_writable {
-                        let oldv = heap_entry(mut h, HeapEntry.Prefix { bank, kind: BankKind.Writable })
+                    let oid_fixed: Option<CellId> = if detach.need_fixed {
+                        let oldv = heap_entry(mut h, .Prefix { bank, kind: .Fixed { len } })
+                        .Some(heap_id(oldv)?)
+                    } else { .None }
+                    let oid_writable: Option<CellId> = if detach.need_writable {
+                        let oldv = heap_entry(mut h, .Prefix { bank, kind: .Writable })
                         let oid = heap_id(oldv)?
                         heap_seal_cell(mut h, oid.raw.to_u64())
-                        Option<CellId>.Some(oid)
-                    } else { Option<CellId>.None }
-                    let oid_arena: Option<CellId> = if view_plan.need_arena {
-                        let oldv = heap_entry(mut h, HeapEntry.Prefix { bank, kind: BankKind.Arena })
+                        .Some(oid)
+                    } else { .None }
+                    let oid_arena: Option<CellId> = if detach.need_arena {
+                        let oldv = heap_entry(mut h, .Prefix { bank, kind: .Arena })
                         let oid = heap_id(oldv)?
                         heap_seal_cell(mut h, oid.raw.to_u64())
-                        Option<CellId>.Some(oid)
-                    } else { Option<CellId>.None }
-                    if redirect {
-                        let oid = (oid_fixed ?? fail Gap { what: "missing old-bank diff anchor" })
-                        heap_redirect_diffs_to(mut h, k, oid)
+                        .Some(oid)
+                    } else { .None }
+                    let anchors = DetachAnchors { fixed: oid_fixed, writable: oid_writable, arena: oid_arena }
+                    heap_detach_apply(mut h, k, base_cells, scope, detach_state, anchors)?
+                    if detach.diff_rewrites > 0u64 && anchors.fixed is .Some(oid) {
                         let touches_older = false
                         for j in 0..h.olders[bk].len() {
                             if h.olders[bk][j].raw.to_u64() == k { touches_older = true }
                         }
                         if touches_older {
                             let saved: Vec<CellId> = h.olders[bk].clone()
-                            h.undo.push(HeapUndo.Olders { b: bk, old: saved })
+                            h.undo.push(.Olders { b: bk, old: saved })
                             for j in 0..h.olders[bk].len() {
                                 if h.olders[bk][j].raw.to_u64() == k { h.olders[bk][j] = oid }
                             }
                         }
                     }
-                    if view_plan.count > 0u64 { heap_rewrite_locked_views_to(mut h, bk, k, base_cells, oid_fixed, oid_writable, oid_arena)? }
                 }
                 let fresh = BufBank { raw: h.banks.len().to_u32() }
                 let fresh_cap = old_cap
-                if old_cap is Option.Some(c) && c > 0u64 {
-                    h.undo.push(HeapUndo.Cap { b: bk, old: old_cap })
-                    h.caps[bk] = Option<u64>.None
+                if old_cap is .Some(c) && c > 0u64 {
+                    h.undo.push(.Cap { b: bk, old: old_cap })
+                    h.caps[bk] = .None
                 }
                 h.banks.push(items); h.olders.push(Vec.new<CellId>()); h.caps.push(fresh_cap)
                 heap_redirect_live_bases(mut h, bk, fresh, k, base_cells)
-                h.undo.push(HeapUndo.Cell { k, old: HeapEntry.Prefix { bank, kind } })
-                h.cells[k] = HeapEntry.Prefix { bank: fresh, kind }
-                let base = heap_id(heap_entry(mut h, HeapEntry.Prefix { bank: fresh, kind: BankKind.Writable }))?
-                heap_entry(mut h, HeapEntry.View { base, start: 0, len })
+                h.undo.push(.Cell { k, old: .Prefix { bank, kind } })
+                h.cells[k] = .Prefix { bank: fresh, kind }
+                let base = heap_id(heap_entry(mut h, .Prefix { bank: fresh, kind: .Writable }))?
+                heap_entry(mut h, .View { base, start: 0, len })
             }
         }
-        HeapEntry.Bytes { bank, len } => {
+        .Bytes { bank, len } => {
             let bk = bank.to_u64()
             if !heap_byte_tables_ok(h, bk) || len > h.bytes[bk].len() { fail Gap { what: "buffer view outside its bank" } }
             if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
             if h.byte_newest[bk].raw != id.raw { fail Gap { what: "rt_slice_mut_at lends an older version of a buffer" } }
             let base_cells = h.cells.len()
-            let diff_rewrites = heap_count_diff_targets(h, k)
-            let redirect = diff_rewrites > 0u64
-            let view_rewrites = heap_count_locked_views_on_base(h, k, base_cells)
-            let old_base = if redirect || view_rewrites > 0u64 { 1u64 } else { 0u64 }
-            let new_cells = seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(2u64, old_base))
-            let undo_bytes = seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(diff_rewrites, view_rewrites))
+            let (detach, detach_state) = heap_detach_plan(h, k, base_cells, .SingleCell)
+            let old_base = if detach.need_fixed { 1u64 } else { 0u64 }
+            let new_cells = seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(2u64, seq_cap_add(old_base, detach.bridge_views)))
+            let undo_bytes = seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(detach.diff_rewrites, detach.view_rewrites))
             heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(buf_host_bytes(len, seq_cap_mul(8, len)), seq_cap_add(new_cells, undo_bytes)), native_allocs: 0 })?
             let old_cap = h.byte_caps[bk]
             let items: Vec<Val> = [Val.Bits { bits: h.bytes[bk][i].to_u64() } for i in 0..len]
             if old_base > 0u64 {
-                let oldv = heap_entry(mut h, HeapEntry.Bytes { bank, len })
-                let oid = heap_id(oldv)?
-                if redirect {
-                    heap_redirect_diffs_to(mut h, k, oid)
+                let oid = heap_id(heap_entry(mut h, .Bytes { bank, len }))?
+                heap_detach_apply(mut h, k, base_cells, .SingleCell, detach_state, DetachAnchors { fixed: .Some(oid) })?
+                if detach.diff_rewrites > 0u64 {
                     let touches_older = false
                     for j in 0..h.byte_olders[bk].len() {
                         if h.byte_olders[bk][j].raw.to_u64() == k { touches_older = true }
                     }
                     if touches_older {
                         let saved: Vec<CellId> = h.byte_olders[bk].clone()
-                        h.undo.push(HeapUndo.ByteOlders { b: bk, old: saved })
+                        h.undo.push(.ByteOlders { b: bk, old: saved })
                         for j in 0..h.byte_olders[bk].len() {
                             if h.byte_olders[bk][j].raw.to_u64() == k { h.byte_olders[bk][j] = oid }
                         }
                     }
                 }
-                if view_rewrites > 0u64 { heap_rewrite_locked_views_on_base(mut h, k, base_cells, oid) }
             }
             heap_retire_cap(mut h, id)
             let fresh = BufBank { raw: h.banks.len().to_u32() }
-            h.banks.push(items); h.olders.push(Vec.new<CellId>()); h.caps.push(Option<u64>.Some(old_cap))
-            h.undo.push(HeapUndo.Cell { k, old: HeapEntry.Bytes { bank, len } })
-            h.cells[k] = HeapEntry.Prefix { bank: fresh, kind: BankKind.Fixed { len } }
-            let base = heap_id(heap_entry(mut h, HeapEntry.Prefix { bank: fresh, kind: BankKind.Writable }))?
-            heap_entry(mut h, HeapEntry.View { base, start: 0, len })
+            h.banks.push(items); h.olders.push(Vec.new<CellId>()); h.caps.push(.Some(old_cap))
+            h.undo.push(.Cell { k, old: .Bytes { bank, len } })
+            h.cells[k] = .Prefix { bank: fresh, kind: .Fixed { len } }
+            let base = heap_id(heap_entry(mut h, .Prefix { bank: fresh, kind: .Writable }))?
+            heap_entry(mut h, .View { base, start: 0, len })
         }
         _ => fail Gap { what: "rt_slice_mut_at lends only a slice" }
     }
@@ -2024,15 +2240,21 @@ priv fn heap_newest(h: Heap, id: CellId) -> CellId {
 }
 /// `heap_newest` spending one of `hops` per diff step; `None` once they run out, so a host
 /// walk over long or repeated diff chains has one call-wide bound.
-priv fn heap_newest_bounded(h: Heap, id: CellId, mut hops: u64) -> Option<CellId> {
-    loop (at: CellId = id) {
-        match h.cells[at.raw.to_u64()] {
-            HeapEntry.Diff { next, .. } => { if hops == 0 { break Option<CellId>.None }; hops -= 1; continue(next) }
-            _ => break Option<CellId>.Some(at)
+priv fn heap_newest_bounded(h: Heap, id: CellId, mut hops: u64) -> Option<CellId> fails { Gap } {
+    let limit = h.cells.len()
+    loop (at: CellId = id, steps: u64 = 0u64) {
+        let c = heap_check_id(h, at)?
+        match h.cells[c.raw.to_u64()] {
+            .Diff { next, .. } => {
+                if hops == 0 { break .None }
+                if steps == limit { fail Gap { what: "cyclic heap diff chain" } }
+                hops -= 1
+                continue(next, steps + 1u64)
+            }
+            _ => break .Some(c),
         }
     }
 }
-priv fn heap_is_bytes(h: Heap, id: CellId) -> bool { id.raw.to_u64() < h.cells.len() && h.cells[heap_newest(h, id).raw.to_u64()] is HeapEntry.Bytes { .. } }
 priv fn heap_is_bytes_checked(h: Heap, id: CellId) -> bool fails { Gap } {
     let (tip, _) = heap_newest_checked(h, id)?
     match h.cells[tip.raw.to_u64()] {
@@ -2299,7 +2521,7 @@ priv fn heap_view_len_checked(h: Heap, base: CellId, start: u64, len: u64) -> u6
 }
 pub fn heap_arena_bank(h: Heap, base: CellId) -> Option<BufBank> {
     let k = base.raw.to_u64()
-    if k < h.cells.len() && h.cells[k] is .Prefix { bank, kind: .Arena } { .Some(bank) } else { .None }
+    if k < h.cells.len() && h.cells[k] is .Prefix { bank, kind: .Arena } && bank.raw.to_u64() < h.banks.len() { .Some(bank) } else { .None }
 }
 pub fn heap_mut_bank(h: Heap, base: CellId) -> Option<BufBank> {
     let k = base.raw.to_u64()
@@ -2411,140 +2633,86 @@ pub fn heap_buf_at(h: Heap, v: Val, i: u64) -> Val fails { Gap } {
     let id = heap_check_id(h, heap_id(v)?)?
     match h.cells[id.raw.to_u64()] { HeapEntry.View { base, start, .. } => heap_base_at(h, base, start + i)?, _ => heap_base_at(h, id, i)? }
 }
-/// Host string bytes of direct elements `from..from + count` of `v` without cloning or allocating a
-/// count-sized overlay; `None` on a dangling/cyclic diff chain, overflow, or missing cell/bank.
-priv fn heap_span_str_bytes_try(h: Heap, v: Val, from: u64, count: u64) -> Option<u64> {
-    if count == 0u64 || v is Val.Str { .. } { return Option<u64>.Some(0u64) }
-    let Val.Cell { id } = v else { return Option<u64>.None }
-    if id.raw.to_u64() >= h.cells.len() { return Option<u64>.None }
-    let (raw_base, off) = match h.cells[id.raw.to_u64()] { HeapEntry.View { base, start, .. } => (base, start), _ => (id, 0u64) }
-    if raw_base.raw.to_u64() >= h.cells.len() { return Option<u64>.None }
-    if from > std.u64.MAX - off || count > std.u64.MAX - (off + from) { return Option<u64>.None }
-    let start_k = off + from
-    match h.cells[raw_base.raw.to_u64()] {
-        HeapEntry.Bytes { .. } => Option<u64>.Some(0u64),
-        HeapEntry.Diff { .. } => {
-            let ncells = h.cells.len()
-            let covered: Map<u64, bool> = Map.new<u64, bool>()
-            let extra: u64 = 0u64
-            let tip: Option<CellId> = loop (at: CellId = raw_base, steps: u64 = 0u64) {
-                let ck = at.raw.to_u64()
-                if ck >= ncells { break Option<CellId>.None }
-                match h.cells[ck] {
-                    HeapEntry.Diff { next, index, old, .. } => {
-                        if steps == ncells { break Option<CellId>.None }
-                        if index != std.u64.MAX && index >= start_k && index - start_k < count {
-                            if !covered.contains(index) {
-                                covered.insert(index, true)
-                                extra = seq_cap_add(extra, val_host_str_bytes(old))
-                            }
-                        }
-                        continue(next, steps + 1u64)
-                    }
-                    _ => break Option<CellId>.Some(at),
-                }
-            }
-            let Option.Some(tip_id) = tip else { return Option<u64>.None }
-            let tipk = tip_id.raw.to_u64()
-            if tipk >= ncells { return Option<u64>.None }
-            let total: u64 = 0u64
-            match h.cells[tipk] {
-                HeapEntry.Prefix { bank, .. } => {
-                    let bk = bank.raw.to_u64()
-                    if bk >= h.banks.len() { return Option<u64>.None }
-                    let avail = h.banks[bk].len()
-                    if start_k < avail {
-                        let lim = if count > avail - start_k { avail - start_k } else { count }
-                        for i in 0u64..lim {
-                            let idx = start_k + i
-                            if !covered.contains(idx) { total = seq_cap_add(total, val_host_str_bytes(h.banks[bk][idx])) }
-                        }
-                    }
-                }
-                HeapEntry.Plain { cell } => match cell {
-                    Cell.Buf { items } => {
-                        let avail = items.len()
-                        if start_k < avail {
-                            let lim = if count > avail - start_k { avail - start_k } else { count }
-                            for i in 0u64..lim {
-                                let idx = start_k + i
-                                if !covered.contains(idx) { total = seq_cap_add(total, val_host_str_bytes(items[idx])) }
-                            }
-                        }
-                    }
-                    Cell.Record { fields } => {
-                        let avail = fields.len()
-                        if start_k < avail {
-                            let lim = if count > avail - start_k { avail - start_k } else { count }
-                            for i in 0u64..lim {
-                                let idx = start_k + i
-                                if !covered.contains(idx) { total = seq_cap_add(total, val_host_str_bytes(fields[idx])) }
-                            }
-                        }
-                    }
-                    _ => (),
-                }
-                HeapEntry.Bytes { bank, len } => {
-                    let bk = bank.to_u64()
-                    if bk >= h.bytes.len() || len > h.bytes[bk].len() { return Option<u64>.None }
-                }
-                _ => (),
-            }
-            Option<u64>.Some(seq_cap_add(total, extra))
-        }
-        _ => {
-            let total: u64 = 0u64
-            match h.cells[raw_base.raw.to_u64()] {
-                HeapEntry.Prefix { bank, .. } => {
-                    let bk = bank.raw.to_u64()
-                    if bk >= h.banks.len() { return Option<u64>.None }
-                    let avail = h.banks[bk].len()
-                    if start_k < avail {
-                        let lim = if count > avail - start_k { avail - start_k } else { count }
-                        for i in 0u64..lim { total = seq_cap_add(total, val_host_str_bytes(h.banks[bk][start_k + i])) }
-                    }
-                }
-                HeapEntry.Plain { cell: Cell.Buf { items } } => {
-                    let avail = items.len()
-                    if start_k < avail {
-                        let lim = if count > avail - start_k { avail - start_k } else { count }
-                        for i in 0u64..lim { total = seq_cap_add(total, val_host_str_bytes(items[start_k + i])) }
-                    }
-                }
-                HeapEntry.Plain { cell: Cell.Record { fields } } => {
-                    let avail = fields.len()
-                    if start_k < avail {
-                        let lim = if count > avail - start_k { avail - start_k } else { count }
-                        for i in 0u64..lim { total = seq_cap_add(total, val_host_str_bytes(fields[start_k + i])) }
-                    }
-                }
-                _ => (),
-            }
-            Option<u64>.Some(total)
-        }
+priv fn heap_slice_str_bytes(items: Vec<Val>, cap: u64, start_k: u64, count: u64) -> u64 {
+    let lim = heap_span_lim(start_k, cap, count)
+    let total: u64 = 0u64
+    for i in 0u64..lim { total = std.u64.saturating_add(total, val_host_str_bytes(items[start_k + i])) }
+    total
+}
+
+priv fn heap_slice_str_bytes_uncovered(items: Vec<Val>, cap: u64, start_k: u64, count: u64, covered: Set<u64>) -> u64 {
+    let lim = heap_span_lim(start_k, cap, count)
+    let total: u64 = 0u64
+    for i in 0u64..lim {
+        let idx = start_k + i
+        if !covered.contains(idx) { total = std.u64.saturating_add(total, val_host_str_bytes(items[idx])) }
     }
+    total
 }
 
 /// Non-failing planning cost counterpart of [[heap_buf_span_str_bytes]]: corrupt or unsupported
 /// ranges contribute `0` and are rejected later by the copy path's own validation.
 priv fn heap_plan_span_str_bytes(h: Heap, v: Val, from: u64, count: u64) -> u64 {
-    match heap_span_str_bytes_try(h, v, from, count) { Option.Some(value) => value, Option.None => 0u64 }
+    heap_buf_span_str_bytes(h, v, from, count) ?? 0u64
 }
 
-/// Sum of [[val_host_str_bytes]] across direct elements `from..from + count` of `v`, without cloning.
-/// Walks `HeapEntry.Diff` chains once so dangling or cyclic links fail with `Gap`.
+/// Sum of [[val_host_str_bytes]] across direct elements `from..from + count` of `v`, without
+/// cloning or allocating a count-sized overlay. Reports dangling cells, span overflow, cyclic
+/// diff chains, and missing or corrupt banks distinctly with `Gap`.
 priv fn heap_buf_span_str_bytes(h: Heap, v: Val, from: u64, count: u64) -> u64 fails { Gap } {
-    if count == 0u64 || v is Val.Str { .. } { return 0u64 }
+    if count == 0u64 || v is .Str { .. } { return 0u64 }
     let id = heap_check_id(h, heap_id(v)?)?
-    let (raw_base, off) = match h.cells[id.raw.to_u64()] { HeapEntry.View { base, start, .. } => (base, start), _ => (id, 0u64) }
+    let (raw_base, off) = match h.cells[id.raw.to_u64()] { .View { base, start, .. } => (base, start), _ => (id, 0u64) }
     let _ = heap_check_id(h, raw_base)?
     if from > std.u64.MAX - off || count > std.u64.MAX - (off + from) { fail Gap { what: "buffer span overflow" } }
-    match heap_span_str_bytes_try(h, v, from, count) {
-        Option.Some(value) => value,
-        Option.None => fail Gap { what: "cyclic heap diff chain" },
+    let start_k = off + from
+    match h.cells[raw_base.raw.to_u64()] {
+        .Bytes { bank, len } => {
+            let _ = heap_bytes_checked_len(h, bank, len)?
+            0u64
+        }
+        .Diff { .. } => {
+            let covered = Set.new<u64>()
+            let extra: u64 = 0u64
+            let ncells = h.cells.len()
+            let tip_id: CellId = loop (at: CellId = raw_base, steps: u64 = 0u64) {
+                let cid = heap_check_id(h, at)?
+                match h.cells[cid.raw.to_u64()] {
+                    .Diff { next, index, old, .. } => {
+                        if steps == ncells { fail Gap { what: "cyclic heap diff chain" } }
+                        if index != std.u64.MAX && index >= start_k && index - start_k < count && covered.insert(index) {
+                            extra = std.u64.saturating_add(extra, val_host_str_bytes(old))
+                        }
+                        continue(next, steps + 1u64)
+                    }
+                    _ => break cid,
+                }
+            }
+            let total = match h.cells[tip_id.raw.to_u64()] {
+                .Prefix { bank, kind } => {
+                    let (bk, plen) = heap_prefix_checked_len(h, bank, kind)?
+                    heap_slice_str_bytes_uncovered(h.banks[bk], plen, start_k, count, covered)
+                }
+                .Plain { cell: .Buf { items } } => heap_slice_str_bytes_uncovered(items, items.len(), start_k, count, covered),
+                .Plain { cell: .Record { fields } } => heap_slice_str_bytes_uncovered(fields, fields.len(), start_k, count, covered),
+                .Bytes { bank, len } => {
+                    let _ = heap_bytes_checked_len(h, bank, len)?
+                    0u64
+                }
+                _ => 0u64,
+            }
+            std.u64.saturating_add(total, extra)
+        }
+        .Prefix { bank, kind } => {
+            let (bk, plen) = heap_prefix_checked_len(h, bank, kind)?
+            heap_slice_str_bytes(h.banks[bk], plen, start_k, count)
+        }
+        .Plain { cell: .Buf { items } } => heap_slice_str_bytes(items, items.len(), start_k, count),
+        .Plain { cell: .Record { fields } } => heap_slice_str_bytes(fields, fields.len(), start_k, count),
+        _ => 0u64,
     }
 }
-priv fn heap_base_at(h: Heap, id: CellId, i: u64) -> Val fails { Gap } { heap_holder_at(h, heap_holder(h, id, i), i)? }
+priv fn heap_base_at(h: Heap, id: CellId, i: u64) -> Val fails { Gap } { heap_holder_at(h, heap_holder(h, id, i)?, i)? }
 /// Item `i` read from `holder`, the cell `heap_holder` / `heap_buf_holders` resolved for it.
 pub fn heap_holder_at(h: Heap, holder: CellId, i: u64) -> Val fails { Gap } {
     match h.cells[heap_check_id(h, holder)?.raw.to_u64()] {
@@ -2561,7 +2729,7 @@ pub fn heap_buf_child(h: Heap, v: Val, i: u64) -> HeapChild fails { Gap } {
     if v is Val.Str { s, .. } { return HeapChild.Val { val: Val.Bits { bits: s.byte(i).to_u64() } } }
     let id = heap_check_id(h, heap_id(v)?)?
     let (at, k) = match h.cells[id.raw.to_u64()] { HeapEntry.View { base, start, .. } => (base, start + i), _ => (id, i) }
-    heap_holder_child(h, heap_holder(h, at, k), k)?
+    heap_holder_child(h, heap_holder(h, at, k)?, k)?
 }
 /// `heap_holder_at` without the copy (`HeapChild`).
 pub fn heap_holder_child(h: Heap, holder: CellId, k: u64) -> HeapChild fails { Gap } {
@@ -2573,8 +2741,18 @@ pub fn heap_holder_child(h: Heap, holder: CellId, k: u64) -> HeapChild fails { G
         _ => fail Gap { what: "buffer view over a non-buffer cell" }
     }
 }
-priv fn heap_holder(h: Heap, id: CellId, i: u64) -> CellId {
-    loop (at: CellId = id) { match h.cells[at.raw.to_u64()] { HeapEntry.Diff { next, index, .. } => if index == i { break at } else { continue(next) }, _ => break at } }
+priv fn heap_holder(h: Heap, id: CellId, i: u64) -> CellId fails { Gap } {
+    let limit = h.cells.len()
+    loop (at: CellId = id, steps: u64 = 0u64) {
+        let c = heap_check_id(h, at)?
+        match h.cells[c.raw.to_u64()] {
+            .Diff { next, index, .. } => {
+                if steps == limit { fail Gap { what: "cyclic heap diff chain" } }
+                if index == i { break c } else { continue(next, steps + 1u64) }
+            }
+            _ => break c,
+        }
+    }
 }
 /// `heap_holder` for every live item `0..len` of buffer version `id` at once. Read each item
 /// with `heap_holder_at` / `heap_holder_child`.
@@ -2991,62 +3169,55 @@ priv fn heap_observe_charge(mut budget: u64, n: u64) -> bool {
     true
 }
 
-priv fn heap_observe_one(mut seen: Vec<bool>, mut work: Vec<CellId>, mut queued: Vec<bool>, v: Val) {
+priv fn heap_observe_one(mut seen: Vec<bool>, mut work: Vec<CellId>, mut queued: Vec<bool>, v: Val) -> bool {
     match v {
-        Val.Str { meta, .. } => meta_mark_seen(mut seen, meta)
-        Val.Cell { id } => {
+        .Str { meta, .. } => { meta_mark_seen(mut seen, meta); true }
+        .Cell { id } => {
             let k = id.raw.to_u64()
-            if k < queued.len() && !queued[k] { queued[k] = true; work.push(id) }
+            if k >= queued.len() { return false }
+            if !queued[k] { queued[k] = true; work.push(id) }
+            true
         }
-        _ => ()
+        _ => true
     }
 }
 
-/// The live length of a view over `base` (clamped to `raw_len`) without indexing a bank it
-/// does not have; `None` when the base cell or its bank is missing.
+/// The live length of a view over `base` (clamped to `raw_len`); `None` when the base cell,
+/// bank, or stored length is missing/corrupt or not a sequence.
 priv fn heap_observe_live(h: Heap, base: CellId, start: u64, raw_len: u64) -> Option<u64> {
     let bk = base.raw.to_u64()
-    if bk >= h.cells.len() { return Option<u64>.None }
+    if bk >= h.cells.len() { return .None }
     let live = match h.cells[bk] {
-        HeapEntry.Prefix { bank, kind } => {
-            let b = bank.raw.to_u64()
-            if b >= h.banks.len() { return Option<u64>.None }
-            bank_view_len(h, bank, kind)
-        }
-        HeapEntry.Diff { len, .. } | HeapEntry.Bytes { len, .. } => len,
-        HeapEntry.Plain { cell: Cell.Record { fields } } => fields.len(),
-        _ => raw_len,
+        .Diff { len, .. } => len,
+        _ => heap_observe_tip_base_len(h, base) ?? return .None,
     }
-    Option<u64>.Some(if start >= live { 0u64 } else if raw_len > live - start { live - start } else { raw_len })
+    .Some(heap_span_lim(start, live, raw_len))
 }
 
 /// Validated live base length of a diff chain tip, or `None` when the tip cell, bank, or
 /// stored length is corrupt.
 priv fn heap_observe_tip_base_len(h: Heap, tip_id: CellId) -> Option<u64> {
     let tk = tip_id.raw.to_u64()
-    if tk >= h.cells.len() { return Option<u64>.None }
+    if tk >= h.cells.len() { return .None }
     match h.cells[tk] {
-        HeapEntry.Prefix { bank, kind } => {
-            let bk = bank.raw.to_u64()
-            if bk >= h.banks.len() { return Option<u64>.None }
-            let plen = bank_view_len(h, bank, kind)
-            if plen > h.banks[bk].len() { return Option<u64>.None }
-            Option<u64>.Some(plen)
+        .Prefix { bank, kind } => {
+            let (_, plen) = heap_prefix_checked_len(h, bank, kind) ?? return .None
+            .Some(plen)
         }
-        HeapEntry.Bytes { bank, len } => {
-            let bk = bank.to_u64()
-            if bk >= h.bytes.len() || len > h.bytes[bk].len() { return Option<u64>.None }
-            Option<u64>.Some(len)
+        .Bytes { bank, len } => {
+            let (_, n) = heap_bytes_checked_len(h, bank, len) ?? return .None
+            .Some(n)
         }
-        HeapEntry.Plain { cell: Cell.Record { fields } } => Option<u64>.Some(fields.len()),
-        HeapEntry.Plain { cell: Cell.Buf { items } } => Option<u64>.Some(items.len()),
-        _ => Option<u64>.None,
+        .Plain { cell: .Record { fields } } => .Some(fields.len()),
+        .Plain { cell: .Buf { items } } => .Some(items.len()),
+        .Plain { cell: .Bytes { bytes } } => .Some(bytes.len()),
+        _ => .None,
     }
 }
 
 /// Whether a diff override is a byte scalar accepted by `seq_byte` for a `Bytes` tip.
 priv fn heap_observe_byte_value(v: Val) -> bool {
-    match v { Val.Bits { bits } => bits <= 255u64, _ => false }
+    match v { .Bits { bits } => bits <= 255u64, _ => false }
 }
 
 /// Replays recorded diff indices from the newest tip back to the snapshot, rejecting gaps
@@ -3066,65 +3237,93 @@ priv fn heap_observe_chain_valid(base_len: u64, start_len: u64, replay: Vec<u64>
 }
 
 /// Observe the live range `lo..lo + lim` of a base sequence, skipping `covered` overrides.
-priv fn heap_observe_tip(h: Heap, tip_id: CellId, lo: u64, count: u64, covered: Map<u64, bool>, mut seen: Vec<bool>, mut work: Vec<CellId>, mut queued: Vec<bool>, mut budget: u64) -> bool {
+/// Callers already charged `count` against the work budget once before calling.
+priv fn heap_observe_slice(items: Vec<Val>, cap: u64, lo: u64, count: u64, covered: Set<u64>, mut seen: Vec<bool>, mut work: Vec<CellId>, mut queued: Vec<bool>) -> bool {
+    let lim = heap_span_lim(lo, cap, count)
+    for i in 0..lim {
+        let idx = lo + i
+        if !covered.contains(idx) && !heap_observe_one(mut seen, mut work, mut queued, items[idx]) { return false }
+    }
+    true
+}
+
+/// Observe the live range of a diff chain tip without charging the work budget again:
+/// [[heap_observe_chain]] already charged `count >= lim` once upfront.
+priv fn heap_observe_tip(h: Heap, tip_id: CellId, lo: u64, count: u64, covered: Set<u64>, mut seen: Vec<bool>, mut work: Vec<CellId>, mut queued: Vec<bool>) -> bool {
     let tk = tip_id.raw.to_u64()
     if tk >= h.cells.len() { return false }
     match h.cells[tk] {
-        HeapEntry.Prefix { bank, kind } => {
-            let bk = bank.raw.to_u64()
-            if bk >= h.banks.len() { return false }
-            let plen = bank_view_len(h, bank, kind)
-            let avail = h.banks[bk].len()
-            if plen > avail { return false }
-            let cap = if plen < avail { plen } else { avail }
-            let lim = if lo >= cap { 0u64 } else if count > cap - lo { cap - lo } else { count }
-            if !heap_observe_charge(mut budget, lim) { return false }
-            for i in 0..lim {
-                let idx = lo + i
-                if !covered.contains(idx) { heap_observe_one(mut seen, mut work, mut queued, h.banks[bk][idx]) }
-            }
-            true
+        .Prefix { bank, kind } => {
+            let (bk, plen) = heap_prefix_checked_len(h, bank, kind) ?? return false
+            heap_observe_slice(h.banks[bk], plen, lo, count, covered, mut seen, mut work, mut queued)
         }
-        HeapEntry.Plain { cell: Cell.Record { fields } } => {
-            let lim = if lo >= fields.len() { 0u64 } else if count > fields.len() - lo { fields.len() - lo } else { count }
-            if !heap_observe_charge(mut budget, lim) { return false }
-            for i in 0..lim {
-                let idx = lo + i
-                if !covered.contains(idx) { heap_observe_one(mut seen, mut work, mut queued, fields[idx]) }
-            }
-            true
-        }
-        HeapEntry.Plain { cell: Cell.Buf { items } } => {
-            let lim = if lo >= items.len() { 0u64 } else if count > items.len() - lo { items.len() - lo } else { count }
-            if !heap_observe_charge(mut budget, lim) { return false }
-            for i in 0..lim {
-                let idx = lo + i
-                if !covered.contains(idx) { heap_observe_one(mut seen, mut work, mut queued, items[idx]) }
-            }
-            true
-        }
-        HeapEntry.Bytes { bank, len } => {
-            let bk = bank.to_u64()
-            if bk >= h.bytes.len() || len > h.bytes[bk].len() { return false }
-            true
-        }
+        .Plain { cell: .Record { fields } } => heap_observe_slice(fields, fields.len(), lo, count, covered, mut seen, mut work, mut queued),
+        .Plain { cell: .Buf { items } } => heap_observe_slice(items, items.len(), lo, count, covered, mut seen, mut work, mut queued),
+        .Bytes { bank, len } => { let _ = heap_bytes_checked_len(h, bank, len) ?? return false; true }
+        .Plain { cell: .Bytes { .. } } => true,
         _ => false,
     }
 }
 
+/// Walk a `View` or `Diff` chain from `head` once, recording its diffs, observing covered
+/// overrides inline during the diff walk (safe because [[heap_observe_deep]] marks every tag seen
+/// when this returns `false`), and charging `count` plus one work unit per diff step before
+/// validating the replayed chain and observing the uncovered tip slice. `start_len_opt` is the
+/// logical length to validate the replay against: `.Some(dlen)` for a direct `Diff` caller or a
+/// `View` over a `Diff`, and `.None` defaults to the tip's `base_len` for a `View` over a
+/// non-`Diff`.
+priv fn heap_observe_chain(h: Heap, head: CellId, lo: u64, count: u64, start_len_opt: Option<u64>, mut seen: Vec<bool>, mut work: Vec<CellId>, mut queued: Vec<bool>, mut budget: u64) -> bool {
+    if !heap_observe_charge(mut budget, count) { return false }
+    let ncells = h.cells.len()
+    let over = Set.new<u64>()
+    let replay: Vec<u64> = []
+    let overrides_bytes = true
+    let tip_id: CellId = loop (at: CellId = head, steps: u64 = 0u64) {
+        let ak = at.raw.to_u64()
+        if ak >= ncells || steps >= ncells { return false }
+        match h.cells[ak] {
+            .Diff { next, index, old, .. } => {
+                if !heap_observe_charge(mut budget, 1u64) { return false }
+                if index != std.u64.MAX {
+                    replay.push(index)
+                    if !heap_observe_byte_value(old) { overrides_bytes = false }
+                    if index >= lo && index - lo < count && over.insert(index) {
+                        if !heap_observe_one(mut seen, mut work, mut queued, old) { return false }
+                    }
+                }
+                continue(next, steps + 1u64)
+            }
+            _ => break at,
+        }
+    }
+    let .Some(base_len) = heap_observe_tip_base_len(h, tip_id) else { return false }
+    let start_len = start_len_opt ?? base_len
+    if !heap_observe_chain_valid(base_len, start_len, replay) { return false }
+    let tip_k = tip_id.raw.to_u64()
+    let tip_is_bytes = h.cells[tip_k] is .Bytes { .. } || h.cells[tip_k] is .Plain { cell: .Bytes { .. } }
+    if tip_is_bytes && !overrides_bytes { return false }
+    heap_observe_tip(h, tip_id, lo, count, over, mut seen, mut work, mut queued)
+}
+
 /// Record any tagged metadata strings retained anywhere inside `root` (for example forwarded `ParamSig.name`
-/// or doc strings embedded directly into emitted `ExprNode`/`DerivePlan` payloads). Work is bounded:
-/// each cell is queued once, view/diff chains are walked once with sparse overrides, and exhausting
-/// the work budget or finding a corrupt chain conservatively marks every tag seen.
+/// or doc strings embedded directly into emitted `ExprNode`/`DerivePlan` payloads), walking
+/// `Cell.Closure` captures as well as records, enums, and buffers. Work is bounded: each cell is
+/// queued once, view/diff chains are walked once with sparse overrides, and exhausting the work
+/// budget, finding a corrupt chain or out-of-bounds cell reference, or a `Cell.StackClosure`
+/// with non-empty captures (whose slots and registers live outside `Heap`) fails closed by
+/// conservatively marking every tag seen.
 pub fn heap_observe_deep(mut h: Heap, root: Val) {
     if h.meta_seen.len() == 0 { return }
     let root_id = match root {
-        Val.Str { meta, .. } => { heap_observe_meta(mut h, meta); return }
-        Val.Cell { id } => id
+        .Str { meta, .. } => { heap_observe_meta(mut h, meta); return }
+        .Cell { id } => id
         _ => return
     }
     let ncells = h.cells.len()
-    if root_id.raw.to_u64() >= ncells { return }
+    if root_id.raw.to_u64() >= ncells {
+        for elem in mut h.meta_seen { elem = true }
+        return
+    }
     let seen = std.mem.replace<Vec<bool>>(mut h.meta_seen, [])
     let visited = Vec.filled(ncells, false)
     let queued = Vec.filled(ncells, false)
@@ -3138,108 +3337,36 @@ pub fn heap_observe_deep(mut h: Heap, root: Val) {
         if k >= ncells || visited[k] { continue }
         visited[k] = true
         match h.cells[k] {
-            HeapEntry.Plain { cell: Cell.Record { fields } } | HeapEntry.Plain { cell: Cell.Enum { fields, .. } } => {
-                if !heap_observe_charge(mut budget, fields.len()) { overflow = true; continue }
-                for x in fields { heap_observe_one(mut seen, mut work, mut queued, x) }
+            .Plain { cell: .Record { fields } } | .Plain { cell: .Enum { fields, .. } } | .Plain { cell: .Buf { items: fields } } | .Plain { cell: .Closure { captures: fields, .. } } => {
+                if !heap_observe_charge(mut budget, fields.len()) { overflow = true; break }
+                for x in fields {
+                    if !heap_observe_one(mut seen, mut work, mut queued, x) { overflow = true; break }
+                }
             }
-            HeapEntry.Plain { cell: Cell.Buf { items } } => {
-                if !heap_observe_charge(mut budget, items.len()) { overflow = true; continue }
-                for x in items { heap_observe_one(mut seen, mut work, mut queued, x) }
+            .Prefix { bank, kind } => {
+                let .Some((bk, len)) = (try heap_prefix_checked_len(h, bank, kind)).ok() else { overflow = true; break }
+                if !heap_observe_charge(mut budget, len) { overflow = true; break }
+                for i in 0..len {
+                    if !heap_observe_one(mut seen, mut work, mut queued, h.banks[bk][i]) { overflow = true; break }
+                }
             }
-            HeapEntry.Prefix { bank, kind } => {
-                let bk = bank.raw.to_u64()
-                if bk >= h.banks.len() { overflow = true; continue }
-                let len = bank_view_len(h, bank, kind)
-                let lim = if len < h.banks[bk].len() { len } else { h.banks[bk].len() }
-                if !heap_observe_charge(mut budget, lim) { overflow = true; continue }
-                for i in 0..lim { heap_observe_one(mut seen, mut work, mut queued, h.banks[bk][i]) }
-            }
-            HeapEntry.View { base, start, len } => {
+            .View { base, start, len } => {
                 let base_k = base.raw.to_u64()
-                if base_k >= ncells { overflow = true; continue }
-                let Option.Some(live) = heap_observe_live(h, base, start, len) else { overflow = true; continue }
-                if !heap_observe_charge(mut budget, live) { overflow = true; continue }
-                let over: Map<u64, bool> = Map.new<u64, bool>()
-                let replay: Vec<u64> = []
-                let base_is_diff = h.cells[base_k] is HeapEntry.Diff { .. }
-                let base_top_len = match h.cells[base_k] { HeapEntry.Diff { len: dlen, .. } => dlen, _ => 0u64 }
-                let chain_ok = true
-                let overrides_bytes = true
-                let tip: Option<CellId> = loop (at: CellId = base, steps: u64 = 0u64) {
-                    let ak = at.raw.to_u64()
-                    if ak >= ncells || steps >= ncells { break Option<CellId>.None }
-                    match h.cells[ak] {
-                        HeapEntry.Diff { next, index, old, .. } => {
-                            if !heap_observe_charge(mut budget, 1) { chain_ok = false; break Option<CellId>.None }
-                            if index != std.u64.MAX {
-                                replay.push(index)
-                                if !heap_observe_byte_value(old) { overrides_bytes = false }
-                                if index >= start && index - start < live && !over.contains(index) {
-                                    over.insert(index, true)
-                                    heap_observe_one(mut seen, mut work, mut queued, old)
-                                }
-                            }
-                            continue(next, steps + 1u64)
-                        }
-                        _ => break Option<CellId>.Some(at),
-                    }
-                }
-                if !chain_ok { overflow = true; continue }
-                match tip {
-                    Option.None => { overflow = true }
-                    Option.Some(tip_id) => {
-                        let tip_k = tip_id.raw.to_u64()
-                        if tip_k < ncells && h.cells[tip_k] is HeapEntry.Diff { overflow = true; continue }
-                        let Option.Some(base_len) = heap_observe_tip_base_len(h, tip_id) else { overflow = true; continue }
-                        let start_len = if base_is_diff { base_top_len } else { base_len }
-                        if !heap_observe_chain_valid(base_len, start_len, replay) { overflow = true; continue }
-                        let tip_is_bytes = h.cells[tip_k] is HeapEntry.Bytes { .. } || h.cells[tip_k] is HeapEntry.Plain { cell: Cell.Bytes { .. } }
-                        if tip_is_bytes && !overrides_bytes { overflow = true; continue }
-                        if !heap_observe_tip(h, tip_id, start, live, over, mut seen, mut work, mut queued, mut budget) { overflow = true }
-                    }
-                }
+                if base_k >= ncells { overflow = true; break }
+                let .Some(live) = heap_observe_live(h, base, start, len) else { overflow = true; break }
+                let start_len_opt: Option<u64> = match h.cells[base_k] { .Diff { len: dlen, .. } => .Some(dlen), _ => .None }
+                if !heap_observe_chain(h, base, start, live, start_len_opt, mut seen, mut work, mut queued, mut budget) { overflow = true; break }
             }
-            HeapEntry.Diff { len: dlen, .. } => {
-                if !heap_observe_charge(mut budget, dlen) { overflow = true; continue }
-                let over: Map<u64, bool> = Map.new<u64, bool>()
-                let replay: Vec<u64> = []
-                let chain_ok = true
-                let overrides_bytes = true
-                let tip: Option<CellId> = loop (at: CellId = id, steps: u64 = 0u64) {
-                    let ak = at.raw.to_u64()
-                    if ak >= ncells || steps >= ncells { break Option<CellId>.None }
-                    match h.cells[ak] {
-                        HeapEntry.Diff { next, index, old, .. } => {
-                            if !heap_observe_charge(mut budget, 1) { chain_ok = false; break Option<CellId>.None }
-                            if index != std.u64.MAX {
-                                replay.push(index)
-                                if !heap_observe_byte_value(old) { overrides_bytes = false }
-                                if index < dlen && !over.contains(index) {
-                                    over.insert(index, true)
-                                    heap_observe_one(mut seen, mut work, mut queued, old)
-                                }
-                            }
-                            continue(next, steps + 1u64)
-                        }
-                        _ => break Option<CellId>.Some(at),
-                    }
-                }
-                if !chain_ok { overflow = true; continue }
-                match tip {
-                    Option.None => { overflow = true }
-                    Option.Some(tip_id) => {
-                        let tip_k = tip_id.raw.to_u64()
-                        if tip_k < ncells && h.cells[tip_k] is HeapEntry.Diff { overflow = true; continue }
-                        let Option.Some(base_len) = heap_observe_tip_base_len(h, tip_id) else { overflow = true; continue }
-                        if !heap_observe_chain_valid(base_len, dlen, replay) { overflow = true; continue }
-                        let tip_is_bytes = h.cells[tip_k] is HeapEntry.Bytes { .. } || h.cells[tip_k] is HeapEntry.Plain { cell: Cell.Bytes { .. } }
-                        if tip_is_bytes && !overrides_bytes { overflow = true; continue }
-                        if !heap_observe_tip(h, tip_id, 0u64, dlen, over, mut seen, mut work, mut queued, mut budget) { overflow = true }
-                    }
-                }
+            .Diff { len: dlen, .. } => {
+                if !heap_observe_chain(h, id, 0u64, dlen, .Some(dlen), mut seen, mut work, mut queued, mut budget) { overflow = true; break }
             }
-            _ => ()
+            .Plain { cell: .StackClosure { captures, .. } } => {
+                // Captured stack slots and registers live in the call stack, so fail closed when non-empty.
+                if captures.len() > 0u64 { overflow = true; break }
+            }
+            .Plain { cell: .Bytes } | .Bytes => ()
         }
+        if overflow { break }
     }
     if overflow {
         for elem in mut seen { elem = true }
@@ -3288,7 +3415,11 @@ pub fn heap_read_fast(word: u64, mut f: EvalFrame, mut h: Heap, sdirty: u64) -> 
 
 pub fn heap_set_cap(mut h: Heap, v: Val, cap: u64) fails { Gap } {
     let id = heap_check_id(h, heap_id(v)?)?
-    if h.cells[id.raw.to_u64()] is HeapEntry.Prefix { bank, .. } { h.caps[bank.raw.to_u64()] = Option<u64>.Some(cap) }
+    if h.cells[id.raw.to_u64()] is .Prefix { bank, .. } {
+        let bk = bank.raw.to_u64()
+        if !heap_bank_tables_ok(h, bk) { fail Gap { what: "missing buffer bank" } }
+        h.caps[bk] = .Some(cap)
+    }
 }
 
 pub fn heap_cap(h: Heap, v: Val) -> Option<u64> fails { Gap } {
@@ -3310,7 +3441,9 @@ pub fn heap_cap(h: Heap, v: Val) -> Option<u64> fails { Gap } {
 }
 
 priv fn heap_older_len(h: Heap, b: u64, id: CellId) -> Option<u64> {
-    match h.cells[id.raw.to_u64()] { HeapEntry.Prefix { bank, kind: BankKind.Fixed { len } } if bank.raw.to_u64() == b => Option<u64>.Some(len), _ => Option<u64>.None }
+    let k = id.raw.to_u64()
+    if k >= h.cells.len() { return .None }
+    match h.cells[k] { .Prefix { bank, kind: .Fixed { len } } if bank.raw.to_u64() == b => .Some(len), _ => .None }
 }
 priv fn heap_floor_peek(h: Heap, b: u64) -> u64 {
     let olders = h.olders[b]
@@ -3324,7 +3457,9 @@ priv fn heap_floor(mut h: Heap, b: u64) -> u64 {
     }
 }
 priv fn heap_byte_older_len(h: Heap, b: u64, id: CellId) -> Option<u64> {
-    match h.cells[id.raw.to_u64()] { HeapEntry.Bytes { bank, len } if bank.to_u64() == b => Option<u64>.Some(len), _ => Option<u64>.None }
+    let k = id.raw.to_u64()
+    if k >= h.cells.len() { return .None }
+    match h.cells[k] { .Bytes { bank, len } if bank.to_u64() == b => .Some(len), _ => .None }
 }
 /// Demotes every tracked append-only `Bytes` prefix of `b` whose `len > cut` into a length-only
 /// `Diff` pointing at `target`, leaving shorter/equal prefixes untouched as `HeapEntry.Bytes`.
@@ -3391,16 +3526,12 @@ priv fn heap_diff_replay_check(h: Heap, id: CellId) -> (CellId, bool) fails { Ga
     }
     let (tip_len, is_bytes) = match h.cells[tip.raw.to_u64()] {
         HeapEntry.Prefix { bank, kind } => {
-            let bk = bank.raw.to_u64()
-            if bk >= h.banks.len() { fail Gap { what: "missing buffer bank" } }
-            let n = bank_view_len(h, bank, kind)
-            if n > h.banks[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+            let (_, n) = heap_prefix_checked_len(h, bank, kind)?
             (n, false)
         }
         HeapEntry.Bytes { bank, len } => {
-            let bk = bank.to_u64()
-            if bk >= h.bytes.len() || len > h.bytes[bk].len() { fail Gap { what: "buffer view outside its bank" } }
-            (len, true)
+            let (_, n) = heap_bytes_checked_len(h, bank, len)?
+            (n, true)
         }
         HeapEntry.View { base, start, len } => {
             heap_view_copy_checked(h, base, start, len)?
@@ -3456,10 +3587,7 @@ priv fn heap_diff_covers_range(h: Heap, id: CellId, chain_len: u64, lo: u64, end
     if found < need { fail Gap { what: err.clone() } }
 }
 
-priv fn heap_view_copy_readable(h: Heap, base: CellId, start: u64, raw_len: u64) fails { Gap } {
-    if raw_len == 0u64 { return }
-    if raw_len > std.u64.MAX - start { fail Gap { what: "buffer view outside its bank" } }
-    let (newest, chain_len) = heap_newest_checked(h, base)?
+priv fn heap_view_copy_covered(h: Heap, base: CellId, start: u64, raw_len: u64, newest: CellId, chain_len: u64) fails { Gap } {
     let end = start + raw_len
     match heap_holder_avail(h, newest) {
         Option.Some(avail) => {
@@ -3470,9 +3598,18 @@ priv fn heap_view_copy_readable(h: Heap, base: CellId, start: u64, raw_len: u64)
     }
 }
 
-/// Verifies a `View` window stays within its base `Diff`'s logical length before delegating to
-/// the raw physical readability check `heap_view_copy_readable`. Reflection callers keep using
-/// `heap_view_copy_readable` directly.
+priv fn heap_view_copy_readable(h: Heap, base: CellId, start: u64, raw_len: u64) fails { Gap } {
+    if raw_len == 0u64 { return }
+    if raw_len > std.u64.MAX - start { fail Gap { what: "buffer view outside its bank" } }
+    let (newest, chain_len) = heap_newest_checked(h, base)?
+    heap_view_copy_covered(h, base, start, raw_len, newest, chain_len)?
+}
+
+/// Verifies a `View` window stays within its base `Diff`'s logical length and that its chain tip
+/// has a valid bank and length before checking physical coverage, reporting a corrupt or missing
+/// tip bank as a view outside its bank. Reflection callers and lane-vector validation (in
+/// `interp_place.blood`) keep using `heap_view_copy_readable` directly, which treats a corrupt
+/// tip as zero availability so Diff overrides may still cover the requested window.
 priv fn heap_view_copy_checked(h: Heap, base: CellId, start: u64, len: u64) fails { Gap } {
     if len == 0 { return }
     if len > std.u64.MAX - start { fail Gap { what: "buffer view outside its bank" } }
@@ -3480,7 +3617,10 @@ priv fn heap_view_copy_checked(h: Heap, base: CellId, start: u64, len: u64) fail
     if h.cells[bid.raw.to_u64()] is .Diff { len: dlen, .. } && start + len > dlen {
         fail Gap { what: "buffer view outside its bank" }
     }
-    heap_view_copy_readable(h, bid, start, len)?
+    let (newest, chain_len) = heap_newest_checked(h, bid)?
+    let tip_valid = try { heap_check_tip_bank(h, newest)?; true } catch { Gap { .. } => false }
+    if !tip_valid { fail Gap { what: "buffer view outside its bank" } }
+    heap_view_copy_covered(h, bid, start, len, newest, chain_len)?
 }
 
 /// Verifies `heap_try_get(h, id)` will yield `Cell.Buf` or `Cell.Bytes` without failing in
@@ -3490,20 +3630,14 @@ priv fn heap_view_copy_checked(h: Heap, base: CellId, start: u64, len: u64) fail
 /// `heap_buf_fill_val`, `heap_writable_slice`, and `heap_reserve_items` call this only after
 /// `bank_check_copy` and `heap_check_reserve`, keeping `heap_buf_copy_set_apply` infallible
 /// once reserved; `heap_fill_bytes_in` validates before choosing its in-place or copy path and
-/// only then gates the copy with `bank_check_copy` and `heap_reserve_with_host`; clone and
-/// open-walk callers invoke it directly for validation.
+/// only then gates the copy with `bank_check_copy` and `heap_reserve_with_host`; `heap_buf_truncate`
+/// runs `heap_check_reserve` before this check and gates the copy with `heap_reserve_with_host`
+/// after it; clone and open-walk callers invoke it directly for validation.
 priv fn heap_copy_readable(h: Heap, id: CellId) fails { Gap } {
     let cid = heap_check_id(h, id)?
     match h.cells[cid.raw.to_u64()] {
-        HeapEntry.Prefix { bank, kind } => {
-            let bk = bank.raw.to_u64()
-            if bk >= h.banks.len() { fail Gap { what: "missing buffer bank" } }
-            if bank_view_len(h, bank, kind) > h.banks[bk].len() { fail Gap { what: "buffer view outside its bank" } }
-        }
-        HeapEntry.Bytes { bank, len } => {
-            let bk = bank.to_u64()
-            if bk >= h.bytes.len() || len > h.bytes[bk].len() { fail Gap { what: "buffer view outside its bank" } }
-        }
+        .Prefix { bank, kind } => { let _ = heap_prefix_checked_len(h, bank, kind)? }
+        .Bytes { bank, len } => { let _ = heap_bytes_checked_len(h, bank, len)? }
         .View { base, start, len } => heap_view_copy_checked(h, base, start, len)?
         HeapEntry.Diff { .. } => { let _ = heap_diff_replay_check(h, cid)? }
         HeapEntry.Plain { cell: Cell.Buf { .. } | Cell.Bytes { .. } } => ()
@@ -3545,6 +3679,15 @@ priv fn heap_check_dst_tables(h: Heap, id: CellId) fails { Gap } {
     }
 }
 
+/// Whether unlocked `Fixed` tip cell `k` on `bank` may overwrite slots starting at `at` in
+/// place without corrupting an older retained prefix or another locked snapshot on `bank`.
+/// Returns false when `bank` is missing or its side tables are misaligned.
+priv fn heap_prefix_can_write_in_place(h: Heap, k: u64, bank: BufBank, len: u64, at: u64) -> bool {
+    let b = bank.raw.to_u64()
+    if !heap_bank_tables_ok(h, b) { return false }
+    !heap_locked(h, k) && h.banks[b].len() == len && at >= heap_floor_peek(h, b) && !heap_bank_has_locked_other(h, k, bank, at)
+}
+
 priv fn heap_buf_set_plan(h: Heap, v: Val, i: u64, mode: WriteMode) -> ReplacePlan fails { Gap } {
     let id = heap_check_id(h, heap_id(v)?)?; let k = id.raw.to_u64()
     let len = heap_buf_len(h, v)?
@@ -3555,7 +3698,8 @@ priv fn heap_buf_set_plan(h: Heap, v: Val, i: u64, mode: WriteMode) -> ReplacePl
             let b = bank.raw.to_u64()
             let fixed = match kind { BankKind.Fixed { len: l } => h.banks[b].len() == l, BankKind.Arena | BankKind.Writable => false }
             let alloc: u64 = if mode is WriteMode.Native && !(!heap_locked(h, k) && fixed && h.caps[b] is Option.Some(c) && c > 0) { 1 } else { 0 }
-            if !heap_locked(h, k) && fixed && i >= heap_floor_peek(h, b) { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: alloc, copies: 0 } }
+            let in_place = match kind { .Fixed { len: l } => heap_prefix_can_write_in_place(h, k, bank, l, i), .Arena | .Writable => false }
+            if in_place { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: alloc, copies: 0 } }
             else {
                 let sibling_str = heap_plan_sibling_str_bytes(h, v, i, len)
                 ReplacePlan { host_bytes: seq_cap_add(seq_cap_mul(8, len), sibling_str), native_allocs: alloc, copies: 1, extra_host: sibling_str }
@@ -3572,11 +3716,9 @@ priv fn heap_buf_set_plan(h: Heap, v: Val, i: u64, mode: WriteMode) -> ReplacePl
                 ReplacePlan { host_bytes: seq_cap_add(seq_cap_mul(8, raw_len), view_str), native_allocs: if mode is WriteMode.Native { 1 } else { 0 }, copies: 1, extra_host: view_str }
             }
         }
-        .Bytes { bank, len } => {
+        .Bytes { len, .. } => {
             heap_check_dst_tables(h, id)?
-            let newest = heap_byte_newest(h, v)?
-            let sealed_older = heap_has_sealed_older(h, bank.to_u64(), i + 1u64, true)
-            if newest && !sealed_older { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: 0, copies: 0 } }
+            if heap_bytes_can_write_in_place(h, v, i)? { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: 0, copies: 0 } }
             else {
                 let cap = heap_cap(h, v)?
                 let base = seq_cap_mul(8, len)
@@ -3628,24 +3770,78 @@ priv fn heap_bytes_with_cap(move bytes: Vec<u8>, live: u64, cap_len: u64) -> Vec
     next
 }
 
+/// Overwrites slot `i` of unlocked `Fixed` tip cell `k` on `bank` in place, rewriting `k` to a
+/// `Diff` pointing at the newly pushed `Prefix` (sealing `k` when `cap == Some(0)`). Callers
+/// must already have checked `heap_prefix_can_write_in_place` at or below `i` (with no
+/// intervening snapshot changes), noted `x` via `heap_note_val`, and pruned `h.olders[b]` via
+/// `heap_floor`.
+priv fn heap_prefix_set_in_place(mut h: Heap, k: u64, bank: BufBank, kind: BankKind, i: u64, move x: Val, mode: WriteMode) -> (Val, u64) {
+    let b = bank.raw.to_u64()
+    let next_k = h.cells.len()
+    let next = CellId { raw: next_k.to_u32() }
+    let len = h.banks[b].len()
+    let had_cap = h.caps[b] is .Some(c) && c > 0u64
+    let was_static = h.caps[b] is .Some(0u64)
+    let old = std.mem.replace<Val>(mut h.banks[b][i], move x)
+    h.cells[k] = .Diff { next, index: i, old, len }
+    if !had_cap && mode is .Native && len > 0u64 { h.caps[b] = .Some(std.rt.buf_cap(len)) }
+    let out = heap_entry(mut h, .Prefix { bank, kind })
+    if was_static { heap_seal_cell(mut h, k) }
+    (out, next_k)
+}
+
+/// Overwrites `ov` contiguous slots of unlocked `Fixed` tip cell `id` starting at `at` in place
+/// by moving `chunk[0..ov]` (replacing moved entries with `.Unit`). Checks eligibility, prunes
+/// `h.olders[b]`, and reserves the combined diff-cell, native-allocation, and string-clone
+/// budget once before mutating (matching `ov` sequential `heap_buf_set` calls, keeping
+/// `clk.heap_bytes` equal to one `DIFF_CELL_BYTES` when `native_allocs == 1`, and avoiding
+/// per-element re-scans of a growing sealed `Diff` chain). Returns `.None` without mutating
+/// `h`, `chunk`, or `clk` when `id` is not an eligible `Fixed` prefix or the span is empty/OOB.
+priv fn heap_buf_try_set_prefix_span(mut h: Heap, id: CellId, at: u64, mut chunk: Vec<Val>, ov: u64, mode: WriteMode, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
+    let k = id.raw.to_u64()
+    if ov == 0u64 || ov > chunk.len() || k >= h.cells.len() { return .None }
+    let (bank, kind, plen) = match h.cells[k] {
+        .Prefix { bank, kind } => match kind {
+            .Fixed { len } => (bank, kind, len),
+            .Arena | .Writable => return .None,
+        }
+        _ => return .None,
+    }
+    if at > plen || ov > plen - at || !heap_prefix_can_write_in_place(h, k, bank, plen, at) { return .None }
+    let b = bank.raw.to_u64()
+    let first_alloc: u64 = if mode is .Native && !(h.caps[b] is .Some(c) && c > 0u64) { 1u64 } else { 0u64 }
+    let first_host = if first_alloc > 0u64 { DIFF_CELL_BYTES } else { 0u64 }
+    let rest_diff = seq_cap_mul(DIFF_CELL_BYTES, if first_alloc > 0u64 { ov - 1u64 } else { ov })
+    let ov_str: u64 = 0u64
+    for i in 0..ov { ov_str = seq_cap_add(ov_str, val_host_str_bytes(chunk[i])) }
+    heap_reserve_with_host(mut clk, f, Spend { host_bytes: first_host, native_allocs: first_alloc }, seq_cap_add(rest_diff, ov_str))?
+    let _ = heap_floor(mut h, b)
+    let cur = Val.Cell { id }
+    let cur_k = k
+    for i in 0..ov {
+        let item = std.mem.replace<Val>(mut chunk[i], .Unit)
+        heap_note_val(mut h, item)
+        let (nv, nk) = heap_prefix_set_in_place(mut h, cur_k, bank, kind, at + i, move item, mode)
+        cur = nv
+        cur_k = nk
+    }
+    .Some(cur)
+}
+
 priv fn heap_buf_set_apply(mut h: Heap, v: Val, i: u64, move x: Val, mode: WriteMode) -> Val fails { Gap } {
     heap_note_val(mut h, x)
     let id = heap_id(v)?; let k = id.raw.to_u64(); let next = CellId { raw: h.cells.len().to_u32() }
     match h.cells[k] {
-        HeapEntry.Prefix { bank, kind } => {
+        .Prefix { bank, kind } => {
             let b = bank.raw.to_u64()
-            let fixed = match kind { BankKind.Fixed { len } => h.banks[b].len() == len, BankKind.Arena | BankKind.Writable => false }
-            if heap_locked(h, k) || !fixed || i < heap_floor(mut h, b) { heap_buf_copy_set_apply(mut h, v, i, move x, mode)? } else {
-                let len = h.banks[b].len(); let had_cap = h.caps[b] is Option.Some(c) && c > 0; let was_static = h.caps[b] is Option.Some(0u64)
-                let old = std.mem.replace<Val>(mut h.banks[b][i], move x)
-                h.cells[k] = HeapEntry.Diff { next, index: i, old, len }
-                if was_static { heap_seal_cell(mut h, k) }
-                if !had_cap && mode is WriteMode.Native && len > 0 { h.caps[b] = Option<u64>.Some(std.rt.buf_cap(len)) }
-                heap_entry(mut h, HeapEntry.Prefix { bank, kind })
+            let in_place = match kind { .Fixed { len } => heap_prefix_can_write_in_place(h, k, bank, len, i), .Arena | .Writable => false }
+            if !in_place { heap_buf_copy_set_apply(mut h, v, i, move x, mode)? } else {
+                let _ = heap_floor(mut h, b)
+                heap_prefix_set_in_place(mut h, k, bank, kind, i, move x, mode).0
             }
         }
-        HeapEntry.View { base, start, .. } => if heap_view_mut_bank(h, id, base) is Option.Some(bank) { h.banks[bank.raw.to_u64()][start + i] = move x; Val.Cell { id } } else { heap_buf_copy_set_apply(mut h, v, i, move x, mode)? }
-        HeapEntry.Bytes { bank, len } => if !heap_byte_newest(h, v)? || heap_has_sealed_older(h, bank.to_u64(), i + 1u64, true) { heap_buf_copy_set_apply(mut h, v, i, move x, mode)? } else {
+        .View { base, start, .. } => if heap_view_mut_bank(h, id, base) is .Some(bank) { h.banks[bank.raw.to_u64()][start + i] = move x; .Cell { id } } else { heap_buf_copy_set_apply(mut h, v, i, move x, mode)? }
+        .Bytes { bank, len } => if !heap_bytes_can_write_in_place(h, v, i)? { heap_buf_copy_set_apply(mut h, v, i, move x, mode)? } else {
             let bk = bank.to_u64(); let b = seq_byte(x)?; let old = Val.Bits { bits: h.bytes[bk][i].to_u64() }
             heap_byte_demote_above(mut h, bk, i, id)
             h.bytes[bk][i] = b; h.cells[k] = HeapEntry.Diff { next, index: i, old, len }
@@ -3661,15 +3857,15 @@ priv fn heap_holder_pick_at(h: Heap, holder: CellId, i: u64) -> Val fails { Gap 
     let cid = heap_check_id(h, holder)?
     match h.cells[cid.raw.to_u64()] {
         HeapEntry.Diff { old, .. } => old.clone(),
-        HeapEntry.Prefix { bank, .. } => {
-            let bk = bank.raw.to_u64()
-            if bk >= h.banks.len() || i >= h.banks[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+        .Prefix { bank, kind } => {
+            let (bk, n) = heap_prefix_checked_len(h, bank, kind)?
+            if i >= n { fail Gap { what: "buffer view outside its bank" } }
             h.banks[bk][i].clone()
         }
-        HeapEntry.Bytes { bank, len } => {
-            let bk = bank.to_u64()
-            if bk >= h.bytes.len() || i >= len || i >= h.bytes[bk].len() { fail Gap { what: "buffer view outside its bank" } }
-            Val.Bits { bits: h.bytes[bk][i].to_u64() }
+        .Bytes { bank, len } => {
+            let (bk, n) = heap_bytes_checked_len(h, bank, len)?
+            if i >= n { fail Gap { what: "buffer view outside its bank" } }
+            .Bits { bits: h.bytes[bk][i].to_u64() }
         }
         HeapEntry.View { base, start, .. } => heap_base_at(h, base, start + i)?,
         HeapEntry.Plain { cell } => match cell {
@@ -3797,11 +3993,12 @@ priv struct BufSim {
 }
 
 priv fn heap_buf_sim_initial(h: Heap, v: Val, len: u64) -> BufSim fails { Gap } {
-    let id = heap_id(v)?
+    let id = heap_check_id(h, heap_id(v)?)?
     let st = BufSim { len, orig_id: id, synth: false }
     match h.cells[id.raw.to_u64()] {
         HeapEntry.Prefix { bank, kind } => {
-            let b = bank.raw.to_u64()
+            let (b, _) = heap_prefix_checked_len(h, bank, kind)?
+            if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
             let fixed = match kind { BankKind.Fixed { len: l } => h.banks[b].len() == l, BankKind.Arena | BankKind.Writable => false }
             let cs = match h.caps[b] { Option.None => BufSimCap.None, Option.Some(c) => if c == 0u64 { BufSimCap.Zero } else { BufSimCap.Pos } }
             let cv = match h.caps[b] { Option.Some(c) => c, Option.None => 0u64 }
@@ -3822,8 +4019,9 @@ priv fn heap_buf_sim_initial(h: Heap, v: Val, len: u64) -> BufSim fails { Gap } 
             }
             st
         }
-        HeapEntry.Bytes { bank, .. } => {
-            let b = bank.to_u64()
+        .Bytes { bank, len: blen } => {
+            let (b, _) = heap_bytes_checked_len(h, bank, blen)?
+            if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
             let newest = heap_byte_newest(h, v)?
             st.kind = BufSimKind.Bytes
             st.byte_newest = newest
@@ -3846,7 +4044,8 @@ priv fn heap_buf_plan_set_step(h: Heap, mut st: BufSim, idx: u64, mode: WriteMod
     if st.kind is BufSimKind.Prefix {
         let fixed = st.fixed_ok
         let alloc = if mode is WriteMode.Native && !(!st.locked && fixed && st.cap_state is BufSimCap.Pos) { 1u64 } else { 0u64 }
-        if !st.locked && fixed && idx >= st.floor {
+        let step_in_place = if first { first_plan.copies == 0u64 } else { !st.locked && fixed && idx >= st.floor }
+        if step_in_place {
             let plan = if first { first_plan } else { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: alloc, copies: 0u64 } }
             if !(st.cap_state is BufSimCap.Pos) && mode is WriteMode.Native && st.len > 0u64 {
                 st.cap_state = BufSimCap.Pos
@@ -3899,11 +4098,11 @@ priv fn heap_buf_plan_set_step(h: Heap, mut st: BufSim, idx: u64, mode: WriteMod
             plan
         }
     } else if st.kind is BufSimKind.Bytes {
-        let sealed = match st.byte_bank {
-            Option.Some(bb) => heap_has_sealed_older(h, bb, idx + 1u64, true),
-            Option.None => false,
+        let locked_older = match st.byte_bank {
+            .Some(bb) => idx < std.u64.MAX && heap_has_locked_older(h, bb, idx + 1u64, .Bytes),
+            .None => false,
         }
-        if st.byte_newest && !sealed {
+        if st.byte_newest && !locked_older {
             let plan = if first { first_plan } else { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: 0u64, copies: 0u64 } }
             st.synth = true
             plan
@@ -4068,6 +4267,24 @@ priv fn heap_buf_bank_of(h: Heap, id: CellId) -> Option<u32> {
     }
 }
 
+/// Resolves `id`'s underlying item bank through the bounded snapshot walk over `View` and
+/// `Diff` links, failing on a cycle and returning `.None` for a missing cell or non-buffer tip.
+priv fn heap_buf_bank_tip(h: Heap, id: CellId) -> Option<u32> fails { Gap } {
+    let k = id.raw.to_u64()
+    if k >= h.cells.len() { return .None }
+    if heap_buf_bank_of(h, id) is .Some(b) {
+        if b.to_u64() < h.banks.len() { return .Some(b) }
+        return .None
+    }
+    if heap_snapshot_step(h, k) is .None { return .None }
+    let visited = Set.new<u32>()
+    match heap_snapshot_bank(h, id, mut visited) {
+        .Bank { bank, .. } => .Some(bank.raw),
+        .Cycle => fail Gap { what: "cyclic heap diff chain" },
+        .Missing | .Unresolved => .None,
+    }
+}
+
 priv fn heap_replace_chain_plan(h: Heap, parents: Vec<Val>, indices: Vec<u64>, banked_idx: Option<u64>) -> ReplacePlan fails { Gap } {
     let d = parents.len()
     if d == 0 || d != indices.len() { fail Gap { what: "malformed place replace chain" } }
@@ -4077,10 +4294,23 @@ priv fn heap_replace_chain_plan(h: Heap, parents: Vec<Val>, indices: Vec<u64>, b
     let cp: u64 = 0
     for k in 0..d {
         let pk_id = heap_check_id(h, heap_id(parents[k])?)?
-        for j in 0..k { if heap_id(parents[j])?.raw == pk_id.raw { fail Gap { what: "cyclic parent in place replace chain" } } }
+        let pbank = heap_buf_bank_of(h, pk_id)
+        for j in 0..k {
+            if heap_id(parents[j])?.raw == pk_id.raw { fail Gap { what: "cyclic parent in place replace chain" } }
+        }
         let p = match banked_idx {
             Option.Some(bi) => if bi == k { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: 0, copies: 0 } } else { heap_replace_plan(h, parents[k], indices[k])? }
             Option.None => heap_replace_plan(h, parents[k], indices[k])?
+        }
+        // Only an inner in-place write (`p.copies == 0`) can mutate, demote, or seal bank `pb` before
+        // an outer parent applies; an inner copy-out (such as an older retained `Fixed` prefix nested
+        // inside a longer prefix of the same bank) allocates a fresh bank and leaves `pb` untouched.
+        if pbank is .Some(pb) && p.copies == 0u64 {
+            for j in 0..k {
+                if heap_buf_bank_tip(h, heap_id(parents[j])?)? is .Some(jb) && pb == jb {
+                    fail Gap { what: "cyclic parent in place replace chain" }
+                }
+            }
         }
         hb = seq_cap_add(hb, p.host_bytes); eh = seq_cap_add(eh, p.extra_host); na = seq_cap_add(na, p.native_allocs); cp = seq_cap_add(cp, p.copies)
     }
@@ -4122,7 +4352,7 @@ pub fn heap_replace_chain(mut h: Heap, parents: Vec<Val>, indices: Vec<u64>, val
         }
     }
     for k in 0..d {
-        if k + 1 < d && heap_is_bytes(h, heap_id(parents[k])?) { fail Gap { what: "expected scalar" } }
+        if k + 1 < d && heap_is_bytes_checked(h, heap_id(parents[k])?)? { fail Gap { what: "expected scalar" } }
     }
     let is_bytes = heap_is_bytes_checked(h, leaf_id)?
     if is_bytes { let _ = seq_byte(val)? }
@@ -4164,14 +4394,24 @@ priv fn heap_fill_bytes_in(mut h: Heap, v: Val, at: u64, count: u64, fill: ByteF
     }
     heap_check_dst_tables(h, id)?
     let in_place = match h.cells[k] {
-        .Bytes { bank, .. } => heap_byte_newest(h, v)? && !heap_has_sealed_older(h, bank.to_u64(), at + 1, true),
-        .Prefix { bank, kind: .Fixed { len: plen } } => !heap_locked(h, k) && h.banks[bank.raw.to_u64()].len() == plen && at >= heap_floor_peek(h, bank.raw.to_u64()),
+        .Bytes { .. } => heap_bytes_can_write_in_place(h, v, at)?,
+        .Prefix { bank, kind: .Fixed { len: plen } } => heap_prefix_can_write_in_place(h, k, bank, plen, at),
         _ => false,
     }
     let cap = heap_cap(h, v)?; let cow = mode is WriteMode.Native && !(cap is Option.Some(c) && c > 0)
     let alloc: u64 = if cow { 1 } else { 0 }
     if in_place {
         heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_mul(DIFF_CELL_BYTES, count), native_allocs: alloc })?
+        if h.cells[k] is .Prefix { bank, kind } {
+            let _ = heap_floor(mut h, bank.raw.to_u64())
+            let cur = Val.Cell { id }
+            let cur_k = k
+            for j in 0..count {
+                let (nv, nk) = heap_prefix_set_in_place(mut h, cur_k, bank, kind, at + j, .Bits { bits: match fill { .Zero => 0, .Slice => bs[j].to_u64() } }, mode)
+                cur = nv; cur_k = nk
+            }
+            return cur
+        }
         let cur = Val.Cell { id }
         for j in 0..count { cur = heap_buf_set_apply(mut h, cur, at + j, move Val.Bits { bits: match fill { ByteFill.Zero => 0, ByteFill.Slice => bs[j].to_u64() } }, mode)? }
         return cur
@@ -4240,12 +4480,23 @@ priv fn heap_buf_fill_val(mut h: Heap, v: Val, fill: Val, mut clk: EvalClock, f:
     }
     heap_check_dst_tables(h, id)?
     let in_place = match h.cells[k] {
-        .Bytes { bank, .. } => heap_byte_newest(h, v)? && !heap_has_sealed_older(h, bank.to_u64(), 1, true),
-        .Prefix { bank, kind: .Fixed { len: plen } } => !heap_locked(h, k) && h.banks[bank.raw.to_u64()].len() == plen && heap_floor_peek(h, bank.raw.to_u64()) == 0,
+        .Bytes { .. } => heap_bytes_can_write_in_place(h, v, 0u64)?,
+        .Prefix { bank, kind: .Fixed { len: plen } } => heap_prefix_can_write_in_place(h, k, bank, plen, 0u64),
         _ => false,
     }
     if in_place {
         heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(seq_cap_mul(DIFF_CELL_BYTES, len), pre_extra), native_allocs: 0 })?
+        if h.cells[k] is .Prefix { bank, kind } {
+            let _ = heap_floor(mut h, bank.raw.to_u64())
+            heap_note_val(mut h, fill)
+            let cur = Val.Cell { id }
+            let cur_k = k
+            for j in 0..len {
+                let (nv, nk) = heap_prefix_set_in_place(mut h, cur_k, bank, kind, j, fill.clone(), .NoAlloc)
+                cur = nv; cur_k = nk
+            }
+            return cur
+        }
         let cur = Val.Cell { id }
         for j in 0..len { cur = heap_buf_set_apply(mut h, cur, j, fill.clone(), WriteMode.NoAlloc)? }
         return cur
@@ -4302,15 +4553,23 @@ pub fn heap_buf_copy_bytes(mut h: Heap, dst: Val, source: Val, at: u64, from: u6
     let dst_id = heap_check_id(h, heap_id(dst)?)?; let k = dst_id.raw.to_u64(); let n = heap_buf_len(h, dst)?
     if at <= n && count <= n - at {
         if h.cells[k] is HeapEntry.View { base, start, .. } && heap_view_mut_bank(h, dst_id, base) is Option.Some(bank) {
-            heap_reserve(mut clk, f, Spend { host_bytes: count, native_allocs: 0 })?
+            let b = bank.raw.to_u64()
+            if count > 0u64 && (start >= h.banks[b].len() || at + count > h.banks[b].len() - start) { fail Gap { what: "slice view outside its bank" } }
+            let spend = Spend { host_bytes: count, native_allocs: 0 }
+            heap_check_reserve(clk, f, spend)?
             let chunk = heap_read_byte_span(h, source, from, count)?
+            heap_reserve(mut clk, f, spend)?
             clk.wrote = true
-            for i in 0..count { h.banks[bank.raw.to_u64()][start + at + i] = Val.Bits { bits: chunk[i].to_u64() } }
+            for i in 0..count { h.banks[b][start + at + i] = .Bits { bits: chunk[i].to_u64() } }
             return Option.None
         }
         let est = match h.cells[k] {
-            HeapEntry.Bytes { bank, .. } => if heap_byte_newest(h, dst)? && !heap_has_sealed_older(h, bank.to_u64(), at + 1u64, true) { seq_cap_mul(DIFF_CELL_BYTES, count) } else { seq_cap_mul(8, n) }
-            HeapEntry.Prefix { bank, kind: BankKind.Fixed { len: pl } } => if !heap_locked(h, k) && h.banks[bank.raw.to_u64()].len() == pl && at >= heap_floor_peek(h, bank.raw.to_u64()) { seq_cap_mul(DIFF_CELL_BYTES, count) } else { seq_cap_mul(8, n) }
+            .Bytes { .. } => if heap_bytes_can_write_in_place(h, dst, at)? { seq_cap_mul(DIFF_CELL_BYTES, count) } else { seq_cap_mul(8, n) }
+            .Prefix { bank, kind: .Fixed { len: pl } } => {
+                let bk = bank.raw.to_u64()
+                if !heap_bank_tables_ok(h, bk) { fail Gap { what: "missing buffer bank" } }
+                if heap_prefix_can_write_in_place(h, k, bank, pl, at) { seq_cap_mul(DIFF_CELL_BYTES, count) } else { seq_cap_mul(8, n) }
+            }
             _ => seq_cap_mul(8, n)
         }
         heap_check_bytes(clk, f.lent_bytes, est)?
@@ -4319,27 +4578,34 @@ pub fn heap_buf_copy_bytes(mut h: Heap, dst: Val, source: Val, at: u64, from: u6
     }
     if at > SEQ_MAX_BYTES || count > SEQ_MAX_BYTES - at { fail Gap { what: "byte copy materialization limit" } }
     let new_len = at + count
-    if at <= n && !heap_locked(h, k) && h.cells[k] is HeapEntry.Bytes { bank, len } && len == n && h.byte_newest[bank.to_u64()].raw == dst_id.raw && new_len <= h.bytes[bank.to_u64()].len() && new_len <= h.byte_caps[bank.to_u64()] && !heap_has_sealed_older(h, bank.to_u64(), at + 1u64, true) {
-        let bk = bank.to_u64(); let ov = n - at
-        heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(count, seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(ov, 1))), native_allocs: 0 })?
-        let chunk = heap_read_byte_span(h, source, from, count)?
-        let cur = Val.Cell { id: dst_id }
-        for i in 0..ov { cur = heap_buf_set_apply(mut h, cur, at + i, move Val.Bits { bits: chunk[i].to_u64() }, mode)? }
-        for i in ov..count { h.bytes[bk][at + i] = chunk[i] }
-        return Option.Some(heap_byte_advance(mut h, bank, heap_id(cur)?, n, new_len))
+    if at <= n && h.cells[k] is .Bytes { bank, len } && len == n {
+        let bk = bank.to_u64()
+        if !heap_byte_tables_ok(h, bk) { fail Gap { what: "missing byte bank" } }
+        if new_len <= h.bytes[bk].len() && new_len <= h.byte_caps[bk] && heap_bytes_can_write_in_place(h, dst, at)? {
+            let ov = n - at
+            let spend = Spend { host_bytes: seq_cap_add(count, seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(ov, 1))), native_allocs: 0 }
+            heap_check_reserve(clk, f, spend)?
+            let chunk = heap_read_byte_span(h, source, from, count)?
+            heap_reserve(mut clk, f, spend)?
+            let cur = Val.Cell { id: dst_id }
+            for i in 0..ov { cur = heap_buf_set_apply(mut h, cur, at + i, .Bits { bits: chunk[i].to_u64() }, mode)? }
+            for i in ov..count { h.bytes[bk][at + i] = chunk[i] }
+            return .Some(heap_byte_advance(mut h, bank, heap_id(cur)?, n, new_len))
+        }
     }
+    if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
     let old_cap = heap_cap(h, dst)?
     let new_cap = std.rt.buf_cap(new_len)
     let in_cap = old_cap is .Some(c) && c >= new_len
     let kept_cap = match old_cap { .Some(c) if c >= new_len => c, _ => new_cap }
     let needs_alloc = mode is WriteMode.Native && !in_cap
-    heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(new_cap, DIFF_CELL_BYTES), native_allocs: if needs_alloc { 1 } else { 0 } })?
+    let spend = Spend { host_bytes: seq_cap_add(new_cap, DIFF_CELL_BYTES), native_allocs: if needs_alloc { 1 } else { 0 } }
+    heap_check_reserve(clk, f, spend)?
     let chunk = heap_read_byte_span(h, source, from, count)?
+    let head: Vec<u8> = if n > 0u64 { heap_read_bytes(h, dst, 0u64, n)? } else { [] }
+    heap_reserve(mut clk, f, spend)?
     let bytes: Vec<u8> = Vec.filled(new_cap, 0u8)
-    if n > 0u64 {
-        let head = heap_read_bytes(h, dst, 0u64, n)?
-        for i in 0..n { bytes[i] = head[i] }
-    }
+    for i in 0..n { bytes[i] = head[i] }
     for i in 0..count { bytes[at + i] = chunk[i] }
     if in_cap { heap_retire_cap(mut h, dst_id) }
     .Some(heap_put_bytes_cap(mut h, move bytes, new_len, kept_cap))
@@ -4358,6 +4624,7 @@ pub fn heap_bank_array(mut h: Heap, v: Val, min_items: u64, mut clk: EvalClock, 
     let Val.Cell { id } = v else { return Option.None }
     let HeapEntry.Plain { cell: Cell.Record { fields } } = h.cells[id.raw.to_u64()] else { return Option.None }
     let n = fields.len()
+    if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
     heap_reserve(mut clk, f, Spend { host_bytes: hb, native_allocs: 0 })?
     let (out, bank) = heap_push_bank(mut h, move fields.clone())
     h.caps[bank.raw.to_u64()] = Option<u64>.Some(n); Option.Some(out)
@@ -4385,6 +4652,7 @@ pub fn heap_bank_field(mut h: Heap, root: Val, field_idx: u64, min_items: u64, m
     let Val.Cell { id: cid } = rf[field_idx] else { return Option.None }
     let HeapEntry.Plain { cell: Cell.Record { fields: cf } } = h.cells[cid.raw.to_u64()] else { return Option.None }
     let clen = cf.len()
+    if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
     heap_reserve(mut clk, f, Spend { host_bytes: hb, native_allocs: 0 })?
     let items = cf.clone()
     let out = rf.clone()
@@ -4485,7 +4753,7 @@ pub fn heap_writable_slice(mut h: Heap, buf: Val, lo: u64, hi: u64, charge: Bank
 
 /// Reserves `std.rt.buf_cap(target)` host bytes and 1 native allocation and returns a zero-filled
 /// byte bank for `target` live bytes; callers enforce `SEQ_MAX_BYTES` first.
-fn heap_alloc_bytes_bank(target: u64, mut clk: EvalClock, f: EvalFrame) -> Vec<u8> fails { Trap, Gap } {
+priv fn heap_alloc_bytes_bank(target: u64, mut clk: EvalClock, f: EvalFrame) -> Vec<u8> fails { Trap, Gap } {
     let alloc_cap = std.rt.buf_cap(target)
     heap_reserve(mut clk, f, Spend { host_bytes: alloc_cap, native_allocs: 1 })?
     Vec.filled(alloc_cap, 0u8)
@@ -4497,7 +4765,7 @@ fn heap_alloc_bytes_bank(target: u64, mut clk: EvalClock, f: EvalFrame) -> Vec<u
 /// `Bytes` cell with `target <= old_cap`, `used == len` stays in place (`Option.None` for
 /// `target <= len`; advancing the `Bytes` prefix costing `DIFF_CELL_BYTES` and 0 native allocs when
 /// `target <= h.bytes[bk].len()`). Any other owned in-capacity grow (`old_cap > 0` and
-/// `target <= old_cap` — `Bytes` with `used < len` or lagging host backing, or an unlocked
+/// `target <= old_cap`, `Bytes` with `used < len` or lagging host backing, or an unlocked
 /// newest fixed `Prefix`) allocates a fresh zero-filled host bank (`buf_cap(target)`, 0 native
 /// allocs) and retires the old snapshot's capacity after all reads succeed, preserving snapshots
 /// while matching LLVM and native asm's zero-alloc in-capacity branch.
@@ -4602,21 +4870,23 @@ pub fn heap_buf_try_push(mut h: Heap, v: Val, x: Val, mut clk: EvalClock, f: Eva
     let id = heap_check_id(h, heap_id(v)?)?; let k = id.raw.to_u64()
     match h.cells[k] {
         HeapEntry.View { .. } => fail Gap { what: "expected pushable buffer" }
-        HeapEntry.Plain { cell } if !(cell is Cell.Buf || cell is Cell.Bytes) => fail Gap { what: "expected pushable buffer" }
+        .Plain { cell } if !(cell is .Buf { .. } || cell is .Bytes { .. }) => fail Gap { what: "expected pushable buffer" }
         _ => ()
     }
-    if !heap_locked(h, k) && h.cells[k] is HeapEntry.Prefix { bank, kind: BankKind.Fixed { len } } {
-        let bk = bank.raw.to_u64()
-        if h.banks[bk].len() == len && h.caps[bk] is Option.Some(cap) && len < cap {
+    if h.cells[k] is .Prefix { bank, kind } {
+        let (bk, _) = heap_prefix_checked_len(h, bank, kind)?
+        if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
+        if !heap_locked(h, k) && kind is .Fixed { len } && h.banks[bk].len() == len && h.caps[bk] is .Some(cap) && len < cap {
             heap_reserve_with_host(mut clk, f, Spend { host_bytes: 8, native_allocs: 0 }, val_host_str_bytes(x))?
             heap_note_val(mut h, x); h.banks[bk].push(x.clone())
             h.olders[bk].push(id)
             return Option.Some(heap_entry(mut h, HeapEntry.Prefix { bank, kind: BankKind.Fixed { len: len + 1 } }))
         }
     }
-    if !heap_locked(h, k) && h.cells[k] is HeapEntry.Bytes { bank, len } && heap_byte_newest(h, v)? {
-        let b = bank.to_u64()
-        if len < h.byte_caps[b] {
+    if h.cells[k] is .Bytes { bank, len } {
+        let (b, _) = heap_bytes_checked_len(h, bank, len)?
+        if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
+        if !heap_locked(h, k) && heap_byte_newest(h, v)? && len < h.byte_caps[b] {
             let byte = seq_byte(x)?
             let target = seq_cap_add(len, 1)
             if target > SEQ_MAX_BYTES { fail Gap { what: "buf_push byte materialization limit" } }
@@ -4655,6 +4925,7 @@ priv fn heap_buf_push_typed(mut h: Heap, v: Val, x: Val, is_u8: bool, mut clk: E
         }
     }
     if h.cells[k] is .View { .. } { fail Gap { what: "expected pushable buffer" } }
+    if h.cells[k] is .Plain { cell } && !(cell is .Buf { .. } || cell is .Bytes { .. }) { fail Gap { what: "expected pushable buffer" } }
     if h.cells[k] is .Bytes { bank, len } {
         let (b, _) = heap_bytes_checked_len(h, bank, len)?
         if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
@@ -4715,29 +4986,57 @@ priv fn heap_buf_push_typed(mut h: Heap, v: Val, x: Val, is_u8: bool, mut clk: E
     heap_set_cap(mut h, out, buf_push_cap(n, is_u8))?; out
 }
 
-/// Whether `olders` (or `byte_olders` when `is_bytes`) for bank `b` tracks any sealed snapshot
-/// prefix with length `>= n`. In-place pop/truncate must copy out instead of shrinking the bank
-/// when this holds, so a sealed cell is never dropped or rewritten.
-priv fn heap_has_sealed_older(h: Heap, b: u64, n: u64, is_bytes: bool) -> bool {
-    let olders = if is_bytes { h.byte_olders[b] } else { h.olders[b] }
+@derive(Copy)
+priv enum OlderTable { Items, Bytes }
+
+/// Whether `olders` (`Items`) or `byte_olders` (`Bytes`) for bank `b` tracks any locked (frozen or
+/// sealed) snapshot prefix with length `>= n`. In-place pop/truncate and byte overwrites
+/// (`heap_bytes_can_write_in_place`, and `heap_buf_plan_set_step` with `n = at + 1`) must copy out
+/// instead of mutating the bank when this holds, so a locked cell is never dropped or rewritten.
+/// Callers must first verify `b` is in bounds of the selected `olders` / `byte_olders` table.
+priv fn heap_has_locked_older(h: Heap, b: u64, n: u64, table: OlderTable) -> bool {
+    let olders = match table { .Items => h.olders[b], .Bytes => h.byte_olders[b] }
     let count = olders.len()
     loop (r: u64 = 0u64) {
         if r >= count { break false }
         let o = olders[count - 1u64 - r]
-        let olen = if is_bytes { heap_byte_older_len(h, b, o) } else { heap_older_len(h, b, o) }
+        let olen = match table { .Items => heap_older_len(h, b, o), .Bytes => heap_byte_older_len(h, b, o) }
         match olen {
-            Option.Some(value) => {
+            .Some(value) => {
                 if value < n { break false }
-                if heap_is_sealed(h, o.raw.to_u64()) { break true }
+                if heap_locked(h, o.raw.to_u64()) { break true }
                 continue(r + 1u64)
             }
-            Option.None => continue(r + 1u64)
+            .None => continue(r + 1u64)
         }
     }
 }
 
+/// Whether byte-buffer cell `v` may overwrite slots starting at `at` in place without
+/// clobbering a locked (frozen or sealed) tracked older byte prefix of length `> at`.
+/// Fails with `Gap` when `v` is an unlocked `.Bytes` cell whose byte bank tables are missing
+/// or misaligned (via `heap_byte_newest`).
+priv fn heap_bytes_can_write_in_place(h: Heap, v: Val, at: u64) -> bool fails { Gap } {
+    if !heap_byte_newest(h, v)? { return false }
+    let .Cell { id } = v else { return false }
+    let .Bytes { bank, .. } = h.cells[id.raw.to_u64()] else { return false }
+    at == std.u64.MAX || !heap_has_locked_older(h, bank.to_u64(), at + 1u64, .Bytes)
+}
+
+/// Whether unlocked `Fixed` tip cell `k` on `bank` may shrink in place from `len` to `n`
+/// without clobbering a locked tracked older prefix (`>= n`) or another locked snapshot
+/// covering `>= n`. Callers must first verify `heap_bank_tables_ok(h, bank.raw.to_u64())`.
+priv fn heap_prefix_can_shrink_in_place(h: Heap, k: u64, bank: BufBank, len: u64, n: u64) -> bool {
+    let b = bank.raw.to_u64()
+    !heap_locked(h, k)
+        && h.banks[b].len() == len
+        && !heap_has_locked_older(h, b, n, .Items)
+        && !heap_bank_has_locked_other(h, k, bank, n)
+}
+
 /// Pops the last item of `id` in place and records a `Diff`. Callers must first ensure
-/// `!heap_has_sealed_older(h, b, len - 1u64, false)`, so no sealed tracked prefix is overwritten.
+/// `heap_prefix_can_shrink_in_place(h, id.raw.to_u64(), bank, len, len - 1u64)`, so no locked
+/// tracked prefix or independent locked snapshot is clobbered.
 priv fn heap_pop_prefix_in_place(mut h: Heap, id: CellId, bank: BufBank, len: u64) -> CellId {
     let b = bank.raw.to_u64(); let n = len - 1; let at0: Option<CellId> = Option<CellId>.None
     let keep: u64 = loop (k: u64 = h.olders[b].len()) {
@@ -4758,8 +5057,7 @@ pub fn heap_buf_pop_fast(mut h: Heap, id: CellId, mut clk: EvalClock) -> Option<
     if !heap_locked(h, k) && h.cells[k] is .Prefix { bank, kind: .Fixed { len } } && len > 0 {
         let bk = bank.raw.to_u64()
         if !heap_bank_tables_ok(h, bk) { return .None }
-        if h.banks[bk].len() == len && h.caps[bk] is .Some(cap) && cap > 0 {
-            if h.olders[bk].len() > 0 && heap_has_sealed_older(h, bk, len - 1, false) { return .None }
+        if h.caps[bk] is .Some(cap) && cap > 0 && heap_prefix_can_shrink_in_place(h, k, bank, len, len - 1u64) {
             if heap_try_reserve(mut clk, Spend { host_bytes: DIFF_CELL_BYTES, native_allocs: 0 }) {
                 let last = h.banks[bk][len - 1].clone()
                 return .Some((.Cell { id: heap_pop_prefix_in_place(mut h, id, bank, len) }, last))
@@ -4794,13 +5092,16 @@ priv fn heap_buf_is_static(h: Heap, v: Val) -> bool fails { Gap } {
 /// resulting handle sealed (immutable length-only `Prefix`/`Bytes` over the locked bank, or a
 /// freshly materialized sealed bank for unlocked/diff inputs). That keeps repeated pops and pops
 /// of cloned siblings O(1) with `0` allocs while ensuring any later write, slice, or push detaches
-/// and charges both allocation and copy budgets. In-place `Prefix`/`Bytes` shrink arms run only
-/// when no sealed tracked older prefix has length `>= n` (`heap_has_sealed_older`); otherwise the
-/// copy-out fallback builds a fresh bank so the sealed snapshot stays live and untouched. Older
-/// unlocked snapshots and `Diff` chains keep charging `1`.
+/// and charges both allocation and copy budgets. In-place `Prefix` shrinks run only when
+/// `heap_prefix_can_shrink_in_place` holds (no locked tracked older prefix `>= n` and no other
+/// locked snapshot covering `>= n`), while in-place `Bytes` shrinks require no locked tracked
+/// older prefix `>= n` (`heap_has_locked_older`); otherwise the copy-out fallback builds a fresh
+/// bank so the locked snapshot stays live and untouched. Older unlocked snapshots and `Diff`
+/// chains keep charging `1`.
 pub fn heap_buf_truncate(mut h: Heap, v: Val, n: u64, mut clk: EvalClock, f: EvalFrame, allow_static_shrink: bool = false) -> Val fails { Trap, Gap } {
-    let id = heap_id(v)?; let k = id.raw.to_u64(); let len = heap_buf_len(h, v)?
+    let id = heap_check_id(h, heap_id(v)?)?; let k = id.raw.to_u64(); let len = heap_buf_len(h, v)?
     if n >= len { return Val.Cell { id } }
+    heap_check_dst_tables(h, id)?
     let locked = heap_locked(h, k)
     let cap = heap_cap(h, v)?; let has_cap = cap is Option.Some(c) && c > 0
     let is_static = heap_buf_is_static_entry(h, id, locked, has_cap)
@@ -4828,7 +5129,7 @@ pub fn heap_buf_truncate(mut h: Heap, v: Val, n: u64, mut clk: EvalClock, f: Eva
     }
     if !locked && !static_in_place {
         match h.cells[k] {
-            HeapEntry.Prefix { bank, kind: BankKind.Fixed { len: l } } if h.banks[bank.raw.to_u64()].len() == l && (h.olders[bank.raw.to_u64()].len() == 0u64 || !heap_has_sealed_older(h, bank.raw.to_u64(), n, false)) => {
+            .Prefix { bank, kind: .Fixed { len: l } } if heap_prefix_can_shrink_in_place(h, k, bank, l, n) => {
                 heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_mul(DIFF_CELL_BYTES, len - n), native_allocs: alloc })?
                 let b = bank.raw.to_u64()
                 let was_static = cap is Option.Some(0u64)
@@ -4849,14 +5150,17 @@ pub fn heap_buf_truncate(mut h: Heap, v: Val, n: u64, mut clk: EvalClock, f: Eva
                 if was_static { heap_seal_cell(mut h, k) }
                 return out
             }
-            HeapEntry.Bytes { bank, .. } if h.byte_newest[bank.to_u64()].raw == id.raw && (h.byte_olders[bank.to_u64()].len() == 0u64 || !heap_has_sealed_older(h, bank.to_u64(), n, true)) => {
+            .Bytes { bank, .. } if h.byte_newest[bank.to_u64()].raw == id.raw && !heap_has_locked_older(h, bank.to_u64(), n, .Bytes) => {
                 heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_mul(DIFF_CELL_BYTES, len - n), native_allocs: alloc })?
                 let b = bank.to_u64()
                 if len - n == 1 {
-                    let old = Val.Bits { bits: h.bytes[b][n].to_u64() }; let top = CellId { raw: h.cells.len().to_u32() }
-                    h.cells.push(HeapEntry.Bytes { bank, len: n }); h.cells[k] = HeapEntry.Diff { next: top, index: n, old, len }; h.byte_newest[b] = top
+                    let old: Val = .Bits { bits: h.bytes[b][n].to_u64() }
+                    let out = heap_entry(mut h, .Bytes { bank, len: n })
+                    let top = heap_id(out)?
+                    h.cells[k] = .Diff { next: top, index: n, old, len }
+                    h.byte_newest[b] = top
                     if n > 0u64 { heap_byte_demote_above(mut h, b, n - 1u64, top) }
-                    return Val.Cell { id: top }
+                    return out
                 }
                 let at: Vec<Option<CellId>> = Vec.filled(len - n + 1, Option<CellId>.None); at[len - n] = Option<CellId>.Some(id)
                 let eq_older: Option<CellId> = Option<CellId>.None
@@ -4883,15 +5187,24 @@ pub fn heap_buf_truncate(mut h: Heap, v: Val, n: u64, mut clk: EvalClock, f: Eva
     let base_reserve = seq_cap_mul(8, len)
     let raw_reserve: u64 = if !static_in_place && has_cap && h.cells[k] is HeapEntry.Bytes { .. } && kept_cap > base_reserve { kept_cap } else { base_reserve }
     let reserve_extra = heap_plan_span_str_bytes(h, v, 0u64, len)
-    heap_reserve_with_host(mut clk, f, Spend { host_bytes: raw_reserve, native_allocs: alloc }, reserve_extra)?
+    let spend = Spend { host_bytes: raw_reserve, native_allocs: alloc }
+    heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(raw_reserve, reserve_extra), native_allocs: alloc })?
     let mark = heap_cell_count(h)
     let direct_bytes = !static_in_place && has_cap && !locked && match h.cells[k] {
         HeapEntry.Bytes { bank, .. } => bank.to_u64() < h.byte_newest.len() && h.byte_newest[bank.to_u64()].raw == id.raw,
         _ => false,
     }
+    if !direct_bytes {
+        match h.cells[k] {
+            .Plain { cell } if !(cell is .Buf { .. } || cell is .Bytes { .. }) => fail Gap { what: "buf_truncate expects a buffer" }
+            _ => ()
+        }
+        heap_copy_readable(h, id)?
+    }
+    heap_reserve_with_host(mut clk, f, spend, reserve_extra)?
     let out: Val = if direct_bytes {
-        let bk = match h.cells[k] { HeapEntry.Bytes { bank, .. } => bank.to_u64(), _ => fail Gap { what: "buf_truncate expects a buffer" } }
-        if bk >= h.bytes.len() || n > h.bytes[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+        let .Bytes { bank, .. } = h.cells[k] else { fail Gap { what: "buf_truncate expects a buffer" } }
+        let (bk, _) = heap_bytes_checked_len(h, bank, len)?
         let next: Vec<u8> = Vec.with_capacity(kept_cap)
         next.push_bytes(h.bytes[bk].view_of()[0..n])
         heap_retire_cap(mut h, id)
@@ -4928,9 +5241,14 @@ priv fn heap_unwind(mut h: Heap, at: Vec<Option<CellId>>, move tip: HeapEntry, n
     Val.Cell { id: top }
 }
 priv fn heap_put_at(mut h: Heap, at: Option<CellId>, move e: HeapEntry) -> CellId {
-    if !h.has_enum_cell && e is HeapEntry.Plain { cell: Cell.Enum { .. } } { h.has_enum_cell = true }
-    if at is Option.Some(value) { h.cells[value.raw.to_u64()] = e; return value }
-    let id = CellId { raw: h.cells.len().to_u32() }; h.cells.push(e); id
+    if at is .Some(value) {
+        if !h.has_enum_cell && e is .Plain { cell: .Enum { .. } } { h.has_enum_cell = true }
+        h.cells[value.raw.to_u64()] = e
+        return value
+    }
+    let id = CellId { raw: h.cells.len().to_u32() }
+    let _ = heap_entry(mut h, move e)
+    id
 }
 /// Read-only view classification for `consts_bake` without exposing `Heap` internals.
 @derive(Copy)
@@ -4946,11 +5264,11 @@ pub fn heap_bake_shape_bounded(h: Heap, id: CellId, mut hops: u64) -> Option<Hea
     let k = heap_check_id(h, id)?.raw.to_u64()
     let shape: HeapBakeShape = match h.cells[k] {
         HeapEntry.Plain { .. } => HeapBakeShape.Plain
-        HeapEntry.Bytes { bank, len } => { if len > h.bytes[bank.to_u64()].len() { fail Gap { what: "buffer view outside its bank" } }; HeapBakeShape.Bytes { len } }
-        HeapEntry.Prefix { bank, kind } => { let n = bank_view_len(h, bank, kind); if n > h.banks[bank.raw.to_u64()].len() { fail Gap { what: "buffer view outside its bank" } }; HeapBakeShape.Prefix { len: n } }
+        .Bytes { bank, len } => { let (_, n) = heap_bytes_checked_len(h, bank, len)?; .Bytes { len: n } }
+        .Prefix { bank, kind } => { let (_, n) = heap_prefix_checked_len(h, bank, kind)?; .Prefix { len: n } }
         HeapEntry.View { .. } => HeapBakeShape.View
         HeapEntry.Diff { .. } => {
-            let Option.Some(base) = heap_newest_bounded(h, id, mut hops) else { return Option<HeapBakeShape>.None }
+            let .Some(base) = heap_newest_bounded(h, id, mut hops)? else { return .None }
             match h.cells[base.raw.to_u64()] {
                 HeapEntry.Prefix { .. } => HeapBakeShape.DiffPrefix
                 HeapEntry.Bytes { .. } => HeapBakeShape.DiffBytes

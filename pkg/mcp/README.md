@@ -73,8 +73,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process } {
             match move event {
                 .CallTool(call) => {
                     let out = match try call.decode<GreetArgs>() {
-                        .Ok(args) => mcp.ToolResult.text("Hello, ${args.name}!"),
-                        .Err(bad) => mcp.ToolResult.error(bad.format()),
+                        .Ok(args) => mcp.Tool.Result.text("Hello, ${args.name}!"),
+                        .Err(bad) => mcp.Tool.Result.error(bad.format()),
                     }
                     let _ = session.reply_tool(call.id, move out)
                 }

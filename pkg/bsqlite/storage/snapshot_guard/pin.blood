@@ -376,13 +376,17 @@ priv fn guard_retire(f: Files) needs { std.sys.Fs } fails { Error } {
 /// SQLite and [[std.SharedReadMap]], a hostile external truncation raises `SIGBUS`.
 /// A writable index descriptor maps once, read-write over whole regions: reads
 /// go through that map too, and the pager reaches it through the weak [[ShmRw]]
-/// handle it is given. Otherwise the view is read-only.
-pub linear struct ShmMap { priv id: std.sys.FileId, priv map: std.SharedReadMap, priv rw: std.SharedReadWriteMap }
+/// handle it is given. Otherwise the view is read-only. The private variants
+/// keep a borrowed map from exposing the writable mapping's handle.
+pub linear enum ShmMap {
+    priv ReadOnly { id: std.sys.FileId, map: std.SharedReadMap },
+    priv ReadWrite { id: std.sys.FileId, map: std.SharedReadWriteMap },
+}
 
 /// The pager's weak reference to the writable map [[ShmMap]] owns: a closed map
 /// stops pinning, so a stale handle only sends the caller back to descriptor I/O.
 @derive(Copy)
-priv struct ShmRw { pub id: std.sys.FileId, pub handle: std.SharedRwHandle }
+priv struct ShmRw { priv id: std.sys.FileId, priv handle: std.SharedRwHandle }
 
 /// Map the index a live pin holds. Under the shared DMS nobody truncates or
 /// rebuilds it, so the mapped prefix stays backed for the whole pin.
@@ -396,13 +400,13 @@ priv fn shm_map_open(mut p: Pager) -> Option<ShmMap> needs { std.sys.Fs } {
     let rw = if p.files.shm_rw { shm_rw_map(fd) } else { std.SharedReadWriteMap.empty() }
     if rw.is_live() {
         p.io.shm_rw = .Some(ShmRw { id: shm.id, handle: rw.handle() })
-        return .Some(ShmMap { id: shm.id, map: std.SharedReadMap.empty(), rw })
+        return .Some(.ReadWrite { id: shm.id, map: move rw })
     }
     let _ = (try std.SharedReadWriteMap.close(move rw)).ok()
     match move (try std.sys.Fs.mmap_shm_ro_fd(fd)) {
         .Ok(m) => {
             if m.is_live() && m.len() >= GUARD_SHM_PREFIX {
-                return .Some(ShmMap { id: shm.id, map: m, rw: std.SharedReadWriteMap.empty() })
+                return .Some(.ReadOnly { id: shm.id, map: move m })
             }
             let _ = (try std.SharedReadMap.close(move m)).ok()
             .None
@@ -412,11 +416,21 @@ priv fn shm_map_open(mut p: Pager) -> Option<ShmMap> needs { std.sys.Fs } {
 }
 
 /// The mapped length: the writable map when there is one, else the read-only one.
-fn ShmMap.len(m: ShmMap) -> u64 { if m.rw.is_live() { m.rw.len() } else { m.map.len() } }
+pub fn ShmMap.len(m: ShmMap) -> u64 {
+    match m {
+        .ReadOnly { map, .. } => map.len(),
+        .ReadWrite { map, .. } => map.len(),
+    }
+}
 
-/// The index word at `at`, one acquire load through whichever map [[ShmMap]] holds.
-fn ShmMap.load_u32_le(m: ShmMap, at: u64) -> u32 {
-    if m.rw.is_live() { m.rw.load_u32_le(at) } else { m.map.load_u32_le(at) }
+/// Reads the little-endian index word at byte `at`, or `0` outside the map. At an aligned address
+/// this uses one acquire atomic word load; otherwise four acquire atomic byte loads may tear
+/// under concurrent modification.
+pub fn ShmMap.load_u32_le(m: ShmMap, at: u64) -> u32 {
+    match m {
+        .ReadOnly { map, .. } => map.load_u32_le(at),
+        .ReadWrite { map, .. } => map.load_u32_le(at),
+    }
 }
 
 /// A read-write map of the index's whole regions, or the empty map when the
@@ -433,9 +447,10 @@ priv fn shm_rw_map(fd: std.os.Fd) -> std.SharedReadWriteMap needs { std.sys.Fs }
 }
 
 pub fn ShmMap.close(move m: ShmMap) {
-    let ShmMap { map, rw, .. } = move m
-    let _ = (try std.SharedReadMap.close(move map)).ok()
-    let _ = (try std.SharedReadWriteMap.close(move rw)).ok()
+    match move m {
+        .ReadOnly { map, .. } => { let _ = (try std.SharedReadMap.close(move map)).ok() },
+        .ReadWrite { map, .. } => { let _ = (try std.SharedReadWriteMap.close(move map)).ok() },
+    }
 }
 
 /// An empty map list, for a caller with no live view of the index.
@@ -449,16 +464,18 @@ priv fn drop_shm_maps(move maps: Vec<ShmMap>) {
 priv fn shm_map_fits(maps: [ShmMap], p: Pager) -> bool {
     if maps.len == 0 || !(p.lease.guard is .Live) || p.phase is .Poisoned { return false }
     let .Some(shm) = p.files.shm else { return false }
-    maps[0].id == shm.id
+    match maps[0] {
+        .ReadOnly { id, .. } | .ReadWrite { id, .. } => id == shm.id,
+    }
 }
 
 /// Whether a writable map reaches the index region the committed log ends in.
 /// A log grown past it is remapped (sync_shm_map), so later commits publish
 /// through the map instead of the descriptor.
 priv fn shm_map_covers(maps: [ShmMap], p: Pager) -> bool {
-    if maps.len == 0 || !maps[0].rw.is_live() { return true }
+    if maps.len() == 0 || !(maps[0] is .ReadWrite { .. }) { return true }
     let .Wal(log) = p.snap.base else { return true }
-    (shm_region(log.committed.frames.to_u64()) + 1) * GUARD_SHM_REGION <= maps[0].rw.len()
+    (shm_region(log.committed.frames.to_u64()) + 1) * GUARD_SHM_REGION <= maps[0].len()
 }
 
 // ---- WAL concurrency: busy waits, transaction locks and index publication ---
@@ -548,7 +565,7 @@ priv fn sample_published(mut p: Pager) -> Option<Published> needs { std.sys.Fs }
 priv fn sample_published_mapped(mut p: Pager, maps: [ShmMap]) -> Option<Published> needs { std.sys.Fs } fails { Error } {
     if !(p.lease.guard is .Live) { return .None }
     if shm_map_fits(maps, p) {
-        if maps[0].rw.is_live() {
+        if maps[0] is .ReadWrite { .. } {
             if p.files.shm is .Some(shm) {
                 match move rw_pin(p, shm) {
                     .Some(pin) => {

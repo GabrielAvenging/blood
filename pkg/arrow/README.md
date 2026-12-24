@@ -60,6 +60,50 @@ No capabilities required, no FFI (`caps: []`).
   `primitive_view`, `bool_view`, and `binary_view` (there is no `fixed_size_binary_view` or
   `null_view` — `FixedSizeBinary` and `Null` columns are exposed via `column_span`). Compressed or
   nested/dictionary batches use owned `next_batch` / `read_batch`.
+- **IPC layout validation:** Non-empty `Buffer` descriptors may not overlap within a record
+  or dictionary batch; zero-length descriptors may share offsets. Owned and zero-copy readers
+  reject overlapping non-empty ranges with `Error.InvalidBuffer`, even if a larger data limit
+  would cover their copies. File footer blocks (records and dictionaries together) must have
+  nonzero metadata lengths and nonoverlapping ranges, or open fails with `Error.InvalidHeader`.
+- **Owned IPC reads:** `max_decompressed_bytes` (256 MiB by default) limits the bytes
+  materialized by each `decode_record_batch_ipc`, `StreamReader.next_batch`, or
+  `FileReader.read_batch` call, and cumulatively across all batches returned by `read_stream`,
+  `read_stream_with`, `read_file`, or `read_file_with`. Uncompressed, compressed, and raw-fallback
+  buffers count at their decoded size; each use of a dictionary value array counts its own
+  data and nested metadata. Each record also costs a fixed 16-byte base plus its cloned
+  schema and nested field/timezone metadata: 16 bytes per field node and metadata entry,
+  plus string bytes for each copy. Explicit all-valid bitmaps count even when discarded,
+  as does padding included in `Buffer.length`; alignment gaps do not count.
+  `max_message_bytes` (64 MiB by default) independently caps each wire metadata header and
+  logical owned metadata. Direct and incremental record reads get one metadata budget per
+  batch; the collecting helpers share one across the returned schema, the vector and record
+  headers, and every batch's schema and arrays. This includes array/field/type storage and
+  every copy of names, custom metadata and timezones, including copies retained by nested
+  arrays and dictionary columns. Collectors charge the top-level schema before collecting
+  records and move it out of the reader on success. Dictionary decode separately charges
+  cached array metadata, a temporary single-field schema copy (with resolved dictionary IDs),
+  and decoded, compacted, and any merged array metadata against the same limit. Direct
+  dictionary and record decoding also charges its schema dictionary index, including any
+  sorting pairs. At reader open the
+  index is bounded independently by the message limit; readers then reuse their validated
+  schema and update retained metadata and dictionary-byte totals on each installation. Direct
+  dictionary validation can use one maximum-depth path's worth of bounded index scratch
+  before charging the actual index bytes and admitting any resolved type or array copies.
+  If the full index cannot fit, a structural walk still checks the target ID and delta
+  eligibility; cross-field dictionary-ID conflicts are diagnosed only when the index fits.
+  For dictionary batches, `max_decompressed_bytes` also bounds total retained dictionary
+  bytes, decode headroom, and cumulative delta-concatenation work. This dictionary accounting
+  includes nested field metadata, timestamp timezones, and each referenced inner dictionary
+  copy. The materialized and logical models independently charge overlapping metadata;
+  `max_message_bytes` accounts for the full logical storage of records, arrays, fields,
+  types and metadata entries, plus the caller-visible collection schema and vector header.
+  Collections that previously fit each batch separately may now require a higher
+  `max_message_bytes`; raise the corresponding limit for larger valid inputs or read
+  incrementally. Budget exhaustion returns `Error.SizeLimit`. These are logical-byte
+  limits: input bytes, reader-internal state, unused vector capacity, allocator overhead
+  and validation/codec scratch are outside the result budget, as are batches retained
+  across independent reads. Zero-copy layouts do not materialize array data or nested
+  field trees.
 - **Delta dictionaries:** `isDelta: true` concatenation onto an existing dictionary supports
   primitive, boolean, fixed-size binary, and binary/UTF-8 (including large) dictionary values;
   concatenating `Null` or nested (including dictionary-valued) values fails closed with

@@ -540,7 +540,7 @@ priv fn assert_apply_dict(schema: Schema, tbl: FbTable, body: [u8], opts: IpcRea
     let got: Option<Error> = try {
         match mode {
             .Default => apply_dictionary_batch_ipc(schema, tbl, body, opts, mut scratch, mut dicts)?
-            .WithPolicy(pol) => apply_dictionary_batch_ipc_with(schema, tbl, body, opts, mut scratch, mut dicts, pol, mut delta_work)?
+            .WithPolicy(pol) => { let _ = apply_dictionary_batch_ipc_with(schema, tbl, body, opts, mut scratch, mut dicts, pol, mut delta_work, .None)? }
         }
         .None
     } catch { e => .Some(e) }
@@ -2515,14 +2515,15 @@ test "schema vector OOM counts, DAG node budget, and decompression prealloc stay
     assert r_dag is .Err(.InvalidFlatBuffer)
     assert d_delta < 256_000
     let scratch = IpcDecompressScratch.new()
-    let def_read = IpcReadOptions {}
     let fake_body = std.bytes.Bytes.new()
     fake_body.push_u64_le(2_000_000)
     fake_body.push_byte(0xff)
     for comp in [IpcCompression.Lz4Frame, .Zstd] {
-        let budget = def_read.max_decompressed_bytes
+        let budget: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
         let cb0 = std.perf.heap_bytes()
-        let rc = try materialize_ipc_buffer(fake_body.view_of(), 0, 9, comp, mut scratch, mut budget)
+        let rc: Result<Buffer, Error> = try {
+            .Ok(materialize_ipc_buffer(fake_body.view_of(), 0, 9, comp, mut scratch, mut budget)?)
+        } catch { e => .Err(e) }
         let c_delta = std.perf.heap_bytes() - cb0
         assert rc is .Err(.CompressionFailed)
         assert c_delta < 16_384
@@ -2708,6 +2709,23 @@ test "schema string budgets reject aliased DAG amplification and forward max_mes
     assert_ipc_err(file_buf.view_of(), .File, .Open, read_msg_cap(footer_tight), .SizeLimit)
     let fr_ok = FileReader.with_options(file_buf.view_of(), read_msg_cap(2_048))?
     assert fr_ok.schema().metadata.len() == 4
+
+    // Even an empty collection owns its schema and vector header. Reader open
+    // admits the wire and schema strings independently of that result budget.
+    let collection_meta = std.mem.size_of<(Schema, Vec<RecordBatch>)>() + std.mem.size_of<Field>() + 1
+        + 4 * (std.mem.size_of<MetadataEntry>() + 2 * alias_str.len())
+    let collection_opts = IpcReadOptions { max_message_bytes: collection_meta, max_decompressed_bytes: 0 }
+    let short = IpcReadOptions { max_message_bytes: collection_meta - 1, max_decompressed_bytes: 0 }
+    let (stream_schema, stream_batches) = read_stream_with(stream_buf.view_of(), collection_opts)?
+    let (file_schema, file_batches) = read_file_with(file_buf.view_of(), collection_opts)?
+    assert stream_schema == sr_ok.schema()
+    assert stream_batches.len() == 0
+    assert file_schema == fr_ok.schema()
+    assert file_batches.len() == 0
+    let _ = StreamReader.with_options(stream_buf.view_of(), short)?
+    let _ = FileReader.with_options(file_buf.view_of(), short)?
+    assert_ipc_err(stream_buf.view_of(), .Stream, .ReadAll, short, .SizeLimit)
+    assert_ipc_err(file_buf.view_of(), .File, .ReadAll, short, .SizeLimit)
 }
 
 test "delta FixedSizeBinary(0) concat and array_dict_bytes enforce nested byte budgets" {
@@ -3155,6 +3173,359 @@ test "dictionary decoding enforces metadata and pre-copy budgets and resolves au
     } else { std.r#test.fail_msg("expected Struct auto dict 7") }
 }
 
+test "dictionary metadata charges the third delta array and preserves reader state on failure" {
+    let width: u64 = 8_192
+    let timestamp: DataType = .Timestamp { unit: .Second, timezone: .Some(std.text.repeat("x", width)) }
+    let schema = make_single_dict_schema("d", .Int32, timestamp.clone(), .Some(7))
+    let values: Array = .Primitive(PrimitiveArray.from_parts(
+        timestamp.clone(), Buffer.zeroed(8), NullBuffer.none(1), 0, 1,
+    )?)
+    let batch = RecordBatch.new_empty(schema.clone())?
+    let opts = IpcWriteOptions {}
+    let scratch = IpcCompressScratch.new()
+    let stream = std.bytes.Bytes.new()
+    let _ = write_schema_message(mut stream, schema, opts)?
+    let _ = write_dictionary_message(mut stream, 7, values, false, opts, mut scratch)?
+    let _ = write_dictionary_message(mut stream, 7, values, true, opts, mut scratch)?
+    let _ = write_record_batch_message(mut stream, batch, opts, mut scratch)?
+    let _ = write_dictionary_message(mut stream, 7, values, false, opts, mut scratch)?
+    let _ = write_record_batch_message(mut stream, batch, opts, mut scratch)?
+    push_eos_into(mut stream)
+
+    let retained = std.mem.size_of<DictEntry>() + width
+    let temporary = std.mem.size_of<RecordBatch>() + std.mem.size_of<Field>() + 4
+    let base = temporary + 2 * std.mem.size_of<Array>() + 3 * width
+    let exact = retained + temporary + 3 * std.mem.size_of<Array>() + 4 * width
+    let reader = StreamReader.with_options(stream.view_of(), read_msg_cap(exact))?
+    assert reader.next_batch(stream.view_of())? is .Some(_)
+    assert reader.dicts[0].values.len() == 2
+    assert reader.dict_meta_bytes == retained
+    assert reader.dict_data_bytes == width + 16
+    assert reader.next_batch(stream.view_of())? is .Some(_)
+    assert reader.dicts[0].values.len() == 1
+    assert reader.dict_meta_bytes == retained
+    assert reader.dict_data_bytes == width + 8
+
+    let tight = StreamReader.with_options(stream.view_of(), read_msg_cap(exact - 1))?
+    assert (try tight.next_batch(stream.view_of())) is .Err(.SizeLimit)
+    assert tight.dicts[0].values.len() == 1
+    assert tight.dict_meta_bytes == retained
+    assert tight.dict_data_bytes == width + 8
+    assert tight.delta_work == 0
+    assert tight.next_batch(stream.view_of())? is .Some(_)
+    assert tight.next_batch(stream.view_of())? is .Some(_)
+    assert tight.dict_meta_bytes == retained
+
+    // Intervening deltas and replacements use their independent dictionary budget
+    // even after the collector has spent most of its result metadata allowance.
+    let field_meta = std.mem.size_of<Field>() + 1 + std.mem.size_of<DataType>()
+    let record_meta = std.mem.size_of<RecordBatch>() + field_meta + 2 * std.mem.size_of<Array>() + 2 * width
+    let collection_meta = std.mem.size_of<(Schema, Vec<RecordBatch>)>() + field_meta + width + 2 * record_meta
+    let (_, collected) = read_stream_with(stream.view_of(), read_msg_cap(collection_meta))?
+    assert collected.len() == 2
+    if collected[0].column(0) is .Dictionary(first) { assert first.values().len() == 2 } else {
+        std.r#test.fail_msg("expected first collected dictionary")
+    }
+    if collected[1].column(0) is .Dictionary(last) { assert last.values().len() == 1 } else {
+        std.r#test.fail_msg("expected last collected dictionary")
+    }
+
+    // A file forbids replacement before charging the old entry plus its replacement.
+    let fixture = IpcFileFixture.new(schema)?
+    for _ in 0..2 { let _ = fixture.add_dict(7, values, .Replace, opts)? }
+    let file = fixture.finish_dicts()?
+    assert_ipc_err(file.view_of(), .File, .Open, read_msg_cap(base), .InvalidBatch)
+}
+
+test "nested cached dictionary metadata and repeated unrelated replacements" {
+    let width: u64 = 4_096
+    let wide = std.text.repeat("x", width)
+    let entries: Vec<MetadataEntry> = []
+    for _ in 0..512 { entries.push(MetadataEntry { key: "k", value: "v" }) }
+    let leaf = Field {
+        name: "time",
+        data_type: .Timestamp { unit: .Second, timezone: .Some(wide.clone()) },
+        metadata: move entries,
+    }
+    let item = Field {
+        name: "item",
+        data_type: .Struct { fields: [move leaf] },
+        metadata: [MetadataEntry { key: "k", value: move wide }],
+    }
+    let nested: DataType = .List { item: Box.new(move item) }
+    let heavy = make_dict_type(.Int32, nested.clone())
+    let tiny = make_dict_type(.Int32, .Int32)
+    let schema = Schema.new([
+        Field.new_dict("heavy", move heavy, true, 7),
+        Field.new_dict("tiny", move tiny, true, 8),
+    ])
+    let values = Array.new_empty(nested)?
+    let batch = RecordBatch.new_empty(schema.clone())?
+    let opts = IpcWriteOptions {}
+    let scratch = IpcCompressScratch.new()
+    let stream = std.bytes.Bytes.new()
+    let _ = write_schema_message(mut stream, schema, opts)?
+    let _ = write_dictionary_message(mut stream, 7, values, false, opts, mut scratch)?
+    let _ = write_dictionary_message(mut stream, 7, values, false, opts, mut scratch)?
+    let _ = write_dictionary_message(mut stream, 8, Array.from_i32s([0]), false, opts, mut scratch)?
+    let _ = write_record_batch_message(mut stream, batch, opts, mut scratch)?
+    for i in 0..128 {
+        let _ = write_dictionary_message(mut stream, 8, Array.from_i32s([i.to_i32()]), false, opts, mut scratch)?
+    }
+    let _ = write_record_batch_message(mut stream, batch, opts, mut scratch)?
+    push_eos_into(mut stream)
+
+    // The list's item field owns the struct's fields; the struct array has a second
+    // copy. The primitive child contributes the third timezone and the third Array.
+    let field_size = std.mem.size_of<Field>()
+    let item_contents = 4 + std.mem.size_of<MetadataEntry>() + 1 + width
+    let leaf_contents = 4 + 512 * (std.mem.size_of<MetadataEntry>() + 2)
+    let array_bytes = 3 * std.mem.size_of<Array>() + item_contents + 2 * (field_size + leaf_contents) + 3 * width
+    let retained = std.mem.size_of<DictEntry>() - std.mem.size_of<Array>() + array_bytes
+    let type_bytes = field_size + item_contents + field_size + leaf_contents + width
+    let base = std.mem.size_of<RecordBatch>() + field_size + 4 + type_bytes + 2 * array_bytes
+    let exact = retained + base
+    let reader = StreamReader.with_options(stream.view_of(), read_msg_cap(exact))?
+    assert reader.next_batch(stream.view_of())? is .Some(_)
+    assert reader.dict_meta_bytes == retained + std.mem.size_of<DictEntry>()
+    assert reader.next_batch(stream.view_of())? is .Some(_)
+    assert reader.dict_meta_bytes == retained + std.mem.size_of<DictEntry>()
+    assert reader.dicts[1].values.len() == 1
+    if reader.dicts[1].values is .Primitive(last) { assert last.i32_at(0) == 127 } else {
+        std.r#test.fail_msg("expected replacement Int32 dictionary")
+    }
+
+    let tight = StreamReader.with_options(stream.view_of(), read_msg_cap(exact - 1))?
+    assert (try tight.next_batch(stream.view_of())) is .Err(.SizeLimit)
+    assert tight.dict_meta_bytes == retained
+    assert tight.dicts.len() == 1
+    assert tight.next_batch(stream.view_of())? is .Some(_)
+    assert tight.dict_meta_bytes == retained + std.mem.size_of<DictEntry>()
+
+    let file = write_file(schema, [move batch])?
+    let file_reader = FileReader.with_options(file.view_of(), read_msg_cap(exact))?
+    assert file_reader.dict_meta_bytes == retained + std.mem.size_of<DictEntry>()
+}
+
+test "dictionary lookup and delta errors precede metadata admission and cloning" {
+    let item = Field.new(std.text.repeat("x", 16_384), .Int32, true)
+    let nested: DataType = .List { item: Box.new(move item) }
+    let dt = make_dict_type(.Int32, nested.clone())
+    let schema = Schema.new([Field.new_dict("d", dt.clone(), true, 7)])
+    let unknown = Schema.new([Field.new_dict("d", move dt, true, 8)])
+    let empty = Box.new(DataType.Int32)
+    let _ = empty.take()
+    let invalid = Schema.new([Field.new_dict("d", .Dictionary {
+        key_type: .Int32, value_type: move empty, ordered: false,
+    }, true, 7)])
+    let dicts: Vec<DictEntry> = [DictEntry { id: 7, values: Array.new_empty(nested)? }]
+    let buf = std.bytes.Bytes.new()
+    let ws = IpcCompressScratch.new()
+    let _ = write_dictionary_message(mut buf, 7, Array.from_i32s([1]), true, IpcWriteOptions {}, mut ws)?
+    let .Some(msg) = parse_encapsulated_message(buf.view_of(), 0, IpcReadOptions {})? else {
+        std.r#test.fail_msg("expected dictionary message")
+        return
+    }
+    let root = message_root(buf.view_of(), msg)?
+    let db = header_table(root)?
+    let body = message_body_slice(buf.view_of(), msg)
+    let options = read_msg_cap(0)
+    let scratch = IpcDecompressScratch.new()
+    let before = std.perf.heap_bytes()
+    let not_found: Result<bool, Error> = try {
+        apply_dictionary_batch_ipc(unknown, db, body, options, mut scratch, mut dicts)?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert not_found is .Err(.DictionaryNotFound)
+    let bad_schema: Result<bool, Error> = try {
+        apply_dictionary_batch_ipc(invalid, db, body, options, mut scratch, mut dicts)?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert bad_schema is .Err(.InvalidSchema)
+    let unsupported: Result<bool, Error> = try {
+        apply_dictionary_batch_ipc(schema, db, body, options, mut scratch, mut dicts)?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    let spent = std.perf.heap_bytes() - before
+    assert unsupported is .Err(.UnsupportedType)
+    assert dicts.len() == 1
+    assert dicts[0].values.len() == 0
+    if std.perf.steps() == 0 { assert spent < 16_384 }
+
+    // The schema index itself cannot fit, but lookup and unsupported-delta diagnostics
+    // still precede rejection of the operation's metadata budget.
+    let wide = Schema.new([])
+    for i in 0..128 {
+        wide.fields.push(Field.new_dict("other", make_dict_type(.Int32, .Int32), true, 100 + i.to_i64()))
+    }
+    let delta_work: u64 = 0
+    assert_apply_dict(wide, db, body, options, .Default, .Err(.DictionaryNotFound), mut scratch, mut dicts, mut delta_work)
+    wide.fields.push(schema.fields[0].clone())
+    assert_apply_dict(wide, db, body, options, .Default, .Err(.UnsupportedType), mut scratch, mut dicts, mut delta_work)
+}
+
+test "IPC nested automatic dictionaries share independent record and dictionary admission" {
+    let width: u64 = 4_096
+    let timestamp: DataType = .Timestamp { unit: .Second, timezone: .Some(std.text.repeat("x", width)) }
+    let inner = Field.new("inner", make_dict_type(.Int32, timestamp.clone()), true)
+    let outer_type: DataType = .Struct { fields: [inner.clone()] }
+    let schema = Schema.new([
+        Field.new("outer", make_dict_type(.Int32, move outer_type), true),
+        Field.new_dict("tiny", make_dict_type(.Int32, .Int32), true, -1),
+    ])
+    let values: Array = .Primitive(PrimitiveArray.from_parts(move timestamp, Buffer.zeroed(8), NullBuffer.none(1), 0, 1)?)
+    let inner_col = make_dict_col([0], move values)?
+    let outer_values: Array = .Struct(StructArray.from_parts([move inner], [move inner_col], NullBuffer.none(1), 1)?)
+    let batch = RecordBatch.new(schema.clone(), [
+        make_dict_col([0], move outer_values)?,
+        make_dict_col([0], Array.from_i32s([17]))?,
+    ])?
+    let batches: Vec<RecordBatch> = [move batch]
+    let stream = write_stream(schema, batches.view_of())?
+    let file = write_file(schema, batches.view_of())?
+    let a = std.mem.size_of<Array>()
+    let f = std.mem.size_of<Field>()
+    let dt = std.mem.size_of<DataType>()
+    let entry = std.mem.size_of<DictEntry>()
+    let record = std.mem.size_of<RecordBatch>()
+    let retained = 3 * entry + 2 * a + f + dt + 5 + 3 * width
+    let outer_meta = entry + record + 4 * f + 19 + 6 * a + 3 * dt + 6 * width
+    let index = 3 * std.mem.size_of<SchemaDictRef>() + std.mem.size_of<PathNode>() + 3 * std.mem.size_of<(i64, u64)>()
+    let record_meta = record + 4 * f + 19 + 4 * dt + 6 * a + 3 * width
+    let data = 3 * width + 45
+    let record_materialized = data + 78
+    let options = IpcReadOptions { max_message_bytes: outer_meta, max_decompressed_bytes: record_materialized }
+
+    let reader = StreamReader.with_options(stream.view_of(), options)?
+    assert reader.next_batch(stream.view_of())? is .Some(_)
+    assert reader.dict_meta_bytes == retained
+    assert reader.dict_data_bytes == data
+    assert reader.dicts.len() == 3
+    assert reader.dicts[0].id == 0
+    assert reader.dicts[1].id == 1
+    assert reader.dicts[2].id == -1
+    let fr = FileReader.with_options(file.view_of(), options)?
+    assert fr.dict_meta_bytes == retained
+    assert fr.dict_data_bytes == data
+    assert fr.read_batch(file.view_of(), 0)?.num_rows() == 1
+
+    let tight_meta = IpcReadOptions { max_message_bytes: outer_meta - 1, max_decompressed_bytes: data }
+    let tight = StreamReader.with_options(stream.view_of(), tight_meta)?
+    assert (try tight.next_batch(stream.view_of())) is .Err(.SizeLimit)
+    assert tight.dicts.len() == 1
+    assert tight.dict_meta_bytes == entry + width
+    assert tight.dict_data_bytes == width + 8
+    assert_ipc_err(file.view_of(), .File, .Open, tight_meta, .SizeLimit)
+
+    let data_tight = StreamReader.with_options(stream.view_of(), IpcReadOptions {
+        max_message_bytes: outer_meta, max_decompressed_bytes: data - 5,
+    })?
+    assert (try data_tight.next_batch(stream.view_of())) is .Err(.SizeLimit)
+    assert data_tight.dicts.len() == 1
+    assert data_tight.dict_data_bytes == width + 8
+
+    let .Some(sm) = parse_encapsulated_message(stream.view_of(), 0, options)? else {
+        std.r#test.fail_msg("expected schema message")
+        return
+    }
+    let schema_root = message_root(stream.view_of(), sm)?
+    let schema_table = header_table(schema_root)?
+    let index_short: Result<bool, Error> = try {
+        let _ = decode_schema_fb_bounded(schema_table, outer_meta, index - 1)?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert index_short is .Err(.SizeLimit)
+    assert decode_schema_fb_bounded(schema_table, outer_meta, index)?.num_fields() == 2
+    let .Some(dm0) = parse_encapsulated_message(stream.view_of(), sm.next_pos, options)? else {
+        std.r#test.fail_msg("expected first dictionary message")
+        return
+    }
+    let .Some(dm1) = parse_encapsulated_message(stream.view_of(), dm0.next_pos, options)? else {
+        std.r#test.fail_msg("expected second dictionary message")
+        return
+    }
+    let .Some(dm2) = parse_encapsulated_message(stream.view_of(), dm1.next_pos, options)? else {
+        std.r#test.fail_msg("expected third dictionary message")
+        return
+    }
+    let .Some(rm) = parse_encapsulated_message(stream.view_of(), dm2.next_pos, options)? else {
+        std.r#test.fail_msg("expected record message")
+        return
+    }
+    let t0 = message_root(stream.view_of(), dm0)?
+    let t1 = message_root(stream.view_of(), dm1)?
+    let t2 = message_root(stream.view_of(), dm2)?
+    let rt = message_root(stream.view_of(), rm)?
+    let d0 = header_table(t0)?
+    let d1 = header_table(t1)?
+    let d2 = header_table(t2)?
+    let rb = header_table(rt)?
+    let body0 = message_body_slice(stream.view_of(), dm0)
+    let body1 = message_body_slice(stream.view_of(), dm1)
+    let body2 = message_body_slice(stream.view_of(), dm2)
+    let record_body = message_body_slice(stream.view_of(), rm)
+    let scratch = IpcDecompressScratch.new()
+    let direct: Vec<DictEntry> = []
+    let direct_options = IpcReadOptions { max_message_bytes: outer_meta + index, max_decompressed_bytes: data }
+    apply_dictionary_batch_ipc(schema, d0, body0, direct_options, mut scratch, mut direct)?
+    let before = std.perf.heap_bytes()
+    let direct_tight: Result<bool, Error> = try {
+        apply_dictionary_batch_ipc(schema, d1, body1, IpcReadOptions {
+            max_message_bytes: outer_meta + index - 1, max_decompressed_bytes: data,
+        }, mut scratch, mut direct)?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    let spent = std.perf.heap_bytes() - before
+    assert direct_tight is .Err(.SizeLimit)
+    assert direct.len() == 1
+    if std.perf.steps() == 0 { assert spent < width }
+    apply_dictionary_batch_ipc(schema, d1, body1, direct_options, mut scratch, mut direct)?
+    assert direct.len() == 2
+    assert direct[1].id == 1
+    if direct[1].values is .Struct(st) { assert st.fields()[0].dict_id == .Some(0) } else {
+        std.r#test.fail_msg("expected outer Struct dictionary")
+    }
+
+    // Direct dictionary vectors can own arbitrary entries, including another complete
+    // copy of the outer dictionary's metadata and its referenced child.
+    let extra = direct[1].values.slice(0, 1)?
+    direct.push(DictEntry { id: 99, values: move extra })
+    let outer_retained = retained - 2 * entry - width
+    let arbitrary_meta = index + retained - entry + outer_retained + record + f + 4 + 2 * a
+    let arbitrary_data = data + 2 * width + 33
+    let delta_work: u64 = 0
+    assert_apply_dict(schema, d2, body2, IpcReadOptions {
+        max_message_bytes: arbitrary_meta - 1, max_decompressed_bytes: arbitrary_data,
+    }, .Default, .Err(.SizeLimit), mut scratch, mut direct, mut delta_work)
+    assert direct.len() == 3
+    apply_dictionary_batch_ipc(schema, d2, body2, IpcReadOptions {
+        max_message_bytes: arbitrary_meta, max_decompressed_bytes: arbitrary_data,
+    }, mut scratch, mut direct)?
+    assert direct.len() == 4
+    assert direct[3].id == -1
+
+    // The record has 24 buffer bytes; its materialized limit also counts schema and
+    // all referenced dictionary metadata once, separately from the logical quota.
+    let record_options = IpcReadOptions { max_message_bytes: record_meta + index, max_decompressed_bytes: record_materialized }
+    let decoded = decode_record_batch_ipc(reader.schema(), rb, record_body, record_options, mut scratch, reader.dicts.view_of())?
+    assert decoded.num_rows() == 1
+    assert decoded.num_columns() == 2
+    let record_tight: Result<bool, Error> = try {
+        let _ = decode_record_batch_ipc(reader.schema(), rb, record_body, IpcReadOptions {
+            max_message_bytes: record_meta + index - 1, max_decompressed_bytes: record_materialized,
+        }, mut scratch, reader.dicts.view_of())?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert record_tight is .Err(.SizeLimit)
+    let data_short: Result<bool, Error> = try {
+        let _ = decode_record_batch_ipc(reader.schema(), rb, record_body, IpcReadOptions {
+            max_message_bytes: record_meta + index, max_decompressed_bytes: record_materialized - 1,
+        }, mut scratch, reader.dicts.view_of())?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert data_short is .Err(.SizeLimit)
+}
+
 test "RecordBatch and BatchLayout decode validate body bounds, Null nodes, and buffer overlap" {
     let def_opts = IpcReadOptions {}
     let scratch = IpcDecompressScratch.new()
@@ -3223,7 +3594,7 @@ test "RecordBatch and BatchLayout decode validate body bounds, Null nodes, and b
     let lz4_fb = FbBuilder.with_capacity(256)
     let lz4_off = build_record_batch_fb(mut lz4_fb, 1, nodes.view_of(), overlap_bufs.view_of(), .Lz4Frame)
     let lz4_tbl = FbTable.root(lz4_fb.finish(lz4_off))?
-    assert (try decode_record_batch_ipc(pair_sch, lz4_tbl, lz4_body.view_of(), read_cap(record_batch_meta_bytes(pair_sch)? + 16), mut scratch, no_dicts.view_of())) is .Err(.InvalidBuffer)
+    assert (try decode_record_batch_ipc(pair_sch, lz4_tbl, lz4_body.view_of(), read_cap(50 + 16), mut scratch, no_dicts.view_of())) is .Err(.InvalidBuffer)
     let good_cases: [([(u64, u64)], i64, i64); 3] = [
         ([(0, 0), (0, 8), (0, 0), (8, 8)], 11, 22),
         ([(4, 0), (0, 8), (4, 0), (8, 8)], 11, 22),
@@ -3266,8 +3637,7 @@ test "IPC decoders enforce max_decompressed_bytes per batch, across helpers, and
     let body = message_body_slice(rmv, msg)
     let scratch = IpcDecompressScratch.new()
     let no_dicts: Vec<DictEntry> = []
-    let plain_meta = record_batch_meta_bytes(pair_sch)?
-    assert plain_meta == 50
+    let plain_meta: u64 = 50
     let plain_one = plain_meta + 64
     let plain_two = 2 * plain_one
     assert (try decode_record_batch_ipc(pair_sch, rb_tbl, body, read_cap(plain_one - 1), mut scratch, no_dicts.view_of())) is .Err(.SizeLimit)
@@ -3313,8 +3683,7 @@ test "IPC decoders enforce max_decompressed_bytes per batch, across helpers, and
     let dict_text = std.text.repeat("a", 64)
     let dict_sz: u64 = 72
     assert array_dict_bytes(Array.from_strs([dict_text.clone()])?)? == dict_sz
-    let shared_meta = record_batch_meta_bytes(shared_sch)?
-    assert shared_meta == 52
+    let shared_meta: u64 = 52
     let threshold = shared_meta + 2 * (4 + dict_sz)
     assert threshold == 204
     let shared_pair: Vec<RecordBatch> = [
@@ -3342,7 +3711,6 @@ test "IPC decoders enforce max_decompressed_bytes per batch, across helpers, and
 test "IPC RecordBatch decode charges schema and nested metadata on 0-row batches" {
     // 0-column, 0-row batches still charge RECORD_BATCH_BASE_BYTES (16).
     let empty_sch = Schema.new([])
-    assert record_batch_meta_bytes(empty_sch)? == 16
     let empty_pair: Vec<RecordBatch> = [RecordBatch.new_empty(empty_sch.clone())?, RecordBatch.new_empty(empty_sch.clone())?]
     let empty_stream = write_stream(empty_sch, empty_pair.view_of())?
     let empty_file = write_file(empty_sch, empty_pair.view_of())?
@@ -3365,8 +3733,7 @@ test "IPC RecordBatch decode charges schema and nested metadata on 0-row batches
     let ts_list = Field.new("ts_list", .List { item: Box.new(move l1) }, true)
     let st_child = Field { name: "m", data_type: .Int32, nullable: true, dict_id: .None, metadata: [MetadataEntry { key: "fk", value: pad64.clone() }] }
     let nested_sch = Schema.with_metadata([move ts_list, Field.new("st", .Struct { fields: [move st_child] }, true)], [MetadataEntry { key: "k", value: pad64 }])
-    let nested_meta = record_batch_meta_bytes(nested_sch)?
-    assert nested_meta == 682
+    let nested_meta: u64 = 682
     // Single-batch direct decode with a 0-byte body (all empty buffer descriptors).
     let (zero_nodes, zero_bufs) = (std.bytes.Bytes.with_capacity(80), std.bytes.Bytes.with_capacity(144))
     for _ in 0..5 { push_pair_into(0, 0, mut zero_nodes) }
@@ -3402,6 +3769,293 @@ test "IPC RecordBatch decode charges schema and nested metadata on 0-row batches
     assert ns_batches.len() == 3
     let (_, nf_batches) = read_file_with(nfv, read_cap(3 * nested_one))?
     assert nf_batches.len() == 3
+}
+
+test "owned IPC record batches charge shared dictionary copies and nested buffers" {
+    let width: u64 = 32_768
+    let wide_bytes = std.bytes.Bytes.zeroed(width)
+    let wide = wide_bytes.to_str()?
+    let dict_dt = make_dict_type(.Int32, .Utf8)
+    let children: Vec<Field> = [
+        Field.new("raw", .Int32, false),
+        Field.new_dict("shared", dict_dt.clone(), false, 7),
+    ]
+    let schema = Schema.new([
+        Field.new_dict("first", move dict_dt, false, 7),
+        Field.new("nested", .Struct { fields: children.clone() }, false),
+    ])
+    let nested: Array = .Struct(StructArray.from_parts(
+        move children,
+        [Array.from_i32s([17]), make_str_dict([0], [wide.clone()])?],
+        NullBuffer.none(1),
+        1,
+    )?)
+    let batch = RecordBatch.new(schema.clone(), [make_str_dict([0], [move wide])?, move nested])?
+
+    // Each dictionary copy has two 4-byte offsets and `width` value bytes.
+    // Two 4-byte keys and one 4-byte regular column share that same batch budget.
+    // The other 141 bytes are 125 for schema/nested field copies and the 16-byte record base.
+    let total = 141 + 2 * (width + 8) + 12
+    let exact = read_cap(total)
+    let tight = read_cap(total - 1)
+    let sw = StreamWriter.new(schema.clone())?
+    sw.write_batch(batch)?
+    sw.write_batch(batch)?
+    let stream = sw.finish()
+    let sr = StreamReader.with_options(stream.view_of(), exact)?
+    for _ in 0..2 {
+        let .Some(decoded) = sr.next_batch(stream.view_of())? else {
+            std.r#test.fail_msg("expected next record batch")
+            return
+        }
+        assert decoded.num_columns() == 2
+        assert decoded.num_rows() == 1
+    }
+    assert sr.next_batch(stream.view_of())? is .None
+    let sr_tight = StreamReader.with_options(stream.view_of(), tight)?
+    assert (try sr_tight.next_batch(stream.view_of())) is .Err(.SizeLimit)
+
+    let fw = FileWriter.new(move schema)?
+    fw.write_batch(batch)?
+    let file = fw.finish()?
+    let fr_tight = FileReader.with_options(file.view_of(), tight)?
+    let before_tight = std.perf.heap_bytes()
+    let denied: Result<RecordBatch, Error> = try {
+        .Ok(fr_tight.read_batch(file.view_of(), 0)?)
+    } catch { e => .Err(e) }
+    let tight_bytes = std.perf.heap_bytes() - before_tight
+    assert denied is .Err(.SizeLimit)
+    let fr = FileReader.with_options(file.view_of(), exact)?
+    let before_ok = std.perf.heap_bytes()
+    let decoded = fr.read_batch(file.view_of(), 0)?
+    let ok_bytes = std.perf.heap_bytes() - before_ok
+    assert decoded.num_columns() == 2
+    // The second value copy is rejected before allocating its payload.
+    if std.perf.steps() == 0 { assert ok_bytes >= tight_bytes + width / 2 }
+}
+
+test "owned IPC record batches reject aliases and charge discarded and compressed buffers" {
+    let schema = Schema.new([Field.new("a", .UInt8, false), Field.new("b", .UInt8, false)])
+    let nodes = make_pair_bytes([(64, 0), (64, 0)])
+    for second_start in [0u64, 72] {
+        let out = std.bytes.Bytes.new()
+        let _ = write_schema_message(mut out, schema, IpcWriteOptions {})?
+        let descs = make_pair_bytes([(0, 8), (8, 64), (second_start, 8), (second_start + 8, 64)])
+        let body_len = second_start + 72
+        let fb = FbBuilder.with_capacity(256)
+        let rb = build_record_batch_fb(mut fb, 64, nodes.view_of(), descs.view_of(), .None)
+        let root = wrap_message_fb(mut fb, FB_MSG_RECORD_BATCH, rb, body_len.to_i64())
+        let body = std.bytes.Bytes.zeroed(body_len)
+        for start in [0u64, second_start] {
+            for i in 0..8 { body.set(start + i, 0xff) }
+        }
+        let _ = write_encapsulated_message(mut out, fb.finish(root), body.view_of(), 8)?
+        push_eos_into(mut out)
+
+        let exact = try read_stream_with(
+            out.view_of(), read_cap(194),
+        )
+        let tight = try read_stream_with(
+            out.view_of(), read_cap(193),
+        )
+        let layout_reader = StreamReader.with_options(out.view_of(), read_cap(0))?
+        let layout = try layout_reader.next_layout(out.view_of())
+        if second_start == 0 {
+            // The former 72-byte alias fixture is malformed even when its copies would fit.
+            assert exact is .Err(.InvalidBuffer)
+            assert tight is .Err(.InvalidBuffer)
+            assert layout is .Err(.InvalidBuffer)
+        } else {
+            // Both explicit all-valid bitmaps count, even though the owned arrays discard them.
+            let (_, decoded) = exact?
+            assert decoded.len() == 1
+            assert decoded[0].num_rows() == 64
+            assert tight is .Err(.SizeLimit)
+            let .Some(decoded_layout) = layout? else {
+                std.r#test.fail_msg("expected BatchLayout")
+                return
+            }
+            assert decoded_layout.num_rows() == 64
+        }
+    }
+
+    let big_dt: DataType = .FixedSizeBinary { byte_width: 256 }
+    let comp_schema = Schema.new([
+        Field.new("a", big_dt.clone(), false),
+        Field.new("raw", .UInt8, false),
+        Field.new("b", move big_dt, false),
+    ])
+    let big = make_fsb_array(256, 1, NullBuffer.none(1))?
+    let batch = RecordBatch.new(comp_schema.clone(), [
+        big.slice(0, 1)?, Array.from_u8s([17]), move big,
+    ])?
+    for comp in [IpcCompression.Lz4Frame, .Zstd] {
+        let sw = StreamWriter.with_options(comp_schema.clone(), IpcWriteOptions { compression: comp })?
+        sw.write_batch(batch)?
+        let wire = sw.finish()
+        // 513 buffer bytes and 69 bytes of schema/base metadata.
+        let exact = read_cap(582)
+        let tight = read_cap(581)
+        let (_, decoded) = read_stream_with(wire.view_of(), exact)?
+        assert decoded.len() == 1
+        let rm = parse_second_msg(wire.view_of(), exact)?
+        let msg = message_root(wire.view_of(), rm)?
+        let record = header_table(msg)?
+        let .Some((descriptors, count)) = record.get_struct_vec(8, 16)? else {
+            std.r#test.fail_msg("expected record buffer descriptors")
+            return
+        }
+        assert count == 6
+        let raw_pos = rm.body_start + std.bytes.load_u64_le(descriptors, 48)
+        let last_pos = rm.body_start + std.bytes.load_u64_le(descriptors, 80)
+        assert std.bytes.load_i64_le(wire.view_of(), raw_pos) == -1
+        assert std.bytes.load_i64_le(wire.view_of(), last_pos) == 256
+        wire.set(last_pos + 8, 0xff)
+        assert_ipc_err(wire.view_of(), .Stream, .ReadAll, exact, .CompressionFailed)
+        assert_ipc_err(wire.view_of(), .Stream, .ReadAll, tight, .SizeLimit)
+    }
+}
+
+test "owned IPC metadata admission counts nested field trees, names, entries, and timezones" {
+    let width: u64 = 8_192
+    let wide = std.text.repeat("x", width)
+    let leaf = Field {
+        name: wide.clone(),
+        data_type: .Timestamp { unit: .Nanosecond, timezone: .Some(wide.clone()) },
+        metadata: [MetadataEntry { key: wide.clone(), value: wide.clone() }],
+    }
+    let fixed = Field.new("fixed", .FixedSizeList { item: Box.new(move leaf), list_size: 1 }, true)
+    let list = Field.new("list", .List { item: Box.new(move fixed) }, true)
+    let large = Field.new("large", .LargeList { item: Box.new(move list) }, true)
+    let schema = Schema.with_metadata(
+        [Field.new("root", .Struct { fields: [move large] }, true)],
+        [MetadataEntry { key: "schema", value: wide.clone() }],
+    )
+    let batch = RecordBatch.new_empty(schema.clone())?
+    let batches: Vec<RecordBatch> = [move batch]
+    let stream = write_stream(schema, batches.view_of())?
+    let file = write_file(schema, batches.view_of())?
+    let tight = read_msg_cap(96_000)
+    let sr = StreamReader.with_options(stream.view_of(), tight)?
+    let before = std.perf.heap_bytes()
+    let denied_stream: Result<bool, Error> = try {
+        let _ = sr.next_batch(stream.view_of())?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    let spent = std.perf.heap_bytes() - before
+    assert denied_stream is .Err(.SizeLimit)
+    if std.perf.steps() == 0 { assert spent < width }
+    let fr = FileReader.with_options(file.view_of(), tight)?
+    assert (try fr.read_batch(file.view_of(), 0)) is .Err(.SizeLimit)
+    let raised = read_msg_cap(256_000)
+    let (_, decoded) = read_stream_with(stream.view_of(), raised)?
+    assert decoded.len() == 1
+    assert decoded[0].schema() == schema
+    assert decoded[0].column(0).data_type() == schema.fields[0].data_type
+
+    // One timestamp owns two timezone copies: one in the schema, one in the array.
+    let simple = Schema.new([Field.new("t", .Timestamp { unit: .Second, timezone: .Some(move wide) }, true)])
+    let simple_batches: Vec<RecordBatch> = [RecordBatch.new_empty(simple.clone())?, RecordBatch.new_empty(simple.clone())?]
+    let simple_wire = write_stream(simple, simple_batches.view_of())?
+    let simple_file = write_file(simple, simple_batches.view_of())?
+    let record_meta = std.mem.size_of<RecordBatch>() + std.mem.size_of<Field>() + std.mem.size_of<Array>() + 1 + 2 * width
+    let materialized = 33 + 2 * width
+    let record_options = IpcReadOptions { max_message_bytes: record_meta, max_decompressed_bytes: materialized }
+    let simple_reader = StreamReader.with_options(simple_wire.view_of(), record_options)?
+    let simple_file_reader = FileReader.with_options(simple_file.view_of(), record_options)?
+    for i in 0..2 {
+        assert simple_reader.next_batch(simple_wire.view_of())? is .Some(_)
+        assert simple_file_reader.read_batch(simple_file.view_of(), i)?.num_rows() == 0
+    }
+    let record_short = StreamReader.with_options(simple_wire.view_of(), read_msg_cap(record_meta - 1))?
+    let too_small_record = try record_short.next_batch(simple_wire.view_of())
+    assert too_small_record is .Err(.SizeLimit)
+
+    // The result owns a separate schema and vector header, plus two complete records.
+    let collection_meta = std.mem.size_of<(Schema, Vec<RecordBatch>)>() + std.mem.size_of<Field>() + 1 + width + 2 * record_meta
+    let exact_options = IpcReadOptions { max_message_bytes: collection_meta, max_decompressed_bytes: 2 * materialized }
+    let (stream_schema, ok) = read_stream_with(simple_wire.view_of(), exact_options)?
+    assert stream_schema == simple
+    assert ok.len() == 2
+    let (file_schema, file_ok) = read_file_with(simple_file.view_of(), exact_options)?
+    assert file_schema == simple
+    assert file_ok.len() == 2
+    for cap in [record_meta, collection_meta - 1] {
+        let below = IpcReadOptions { max_message_bytes: cap, max_decompressed_bytes: 2 * materialized }
+        assert_ipc_err(simple_wire.view_of(), .Stream, .ReadAll, below, .SizeLimit)
+        assert_ipc_err(simple_file.view_of(), .File, .ReadAll, below, .SizeLimit)
+    }
+
+    let materialized_short = IpcReadOptions {
+        max_message_bytes: collection_meta, max_decompressed_bytes: 2 * materialized - 1,
+    }
+    assert_ipc_err(simple_wire.view_of(), .Stream, .ReadAll, materialized_short, .SizeLimit)
+    assert_ipc_err(simple_file.view_of(), .File, .ReadAll, materialized_short, .SizeLimit)
+
+    // An invalid record must not clone the admitted schema before its columns decode.
+    let fb = FbBuilder.with_capacity(64)
+    fb.start_table(1)
+    let root = fb.end_table()
+    let malformed = FbTable.root(fb.finish(root))?
+    let scratch = IpcDecompressScratch.new()
+    let before_invalid = std.perf.heap_bytes()
+    let invalid: Result<bool, Error> = try {
+        let _ = decode_record_batch_ipc(simple, malformed, [], raised, mut scratch, [])?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    let invalid_bytes = std.perf.heap_bytes() - before_invalid
+    assert invalid is .Err(.InvalidBatch)
+    if std.perf.steps() == 0 { assert invalid_bytes < width }
+
+    // The budget covers the record base and every in-depth field, but not the depth-65 leaf.
+    let layers = MAX_NESTING_DEPTH + 1
+    let deep_field = Field.new("leaf", .Null, true)
+    for _ in 0..layers {
+        deep_field = Field.new("", .List { item: Box.new(move deep_field) }, true)
+    }
+    let deep_schema = Schema.new([move deep_field])
+    let ancestor_bytes = 16 + 16 * layers * (layers + 1) / 2
+    let depth_options = read_cap(ancestor_bytes)
+    let over_depth = try decode_record_batch_ipc(
+        deep_schema, malformed, [], depth_options, mut scratch, [],
+    )
+    assert over_depth is .Err(.DepthLimit)
+}
+
+test "owned IPC metadata admission includes dictionary copies and retained entries" {
+    let wide = std.text.repeat("x", 16_384)
+    let dt = make_dict_type(.Int32, .Timestamp { unit: .Second, timezone: .Some(move wide) })
+    let shared = Schema.new([
+        Field.new_dict("a", dt.clone(), true, 7),
+        Field.new_dict("b", dt.clone(), true, 7),
+    ])
+    let shared_batch = RecordBatch.new_empty(shared.clone())?
+    let shared_file = write_file(shared, [move shared_batch])?
+    // The base dictionary's schema/decoded/compacted timezone copies fit. The two
+    // record columns each need a schema and an array timezone copy, exceeding the cap.
+    let tight = read_msg_cap(57_344)
+    let fr = FileReader.with_options(shared_file.view_of(), tight)?
+    assert (try fr.read_batch(shared_file.view_of(), 0)) is .Err(.SizeLimit)
+    let previous = read_msg_cap(98_304)
+    let previous_reader = FileReader.with_options(shared_file.view_of(), previous)?
+    assert previous_reader.read_batch(shared_file.view_of(), 0)?.num_columns() == 2
+    assert_ipc_err(shared_file.view_of(), .File, .ReadAll, previous, .SizeLimit)
+    let raised = read_msg_cap(131_072)
+    let (_, ok) = read_file_with(shared_file.view_of(), raised)?
+    assert ok.len() == 1
+    assert ok[0].num_columns() == 2
+
+    let distinct = Schema.new([
+        Field.new_dict("a", dt.clone(), true, 7),
+        Field.new_dict("b", move dt, true, 8),
+    ])
+    let distinct_batch = RecordBatch.new_empty(distinct.clone())?
+    let distinct_file = write_file(distinct, [move distinct_batch])?
+    // Loading dictionary 8 also accounts for the already retained dictionary 7.
+    assert_ipc_err(distinct_file.view_of(), .File, .Open, tight, .SizeLimit)
+    let (_, distinct_ok) = read_file_with(distinct_file.view_of(), raised)?
+    assert distinct_ok.len() == 1
+    assert distinct_ok[0].num_columns() == 2
 }
 
 // Seeded differential and invariant models

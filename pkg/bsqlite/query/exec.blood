@@ -27,6 +27,10 @@ priv struct Acc {
     /// Safe index-key guard predicate evaluated before `q.filter` without
     /// wrapping `q.filter` in a deeper `.And` node.
     priv guard: Option<ExprId> = .None,
+    /// Suffix key bounds from a correlated `SelfIn` probe enforced ahead of
+    /// `q.filter` using `cmp_val_bound` / `interval_order` while keeping
+    /// non-exact predicates (`LIKE`, concatenated literals) in place.
+    priv access_guard: Option<CompositeSpec> = .None,
     priv header: bool,
 }
 
@@ -281,9 +285,44 @@ priv fn predicate_true(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Byt
     }
 }
 
+priv fn row_matches_spec(q: Query, row: RowView, spec: CompositeSpec, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    for k in 0..spec.eq_count.to_u64() {
+        let key: IndexKey = spec.eq_keys[k]
+        let aff: Affinity = spec.eq_affs[k]
+        let v: Val = real_affinity(read_col(q, row, key.column, mut tmp)?, aff)
+        if v is .Null { return false }
+        let matched: bool = cmp_val_bound(v, aff, spec.eq_vals[k], key.coll, row.buf(q, tmp), .Less) is .Equal
+        tmp.clear()
+        if !matched { return false }
+    }
+    if spec.has_range {
+        let key: IndexKey = spec.range_key
+        let aff: Affinity = spec.range_aff
+        let v: Val = real_affinity(read_col(q, row, key.column, mut tmp)?, aff)
+        let buf: Buf = row.buf(q, tmp)
+        let matched: bool = if spec.like_byte != 0u8 {
+            let dummy = IndexPlan { root: 0, arity: 1, access: .Composite(spec) }
+            let p0 = plan_for_phase_like(dummy, 0)
+            let p1 = plan_for_phase_like(dummy, 1)
+            let in0: bool = p0.access is .Composite(s0) && interval_order(v, aff, key.coll, s0.range_lo, s0.range_hi, false, buf) is .Equal
+            in0 || (p1.access is .Composite(s1) && interval_order(v, aff, key.coll, s1.range_lo, s1.range_hi, false, buf) is .Equal)
+        } else {
+            interval_order(v, aff, key.coll, spec.range_lo, spec.range_hi, false, buf) is .Equal
+        }
+        tmp.clear()
+        if !matched { return false }
+    }
+    true
+}
+
 /// One row, a table cursor and a join all enter the same pipeline here.
 priv fn emit(mut p: Pager, q: Query, row: RowView, tail: RowTail, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
     acc.tmp.clear()
+    if acc.access_guard is .Some(spec) {
+        let ok: bool = row_matches_spec(q, row, spec, mut acc.tmp)?
+        acc.tmp.clear()
+        if !ok { return }
+    }
     if acc.guard is .Some(ge) {
         let ok: bool = predicate_true(q, row, ge, mut acc.tmp)?
         acc.tmp.clear()
@@ -650,26 +689,46 @@ priv fn exact_rowid_bound(q: Query, t: TableRef, e: ExprId) -> bool {
 /// Derive a necessary range only from conjuncts. The original predicate is
 /// always evaluated, even at a point seek. Disjunction stays residual.
 priv fn narrow_rows(q: Query, t: TableRef, e: ExprId, mut range: RowRange) {
-    narrow_bound(q, t, e, [], mut range)
+    let _ = narrow_bound_eq(q, t, e, [], mut range)
+}
+
+/// Narrow `range` from `e` and return `true` when at least one `CMP_EQ` rowid
+/// conjunct applied (distinguishing `rowid = k` from `rowid >= k AND rowid <= k`).
+priv fn narrow_rows_eq(q: Query, t: TableRef, e: ExprId, mut range: RowRange) -> bool {
+    narrow_bound_eq(q, t, e, [], mut range)
 }
 
 /// A prepared plan drops each `exact_rowid_bound` conjunct from its residual
 /// filter, so every such bound must narrow here exactly as `compare` decides.
 priv fn narrow_bound(q: Query, t: TableRef, e: ExprId, values: [OwnedVal], mut range: RowRange) {
+    let _ = narrow_bound_eq(q, t, e, values, mut range)
+}
+
+priv fn narrow_bound_eq(q: Query, t: TableRef, e: ExprId, values: [OwnedVal], mut range: RowRange) -> bool {
     let kind: ExprKind = q.exprs[e.raw].kind
     if kind is .And(a, b) {
-        narrow_bound(q, t, a, values, mut range)
-        narrow_bound(q, t, b, values, mut range)
-    } else if rowid_cmp_operand(q, t, e) is .Some((op, site)) {
-        if site_bound(q, site, values) is .Some(bound) { restrict_rowid(mut range, op, bound) }
+        let la: bool = narrow_bound_eq(q, t, a, values, mut range)
+        let lb: bool = narrow_bound_eq(q, t, b, values, mut range)
+        return la || lb
+    }
+    if rowid_cmp_operand(q, t, e) is .Some((op, site)) {
+        if site_bound(q, site, values) is .Some(bound) {
+            restrict_rowid(mut range, op, bound)
+            return op == CMP_EQ
+        }
     } else if kind is .CmpCol(x) && is_rowid_col(t, x.col) {
         if x.aff is .Integer && rowid_op(x.op) && lit_bound(x.lit, q.lits.view_of()) is .Some(bound) {
             restrict_rowid(mut range, x.op, bound)
-        } else if x.lit is .Int(n) { restrict_rows(mut range, x.op, n) }
+            return x.op == CMP_EQ
+        } else if x.lit is .Int(n) {
+            restrict_rows(mut range, x.op, n)
+            return x.op == CMP_EQ
+        }
     } else if kind is .Between(b) && !b.negated && is_rowid_expr(q, t, b.operand) {
         if edge_bound(q, b.lo, values) is .Some(lo) { restrict_rowid(mut range, CMP_GE, lo) }
         if edge_bound(q, b.hi, values) is .Some(hi) { restrict_rowid(mut range, CMP_LE, hi) }
     }
+    false
 }
 
 /// The affinity a column applies to a compared constant.
@@ -822,14 +881,10 @@ priv fn match_keys_order_limit(q: Query, t: TableRef, keys: [IndexKey], access: 
     if ord_start > keys.len || q.order.len() > keys.len - ord_start { return .None }
     let rev = false
     for i in 0..q.order.len() {
-        let ok_key = keys[ord_start + i]
-        if ok_key.coll is .Unknown { return .None }
         let ok_ord = q.order[i]
         if ok_ord.is_ord || !(ok_ord.nulls is .Native) { return .None }
-        let .Col(oc) = q.exprs[ok_ord.expr.raw].kind else { return .None }
-        if oc != ok_key.column || is_rowid_col(t, oc) || !fast_col_safe(t, oc) { return .None }
-        if expr_coll(q, ok_ord.expr) != ok_key.coll { return .None }
-        let term_rev = ok_ord.desc != ok_key.desc
+        let .Some(dir) = match_order_key_dir(q, t, ok_ord.expr, ok_ord.desc, keys[ord_start + i]) else { return .None }
+        let term_rev = dir is .Reverse
         if i == 0 { rev = term_rev }
         else if term_rev != rev { return .None }
     }
@@ -837,6 +892,87 @@ priv fn match_keys_order_limit(q: Query, t: TableRef, keys: [IndexKey], access: 
         if !fast_proj_safe(q, t, col.expr) { return .None }
     }
     .Some((cap, rev))
+}
+
+@derive(Copy, Eq)
+priv enum ScanDir { Forward, Reverse }
+
+priv fn match_order_key_dir(q: Query, t: TableRef, expr: ExprId, desc: bool, key: IndexKey) -> Option<ScanDir> {
+    if key.coll is .Unknown { return .None }
+    let .Col(oc) = q.exprs[expr.raw].kind else { return .None }
+    if oc != key.column || is_rowid_col(t, oc) || !fast_col_safe(t, oc) { return .None }
+    if expr_coll(q, expr) != key.coll { return .None }
+    .Some(if desc != key.desc { .Reverse } else { .Forward })
+}
+
+priv fn order_nulls_native(ok_ord: OrderKey) -> bool {
+    match ok_ord.nulls {
+        .Native => true,
+        .First => !ok_ord.desc,
+        .Last => ok_ord.desc,
+    }
+}
+
+priv fn unwrap_order_expr(q: Query, e: ExprId) -> ExprId {
+    let node: ExprNode = q.exprs[e.raw]
+    if node.kind is .Alias(inner) && node.collate is .None { inner } else { e }
+}
+
+/// Returns the traversal direction SQLite chooses when scanning `source` under
+/// `probe_access` for a correlated `SelfIn` query: skips leading `ORDER BY`
+/// terms pinned by the equality prefix `0..plan_ord_start(probe_access)` and
+/// matches the first remaining native-nulls term against the next index key (or
+/// implicit trailing `rowid` / `WITHOUT ROWID` primary-key term).
+priv fn correlated_scan_dir(s: Schema, q: Query, t: TableRef, source: IndexSource, probe_access: IndexAccess) -> ScanDir {
+    if q.group_by.len() != 0 || q.distinct || q.has_agg || has_win(q) { return .Forward }
+    if q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 { return .Forward }
+    let .Some(keys) = source_index_keys(s, source) else { return .Forward }
+    let ord_start: u64 = plan_ord_start(probe_access)
+    let full_eq: bool = is_full_eq_access(probe_access, keys.len())
+    if q.order.len() == 0 {
+        if q.row_order is .Some(true) && !t.without_rowid && source is .Secondary(_) && full_eq { return .Reverse }
+        return .Forward
+    }
+    let eq_len: u64 = std.num.min(ord_start, keys.len())
+    for oi in 0..q.order.len() {
+        let ok_ord: OrderKey = q.order[oi]
+        let target: ExprId = unwrap_order_expr(q, ok_ord.expr)
+        let eq_const: bool = if q.exprs[target.raw].kind is .Col(oc) {
+            let tc: Collation = expr_coll(q, ok_ord.expr)
+            for ek in 0..eq_len {
+                if keys[ek].column == oc && keys[ek].coll == tc { break true }
+            } else { false }
+        } else { false }
+        if eq_const { continue }
+        if !order_nulls_native(ok_ord) { return .Forward }
+        if ord_start < keys.len() {
+            return match_order_key_dir(q, t, target, ok_ord.desc, keys[ord_start]) ?? .Forward
+        }
+        if full_eq && source is .Secondary(i) {
+            if !t.without_rowid {
+                let is_rid: bool = match q.exprs[target.raw].kind {
+                    .Rowid => true,
+                    .Col(oc) => is_rowid_col(t, oc),
+                    _ => false,
+                }
+                return if is_rid && ok_ord.desc { .Reverse } else { .Forward }
+            }
+            if s.table_index(s.indexes[i].table) is .Some(ti) {
+                if s.tables[ti].cluster is .Some(cluster) && cluster.ordered {
+                    for term in cluster.terms {
+                        let in_keys: bool = for k in keys {
+                            if k.column == term.column && k.coll == term.coll { break true }
+                        } else { false }
+                        if !in_keys {
+                            return match_order_key_dir(q, t, target, ok_ord.desc, term) ?? .Forward
+                        }
+                    }
+                }
+            }
+        }
+        return .Forward
+    }
+    .Forward
 }
 
 /// Returns `(limit_plus_offset, reverse)` when `ix` enforces the full `WHERE`
@@ -862,17 +998,18 @@ priv enum IndexProbeResult {
 
 /// Controls whether `scan_physical_probe` materializes up to `probe_budget` (or
 /// `MAX_INDEX_IDS` when forced) with rowid sorting past `INDEX_PROBE_CAP`, or
-/// streams the chosen index directly in index order via `scan_index_ordered`
-/// (used when a fallible decorrelated `SelfIn` relies on index traversal order).
+/// streams the chosen index directly in forward or reverse index order via
+/// `scan_index_ordered` (used when a fallible decorrelated `SelfIn` relies on
+/// index traversal order).
 @derive(Copy, Eq)
-priv enum ProbeOrder { Default, Preserve }
+priv enum ProbeOrder { Default, Preserve(ScanDir) }
 
 /// Per-plan execution overrides carried from `run_bound` into `run_plan` without
 /// mutating `Run` for unrelated callers.
-@derive(Copy)
 priv struct ScanExec {
     priv order: ProbeOrder = .Default,
     priv guard: Option<ExprId> = .None,
+    priv access_guard: Option<CompositeSpec> = .None,
 }
 
 priv fn row_range_for(q: Query, t: TableRef) -> RowRange {
@@ -882,34 +1019,119 @@ priv fn row_range_for(q: Query, t: TableRef) -> RowRange {
     range
 }
 
-/// Stream matching rowids from `plan` in exact index order using an owned-page
-/// `IndexCursor` (bounded memory, no `MAX_INDEX_IDS` fallback to table order),
-/// applying `range` before fetching each table cell.
-priv fn scan_index_ordered(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan, range: RowRange, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+@derive(Copy, Eq)
+priv enum ProbeMode { Auto, Forced }
+
+@derive(Copy)
+priv enum PhysicalProbeStart {
+    Empty(RowRange),
+    Point(i64),
+    Index { plan: IndexPlan, range: RowRange, mode: ProbeMode },
+    Fallback(RowRange),
+}
+
+priv enum IndexCollect {
+    Rowids { ids: Vec<i64>, plan: Plan, trimmed: bool, cap: u64 },
+    Fallback(RowRange),
+}
+
+priv fn classify_physical_probe(q: Query, t: TableRef, index: Option<IndexPlan>) -> PhysicalProbeStart {
+    let range = row_range_for(q, t)
+    if range.lo > range.hi { return .Empty(range) }
+    let mode: ProbeMode = if q.sources[0].hint is .Force(_) { .Forced } else { .Auto }
+    if mode is .Auto && range.lo == range.hi { return .Point(range.lo) }
+    match index {
+        .Some(plan) => .Index { plan, range, mode },
+        .None => .Fallback(range),
+    }
+}
+
+priv fn emit_ordered_rowid(mut p: Pager, q: Query, t: TableRef, id: i64, range: RowRange,
+                           mut b: ScanBuffers, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if id >= range.lo && id <= range.hi {
+        let one: [i64; 1] = [id]
+        scan_rowids(mut p, one, q, t, true, mut b, mut acc, mut out)?
+    }
+}
+
+/// Stream matching rowids from `plan` in exact forward or reverse index order
+/// using owned-page `IndexCursor.next_rowid` / `prev_rowid` (bounded memory, no
+/// `MAX_INDEX_IDS` fallback to table order), applying `range` before fetching
+/// each table cell.
+priv fn scan_index_ordered(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan, range: RowRange,
+                           dir: ScanDir, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
     let lits: [u8] = q.lits.view_of()
-    let eff = plan_for_phase(plan, 0)
-    let c: IndexCursor = IndexCursor.open(p, plan.root, .Some(eff))
     let slots: Vec<u64> = []
     let target: Vec<OwnedVal> = []
     let b: ScanBuffers = scan_buffers(p)
-    while !acc.stopped {
-        let .Some(i) = c.next(mut p, lits)? else { break }
-        let (ord, rowid) = c.entry(mut p, i, eff, lits, slots.view_of(), mut target)?
-        if ord is .Greater {
-            if c.advance_phase(p, plan) {
-                eff = plan_for_phase_like(plan, 1)
-                continue
+    match dir {
+        .Forward => {
+            let eff = plan_for_phase(plan, 0)
+            let c: IndexCursor = IndexCursor.open(p, plan.root, .Some(eff))
+            while !acc.stopped {
+                let .Some(id) = c.next_rowid(mut p, plan, mut eff, lits, slots.view_of(), mut target)? else { break }
+                emit_ordered_rowid(mut p, q, t, id, range, mut b, mut acc, mut out)?
             }
-            break
         }
-        if ord is .Less { fail Error.Corrupt }
-        let .Some(id) = rowid else { fail Error.Corrupt }
-        if id >= range.lo && id <= range.hi {
-            let one: [i64; 1] = [id]
-            scan_rowids(mut p, one, q, t, true, mut b, mut acc, mut out)?
+        .Reverse => {
+            let rem: u8 = if has_second_phase(plan) { 2u8 } else { 1u8 }
+            while rem > 0u8 && !acc.stopped {
+                rem -= 1u8
+                let eff: IndexPlan = plan_for_phase(plan, rem)
+                let c: IndexCursor = IndexCursor.open(p, eff.root, .None)
+                while !acc.stopped {
+                    let .Some(id) = c.prev_rowid(mut p, eff, lits, slots.view_of(), mut target)? else { break }
+                    emit_ordered_rowid(mut p, q, t, id, range, mut b, mut acc, mut out)?
+                }
+            }
         }
     }
     index_plan(plan)
+}
+
+priv fn collect_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ix: IndexPlan,
+                               range: RowRange, mode: ProbeMode) -> IndexCollect needs { std.sys.Fs } fails { Error } {
+    let forced: bool = mode is .Forced
+    let base_cap: u64 = if forced { MAX_INDEX_IDS } else { probe_budget(p) }
+    let (trimmed, rev_scan, cap): (bool, bool, u64) = match trim_index_order(s, q, t, ix, base_cap) {
+        .Some(tr) => (true, tr.1, tr.0),
+        .None => (false, false, base_cap),
+    }
+    let ids: Vec<i64> = []
+    if rev_scan {
+        index_rowids_rev(mut p, ix, q.lits.view_of(), cap, mut ids)?
+    } else {
+        index_rowids(mut p, ix, q.lits.view_of(), cap, mut ids)?
+    }
+    if trimmed || ids.len() < cap {
+        // Preserve the old table walk's order once past the disk budget,
+        // and honor `q.row_order` or trimmed scans. Reject duplicate rowids
+        // on every sorted probe regardless of length.
+        let expanded = !forced && ids.len() >= INDEX_PROBE_CAP
+        if trimmed || expanded || q.row_order is .Some(_) {
+            let n = ids.len()
+            if n > 1 {
+                let sorted = ids.slice_mut(0, n)
+                sorted.sort_i64()
+                for i in 1..n { if sorted[i] == sorted[i - 1] { fail .Corrupt } }
+                if !trimmed && (q.row_order ?? false) { ids.reverse() }
+            }
+        }
+        if !trimmed && (range.lo != std.i64.MIN || range.hi != std.i64.MAX) {
+            let w: u64 = 0
+            for r in 0..ids.len() {
+                let id: i64 = ids[r]
+                if id >= range.lo && id <= range.hi {
+                    ids[w] = id
+                    w += 1
+                }
+            }
+            ids.truncate(w)
+        }
+        return .Rowids { ids, plan: index_plan(ix), trimmed, cap }
+    }
+    if forced { fail .ResourceLimit }
+    .Fallback(range)
 }
 
 /// Probe rowid bounds (across `q.filter` and `q.defer_filter`) and any chosen
@@ -920,88 +1142,43 @@ priv fn scan_index_ordered(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan,
 /// rejects duplicate rowids with `Error.Corrupt` so a corrupt index cannot emit
 /// a row twice.
 priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>) -> IndexProbeResult needs { std.sys.Fs } fails { Error } {
-    let range = row_range_for(q, t)
-    if range.lo > range.hi { return .Empty(range) }
-    let forced = q.sources[0].hint is .Force(_)
-    if !forced && range.lo == range.hi { return .Point(range.lo) }
-    if index is .Some(ix) {
-        let base_cap: u64 = if forced { MAX_INDEX_IDS } else { probe_budget(p) }
-        let (trimmed, rev_scan, cap): (bool, bool, u64) = match trim_index_order(s, q, t, ix, base_cap) {
-            .Some(tr) => (true, tr.1, tr.0),
-            .None => (false, false, base_cap),
-        }
-        let ids: Vec<i64> = []
-        if rev_scan {
-            index_rowids_rev(mut p, ix, q.lits.view_of(), cap, mut ids)?
-        } else {
-            index_rowids(mut p, ix, q.lits.view_of(), cap, mut ids)?
-        }
-        if trimmed || ids.len() < cap {
-            // Preserve the old table walk's order once past the disk budget,
-            // and honor `q.row_order` or trimmed scans. Reject duplicate rowids
-            // on every sorted probe regardless of length.
-            let expanded = !forced && ids.len() >= INDEX_PROBE_CAP
-            if trimmed || expanded || q.row_order is .Some(_) {
-                let n = ids.len()
-                if n > 1 {
-                    let sorted = ids.slice_mut(0, n)
-                    sorted.sort_i64()
-                    for i in 1..n { if sorted[i] == sorted[i - 1] { fail Error.Corrupt } }
-                    if !trimmed && (q.row_order ?? false) { ids.reverse() }
-                }
-            }
-            if !trimmed && (range.lo != std.i64.MIN || range.hi != std.i64.MAX) {
-                let w: u64 = 0
-                for r in 0..ids.len() {
-                    let id: i64 = ids[r]
-                    if id >= range.lo && id <= range.hi {
-                        ids[w] = id
-                        w += 1
-                    }
-                }
-                ids.truncate(w)
-            }
-            return .Rowids { ids, plan: index_plan(ix), trimmed, cap }
-        }
-        if forced { fail Error.ResourceLimit }
+    match classify_physical_probe(q, t, index) {
+        .Empty(range) => .Empty(range),
+        .Point(key) => .Point(key),
+        .Index { plan, range, mode } => match collect_physical_index(mut p, q, t, s, plan, range, mode)? {
+            .Rowids { ids, plan: rplan, trimmed, cap } => .Rowids { ids, plan: rplan, trimmed, cap },
+            .Fallback(fr) => .Fallback(fr),
+        },
+        .Fallback(range) => .Fallback(range),
     }
-    .Fallback(range)
 }
 
 /// Run the rowid-bound, point-seek, and optional index-probe prefix of
-/// `scan_physical`, honoring `INDEXED BY`. When `order is .Preserve`, streams
-/// the chosen index directly via `scan_index_ordered` (preserving exact index
-/// order past `INDEX_PROBE_CAP` and `MAX_INDEX_IDS` without materializing rowids).
-/// Otherwise delegates to `probe_physical_index`, returning `.Fallback(range)`
-/// only when no index applies or an unforced, untrimmed probe reaches
-/// `probe_budget` with `acc` and `out` untouched.
+/// `scan_physical`, honoring `INDEXED BY`. When `order is .Preserve(dir)`,
+/// streams the chosen index directly via `scan_index_ordered` (preserving exact
+/// index order past `INDEX_PROBE_CAP` and `MAX_INDEX_IDS` without materializing
+/// rowids). Otherwise collects via `collect_physical_index`, returning
+/// `.Fallback(range)` only when no index applies or an unforced, untrimmed
+/// probe reaches `probe_budget` with `acc` and `out` untouched.
 priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, order: ProbeOrder, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
-    if order is .Preserve {
-        let range = row_range_for(q, t)
-        if range.lo > range.hi { return .Done(Plan.RowidRange(range)) }
-        let forced = q.sources[0].hint is .Force(_)
-        if !forced && range.lo == range.hi {
-            let b = scan_buffers(p)
-            return .Done(scan_point(mut p, q, t, range.lo, mut b, mut acc, mut out)?)
-        }
-        if index is .Some(ix) {
-            return .Done(scan_index_ordered(mut p, q, t, ix, range, mut acc, mut out)?)
-        }
-        return .Fallback(range)
-    }
-    let probed = probe_physical_index(mut p, q, t, s, index)?
-    match move probed {
-        .Empty(range) => .Done(Plan.RowidRange(range)),
+    match classify_physical_probe(q, t, index) {
+        .Empty(range) => .Done(.RowidRange(range)),
         .Point(key) => {
             let b = scan_buffers(p)
             .Done(scan_point(mut p, q, t, key, mut b, mut acc, mut out)?)
         }
-        .Rowids { ids, plan, trimmed, cap } => {
-            let b = scan_buffers(p)
-            scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
-            if trimmed && ids.len() == cap && acc.seen < ids.len() { fail Error.Corrupt }
-            .Done(plan)
-        }
+        .Index { plan, range, mode } => match order {
+            .Preserve(dir) => .Done(scan_index_ordered(mut p, q, t, plan, range, dir, mut acc, mut out)?),
+            .Default => match collect_physical_index(mut p, q, t, s, plan, range, mode)? {
+                .Rowids { ids, plan: rplan, trimmed, cap } => {
+                    let b = scan_buffers(p)
+                    scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
+                    if trimmed && ids.len() == cap && acc.seen < ids.len() { fail .Corrupt }
+                    .Done(rplan)
+                }
+                .Fallback(fr) => .Fallback(fr),
+            },
+        },
         .Fallback(range) => .Fallback(range),
     }
 }

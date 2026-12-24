@@ -12,7 +12,7 @@ priv fn test_bytes(data: [u8]) -> Vec<u8> {
 priv fn test_slot(name: str) -> FileRef needs { std.sys.Fs } fails { Error } {
     let fd = try { std.sys.Fs.open(name, .ReadWrite)? } catch { e => fail Error.Io }
     errdefer std.sys.close_quiet(move fd)
-    let st = verify_locked_path(name, fd)?
+    let st = verify_locked_path(name, fd, .AllowAliases)?
     let .Some(id) = st.file_id() else { fail Error.Io }
     FileRef { id, raw: adopt_fd(move fd), reader: -1 }
 }
@@ -1380,6 +1380,7 @@ priv struct PlFsState {
     recover_attempts: u64 = 0,
     swap_shm: str = "",
     swap_target: str = "",
+    priv dms_link: Option<(str, str)> = .None,
     track_reads: bool = false,
     unlocked: bool = false,
     reads_after_unlock: u64 = 0,
@@ -1393,6 +1394,8 @@ priv shareable service PlFsCtrl {
     fn on_stat() -> bool;
     fn set_lock_faults(shm_create: bool, whole_lock: bool, range_unlock: bool, recover_n: u64);
     fn set_shm_swap(shm: str, target: str);
+    fn set_dms_link(alias: str, target: str);
+    fn take_dms_link() -> Option<(str, str)>;
     fn set_extra_faults(shm_truncate: bool, shm_race: str);
     fn on_shm_create() -> (bool, str);
     fn on_shm_truncate() -> bool;
@@ -1421,6 +1424,7 @@ priv layer PlFsMem: PlFsCtrl {
             s.recover_attempts = 0;
             s.swap_shm = "";
             s.swap_target = "";
+            s.dms_link = .None
             s.track_reads = false;
             s.unlocked = false;
             s.reads_after_unlock = 0;
@@ -1448,6 +1452,12 @@ priv layer PlFsMem: PlFsCtrl {
             s.swap_shm = shm.clone();
             s.swap_target = target.clone();
         });
+    }
+    fn set_dms_link(alias: str, target: str) {
+        state.with_mutex { mut s => s.dms_link = .Some((alias.clone(), target.clone())) }
+    }
+    fn take_dms_link() -> Option<(str, str)> {
+        state.with_mutex { mut s => std.mem.replace(mut s.dms_link, .None) }
     }
     fn set_extra_faults(shm_truncate: bool, shm_race: str) {
         state.with_mutex(|mut s: PlFsState| {
@@ -1571,6 +1581,11 @@ priv layer PlFs: std.sys.Fs needs { std.sys.Fs, PlFsCtrl } {
             _ => (),
         }
         std.sys.Fs.lock(fd, how)?
+        if how is .RangeShared { start, len } && start == GUARD_SQLITE_SHM_DMS && len == 1 {
+            if PlFsCtrl.take_dms_link() is .Some((alias, target)) {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(alias))?
+            }
+        }
     }
     fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
@@ -1887,6 +1902,61 @@ test "shm aliasing wal or journal during rollback-to-wal retry fails without tru
             std.sys.Fs.remove(jrn_path)?
 
             // 3. Once the alias is gone, the connection recovers cleanly and sees both rows.
+            assert pl_int(mut a, "SELECT count(*) FROM t")? == 2
+        }
+    }
+}
+
+test "live writer join rejects a WAL or journal linked during rollback refresh retry" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlFsMem } {
+        provide { PlFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-pl-live-alias")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let path = "$dir/db"
+            let wal = "$path-wal"
+            let journal = "$path-journal"
+            let shm = "$path-shm"
+            let alias = "$dir/outside"
+            let a = Database.open_writer(path, dir)?
+            defer Database.close(move a)
+            let _ = a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1)")?
+            let b = Database.open_writer(path, dir)?
+            defer Database.close(move b)
+            let _ = b.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(2)")?
+            assert b.session.pager.lease.guard is .Live(_)
+            assert !b.session.pager.read_lock_held
+            std.sys.Fs.write(journal, [])?
+            // An admitted join would have to install a new positive read mark.
+            {
+                let fd = std.sys.Fs.open(shm, .ReadWrite)?
+                defer std.sys.close_quiet(move fd)
+                for i in 1..GUARD_SHM_READERS {
+                    guard_write_u32(fd, GUARD_SHM_MARKS + i * 4, GUARD_MARK_UNUSED)?
+                }
+            }
+            let before = std.sys.Fs.read(shm)?
+            a.set_busy_timeout(std.time.millis(200))
+            let targets: [str; 2] = [wal.clone(), journal.clone()]
+            for target in targets {
+                let target_before = std.sys.Fs.read(target)?
+                PlFsCtrl.reset_fault(0)
+                PlFsCtrl.set_lock_faults(false, false, false, 1)
+                // The first recovery-lock attempt forces a retry. Add the
+                // alias only after the real shared DMS lock succeeds.
+                PlFsCtrl.set_dms_link(alias, target)
+                let result = try refresh_rollback_pager(mut a.session.pager, false)
+                assert PlFsCtrl.recover_hits() == 1
+                PlFsCtrl.reset_fault(0)
+                assert std.sys.Fs.stat(alias)?.nlink == 2
+                assert result is .Err(.Io)
+                assert std.sys.Fs.read(shm)? == before
+                assert std.sys.Fs.read(alias)? == target_before
+                assert a.session.pager.files.shm is .None && a.session.pager.main_lock is .None
+                assert !(a.session.pager.phase is .Poisoned)
+                std.sys.Fs.remove(alias)?
+            }
             assert pl_int(mut a, "SELECT count(*) FROM t")? == 2
         }
     }

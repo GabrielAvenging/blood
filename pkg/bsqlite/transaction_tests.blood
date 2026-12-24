@@ -721,6 +721,9 @@ priv enum IdMask {
     StatZeroOnly,
     StatFdZeroOnly,
     SidecarsZero { dev: u64 },
+    NameLinksZero,
+    FdLinksZero,
+    FdLinksOne,
     HighOnly,
     DifferentHigh,
 }
@@ -743,6 +746,9 @@ priv enum IdRace {
     None,
     ReplaceDbOnOpen,
     ReplaceWalOnOpen,
+    LinkSidecarOnOpen,
+    LinkShmOnMainExclusive,
+    LinkShmOnMarkExclusive,
 }
 
 @derive(Copy) priv struct MissingIdState {
@@ -757,6 +763,7 @@ priv shareable service MissingIdCtrl {
     fn mask_path(path: str, st: std.sys.Stat) -> std.sys.Stat;
     fn mask_fd(raw: i32, st: std.sys.Stat) -> std.sys.Stat;
     fn note_open(path: str, how: std.sys.OpenHow, raw: i32) -> IdRace;
+    fn link_shm_on_lock(how: std.os.FlockMode) -> bool;
     fn note_close(raw: i32);
 }
 
@@ -776,13 +783,14 @@ priv layer MissingIdMem: MissingIdCtrl {
             let is_sidecar: bool = path == "/db-wal" || path == "/db-shm" || path == "/db-journal";
             if !is_main && !is_sidecar { return st };
             match s.mask {
-                .Passthrough | .StatFdZeroOnly => st,
+                .Passthrough | .StatFdZeroOnly | .FdLinksZero | .FdLinksOne => st,
+                .NameLinksZero => std.sys.Stat { nlink: 0, ..st },
                 .HighOnly => high_number(st),
                 .DifferentHigh => changed_high(st),
-                .AllZero { dev } => std.sys.Stat { kind: st.kind, len: st.len, modified: st.modified, inode: 0u64, mode: st.mode, dev },
-                .StatZeroOnly => std.sys.Stat { kind: st.kind, len: st.len, modified: st.modified, inode: 0u64, mode: st.mode, dev: st.dev },
+                .AllZero { dev } => std.sys.Stat { inode: 0, dev, ..st },
+                .StatZeroOnly => std.sys.Stat { inode: 0, ..st },
                 .SidecarsZero { dev } => if is_sidecar {
-                    std.sys.Stat { kind: st.kind, len: st.len, modified: st.modified, inode: 0u64, mode: st.mode, dev }
+                    std.sys.Stat { inode: 0, dev, ..st }
                 } else { st },
             }
         })
@@ -791,12 +799,13 @@ priv layer MissingIdMem: MissingIdCtrl {
         state.with_mutex(|mut s: MissingIdState| -> std.sys.Stat {
             let is_main: bool = raw >= 0 && raw == s.main_fd;
             match s.mask {
-                .Passthrough | .StatZeroOnly | .DifferentHigh => st,
+                .Passthrough | .StatZeroOnly | .DifferentHigh | .NameLinksZero => st,
+                .FdLinksZero | .FdLinksOne => std.sys.Stat { nlink: if s.mask is .FdLinksZero { 0 } else { 1 }, ..st },
                 .HighOnly => high_number(st),
-                .AllZero { dev } => std.sys.Stat { kind: st.kind, len: st.len, modified: st.modified, inode: 0u64, mode: st.mode, dev },
-                .StatFdZeroOnly => std.sys.Stat { kind: st.kind, len: st.len, modified: st.modified, inode: 0u64, mode: st.mode, dev: st.dev },
+                .AllZero { dev } => std.sys.Stat { inode: 0, dev, ..st },
+                .StatFdZeroOnly => std.sys.Stat { inode: 0, ..st },
                 .SidecarsZero { dev } => if !is_main {
-                    std.sys.Stat { kind: st.kind, len: st.len, modified: st.modified, inode: 0u64, mode: st.mode, dev }
+                    std.sys.Stat { inode: 0, dev, ..st }
                 } else { st },
             }
         })
@@ -813,6 +822,11 @@ priv layer MissingIdMem: MissingIdCtrl {
                     s.fired = true;
                     return IdRace.ReplaceWalOnOpen
                 };
+                if s.race is .LinkSidecarOnOpen && how is .ReadWrite &&
+                    (path == "/db-wal" || path == "/db-shm" || path == "/db-journal") {
+                    s.fired = true
+                    return .LinkSidecarOnOpen
+                }
             };
             IdRace.None
         })
@@ -821,6 +835,18 @@ priv layer MissingIdMem: MissingIdCtrl {
         state.with_mutex(|mut s: MissingIdState| {
             if s.main_fd == raw { s.main_fd = -1; };
         });
+    }
+    fn link_shm_on_lock(how: std.os.FlockMode) -> bool {
+        state.with_mutex { mut s =>
+            if !s.fired && how is .RangeExclusive { start, len } {
+                if (s.race is .LinkShmOnMainExclusive && start == GUARD_LOCK_START && len == GUARD_LOCK_LEN) ||
+                    (s.race is .LinkShmOnMarkExclusive && start == GUARD_WAL_READ_LOCK + 1 && len == 1) {
+                    s.fired = true
+                    return true
+                }
+            }
+            false
+        }
     }
 }
 
@@ -857,12 +883,15 @@ priv layer MissingIdFs: std.sys.Fs needs { std.sys.Fs, MissingIdCtrl } {
             std.sys.close_quiet(std.os.from_raw(raw));
         };
         match MissingIdCtrl.note_open(path, how, raw) {
-            .None => (),
+            .None | .LinkShmOnMainExclusive | .LinkShmOnMarkExclusive => (),
             .ReplaceDbOnOpen => {
                 std.sys.Fs.rename("/stage.db", "/db")?;
             }
             .ReplaceWalOnOpen => {
                 std.sys.Fs.rename("/stage-wal", "/db-wal")?;
+            }
+            .LinkSidecarOnOpen => {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("/outside"))?
             }
         };
         std.os.from_raw(raw)
@@ -870,7 +899,12 @@ priv layer MissingIdFs: std.sys.Fs needs { std.sys.Fs, MissingIdCtrl } {
     fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
-    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if MissingIdCtrl.link_shm_on_lock(how) {
+            std.sys.Fs.link_os(std.path.OsPath.from_str("/db-shm"), std.path.OsPath.from_str("/outside"))?
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
     fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
@@ -902,6 +936,219 @@ priv layer MissingIdFs: std.sys.Fs needs { std.sys.Fs, MissingIdCtrl } {
     fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
     fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
     fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+test "mutable sidecars reject unrelated hard links at open, lazy adoption and rollback refresh" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, PlFsMem } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-sidecar-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let outside = "$dir/outside"
+        let wal = "$path-wal"
+        let shm = "$path-shm"
+        let before = zero_image(66_009)
+        before[4] = 91
+        std.sys.Fs.write(path, test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write(wal, test_bytes(FIXTURE_WAL))?
+        std.sys.Fs.write(outside, before)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(outside), std.path.OsPath.from_str(shm))?
+        assert try { let db = Database.open(path)?; Database.close(move db); false } catch { e => e is .Io }
+        assert std.sys.Fs.read(outside)? == before
+        assert std.sys.Fs.stat(shm)?.nlink == 2
+        std.sys.Fs.remove(shm)?
+
+        // A second opener cannot join or write marks in a linked live index.
+        {
+            let owner = Database.open(path)?
+            defer Database.close(move owner)
+            let live_alias = "$dir/live-alias"
+            std.sys.Fs.link_os(std.path.OsPath.from_str(shm), std.path.OsPath.from_str(live_alias))?
+            let index = std.sys.Fs.read(live_alias)?
+            assert try { let db = Database.open(path)?; Database.close(move db); false } catch { e => e is .Io }
+            assert std.sys.Fs.read(live_alias)? == index
+            std.sys.Fs.remove(live_alias)?
+        }
+
+        // A main-file alias and a read-only WAL alias remain valid inputs.
+        let alias = "$dir/alias"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(wal), std.path.OsPath.from_str("$alias-wal"))?
+        {
+            let db = Database.open(alias)?
+            defer Database.close(move db)
+            assert connection_int(mut db, "SELECT count(*) FROM w")? == 4
+        }
+        assert try { let db = Database.open_rw(path)?; Database.close(move db); false } catch { e => e is .Io }
+        assert std.sys.Fs.read(wal)? == test_bytes(FIXTURE_WAL)
+        std.sys.Fs.remove("$alias-wal")?
+        {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            assert connection_int(mut db, "SELECT count(*) FROM w")? == 4
+        }
+
+        let rollback = "$dir/rollback"
+        let journal = "$rollback-journal"
+        let empty = "$dir/empty"
+        let parked = Database.open_rw(rollback)?
+        defer Database.close(move parked)
+        let _ = parked.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(7)")?
+        std.sys.Fs.write(empty, [])?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(empty), std.path.OsPath.from_str(journal))?
+        {
+            let db = Database.open(rollback)?
+            defer Database.close(move db)
+            assert connection_int(mut db, "SELECT x FROM t")? == 7
+        }
+        assert try { let db = Database.open_rw(rollback)?; Database.close(move db); false } catch { e => e is .Io }
+        assert (try parked.exec("UPDATE t SET x=8")) is .Err(.Io)
+        assert std.sys.Fs.read(empty)?.is_empty() && std.sys.Fs.stat(journal)?.nlink == 2
+        std.sys.Fs.remove(journal)?
+        assert connection_int(mut parked, "SELECT x FROM t")? == 7
+
+        // Refreshing a parked rollback connection must check a newly visible index.
+        {
+            let peer = Database.open_rw(rollback)?
+            defer Database.close(move peer)
+            let _ = peer.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(8)")?
+        }
+        if std.sys.Fs.exists("$rollback-shm")? { std.sys.Fs.remove("$rollback-shm")? }
+        std.sys.Fs.link_os(std.path.OsPath.from_str(outside), std.path.OsPath.from_str("$rollback-shm"))?
+        assert (try parked.query("SELECT count(*) FROM t")) is .Err(.Io)
+        assert std.sys.Fs.read(outside)? == before
+        std.sys.Fs.remove("$rollback-shm")?
+        // The same refusal applies if the aliased index appears on a lock retry.
+        std.sys.Fs.write("$rollback-shm", zero_image(GUARD_SHM_REGION))?
+        parked.set_busy_timeout(std.time.millis(200))
+        provide { PlFs } {
+            PlFsCtrl.reset_fault(0)
+            PlFsCtrl.set_lock_faults(false, false, false, 1)
+            PlFsCtrl.set_shm_swap("$rollback-shm", outside)
+            assert (try parked.query("SELECT count(*) FROM t")) is .Err(.Io)
+            assert PlFsCtrl.recover_hits() == 1
+            PlFsCtrl.reset_fault(0)
+        }
+        assert std.sys.Fs.read(outside)? == before
+        std.sys.Fs.remove("$rollback-shm")?
+        assert connection_int(mut parked, "SELECT count(*) FROM t")? == 2
+
+        let lazy = "$dir/lazy"
+        wr_seed_wal_without_sidecars(lazy)?
+        let db = Database.open_rw(lazy)?
+        defer Database.close(move db)
+        std.sys.Fs.link_os(std.path.OsPath.from_str(empty), std.path.OsPath.from_str("$lazy-wal"))?
+        assert (try db.exec("INSERT INTO t VALUES(11)")) is .Err(.Io)
+        assert std.sys.Fs.read(empty)?.is_empty() && std.sys.Fs.stat("$lazy-wal")?.nlink == 2
+        std.sys.Fs.remove("$lazy-wal")?
+        let _ = db.exec("INSERT INTO t VALUES(11)")?
+        assert connection_int(mut db, "SELECT x FROM t")? == 11
+
+        for suffix in ["-journal", "-wal"] {
+            let missing = "$dir/missing"
+            std.sys.Fs.link_os(std.path.OsPath.from_str(empty), std.path.OsPath.from_str("$missing$suffix"))?
+            assert try { let new = Database.open_rw(missing)?; Database.close(move new); false } catch { e => e is .Io }
+            assert !std.sys.Fs.exists(missing)? && std.sys.Fs.read(empty)?.is_empty()
+            std.sys.Fs.remove("$missing$suffix")?
+        }
+    }
+}
+
+test "mutable sidecars require available link counts on named and pinned files, including creation" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs, MissingIdMem } {
+        let _ = write_test_script("CREATE TABLE t(x INT); INSERT INTO t VALUES(7)")?
+        std.sys.Fs.write("/db-journal", [])?
+        provide { MissingIdFs } {
+            for mask in [IdMask.NameLinksZero, IdMask.FdLinksZero] {
+                MissingIdCtrl.configure(mask, .None)
+                {
+                    let db = Database.open("/db")?
+                    defer Database.close(move db)
+                    assert connection_int(mut db, "SELECT x FROM t")? == 7
+                }
+                assert try { let db = Database.open_rw("/db")?; Database.close(move db); false } catch { e => e is .Io }
+            }
+        }
+        assert std.sys.Fs.read("/db-journal")?.is_empty()
+        std.sys.Fs.remove("/db-journal")?
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.FdLinksOne, .LinkSidecarOnOpen)
+            let db = Database.open_rw("/db")?
+            defer Database.close(move db)
+            assert (try db.exec("UPDATE t SET x=8")) is .Err(.Io)
+        }
+        assert std.sys.Fs.read("/outside")?.is_empty() && std.sys.Fs.stat("/db-journal")?.nlink == 2
+        std.sys.Fs.remove("/outside")?
+        std.sys.Fs.remove("/db-journal")?
+        assert write_test_script("SELECT x FROM t")? == "7\n"
+
+        std.sys.Fs.remove("/db")?
+        let _ = uj_hot_fixture()?
+        let journal = std.sys.Fs.read("/db-journal")?
+        let damaged = std.sys.Fs.read("/db")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/db-journal"), std.path.OsPath.from_str("/outside"))?
+        {
+            let p = Pager.open("/db")?
+            defer Pager.close(move p)
+            assert p.snap.base is .Recovered(_) && lp_is(mut p, 2, 0, b"\x00\x00\x00\x02")?
+        }
+        assert try { let p = lp_open("/db", "/", 4)?; Pager.close(move p); false } catch { e => e is .Io }
+        assert std.sys.Fs.read("/outside")? == journal && std.sys.Fs.read("/db")? == damaged
+        std.sys.Fs.remove("/outside")?
+        std.sys.Fs.remove("/db-journal")?
+        std.sys.Fs.remove("/db")?
+
+        std.sys.Fs.write("/db", test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/db-wal", test_bytes(FIXTURE_WAL))?
+        {
+            let owner = Database.open("/db")?
+            defer Database.close(move owner)
+            sg_prepare_stale_mark(mut owner.session.pager, false)?
+            let index = std.sys.Fs.read("/db-shm")?
+            provide { MissingIdFs } {
+                MissingIdCtrl.configure(.FdLinksOne, .LinkShmOnMarkExclusive)
+                assert try { let db = Database.open("/db")?; Database.close(move db); false } catch { e => e is .Io }
+            }
+            assert std.sys.Fs.read("/outside")? == index && std.sys.Fs.stat("/db-shm")?.nlink == 2
+            std.sys.Fs.remove("/outside")?
+        }
+        std.sys.Fs.remove("/db-wal")?
+        std.sys.Fs.remove("/db")?
+        wr_seed_wal_without_sidecars("/db")?
+        let index = zero_image(66_009)
+        index[7] = 42
+        std.sys.Fs.write("/db-shm", index)?
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.FdLinksOne, .LinkSidecarOnOpen)
+            assert try { let db = Database.open("/db")?; Database.close(move db); false } catch { e => e is .Io }
+        }
+        assert std.sys.Fs.read("/outside")? == index && std.sys.Fs.stat("/db-shm")?.nlink == 2
+        std.sys.Fs.remove("/outside")?
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.FdLinksOne, .LinkShmOnMainExclusive)
+            assert try { let db = Database.open("/db")?; Database.close(move db); false } catch { e => e is .Io }
+        }
+        assert std.sys.Fs.read("/outside")? == index && std.sys.Fs.stat("/db-shm")?.nlink == 2
+        std.sys.Fs.remove("/outside")?
+        std.sys.Fs.remove("/db-shm")?
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.FdLinksOne, .LinkSidecarOnOpen)
+            assert try { let db = Database.open("/db")?; Database.close(move db); false } catch { e => e is .Io }
+        }
+        assert std.sys.Fs.read("/outside")?.is_empty() && std.sys.Fs.stat("/db-shm")?.nlink == 2
+        std.sys.Fs.remove("/outside")?
+        std.sys.Fs.remove("/db-shm")?
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.Passthrough, .None)
+            let db = Database.open_rw("/db")?
+            defer Database.close(move db)
+            MissingIdCtrl.configure(.FdLinksOne, .LinkSidecarOnOpen)
+            assert (try db.exec("INSERT INTO t VALUES(9)")) is .Err(.Io)
+        }
+        assert std.sys.Fs.read("/outside")?.is_empty() && std.sys.Fs.stat("/db-wal")?.nlink == 2
+    }
 }
 
 priv fn verify_missing_identity_suite() needs { std.sys.Fs, MissingIdCtrl } fails { Error, std.sys.IoError } {

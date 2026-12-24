@@ -23,11 +23,16 @@ priv struct RangeWriter {
     run: u64 = 0
 }
 
+/// Buffered encoder state after the first pending byte is settled (`pending` in
+/// `0..=255`). Callers keep `buf.len() == WRITE_BUF_LEN` and flush whenever
+/// `pos > WRITE_BUF_FLUSH_AT` before writing up to `WRITE_CHUNK_PIXELS` pixels
+/// (at most `MAX_PIXEL_BITS` bytes each), so `normalize_fast` never sees
+/// `pending < 0` and never overruns `buf`.
 @derive(Copy)
 priv struct FastWriter {
     low: u32
     span: u32
-    pending: i32
+    pending: u32
     run: u64
     pos: u64
 }
@@ -86,12 +91,23 @@ priv fn start_range(data: [u8], part: Payload) -> RangeReader fails { Error } {
 /// below `READ_WIN_LEN` (max accessed index `238 + 16 = 254`, including the
 /// speculative branchless load before advancing; max post-pixel `off` is
 /// `255`), so `off & READ_WIN_MASK` never wraps and exists only to elide
-/// bounds checks. `READ_WIN_LEN - READ_WIN_MAX_PIXEL_BITS` (`239`) leaves one
-/// byte of headroom past the tight `off < 240` entry bound.
+/// bounds checks. `READ_WIN_LEN - MAX_PIXEL_BITS` (`239`) leaves one byte of
+/// headroom past the tight `off < 240` entry bound.
+priv const MAX_PIXEL_BITS: u64 = 17
 priv const READ_WIN_LEN: u64 = 256
 priv const READ_WIN_MASK: u64 = READ_WIN_LEN - 1
-priv const READ_WIN_MAX_PIXEL_BITS: u64 = 17
-priv const READ_WIN_SAFE_OFF: u64 = READ_WIN_LEN - READ_WIN_MAX_PIXEL_BITS
+priv const READ_WIN_SAFE_OFF: u64 = READ_WIN_LEN - MAX_PIXEL_BITS
+
+/// Fixed power-of-two staging buffer geometry for `FastWriter`. At most
+/// `WRITE_CHUNK_PIXELS` (`128`, a multiple of `ZERO_RUN_LENGTH`) pixels run
+/// between flush checks, emitting at most `128 * 17 = 2176` bytes; flushing
+/// whenever `pos > WRITE_BUF_FLUSH_AT` (`1920`) guarantees `pos < 4096` before
+/// every `normalize_fast` store (`pos <= 4096` before `flush_fast_run`), so
+/// `pos & WRITE_BUF_MASK` never wraps and exists only to elide bounds checks.
+priv const WRITE_BUF_LEN: u64 = 4096
+priv const WRITE_BUF_MASK: u64 = WRITE_BUF_LEN - 1
+priv const WRITE_CHUNK_PIXELS: u64 = 128
+priv const WRITE_BUF_FLUSH_AT: u64 = WRITE_BUF_LEN - WRITE_CHUNK_PIXELS * MAX_PIXEL_BITS
 
 @derive(Copy)
 priv enum Refill {
@@ -301,6 +317,13 @@ priv fn flush_fast(mut out: Vec<u8>, buf: [u8], pos: u64) -> u64 {
     0
 }
 
+/// Flush staged bytes whenever fewer than `WRITE_CHUNK_PIXELS * MAX_PIXEL_BITS`
+/// slots remain in `buf`.
+@inline(always)
+priv fn maybe_flush_fast(mut f: FastWriter, mut out: Vec<u8>, buf: [u8]) {
+    if f.pos > WRITE_BUF_FLUSH_AT { f.pos = flush_fast(mut out, buf, f.pos) }
+}
+
 @cold
 priv fn flush_fast_run(mut out: Vec<u8>, buf: [u8], pos: u64, run: u64, byte: u8) -> u64 {
     if pos != 0 { out.push_bytes(buf[..pos]) }
@@ -308,21 +331,20 @@ priv fn flush_fast_run(mut out: Vec<u8>, buf: [u8], pos: u64, run: u64, byte: u8
     0
 }
 
+/// Emit a settled byte into `buf` without per-bit `pending >= 0` or capacity
+/// checks. Caller guarantees `buf.len() == WRITE_BUF_LEN` and `f.pos < WRITE_BUF_LEN`.
 @inline(always)
 @overflow(wrap)
 priv fn normalize_fast(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8]) {
     if f.low <= 0xff00 || f.low >= 0x10000 {
         let carry = f.low >> 16
-        if f.pending >= 0 {
-            if f.pos >= buf.len() { f.pos = flush_fast(mut out, buf, f.pos) }
-            buf[f.pos] = (f.pending + carry.to_i32()).to_u8()
-            f.pos += 1
-        }
+        buf[f.pos & WRITE_BUF_MASK] = (f.pending + carry).to_u8()
+        f.pos += 1
         if f.run != 0 {
             f.pos = flush_fast_run(mut out, buf, f.pos, f.run, if carry != 0 { 0u8 } else { 255u8 })
             f.run = 0
         }
-        f.pending = ((f.low >> 8) & 255).to_i32()
+        f.pending = (f.low >> 8) & 255
     } else {
         f.run += 1
     }
@@ -330,6 +352,8 @@ priv fn normalize_fast(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8]) {
     f.span = f.span << 8
 }
 
+/// Write a compile-time-known bit (`0` or `1`) using `FastWriter`.
+/// Caller guarantees `buf.len() == WRITE_BUF_LEN` and `f.pos < WRITE_BUF_LEN`.
 @inline(always)
 @overflow(wrap)
 priv fn write_bit_fast(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8], mut state: u8, bit: u8) {
@@ -348,6 +372,7 @@ priv fn write_bit_fast(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8], mut s
 }
 
 /// Branchless variant for runtime-varying mantissa and sign bits (bit in 0..=1).
+/// Caller guarantees `buf.len() == WRITE_BUF_LEN` and `f.pos < WRITE_BUF_LEN`.
 @inline(always)
 @overflow(wrap)
 priv fn write_bit_var(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8], mut state: u8, bit: u8) {
@@ -362,14 +387,17 @@ priv fn write_bit_var(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8], mut st
 }
 
 /// Out-of-line tail of `write_nonzero_plane` for `|value| >= 16` (exponents 4..=7).
-/// Caller guarantees `st.len() == 32`, `magnitude` in `16..=128`, `sign <= 1`, and
+/// Caller guarantees `st.len() == 32`, `buf.len() == WRITE_BUF_LEN`,
+/// `f_in.pos <= WRITE_BUF_LEN - (MAX_PIXEL_BITS - 4)` (13 remaining bits after the 4
+/// already emitted), `magnitude` in `16..=128`, `sign <= 1`, and
 /// that `st[0]` was already emitted as `0` and unary exponent bits `st[1..=3]` as `1`.
-/// `@inline(never)` keeps the dynamic loops out of `write_row_interior` without
+/// `@inline(never)` keeps the dynamic loops out of `write_chunk_symbols` without
 /// marking this path unlikely on high-residual frames.
 @inline(never)
 @overflow(wrap)
-priv fn write_nonzero_large(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8], mut st: [u8], magnitude: u32, sign: u8) {
-    assert st.len() == 32 && magnitude >= 16 && magnitude <= 128 && sign <= 1
+priv fn write_nonzero_large(f_in: FastWriter, mut out: Vec<u8>, mut buf: [u8], mut st: [u8], magnitude: u32, sign: u8) -> FastWriter {
+    assert st.len() == 32 && buf.len() == WRITE_BUF_LEN && magnitude >= 16 && magnitude <= 128 && sign <= 1
+    let f = f_in
     write_bit_fast(mut f, mut out, mut buf, mut st[4], 1)
     let exponent = (31 - magnitude.leading_zeros()).to_u64()
     assert exponent >= 4 && exponent <= 7
@@ -383,16 +411,18 @@ priv fn write_nonzero_large(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8], 
         write_bit_var(mut f, mut out, mut buf, mut st[22 + i], ((magnitude >> i.to_u32()) & 1).to_u8())
     }
     write_bit_var(mut f, mut out, mut buf, mut st[11 + exponent], sign)
+    f
 }
 
 /// Write a nonzero signed 8-bit residual (-128..=127, value != 0) using a
 /// caller-owned staging buffer. Exponents 0..=3 (`|value| < 16`) are unrolled
 /// inline; larger magnitudes delegate to `write_nonzero_large`. Caller guarantees
-/// `st.len() == 32`.
+/// `value != 0`, `st.len() == 32`, `buf.len() == WRITE_BUF_LEN`, and
+/// `f.pos <= WRITE_BUF_LEN - MAX_PIXEL_BITS`.
 @inline(always)
 @overflow(wrap)
 priv fn write_nonzero_plane(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8], mut st: [u8], value: i32) {
-    assert st.len() == 32
+    assert st.len() == 32 && buf.len() == WRITE_BUF_LEN
     write_bit_fast(mut f, mut out, mut buf, mut st[0], 0)
     assert value != 0
     let magnitude = std.i32.unsigned_abs(value)
@@ -426,7 +456,7 @@ priv fn write_nonzero_plane(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8], 
         write_bit_var(mut f, mut out, mut buf, mut st[14], sign)
         return
     }
-    write_nonzero_large(mut f, mut out, mut buf, mut st, magnitude, sign)
+    f = write_nonzero_large(f, mut out, mut buf, mut st, magnitude, sign)
 }
 
 @inline(always)

@@ -106,7 +106,7 @@ typedef struct LinuxShell {
     float         ui_scale;
     float         min_w_pt;
     float         min_h_pt;
-    bool          fullscreen;
+    bool          fullscreen; // as last asked for; a hidden Wayland window comes back this way
     bool          animating;
     atomic_bool   dead;
     bool          focused;
@@ -181,6 +181,7 @@ typedef struct LinuxShell {
     bool                  configured;
     int32_t               pending_w, pending_h;
     bool                  pending_full;
+    bool                  acked_full; // the last acked configure was fullscreen
     double                ptr_x, ptr_y;
     bool                  axis_fine;
 

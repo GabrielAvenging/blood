@@ -230,7 +230,7 @@ function Assert-TrapResult {
     if (-not ($Res.StderrText.Contains("bounds_check") -or $Res.StderrText.Contains("blood trap"))) {
         throw "$Label expected Blood trap message on stderr, got: $($Res.StderrText)"
     }
-    $btFrames = [regex]::Matches($Res.StderrText, "(?m)^\s+#\d+\s+0x[0-9a-fA-F]+")
+    $btFrames = [regex]::Matches($Res.StderrText, '(?m)^[ \t]+#\d+[ \t]+(?:0x[0-9a-fA-F]+|\S(?:.*\S)?(?: \+ |\+)0x[0-9a-fA-F]+ \(0x[0-9a-fA-F]+\))\r?$')
     if (-not $Res.StderrText.Contains("backtrace:") -or $btFrames.Count -lt 1) {
         throw "$Label expected RtlCaptureStackBackTrace frames on stderr, got: $($Res.StderrText)"
     }
@@ -387,7 +387,7 @@ $scrubEnv["BLOOD_RT_NOCACHE"] = "1"
 Invoke-StressPass -Label "exe.scrub_nocache" -FilePath $exePath -Env $scrubEnv -PassMarker "WIN_M1_EXE_ALL_PASS" -Iters $StressIters -ForbidCr
 
 Write-Host "==> [EXE 4/4] Trap subprocess (--trigger-trap -> exit 101, SEH backtrace, < ${TrapMaxMs} ms, no WerFault)"
-$trapRes = Invoke-RawProcess -FilePath $exePath -Arguments @("--trigger-trap")
+$trapRes = Invoke-RawProcess -FilePath $exePath -Arguments @("--trigger-trap") -Env @{ BLOOD_BACKTRACE = "1" }
 Assert-TrapResult -Label "exe.trap_no_werfault" -Res $trapRes -MaxMs $TrapMaxMs
 }
 

@@ -47,7 +47,7 @@ from the AUR or `anomalyco/tap/<tool>` with Homebrew.
 The version is in [`compiler/ir/version.blood`](../compiler/ir/version.blood) and the tag is
 `v<version>`.
 
-1. Bump `compiler/ir/version.blood` and `BLOOD_VERSION` in `.github/workflows/windows.yml`.
+1. Bump `compiler/ir/version.blood` (`.github/workflows/windows.yml` reads it automatically).
 2. Run `sh tools/release-diff.sh`. It lists API changes, commits and breaking changes. Write
    `releases/pending/v<version>.md` from them, 4 KB at most, and check it with
    `blood-dev release-diff --check releases/pending/v<version>.md`.
@@ -75,13 +75,13 @@ To try `blood pkg add` before the tag is public, export `BLOOD_PKG_OFFICIAL_REPO
 | `publish` | Off by default: build and check the archives, publish nothing |
 | `release_sha` | Release an earlier commit on the same branch |
 | `include_linux_arm64` | On by default |
-| `include_windows`, `windows_artifact_run` | Add the experimental Windows archive ([below](#windows)) |
+| `include_windows` | On by default: build and include the experimental Windows x86-64 archive ([below](#windows)) |
 | `open_seed_pr` | On by default: open the pull request in step 4 |
 | `initial_release` | For a check run with no earlier release to compare against |
 | `mirror_tag` | Public repository only, with `publish` off: copy a published tag to the release service without rebuilding it |
 
-A release holds the Linux x86-64, Linux arm64 and macOS arm64 archives, `SHA256SUMS.txt`,
-`UPGRADE.md` (your notes), `api-diff.txt` and `api-sigs.tar.gz`.
+A release holds the Linux x86-64, Linux arm64, macOS arm64 and Windows x86-64 archives,
+`SHA256SUMS.txt`, `UPGRADE.md` (your notes), `api-diff.txt` and `api-sigs.tar.gz`.
 
 ### When a release fails
 
@@ -92,14 +92,11 @@ A release holds the Linux x86-64, Linux arm64 and macOS arm64 archives, `SHA256S
 
 ### Windows
 
-Windows x86-64 is experimental in `0.x`. Run `windows.yml` with `cold_bootstrap=true` on the exact
-commit and branch you will release. It builds the compiler until two stages match, then tests the
-installer. Pass that run to the release, because assets can't be added later:
-
-```sh
-gh workflow run compiler-release.yml --ref dev -f publish=true -f tag=v<version> \
-  -f include_windows=true -f windows_artifact_run=<run-id>
-```
+Windows x86-64 is experimental in `0.x` and is built automatically during `compiler-release.yml`
+by calling `.github/workflows/windows.yml` cold-bootstrap on the release commit (builds the compiler
+until two stages match, verifies the archive, and tests the installer). Both GitHub Releases and
+`anoma.ly/release` (`windows-x64`) include it by default; pass `-f include_windows=false` to omit
+it.
 
 ### Before you change an archive
 

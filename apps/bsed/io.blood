@@ -139,6 +139,7 @@ priv fn io_write_stderr_or_fail(data: [u8]) needs { SedHost } fails { SedError }
 priv enum OutSink {
     Stdout,
     File,
+    SyncedFile,
     Buffer,
 }
 
@@ -161,7 +162,7 @@ pub fn OutWriter.stdout(buffering: Buffering) -> OutWriter {
     }
 }
 
-/// A buffered writer taking ownership of an open file descriptor (`-i`'s temporary file).
+/// A buffered writer taking ownership of an open file descriptor (flushed, not synced, on `close`).
 pub fn OutWriter.for_fd(move fd: std.os.Fd, buffering: Buffering) -> OutWriter {
     let slot: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     slot.push_linear(move fd)
@@ -172,6 +173,14 @@ pub fn OutWriter.for_fd(move fd: std.os.Fd, buffering: Buffering) -> OutWriter {
         unbuffered: buffering is .Unbuffered,
         broken_pipe: false,
     }
+}
+
+/// A buffered writer taking ownership of an `-i` temporary descriptor, synced with
+/// `SyncMode.Stable` before `close` returns.
+priv fn OutWriter.for_synced_fd(move fd: std.os.Fd, buffering: Buffering) -> OutWriter {
+    let w = OutWriter.for_fd(move fd, buffering)
+    w.sink = .SyncedFile
+    w
 }
 
 /// An in-memory writer that retains every written byte in `buf` without touching `Stdio` or `Fs` (for tests).
@@ -275,19 +284,37 @@ pub fn OutWriter.flush(mut w: OutWriter) -> WriteStatus needs { std.sys.Fs, std.
     st
 }
 
-/// Flushes any buffered bytes and closes the writer's owned descriptor (if any), still closing
-/// the descriptor if flushing fails, and failing `SedError` (`code: 4`) on a write or close error.
+/// Flushes any buffered bytes, syncs the owned descriptor to stable storage when created by
+/// `InPlaceTarget.begin`, and closes it. Still closes the descriptor if flushing or syncing fails,
+/// reporting the earliest `SedError` (`code: 4`) without masking it behind a secondary close error.
 pub fn OutWriter.close(move w: OutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
-    let flush_err: Option<SedError> = try {
+    let first_err: Option<SedError> = try {
         let _ = w.flush()?
         .None
     } catch {
         e => .Some(e),
     }
+    let sync: Option<std.os.SyncMode> = match w.sink {
+        .SyncedFile => .Some(.Stable),
+        .Stdout | .File | .Buffer => .None,
+    }
+    if first_err is .None {
+        if sync is .Some(mode) && !w.fd_slot.is_empty() {
+            let fds: [std.os.Fd] = w.fd_slot.view_of()
+            first_err = try {
+                std.sys.Fs.sync(fds[0], mode)?
+                .None
+            } catch {
+                std.sys.IoError { .. } => .Some(make_error_code("sync error", 4)),
+            }
+        }
+    }
     let OutWriter { fd_slot, .. } = move w
-    let close_err: Option<SedError> = close_fd_vec_checked(move fd_slot)
-    if flush_err is .Some(e) { fail e }
-    if close_err is .Some(e) { fail e }
+    if first_err is .Some(e) {
+        close_fd_vec_quiet(move fd_slot)
+        fail e
+    }
+    if close_fd_vec_checked(move fd_slot) is .Some(e) { fail e }
 }
 
 /// Closes the writer's owned descriptor (if any), ignoring close errors on abort paths.
@@ -841,8 +868,9 @@ pub fn LineReader.close(move r: LineReader) needs { std.sys.Fs } {
 // ---------------------------------------------------------------------------
 
 /// One `-i` edit's publication paths: a sibling temporary file (whose descriptor is handed to an
-/// `OutWriter`) and the backup suffix. `commit` renames the closed temporary over the original
-/// (moving the original aside first when a suffix asks for a backup); `abort` removes the temporary.
+/// `OutWriter`) and the backup suffix. `commit` renames the flushed, synced, and closed temporary
+/// over the original (moving the original aside first when a suffix asks for a backup) and syncs
+/// the parent directory; `abort` removes the temporary.
 pub struct InPlaceTarget {
     orig_path: str,
     tmp_path: str,
@@ -879,6 +907,31 @@ priv fn io_backup_path(orig: str, suffix: str) -> str {
     out
 }
 
+/// Parent directory of `path` under the host path flavor. Returns `""` for bare relative names
+/// such as `"rel.txt"` (meaning the working directory in `Fs.sync_dir_os` and `std.os.temp_name`),
+/// falling back to `"."` only when `std.path.parent_in` fails `NotFound` (empty or root paths).
+priv fn parent_dir(path: str) -> str {
+    try {
+        std.path.parent_in(std.path.host_flavor(), path)?
+    } catch {
+        NotFound {} => ".",
+    }
+}
+
+/// Flushes directory metadata at `dir`, failing `SedError` (`code: 4`) on I/O error.
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { SedError } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch {
+        std.sys.IoError { .. } => fail make_error_code("cannot sync directory", 4),
+    }
+}
+
+/// Flushes directory metadata at `dir`, ignoring errors on rollback paths.
+priv fn sync_dir_quiet(dir: str) needs { std.sys.Fs } {
+    sync_dir(dir) ?? ()
+}
+
 /// Renames `from` to `to` through `std.sys.Fs`, unlinking `tmp` and failing `SedError` on error.
 priv fn io_rename_or_abort(from: str, to: str, tmp: str) needs { std.sys.Fs } fails { SedError } {
     try {
@@ -893,7 +946,8 @@ priv fn io_rename_or_abort(from: str, to: str, tmp: str) needs { std.sys.Fs } fa
 
 /// Creates the sibling temporary file (`.NAME.blood-tmp-PID-N` in the original's directory)
 /// exclusively with mode `0600` through `std.sys.Fs`, applies the original's permission bits via
-/// [[SedHost]], and returns both the publication target and the `OutWriter` owning its `Fd`.
+/// [[SedHost]], and returns both the publication target and the `OutWriter` owning its `Fd`
+/// (which syncs the descriptor with `SyncMode.Stable` on `close`).
 pub fn InPlaceTarget.begin(path: str, suffix: str, buffering: Buffering) -> InPlaceOpen needs { std.sys.Fs, SedHost } fails { SedError } {
     let flavor: std.path.PathFlavor = std.path.host_flavor()
     if path.len == 0u64 || std.path.is_sep_in(flavor, path.byte(path.len - 1u64)) {
@@ -915,11 +969,7 @@ pub fn InPlaceTarget.begin(path: str, suffix: str, buffering: Buffering) -> InPl
     } catch {
         NotFound {} => fail make_error_code("cannot edit a directory", 4u8),
     }
-    let dir: str = try {
-        std.path.parent_in(flavor, path)?
-    } catch {
-        NotFound {} => ".",
-    }
+    let dir = parent_dir(path)
     let probe_fd: std.os.Fd = try {
         std.sys.Fs.open(path, .Read)?
     } catch {
@@ -948,7 +998,7 @@ pub fn InPlaceTarget.begin(path: str, suffix: str, buffering: Buffering) -> InPl
                 }
                 return InPlaceOpen {
                     target,
-                    out: OutWriter.for_fd(move fd, buffering),
+                    out: OutWriter.for_synced_fd(move fd, buffering),
                 }
             },
             .Err(err) => {
@@ -961,27 +1011,53 @@ pub fn InPlaceTarget.begin(path: str, suffix: str, buffering: Buffering) -> InPl
     }
 }
 
-/// Publishes the already-closed temporary over the original, moving the original to the backup
-/// path first when a suffix asked for one and restoring the original if the second rename fails.
+/// Publishes the already-flushed, synced, and closed temporary over the original. When a suffix
+/// asks for a backup, moves the original aside first, syncs a distinct backup directory before
+/// replacing the original, and tries to restore the original on failure before replacement (with a
+/// best-effort directory sync); if restoring the backup also fails, the original can remain under
+/// its backup path, which is reported in the error. Syncs the original's parent directory after
+/// rename; a failed directory sync after replacement leaves the published file in place.
 pub fn InPlaceTarget.commit(t: InPlaceTarget) needs { std.sys.Fs } fails { SedError } {
+    let orig_dir = parent_dir(t.orig_path)
     if t.suffix.len > 0u64 {
         let backup: str = io_backup_path(t.orig_path, t.suffix)
+        let backup_dir = parent_dir(backup)
         io_rename_or_abort(t.orig_path, backup, t.tmp_path)?
-        try {
-            std.sys.Fs.rename(t.tmp_path, t.orig_path)?
+        let step_err: Option<SedError> = try {
+            if backup_dir != orig_dir {
+                sync_dir(backup_dir)?
+            }
+            try {
+                std.sys.Fs.rename(t.tmp_path, t.orig_path)?
+            } catch {
+                std.sys.IoError { .. } => fail make_error_code("cannot rename file", 4),
+            }
+            .None
         } catch {
-            std.sys.IoError { .. } => {
-                let restored: bool = try { std.sys.Fs.rename(backup, t.orig_path)?; true } catch { std.sys.IoError { .. } => false }
-                let _removed: bool = try { std.sys.Fs.remove(t.tmp_path)?; true } catch { std.sys.IoError { .. } => false }
-                if !restored {
-                    fail make_error_code("cannot rename file (failed to restore backup ${backup})", 4u8)
-                }
-                fail make_error_code("cannot rename file", 4u8)
-            },
+            e => .Some(e),
         }
-        return
+        if step_err is .Some(err) {
+            let restored = try {
+                std.sys.Fs.rename(backup, t.orig_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            t.abort()
+            if restored {
+                sync_dir_quiet(orig_dir)
+                if backup_dir != orig_dir {
+                    sync_dir_quiet(backup_dir)
+                }
+                fail err
+            }
+            sync_dir_quiet(backup_dir)
+            fail make_error_code("${err.msg} (failed to restore backup ${backup})", 4)
+        }
+    } else {
+        io_rename_or_abort(t.tmp_path, t.orig_path, t.tmp_path)?
     }
-    io_rename_or_abort(t.tmp_path, t.orig_path, t.tmp_path)?
+    sync_dir(orig_dir)?
 }
 
 /// Removes the temporary file, leaving the original untouched.

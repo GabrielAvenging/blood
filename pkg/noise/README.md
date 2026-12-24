@@ -1,8 +1,9 @@
 # noise
 
 Deterministic seeded procedural noise in pure Blood: no capabilities (`caps: []`), no FFI,
-no `unsafe`. All functions are allocation-free (`@budget(max_heap_allocs: 0)`) and return
-analytic spatial derivatives alongside values, so fields can be warped and chained without
+no `unsafe`. All functions are allocation-free (verified with `@budget(max_heap_allocs: 0)`
+test wrappers) and return analytic spatial derivatives alongside values, so fields can be
+warped and chained without
 finite differences.
 
 ```blood
@@ -40,5 +41,6 @@ let w = n.wiggle(2.0, 0.5, 3, 0.5, t_seconds)
   Cusps such as `|v|`, clip and wrap folds use zero or the symmetric derivative.
 - **Bounds.** Value/Perlin/Simplex fields stay within `[-1, 1]` (`Fractal` sums too);
   Worley distances satisfy `0 <= f1 <= f2 <= 2` with `f2_minus_f1 >= 0`.
-- **Cost.** All functions are `@budget(max_heap_allocs: 0)` and keep every file under 750
-  lines. Tests live in `pkg/noise/noise_tests.blood` and `pkg/noise/periodic_tests.blood` (for `periodic.blood`).
+- **Cost.** All functions are allocation-free (checked by `@budget(max_heap_allocs: 0)`
+  test wrappers) and keep every file under 750 lines. Tests live in
+  `pkg/noise/noise_tests.blood` and `pkg/noise/periodic_tests.blood` (for `periodic.blood`).

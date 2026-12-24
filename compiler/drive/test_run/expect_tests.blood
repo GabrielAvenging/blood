@@ -1,5 +1,5 @@
 /// Unit tests for in-source expect snapshot parsing, escaping, path confinement, rewriting,
-/// policy/verdict gating, and stderr marker stripping (`compiler/drive/expect_update.blood`).
+/// policy/verdict gating, and stderr marker stripping (`compiler/drive/test_run/expect.blood`).
 namespace blood.drive;
 
 priv fn eu_marker_line(file: str, line: u64, got: str) -> str {
@@ -468,4 +468,160 @@ test "expect_strip_markers unwraps native fail_msg lines without stopping early 
     // Even a message containing literal escaped `\x1e" != ""\n` matches the final closing terminator.
     let nested_end_raw = "pre\n\"\\x1eBLOOD_FAIL_MSG_V1\\x1ffirst \\x1e\" != \"\"\nsecond line\\x1e\" != \"\"\npost\n"
     assert expect_strip_markers(nested_end_raw) == "pre\nfirst \\x1e\" != \"\"\nsecond line\npost\n"
+}
+
+test "expect_update_file_posix_hooked reconciles ambiguous renameat and surfaces close errors" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, StageHookStore } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-expect-eio")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let orig = "namespace app;\ntest \"t\" {\n    std.test.expect(x, \"old\")\n}\n"
+        let want = "namespace app;\ntest \"t\" {\n    std.test.expect(x, \"new\")\n}\n"
+        let pinned: Map<str, blood_core.ContentDigest> = Map.new()
+        pinned.insert("t.blood", blood.query.as_digest(blood.ingest.source_digest(orig)))
+        let sealed: Option<Map<str, blood_core.ContentDigest>> = .Some(move pinned)
+        let edits: Vec<ExpectRecord> = [ExpectRecord { file: "t.blood", line: 3, got: "new" }]
+
+        // 1. `EIO` after rename actually installed `want`: reported as Published with warning.
+        b2b_put(root, "t.blood", orig)
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailAfterRename { code: std.os.EIO }, "", .None)
+        let r_after = provide { TestCheckoutStageHook } {
+            expect_update_file_posix_hooked(root, "t.blood", edits, sealed)
+        }
+        assert r_after is .Published { updated: 1, sync_warning, .. }
+            && sync_warning.contains("wrote t.blood")
+            && sync_warning.contains("rename reported an error")
+        assert b2b_read(root, "t.blood") == want
+
+        // 2. `EIO` without rename (original intact): reported as Skipped.
+        b2b_put(root, "t.blood", orig)
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailWithoutRename { code: std.os.EIO }, "", .None)
+        let r_orig = provide { TestCheckoutStageHook } {
+            expect_update_file_posix_hooked(root, "t.blood", edits, sealed)
+        }
+        assert r_orig is .Skipped { warnings }
+            && warnings.len() == 1
+            && warnings[0].contains("expect update skipped t.blood")
+        assert b2b_read(root, "t.blood") == orig
+
+        // 3. `EIO` with concurrent swap (neither staged nor original id): reported as Uncertain.
+        let ext = "namespace app;\ntest \"t\" {\n    std.test.expect(x, \"ext\")\n}\n"
+        StageHookGate.reset()
+        StageHookGate.arm_rename(
+            0,
+            .FailWithoutRename { code: std.os.EIO },
+            "$root/t.blood",
+            .Some(ext.clone()),
+        )
+        let r_unc = provide { TestCheckoutStageHook } {
+            expect_update_file_posix_hooked(root, "t.blood", edits, sealed)
+        }
+        assert r_unc is .Uncertain { warnings, note }
+            && warnings.len() == 0
+            && note.contains("expect update uncertain t.blood")
+        assert b2b_read(root, "t.blood") == ext
+
+        // 4. Delayed `close` error on successful publish surfaces a warning instead of hiding it.
+        b2b_put(root, "t.blood", orig)
+        StageHookGate.reset()
+        StageHookGate.arm_close(0, std.os.EIO)
+        let r_close = provide { TestCheckoutStageHook } {
+            expect_update_file_posix_hooked(root, "t.blood", edits, sealed)
+        }
+        assert r_close is .Published { updated: 1, sync_warning, .. }
+            && sync_warning.contains("closing temp file failed")
+        assert b2b_read(root, "t.blood") == want
+
+        // 5. `ENOENT` after rename (NFS lost-reply retransmission) reconciles as Published with
+        //    warning rather than Skipped.
+        b2b_put(root, "t.blood", orig)
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailAfterRename { code: std.os.ENOENT }, "", .None)
+        let r_enoent = provide { TestCheckoutStageHook } {
+            expect_update_file_posix_hooked(root, "t.blood", edits, sealed)
+        }
+        assert r_enoent is .Published { updated: 1, sync_warning, .. }
+            && sync_warning.contains("wrote t.blood")
+            && sync_warning.contains("rename reported an error")
+        assert b2b_read(root, "t.blood") == want
+
+        // 6. `FailAfterRename` combined with a delayed `close` error preserves both warnings.
+        b2b_put(root, "t.blood", orig)
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailAfterRename { code: std.os.EIO }, "", .None)
+        StageHookGate.arm_close(0, std.os.EIO)
+        let r_both = provide { TestCheckoutStageHook } {
+            expect_update_file_posix_hooked(root, "t.blood", edits, sealed)
+        }
+        assert r_both is .Published { updated: 1, sync_warning, .. }
+            && sync_warning.contains("rename reported an error")
+            && sync_warning.contains("closing temp file failed")
+        assert b2b_read(root, "t.blood") == want
+    }
+}
+
+test "k2_apply_expect_updates keeps skipped-site count separate from uncertain file count" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, StageHookStore } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-expect-apply-uncertain")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        // Line 3 is a non-literal expect site (skipped warning); line 4 is updatable.
+        let src = std.text.join([
+            "namespace app;",
+            "test \"t\" {",
+            "    expect(a, want_var)",
+            "    std.test.expect(x, \"old\")",
+            "}",
+            "",
+        ], "\n")
+        let ext = std.text.join([
+            "namespace app;",
+            "test \"t\" {",
+            "    expect(a, want_var)",
+            "    std.test.expect(x, \"ext\")",
+            "}",
+            "",
+        ], "\n")
+        b2b_put(root, "t.blood", src)
+        let pinned: Map<str, blood_core.ContentDigest> = Map.new()
+        pinned.insert("t.blood", blood.query.as_digest(blood.ingest.source_digest(src)))
+        let m_skip = eu_marker_line("$root/t.blood", 3, "v")
+        let m_ok = eu_marker_line("$root/t.blood", 4, "new")
+        let err_txt = "${EXPECT_LEAD}\n${m_skip}\n${EXPECT_LEAD}\n${m_ok}\n"
+        let receipt = K2Receipt {
+            ok: true,
+            sealed_files: .Some(move pinned),
+            choices: [eu_choice("app.t", .Failed, err_txt, "", .None)],
+        }
+        let disk = blood.drive_core.system_disk()
+        let lib = QueryStd {}
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 8, c: 7, d: 6 }, "")?
+        let inv = CliInvocation {
+            db: "",
+            branch: "main",
+            format: .Compact,
+            cmd: .Check { names: [] },
+        }
+        StageHookGate.reset()
+        StageHookGate.arm_rename(
+            0,
+            .FailWithoutRename { code: std.os.EIO },
+            "$root/t.blood",
+            .Some(ext),
+        )
+        provide { TestCheckoutStageHook } {
+            k2_apply_expect_updates_hooked(mut disk, root, inv, mut lib, id, mut receipt, true)
+        }
+        let joined = std.text.join(receipt.expect_notes, "\n")
+        assert joined.contains("expect update uncertain t.blood")
+        assert joined.contains("1 skipped, 1 uncertain")
+        assert !joined.contains("2 uncertain")
+        assert !receipt.ok && receipt.exit_code == 1
+        assert receipt.refusals.len() == 1
+            && receipt.refusals[0].why.contains("1 expect file(s) had uncertain replacement status")
+    }
 }

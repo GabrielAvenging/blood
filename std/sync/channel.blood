@@ -55,19 +55,27 @@ priv struct ChanQueue<T> {
 
 /// One receive waiter's intrusive node (`@repr(C)`, owned by the waiter's frame). Every field is
 /// read and written only under the channel lock while the node may be linked; `slot_a` points at
-/// uninitialised storage for one `T`, and `claim_a` / `firing_a` / `wake_a` at the waiter's `u32`
+/// uninitialised storage for one `T`, and `claim_a` / `firing_a` at the waiter's `u32`
 /// words (`claim_a` is shared by all of one waiter's sources, so at most one source wins it).
 ///
 /// Hand-off protocol (claim-before-move): under the lock a send or close CASes `*claim_a` `0 -> tag`.
 /// Only the winner unlinks the node as `CHAN_WAIT_ITEM` / `CHAN_WAIT_CLOSED`, bumps `*firing_a`
 /// (pinning the frame) and, for a send, moves the item into `slot_a`; a loser's stale node is
 /// unlinked as `CHAN_WAIT_IDLE` and the item stays with the sender. After unlocking, the winner
-/// wakes `wake_a` and only then drops its pin, so once [[chan_wait_unregister]] has seen
-/// `firing == 0` no firer can touch the node, slot or wake word again. The firer never writes
-/// `wake_a`: the waiter parks on a word the claim CAS changes (typically `claim_a` itself).
+/// wakes the poller (`poll_cell`) or the claim word and only then drops its pin. Once
+/// [[chan_wait_unregister]] sees `firing == 0` no firer can touch the node, slot or wake target.
 @repr(C)
 @derive(Copy)
-priv struct ChanWait { next: u64, prev: u64, claim_a: u64, firing_a: u64, slot_a: u64, wake_a: u64, tag: u32, linked: u32 }
+priv struct ChanWait {
+    priv next: u64,
+    priv prev: u64,
+    priv claim_a: u64,
+    priv firing_a: u64,
+    priv slot_a: u64,
+    priv poll_cell: u64,
+    priv tag: u32,
+    priv linked: u32,
+}
 
 /// `ChanWait.linked`: unlinked (fresh, unregistered, or dropped after losing its claim).
 priv const CHAN_WAIT_IDLE: u32 = 0u32;
@@ -1461,9 +1469,9 @@ priv fn chan_close_edge<T: ?Discard + std.Portable>(ptr: u64) -> bool {
 
 /// A fresh, unlinked [[ChanWait]] for the caller to store at its node address before
 /// [[chan_wait_register]]. `tag` (non-zero) is what a winning claim CASes into `*claim_a`.
-priv fn chan_wait_node(claim_a: u64, firing_a: u64, slot_a: u64, wake_a: u64, tag: u32) -> ChanWait {
+priv fn chan_wait_node(claim_a: u64, firing_a: u64, slot_a: u64, poll_cell: u64, tag: u32) -> ChanWait {
     shared_check_live(tag != 0u32);
-    ChanWait { next: 0u64, prev: 0u64, claim_a, firing_a, slot_a, wake_a, tag, linked: CHAN_WAIT_IDLE }
+    ChanWait { next: 0, prev: 0, claim_a, firing_a, slot_a, poll_cell, tag, linked: CHAN_WAIT_IDLE }
 }
 
 @inline priv fn chan_wait_load(node_a: u64) -> ChanWait { std.rt.cell_load_at<ChanWait>(node_a) }
@@ -1471,8 +1479,7 @@ priv fn chan_wait_node(claim_a: u64, firing_a: u64, slot_a: u64, wake_a: u64, ta
 /// Wins the waiter for this channel: `*claim_a` `0 -> tag`. Fails if any source already claimed it.
 @inline
 priv fn chan_wait_claim(n: ChanWait) -> bool {
-    let (_, won) = std.rt.atomic_cas_at<u32>(n.claim_a, 0u32, n.tag, Ordering.SeqCst, Ordering.Acquire);
-    won
+    wait_claim(n.claim_a, n.tag)
 }
 
 /// Removes `n` (stored at `node_a`) from the waiter list (caller holds the lock; `n` is linked)
@@ -1520,8 +1527,7 @@ priv fn chan_wait_claim_locked<T: ?Discard>(mut q: ChanQueue<T>, state: u32) -> 
 /// after the pin drops: from then on the waiter may free or reuse it.
 priv fn chan_wait_fire(node_a: u64) {
     let n = chan_wait_load(node_a);
-    std.rt.wake_all_u32(n.wake_a);
-    let _ = std.rt.atomic_fetch_sub_at<u32>(n.firing_a, 1u32, Ordering.Release);
+    wait_fire(n.claim_a, n.firing_a, n.poll_cell)
 }
 
 /// Fires every node of a [[chan_close_locked]] chain, reading each `next` before its pin drops.
@@ -1556,7 +1562,7 @@ priv fn chan_wait_drain(firing_a: u64) {
 /// - `CHAN_WAIT_ITEM`: an item was queued and this call won the claim; the oldest item is in the slot.
 /// - `CHAN_WAIT_CLOSED`: the queue is empty and closed and this call won the claim.
 /// - `CHAN_WAIT_IDLE`: another source already claimed the waiter; nothing was taken or linked.
-/// - `CHAN_WAIT_LINKED`: linked at the tail; a later send or close claims it and wakes `wake_a`.
+/// - `CHAN_WAIT_LINKED`: linked at the tail; a later send or close claims it and wakes the waiter.
 /// Every outcome must be followed by [[chan_wait_unregister]] before the node is reused or freed.
 priv fn chan_wait_register<T: ?Discard + std.Portable>(ptr: u64, node_a: u64) -> u32 {
     let a = chan_addrs<T>(ptr);
@@ -1682,13 +1688,13 @@ priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64,
     }
 }
 
-/// Like [[chan_try_recv]], except when empty and `maybe_spin` is true it checks [[chan_can_spin]]
-/// (avoiding those loads on the non-empty fast path). On an unsealed Vyukov ring it spins directly
-/// on the head slot's `seq` word (leaving `wp` untouched and keeping the remaining budget across
-/// peer-consumer races); on the locked fallback it CASes `wp` from `CHAN_WAKE_IDLE` to
-/// `CHAN_WAKE_SPIN` under the same critical section (never clobbering an active parked count). When
-/// `partial_demote` is true, skips the
-/// ring fast path and `ring_prepare_demote` and returns `(res, sseq, armed, in_flight, head_pos)`.
+/// Like [[chan_try_recv]], except that with `maybe_spin` a caller who finds the locked queue open but
+/// empty, and may spin ([[chan_can_spin]]), tries to CAS `wp` from `CHAN_WAKE_IDLE` to
+/// `CHAN_WAKE_SPIN` under the same critical section (never clobbering an active parked count). Only
+/// [[chan_recv_slow]] asks for that. It runs once the ring was seen absent, sealed or poisoned, so the
+/// ring cannot answer `.Empty` there; on an open ring [[chan_recv_empty]] spins. When
+/// `partial_demote` is true, skips the ring fast path and `ring_prepare_demote`. Returns
+/// `(res, sseq, armed, in_flight, head_pos)`.
 priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, maybe_spin: bool, partial_demote: bool) -> (std.Result<T, TryRecvError>, u32, bool, bool, u64) {
     if rp != 0 && !partial_demote {
         match ring_try_recv<T>(a, rp) {
@@ -1697,32 +1703,7 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ma
                 chan_signal_room(a);
                 return (std.Result<T, TryRecvError>.Ok { value }, 0, false, false, 0)
             }
-            RingRecvRes.Empty | RingRecvRes.InFlight => {
-                if !maybe_spin || !chan_can_spin() {
-                    return (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, 0, false, false, 0)
-                }
-                let spin_p: u32 = std.rt.atomic_load_at<u32>(rp + RING_RECV_SPIN_OFF, Ordering.Relaxed);
-                let sealed: bool = loop (budget: u32 = chan_ring_spin_budget(spin_p)) {
-                    let (st, left) = ring_spin_recv(rp, budget);
-                    match st {
-                        RingSpin.Timeout => { chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, false); break false },
-                        RingSpin.Sealed => break true,
-                        RingSpin.Ready => match ring_try_recv<T>(a, rp) {
-                            RingRecvRes.Ok { value } => {
-                                std.sync.fence(Ordering.SeqCst);
-                                chan_signal_room(a);
-                                chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, true);
-                                return (std.Result<T, TryRecvError>.Ok { value }, 0, false, false, 0)
-                            }
-                            RingRecvRes.Empty | RingRecvRes.InFlight => if left > 1 { continue(left - 1) } else { chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, false); break false },
-                            RingRecvRes.Slow => break true,
-                        },
-                    }
-                };
-                if !sealed {
-                    return (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, 0, false, false, 0)
-                }
-            }
+            .Empty | .InFlight => return (.Err(.Empty), 0, false, false, 0),
             RingRecvRes.Slow => (),
         }
     }

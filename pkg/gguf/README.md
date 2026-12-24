@@ -1,6 +1,6 @@
 # gguf
 
-Pure-Blood, zero-copy GGUF v2/v3 header, KV metadata, and tensor-table validator and reader (`namespace gguf`, `caps: []`, zero `unsafe`, zero FFI, zero dependencies). `inspect`, tensor lookup/iteration, and all KV readers except `Span.to_str`, `KvEntry.to_str`, and `get_str` allocate zero heap memory (`@budget(max_heap_allocs: 0)`).
+Pure-Blood, zero-copy GGUF v2/v3 header, KV metadata, and tensor-table validator and reader (`namespace gguf`, `caps: []`, zero `unsafe`, zero FFI, zero dependencies). `inspect`, tensor lookup/iteration, and all KV readers except `Span.to_str`, `KvEntry.to_str`, and `get_str` allocate zero heap memory (verified with `@budget(max_heap_allocs: 0)` test wrappers in `gguf_tests.blood`).
 
 Every read is bounds-checked and integer-overflow-safe against `u64` wraparound, nested array depth bombs, excessive counts/lengths, invalid booleans, non-power-of-two alignments, and malformed tensor descriptors. Callers pass a `[u8]` slice (full file or leading header prefix) and receive typed values or `None` instead of traps.
 

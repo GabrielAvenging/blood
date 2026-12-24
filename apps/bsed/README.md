@@ -78,9 +78,11 @@ Addresses: `N`, `$`, `/RE/`, `\cREc`, `FIRST~STEP`, `ADDR1,ADDR2`, `ADDR,+N`, `A
   line-range filters (non-empty, separator-free literal endpoints). Programs that do not match a
   fast plan run the instruction VM, so a fast plan is an optimisation and never a second behaviour.
 - **In-place edits never truncate early.** Each file is written to a temporary target beside the
-  input and renamed over it only after the run succeeds; a failure aborts the temporary and leaves
+  input, synced to storage and closed, and renamed over the original only after the run succeeds,
+  followed by syncing the parent directory; a failure before rename aborts the temporary and leaves
   the original untouched.
 
 Exit status: `0` success (or an explicit `q N` / `Q N` status); `2` invalid command-line usage,
 invalid script or regex, or an unreadable input file; `4` fatal I/O failure (`-f` script read,
-mid-stream input read, output/`w` write or close, `-i` temp/rename) or an undefined branch label.
+mid-stream input read, output/`w` write or close, `-i` temp/sync/rename) or an undefined branch
+label.

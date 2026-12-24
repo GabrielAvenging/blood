@@ -297,6 +297,9 @@ pub fn row_matches_hint(data: [u8], spans: Vec<csv.FieldSpan>, c: u64, in_opts: 
 /// parallel merge keep `m2`/`stddev` exact near `10^15` or `2^51`, while
 /// unshifted Neumaier summation `(sum, sum_comp)` keeps `sum`/`mean` exact
 /// under both tight clustering and large mixed-sign cancellation (e.g. `[4e15, -4e15, 1]`).
+/// The true second moment is `m2 * 2^(2 * m2_scale)`; `m2_scale` stays `0` on the
+/// normal-range fast path and shifts by exact powers of two whenever intermediate
+/// squares would overflow `f64` or underflow into subnormals/zero.
 @derive(Copy)
 struct Moments {
     n: u64 = 0
@@ -307,10 +310,107 @@ struct Moments {
     max: f64 = 0.0
     mean_off: f64 = 0.0
     m2: f64 = 0.0
+    priv m2_scale: i32 = 0i32
 }
 
 priv const F64_MAX: f64 = 1.7976931348623157e308
 priv const HALF_MAX: f64 = F64_MAX * 0.5
+// Fast-path bounds: for |delta| in [2^-450, 2^450], delta^2 * n * weight stays strictly normal.
+priv const FAST_DELTA_MIN: f64 = std.f64.from_bits(0x23d0_0000_0000_0000u64)
+priv const FAST_DELTA_MAX: f64 = std.f64.from_bits(0x5c10_0000_0000_0000u64)
+// 2^-900: above this, dividing unscaled m2 by any u64 count (<= 2^64) stays strictly normal.
+priv const FAST_M2_MIN: f64 = std.f64.from_bits(0x07b0_0000_0000_0000u64)
+
+/// Exact `2^exp` for normal IEEE-754 `f64` exponents `-1022 <= exp <= 1023`.
+@inline
+priv fn pow2_f64(exp: i32) -> f64 {
+    std.f64.from_bits((exp + 1023i32).to_u64() << 52u64)
+}
+
+/// Split finite non-zero `x` into `(m, e)` with `x == m * 2^e` and `1.0 <= |m| < 2.0` (exact).
+@inline
+priv fn split_f64(x: f64) -> (f64, i32) {
+    let bits: u64 = x.to_bits()
+    let biased: i32 = ((bits >> 52u64) & 0x7ffu64).to_i32()
+    if biased == 0i32 {
+        // Subnormal: lift by 2^54 (exact) into normal range.
+        let lb: u64 = (x * pow2_f64(54i32)).to_bits()
+        let le: i32 = ((lb >> 52u64) & 0x7ffu64).to_i32() - 1077i32
+        let lm: f64 = std.f64.from_bits((lb & 0x800f_ffff_ffff_ffffu64) | 0x3ff0_0000_0000_0000u64)
+        return (lm, le)
+    }
+    let m: f64 = std.f64.from_bits((bits & 0x800f_ffff_ffff_ffffu64) | 0x3ff0_0000_0000_0000u64)
+    (m, biased - 1023i32)
+}
+
+/// Exact `x * 2^exp` with a single IEEE-754 rounding for finite `x` (including subnormals).
+@inline
+priv fn scale_pow2(x: f64, exp: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() || exp == 0i32 { return x }
+    let (m, e0) = split_f64(x)
+    let e: i64 = e0.to_i64() + exp.to_i64()
+    if e > 1023i64 { return if m < 0.0 { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    if e < -1075i64 { return if m < 0.0 { -0.0 } else { 0.0 } }
+    if e >= -1022i64 { return m * pow2_f64(e.to_i32()) }
+    // -1075 <= e <= -1023: first multiply stays normal (exact), second rounds once into subnormal.
+    (m * pow2_f64((e + 54i64).to_i32())) * pow2_f64(-54i32)
+}
+
+/// Normalize non-negative `val * 2^(2 * scale)` to `(m, s)` with `m == 0.0` (and `s == 0`)
+/// or `1.0 <= m < 4.0` and `m * 2^(2 * s) == val * 2^(2 * scale)` exactly.
+@inline
+priv fn norm_m2(val: f64, scale: i32) -> (f64, i32) {
+    if val <= 0.0 { return (0.0, 0i32) }
+    if !val.is_finite() { return (val, 0i32) }
+    let (m, e) = split_f64(val)
+    let r: i32 = e & 1i32
+    let k: i32 = (e - r) / 2i32
+    (if r == 0i32 { m } else { m * 2.0 }, scale + k)
+}
+
+/// Accumulate a scaled non-negative second moment `b_m2 * 2^(2 * b_scale)` into `a` without
+/// intermediate overflow or underflow.
+@cold
+priv fn Moments.add_m2(mut a: Moments, b_m2: f64, b_scale: i32) {
+    if b_m2 <= 0.0 { return }
+    let (bm, bs) = norm_m2(b_m2, b_scale)
+    if a.m2 <= 0.0 {
+        a.m2 = bm
+        a.m2_scale = bs
+        return
+    }
+    let (am, a_s) = norm_m2(a.m2, a.m2_scale)
+    if !am.is_finite() || !bm.is_finite() {
+        a.m2 = am + bm
+        a.m2_scale = 0i32
+        return
+    }
+    let (hi_m, hi_s, lo_m, lo_s) = if a_s >= bs { (am, a_s, bm, bs) } else { (bm, bs, am, a_s) }
+    let shift: i32 = (hi_s - lo_s) * 2i32
+    // Both mantissas are in [1, 4), so when shift >= 60 the smaller term is < 2^-58 * hi_m.
+    let sum: f64 = if shift >= 60i32 { hi_m } else { hi_m + lo_m * pow2_f64(-shift) }
+    let (rm, rs) = norm_m2(sum, hi_s)
+    a.m2 = rm
+    a.m2_scale = rs
+}
+
+/// Accumulate `(d * 2^d_scale)^2 * weight` (finite `weight > 0.0`) into `a` without
+/// intermediate overflow or underflow.
+@cold
+priv fn Moments.add_m2_scaled(mut a: Moments, d: f64, d_scale: i32, weight: f64) {
+    if d == 0.0 || weight <= 0.0 { return }
+    if !d.is_finite() || !weight.is_finite() {
+        a.m2 = d * d * weight
+        a.m2_scale = 0i32
+        return
+    }
+    let (dm, de) = split_f64(d)
+    let (wm, we) = split_f64(weight)
+    let prod: f64 = (dm * dm) * wm
+    let r: i32 = we & 1i32
+    let k: i32 = (we - r) / 2i32
+    a.add_m2(if r == 0i32 { prod } else { prod * 2.0 }, d_scale + de + k)
+}
 
 priv fn clamp_half_f64(v: f64) -> f64 {
     if v > HALF_MAX { HALF_MAX } else if v < -HALF_MAX { -HALF_MAX } else { v }
@@ -357,16 +457,16 @@ fn Moments.mean_val(a: Moments) -> f64 {
 }
 
 /// Half-scaled Welford fallback used only when `x - anchor` or `dx - mean_off` overflows `f64`.
-/// Re-anchors to `0.0` so the mean stays finite and `m2` saturates to `+inf` instead of `NaN`.
+/// Re-anchors to `0.0` so the mean stays finite and accumulates the scaled second moment safely.
 @cold
-priv fn Moments.add_f64_wide(mut a: Moments, x: f64, n_f: f64) {
+priv fn Moments.add_f64_wide(mut a: Moments, x: f64, n0: u64, n_f: f64) {
     let ha = clamp_half_f64(a.anchor * 0.5 + a.mean_off * 0.5)
     let hx = x * 0.5
     let hdelta = hx - ha
     let hmean = clamp_half_f64(ha + hdelta / n_f)
     a.anchor = 0.0
     a.mean_off = clamp_finite_f64(hmean * 2.0)
-    a.m2 += 4.0 * (hdelta * (hx - hmean))
+    a.add_m2_scaled(hdelta, 1i32, n0.to_f64() / n_f)
 }
 
 @inline(always)
@@ -382,6 +482,7 @@ fn Moments.add_f64(mut a: Moments, x: f64) {
         a.max = x
         a.mean_off = 0.0
         a.m2 = 0.0
+        a.m2_scale = 0i32
         return
     }
     if x < a.min { a.min = x }
@@ -393,11 +494,22 @@ fn Moments.add_f64(mut a: Moments, x: f64) {
     let n_f: f64 = if n1 <= 9223372036854775807u64 { n1.to_i64().to_f64() } else { n1.to_f64() }
     let delta = dx - a.mean_off
     if !dx.is_finite() || !delta.is_finite() {
-        a.add_f64_wide(x, n_f)
+        a.add_f64_wide(x, n0, n_f)
         return
     }
+    if delta == 0.0 { return }
     a.mean_off += delta / n_f
-    a.m2 += delta * (dx - a.mean_off)
+    if a.m2_scale == 0i32 {
+        let da = delta.abs()
+        if da >= FAST_DELTA_MIN && da <= FAST_DELTA_MAX {
+            let next_m2 = a.m2 + delta * (dx - a.mean_off)
+            if next_m2.is_finite() {
+                a.m2 = next_m2
+                return
+            }
+        }
+    }
+    a.add_m2_scaled(delta, 0i32, n0.to_f64() / n_f)
 }
 
 @inline(always)
@@ -653,15 +765,31 @@ fn Moments.merge(mut a: Moments, b: Moments) {
     let weight = n_b / n_f
     let next_mean = a.mean_off + delta * weight
     if delta.is_finite() && next_mean.is_finite() {
-        a.m2 += b.m2 + delta * delta * n_a * weight
         a.mean_off = next_mean
+        let da = delta.abs()
+        let merged_fast = if a.m2_scale == 0i32 && b.m2_scale == 0i32 && (da == 0.0 || (da >= FAST_DELTA_MIN && da <= FAST_DELTA_MAX)) {
+            let next_m2 = a.m2 + (b.m2 + delta * delta * n_a * weight)
+            if next_m2.is_finite() {
+                a.m2 = next_m2
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !merged_fast {
+            a.add_m2(b.m2, b.m2_scale)
+            a.add_m2_scaled(delta, 0i32, n_a * weight)
+        }
     } else {
         let ha = clamp_half_f64(a.anchor * 0.5 + a.mean_off * 0.5)
         let hb = clamp_half_f64(b.anchor * 0.5 + b.mean_off * 0.5)
         let hdelta = hb - ha
         a.anchor = 0.0
-        a.m2 += b.m2 + (4.0 * hdelta * hdelta) * n_a * weight
         a.mean_off = clamp_finite_f64(clamp_half_f64(ha + hdelta * weight) * 2.0)
+        a.add_m2(b.m2, b.m2_scale)
+        a.add_m2_scaled(hdelta, 1i32, n_a * weight)
     }
     a.add_sum(b.sum)
     a.add_sum(b.sum_comp)
@@ -670,15 +798,27 @@ fn Moments.merge(mut a: Moments, b: Moments) {
     if b.max > a.max { a.max = b.max }
 }
 
+/// Population standard deviation `sqrt(m2 * 2^(2 * m2_scale) / n)` without overflow or underflow.
+fn Moments.stddev_val(a: Moments) -> f64 {
+    if a.n == 0u64 || a.m2 <= 0.0 { return 0.0 }
+    if !a.m2.is_finite() { return a.m2 }
+    if a.m2_scale == 0i32 && a.m2 >= FAST_M2_MIN {
+        return (a.m2 / a.n.to_f64()).sqrt()
+    }
+    let (m, s) = norm_m2(a.m2, a.m2_scale)
+    // `m` is in [1, 4) and `n` is in [1, 2^64], so `m / n` stays strictly normal (in [2^-64, 4)).
+    let q: f64 = m / a.n.to_f64()
+    clamp_finite_f64(scale_pow2(q.sqrt(), s))
+}
+
 fn Moments.render(a: Moments) -> str {
     let text = "count,sum,min,max,mean,stddev\n${a.n},"
     if a.n == 0 {
         text.push("0,,,,\n")
         return text
     }
-    let var = if a.m2 < 0.0 { 0.0 } else { a.m2 / a.n.to_f64() }
     text.push_f64_shortest(a.total_sum())
-    for x in [a.min, a.max, a.mean_val(), var.sqrt()] {
+    for x in [a.min, a.max, a.mean_val(), a.stddev_val()] {
         text.push(",")
         text.push_f64_shortest(x)
     }

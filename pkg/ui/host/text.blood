@@ -769,6 +769,25 @@ pub fn HostText.empty(t: ui.engine.HostText, font: ui.Font) -> ui.engine.GlyphMe
     }
 }
 
+// Keep the original point size and wrap widths while a subtree changes scale.
+// Only indexed, banded runs can use the otherwise spare third clip lane.
+@budget(max_heap_allocs: 0)
+priv fn presentation_scale(tr: ui.engine.TextRun) -> f32 {
+    let flags = ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
+    if (tr.align & flags) != flags { return 1.0 }
+    let k = std.simd.f32x4.to_array(tr.clip)[2]
+    if k > 0.0 && std.f32.is_finite(k) { k } else { 1.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scale_chunks(mut out: Vec<ui.engine.TextRun>, start: u64, k: f32) {
+    if k == 1.0 { return }
+    for ix in start..out.len() {
+        let r = std.simd.f32x4.to_array(out[ix].rect)
+        out[ix].rect = std.simd.f32x4.from_array([r[0] * k, r[1] * k, r[2] * k, r[3] * k])
+    }
+}
+
 @derive(Copy)
 priv struct RunClipBounds {
     priv valid: bool
@@ -818,7 +837,8 @@ priv fn resolve_run_clip_bounds(
     let x1 = pr[0u64] + pr[2u64] - sx
     let y1 = pr[1u64] + pr[3u64] - sy
     if !finite4(x0, y0, x1, y1) { return invalid }
-    RunClipBounds { valid: true, has_clip: true, x0, y0, x1, y1 }
+    let k = presentation_scale(tr)
+    RunClipBounds { valid: true, has_clip: true, x0: x0 / k, y0: y0 / k, x1: x1 / k, y1: y1 / k }
 }
 
 @inline(always)
@@ -1006,6 +1026,24 @@ pub fn expand_single_line_runs_with(
     max_runs: u64,
     mut out: Vec<ui.engine.TextRun>,
 ) -> bool needs { ui.engine.HostTextProbe } {
+    let unused: Vec<u8> = []
+    expand_frame_runs_with(t, runs, bytes, clips, max_run_dp, max_runs, false, mut out, mut unused)
+}
+
+/// When truncating, offsets address frame_bytes if nonempty, otherwise bytes.
+/// Leave the retained declarations and accessibility text untouched.
+pub fn expand_frame_runs_with(
+    t: ui.engine.HostText,
+    runs: [ui.engine.TextRun],
+    bytes: [u8],
+    clips: [ui.engine.ClipRect],
+    max_run_dp: f32,
+    max_runs: u64,
+    ellipsize: bool,
+    mut out: Vec<ui.engine.TextRun>,
+    mut frame_bytes: Vec<u8>,
+) -> bool needs { ui.engine.HostTextProbe } {
+    frame_bytes.clear()
     out.clear()
     if !std.f32.is_finite(max_run_dp) || !(max_run_dp > 0.0) || runs.len() == 0u64 { return false }
     if max_runs == 0u64 { return true }
@@ -1021,10 +1059,11 @@ pub fn expand_single_line_runs_with(
         let r_lo = tr.byte_off.to_u64()
         let r_len = tr.byte_len.to_u64()
         let rc = std.simd.f32x4.to_array(tr.rect)
-        let rx0 = rc[0u64]
-        let ry0 = rc[1u64]
-        let rw0 = rc[2u64]
-        let rh0 = rc[3u64]
+        let zoom = presentation_scale(tr)
+        let rx0 = rc[0u64] / zoom
+        let ry0 = rc[1u64] / zoom
+        let rw0 = rc[2u64] / zoom
+        let rh0 = rc[3u64] / zoom
         let drawable = tr.size_milli != 0u16 && r_len > 0u64 && r_lo <= n_bytes && r_len <= n_bytes - r_lo
             && r_lo + r_len <= std.u32.MAX.to_u64() && tr.rgba[3u64] != 0u8
             && finite4(rx0, ry0, rw0, rh0) && rw0 > 1.0 && rh0 > 1.0
@@ -1058,6 +1097,8 @@ pub fn expand_single_line_runs_with(
                 lh
             }
             if !(std.f32.is_finite(line_h) && line_h > 1.0) { continue }
+            let start = out.len()
+            defer { scale_chunks(mut out, start, zoom) }
             let ec = EmitRunCtx { mc, tr, rx0, rw0, clip, max_run_dp, max_runs }
             let cur = wrap_cursor_new(mc, bytes, r_lo, r_hi, ui.nonneg_f32(rw0), mut cache)
             let space_w = cur.space_w
@@ -1073,7 +1114,43 @@ pub fn expand_single_line_runs_with(
             }
             continue
         }
-        let needs_chunk = r_len > MAX_TEXT_PROBE_BYTES || host_measure_cached(mc, bytes, r_lo, r_hi, mut cache) > max_run_dp
+        let long = r_len > MAX_TEXT_PROBE_BYTES
+        let width = if long { 0.0 } else { host_measure_cached(mc, bytes, r_lo, r_hi, mut cache) }
+        if ellipsize && rw0 > 20.0 && (long || width > rw0 + 1.0) {
+            let (end, measured) = if long {
+                fit_word_line_bounded(mc, bytes, r_lo, r_hi, rw0, mut cache)
+            } else { (r_hi, width) }
+            let dots: [u8; 3] = [0xE2u8, 0x80u8, 0xA6u8]
+            let (dot_w, _) = host_measure_span_checked(mc, dots, 0u64, 3u64)
+            if dot_w <= rw0 && (end < r_hi || measured > rw0 + 1.0) {
+                ensure_expanded_prefix(runs, i, max_runs, mut expanded, mut out)
+                if out.len() >= max_runs { break }
+                let room = rw0 - dot_w
+                let (cut, adv) = fit_word_line_bounded(mc, bytes, r_lo, r_hi, room, mut cache)
+                // Wrapping forces one cluster even if it doesn't fit. Here only the dots fit.
+                let stop = if adv > room { r_lo } else { cut }
+                if frame_bytes.len() == 0u64 {
+                    for j in 0u64..n_bytes { frame_bytes.push(bytes[j]) }
+                }
+                let at = frame_bytes.len()
+                if at + (stop - r_lo) + 3u64 > std.u32.MAX.to_u64() { continue }
+                for j in r_lo..stop { frame_bytes.push(bytes[j]) }
+                for j in 0u64..3u64 { frame_bytes.push(dots[j]) }
+                let hi = frame_bytes.len()
+                if hi - at <= MAX_TEXT_PROBE_BYTES && adv + dot_w <= max_run_dp {
+                    out.push(ui.engine.TextRun { byte_off: at.to_u32(), byte_len: (hi - at).to_u32(), ..tr })
+                } else {
+                    let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
+                    if !clip.valid { continue }
+                    let start = out.len()
+                    defer { scale_chunks(mut out, start, zoom) }
+                    let ec = EmitRunCtx { mc, tr, rx0, rw0, clip, max_run_dp, max_runs }
+                    emit_line_chunks(ec, frame_bytes.view_of(), at, hi, ry0, rh0, mut cache, mut out)
+                }
+                continue
+            }
+        }
+        let needs_chunk = long || width > max_run_dp
         if !needs_chunk {
             if expanded { out.push(tr) }
             continue
@@ -1083,6 +1160,8 @@ pub fn expand_single_line_runs_with(
         let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
         if !clip.valid { continue }
         if clip.has_clip && (ry0 >= clip.y1 || ry0 + rh0 <= clip.y0) { continue }
+        let start = out.len()
+        defer { scale_chunks(mut out, start, zoom) }
         let ec = EmitRunCtx { mc, tr, rx0, rw0, clip, max_run_dp, max_runs }
         emit_line_chunks(ec, bytes, r_lo, r_hi, ry0, rh0, mut cache, mut out)
     }

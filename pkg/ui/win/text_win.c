@@ -1095,7 +1095,7 @@ typedef struct EmitCtx {
     GlyphInst  *out;
     uint32_t    n;
     uint32_t    cap;
-    float       shift_x, shift_y, loose;
+    float       shift_x, shift_y, loose, zoom;
 } EmitCtx;
 
 static void emit_glyph(UiText *t, EmitCtx *em, IDWriteFontFace *face, uint16_t face_id, uint32_t em_q4, uint16_t gid, float gx, float base_px, float dy) {
@@ -1114,8 +1114,9 @@ static void emit_glyph(UiText *t, EmitCtx *em, IDWriteFontFace *face, uint16_t f
             g->pos[1] + em->shift_y + em->loose * (base_px - dy - snap_y),
         };
     }
+    if (em->zoom != 1.0f) g->pos *= em->zoom;
     g->color = em->color;
-    g->size = ui_f16x2((float)e->w, (float)e->h);
+    g->size = ui_f16x2(e->w * em->zoom, e->h * em->zoom);
     g->uv_pos = ui_f16x2((float)e->x * inv, (float)e->y * inv);
     g->uv_size = ui_f16x2((float)e->w * inv, (float)e->h * inv);
     g->clip_ix = em->clip_ix;
@@ -1357,6 +1358,15 @@ static uint32_t text_shape_impl(
         if (fslot >= UI_FACE_SLOTS || !t->slots[fslot].set) fslot = 0u;
         if (!t->slots[fslot].set || !t->slots[fslot].face) continue;
 
+        em.zoom = ui_run_scale(tr);
+        TextRun natural;
+        if (em.zoom != 1.0f) {
+            natural = ui_natural_run(tr, em.zoom);
+            tr = &natural;
+            em.loose = 1.0f;
+            em.shift_x /= em.zoom;
+            em.shift_y /= em.zoom;
+        }
         float size_pt = (float)tr->size_milli / 16.0f;
         if (!(size_pt > 0.0f) || !isfinite(size_pt)) continue;
         if (size_pt < 6.0f) size_pt = 6.0f;

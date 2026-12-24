@@ -10,7 +10,9 @@ await assertAbiSync()
 await import('../../pkg/ui/web/js/window_render_test.js')
 
 const bytes = await readFile(`${process.argv[2] ?? 'target/ui-preview'}/surface.wasm`)
-assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(bytes)), [])
+const previewModule = new WebAssembly.Module(bytes)
+assert.deepEqual(WebAssembly.Module.imports(previewModule), [])
+assert.ok(!WebAssembly.Module.exports(previewModule).some(e => e.name === "blood_ui_live_relayout_cb"))
 
 // Verify trap-record decoding on a synthetic wasm32 memory layout.
 {

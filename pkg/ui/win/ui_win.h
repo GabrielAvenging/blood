@@ -243,6 +243,9 @@ int32_t  ui_win_vk_to_key(uint32_t vk);
 uint32_t ui_win_repeat_mod(uint64_t lparam_bits);
 // Returns whether WM_CHAR / WM_UNICHAR should emit text for the current modifier/AltGr state.
 bool     ui_win_should_accept_char(uint32_t mods, bool is_altgr);
+// Converts a raw MapVirtualKeyW(..., MAPVK_VK_TO_CHAR) result to a lowercase unshifted base
+// scalar, returning 0 for dead keys (bit 31 set), controls, surrogates, and 0xF700..0xF8FF.
+int32_t  ui_win_mapvk_char_to_scalar(uint32_t raw);
 // Decodes one WM_CHAR UTF-16 code unit with surrogate-pair assembly across calls.
 // Returns the decoded Unicode scalar (>= 0x20, != 0x7F, outside private function-key range) or 0.
 uint32_t ui_win_decode_wm_char(uint16_t *pending_high, uint32_t wparam);

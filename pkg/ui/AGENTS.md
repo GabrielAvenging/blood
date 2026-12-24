@@ -30,7 +30,7 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
 - `gpu/abi.blood`, `gpu/encode.blood`, `gpu/render_queue.blood`, `canvas.blood` — GPU ABI structs, frame encoder, resource ledger, and 2D vector canvas
 - `motion/motion.blood`, `motion/spring.blood`, `motion/tokens.blood`, `slab/motion.blood`, `motion/style.blood`, `motion/size.blood` — closed-form springs, motion tokens, and commit-phase transitions
 - `text/edit_core.blood`, `field/field.blood`, `text/metrics.blood`, `host/text.blood` — shared editing core, single-line `TextField`, and font/text metrics
-- `a11y.blood`, `interaction.blood`, `layers.blood`, `theme_scope.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` — accessibility diffing, key routing, layering, theming, and layout auditing
+- `a11y.blood`, `interaction.blood`, `layers.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` — accessibility diffing, key routing, layering, and layout auditing
 - `host/abi.blood`, `window/core.blood`, `window/shell.blood`, `window/run.blood`, `ios/surface.blood` — `WindowHost` ABI, in-process `Window` shell, event-loop helpers, and UIKit host bridge
 - `inspect/tape.blood`, `inspect/test.blood` — headless host (`FakeShell`, `OutlineText`, `Tape`) and deterministic text metrics
 - `kit/` — reusable `ui.kit` widgets and widget tests

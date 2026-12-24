@@ -74,38 +74,48 @@ let rasterizer = font.Rasterizer.new()
 let mask: Vec<u8> = []
 let atlas = font.Atlas.new()?
 if font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
-    let options = font.RasterOptions { pixels_per_em: 14.0, subpixel_phase_x: phase }
+    let options = font.Rasterizer.Options { pixels_per_em: 14.0, subpixel_phase_x: phase }
     let placed = rasterizer.rasterize_into(face, gid, options, mut mask)?
     let slot = atlas.place(placed.width.to_u16(), placed.height.to_u16(), frame)
 }
 ```
 
-- **Analytic AA (`Rasterizer`):** flattens quadratic and cubic `OutlineSink` curves with Wang's
-  formula (`0.1` px tolerance) into Y-down pixel space, accumulates exact signed trapezoidal area
-  into a reusable `f32` grid, and runs a fused row prefix-sum, `u8` quantization
+- **Analytic AA (`Rasterizer`):** scales coordinates, adds `subpixel_phase_x`, and flattens
+  quadratic and cubic `OutlineSink` curves with Wang's formula (`0.1` px tolerance) in `f64` Y-down
+  pixel space (preserving subpixel phase and flattening accuracy up to `MAX_OUTLINE_COORDINATE`),
+  then shifts segments by the integer bitmap origin in `f64` before accumulating exact signed
+  trapezoidal area into a reusable `f32` grid and running a fused row prefix-sum, `u8` quantization
   (`clamp(|acc|, 0, 1) * 255 + 0.5`), and zeroing pass. `Placement` is Y-down relative to the
   baseline origin (`top` is negative for ascenders, so `pen_y + placed.top` is the top row). Empty,
-  out-of-range, and degenerate zero-area glyphs clear `out` and return a zeroed `Placement`; any
-  error leaves `out` untouched and never leaks a dirty accumulator into later calls.
+  out-of-range, degenerate zero-area, and all-zero-coverage glyphs (whose quantized mask has no
+  non-zero byte, including tiny positive `pixels_per_em` that round to zero coverage) clear `out`
+  and return a zeroed `Placement`; any error leaves `out` untouched and never leaks a dirty
+  accumulator into later calls.
 - **Stem darkening (`RenderingMode`):** `.Crisp` rasterizes the scaled outline directly.
-  `.Smoothed` (default) applies clean-room parametric geometric outline dilation using the glyph's
-  global signed-area winding (expanding outer contours and shrinking opposite-winding holes, with
-  miters clamped to `1.5` and near-180-degree hairpins guarded). The per-side radius ramps from
-  `0` at `0` ppem to `(0.11, 0.08)` px on `8..=18` ppem, tapers linearly to `0` at `48` ppem, and
-  scales by `1.0 - 0.6 * ink_luminance` for linear `ink_luminance` in `[0.0, 1.0]`.
+  `.Smoothed` (default) applies clean-room parametric geometric outline dilation in `f64` using the
+  glyph's global signed-area winding (expanding outer contours and shrinking opposite-winding holes,
+  with miters clamped to `1.5` and near-180-degree hairpins guarded). When dilating, collinear
+  zero-area contours are skipped, non-collinear zero-area contours (such as symmetric bowties) are
+  emitted undilated, and tiny or thin counters that collapse or invert under inward offsetting are
+  dropped so they stay filled. The per-side radius ramps from `0` at `0` ppem to `(0.11, 0.08)` px
+  on `8..=18` ppem, tapers linearly to `0` at `48` ppem, and scales by `1.0 - 0.6 * ink_luminance`
+  for linear `ink_luminance` in `[0.0, 1.0]`.
 - **Subpixel bins:** `subpixel_bin_count` selects `4` bins below `20` ppem, `2` below `40` ppem,
   and `1` at `40` ppem or above (or for non-finite/`<= 0` sizes). `quantize_subpixel_x` rounds in
   `f64` (ties toward `+infinity`, carrying `bin == bins` into `pixel_x + 1`) to `(pixel_x, phase)`
-  with `phase` in `1 / SUBPIXEL_PHASE_DENOM` (`1/60`) px, returning `.None` for non-finite inputs
-  or `i32` overflow.
-- **Atlas (`Atlas`):** metadata-only, growable, multi-page skyline bottom-left allocator (defaults:
-  `2048 x 128` initial page, `2048` max height, `8` max pages, `1` px right/bottom padding;
-  invalid `Atlas.Config` fails with `Error.Kind.InvalidConfig`). `Atlas.place` fits existing pages,
-  doubles a page vertically up to `max_height` only when the rectangle fits at `max_height`
-  (preserving `generation`), appends new pages up to `max_pages`, and then evicts the
-  least-recently-used page with `last_used_frame < frame` (lowest index on ties, bumping
-  `generation`). `Atlas.touch` pins a page without regressing `last_used_frame`; `Atlas.reset`
-  clears skylines while keeping page heights and node capacity and bumps each `generation`.
+  with `phase` in `1 / SUBPIXEL_PHASE_DENOMINATOR` (`1/60`) px. It returns `.None` when `x` is
+  non-finite
+  or its rounded integer pixel falls outside `i32`; non-positive or non-finite `pixels_per_em`
+  selects `1` bin (matching `subpixel_bin_count`).
+- **Atlas (`Atlas`):** metadata-only, growable, multi-page skyline bottom-left allocator
+  (`Atlas.Config {}` defaults: `2048 x 128` initial page, `2048` max height, `8` max pages, `1` px
+  right/bottom padding; invalid `Atlas.Config` fails with `Error.Kind.InvalidConfig`).
+  `Atlas.place` fits existing pages, doubles a page vertically up to `max_height` only when the
+  rectangle fits at `max_height` (preserving `generation`), appends new pages up to `max_pages`,
+  and then evicts the least-recently-used page with `last_used_frame < frame` (lowest index on
+  ties, bumping `generation`). `Atlas.touch` pins a page without regressing `last_used_frame`;
+  `Atlas.reset` clears skylines while keeping page heights and node capacity and bumps each
+  `generation`.
 
 ## Resource limits
 

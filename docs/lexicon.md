@@ -58,7 +58,7 @@ Name tuned kernels by their behavior. Keep public APIs free of `_fast`. When tun
 | `csv.parse_csv` | `csv.parse_row` |
 | `tls.hs_client` | `tls.Handshake.client` |
 | `image.Value` when the thing is an image | `image.Image` |
-| `html.SafeHtml`, `ReloadSafe` *(redundant `Safe`)* | `html.Html` + `raw_trusted`, `Reloadable` *(target)* |
+| `http.SafeHtml` *(redundant `Safe`)* | bare `Html` + `raw_trusted` *(target)* |
 
 An error variant names the condition: `.Closed`, `.Timeout`, `.InvalidHeader`. Never `.ClosedError`. Always spell out `Error` on error type names, never `*Err` (`.Err` is only for `Result`). Use a flat `enum Error` when variants share no metadata; otherwise use `struct Error` starting with `kind: Error.Kind` plus whichever standard fields apply, in order (`at`, `line`, `column`, `message`), unifying `ErrorKind` and codec `Fault` *(locked target)*.
 
@@ -68,7 +68,7 @@ A companion is a declaration that belongs to one other type. Name a new companio
 with one more dot per nesting level; type, layer, and service names are `UpperCamelCase`, while
 functions, fields, and constants keep their own case (`Timebase.new`). Never concatenate the owner
 into the leaf (`OwnerError`, `ParticleSoAView`). Sample subordinate names are `Tree.Iter<T>`, `Token.Kind`,
-`Error.Kind`, `Client.Request`, `Client.Config`, `Query.Builder`, and `Parse.Options`. Segment case shows structure: `http.Client.Request` lives in `package http` under `Client` (avoiding `http.client.Client`); lowercase `http.client.Request` is a separate child namespace or package. This applies to `struct`, `enum`, `layer`, and companion `service` declarations (`std.sys.Signals.TestControl`), and a `trait` may own companions such as `{Trait}.Attrs` (not refinements, `fn`, or `layer`). Never invent a dummy owner type solely to group unrelated names. Top-level services keep their own name; implementations follow [Service layer names](#service-layer-names). Package contracts (`sql.Error`, `csv.Options`, `http.Config`)
+`Error.Kind`, `Client.Request`, `Client.Config`, `Query.Builder`, and `Parse.Options`. Segment case shows structure: `http.Client.Request` lives in `package http` under `Client` (avoiding `http.client.Client`); lowercase `http.client.Request` is a separate child namespace or package. This applies to `struct`, `enum`, `layer`, and companion `service` declarations (`std.sys.Signals.TestControl`), and a `trait` may own companions (live: `fn Trait.helper<I: Trait>`; *(target)* types such as `{Trait}.Attrs`). Refinements, functions, and layers never own companions. Never invent a dummy owner type solely to group unrelated names (generated protocol owners `struct {T}.{Protocol} {}` below group one derive's related outputs). Top-level services keep their own name; implementations follow [Service layer names](#service-layer-names). Package contracts (`sql.Error`, `csv.Options`, `http.Config`)
 keep bare names in new and existing packages, as do typed identifiers (`TyId`, `ArgId`, `DefId`,
 `NodeId`). A companion must not reuse an owner's enum variant name (`Owner.Variant`), or it shadows qualified variant lookup.
 

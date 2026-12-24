@@ -1582,6 +1582,7 @@ void *blood_quic_conn_client_new(
     void *tls_ctx_ptr,
     const uint8_t *server_name,
     size_t server_name_len,
+    uint32_t is_ip,
     const bq_addr *local,
     const bq_addr *remote,
     const bq_transport_cfg *cfg,
@@ -1613,21 +1614,18 @@ void *blood_quic_conn_client_new(
     SSL_set_app_data(c->ssl, &c->conn_ref);
     SSL_set_connect_state(c->ssl);
 
+    /* Blood supplies normalized DNS text or 4/16 network-order IP bytes. */
     if (server_name && server_name_len > 0) {
-        if (server_name_len >= 512u || memchr(server_name, 0, server_name_len) != NULL) {
+        char host_buf[512];
+        if (is_ip ? (server_name_len != 4u && server_name_len != 16u)
+                  : (server_name_len >= sizeof(host_buf) || memchr(server_name, 0, server_name_len) != NULL)) {
             bq_set_err(err_buf, err_cap, err_len, "invalid server_name");
             blood_quic_conn_free(c);
             return NULL;
         }
-        char host_buf[512];
-        memcpy(host_buf, server_name, server_name_len);
-        host_buf[server_name_len] = '\0';
-
-        struct in_addr v4;
-        struct in6_addr v6;
-        int is_ip = (inet_pton(AF_INET, host_buf, &v4) == 1) ||
-                    (inet_pton(AF_INET6, host_buf, &v6) == 1);
         if (!is_ip) {
+            memcpy(host_buf, server_name, server_name_len);
+            host_buf[server_name_len] = '\0';
             if (SSL_set_tlsext_host_name(c->ssl, host_buf) != 1) {
                 bq_set_ossl_err(err_buf, err_cap, err_len, "SSL_set_tlsext_host_name failed");
                 blood_quic_conn_free(c);
@@ -1638,7 +1636,7 @@ void *blood_quic_conn_client_new(
             X509_VERIFY_PARAM *vparam = SSL_get0_param(c->ssl);
             X509_VERIFY_PARAM_set_hostflags(vparam, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
             int ok = is_ip
-                ? X509_VERIFY_PARAM_set1_ip_asc(vparam, host_buf)
+                ? X509_VERIFY_PARAM_set1_ip(vparam, server_name, server_name_len)
                 : X509_VERIFY_PARAM_set1_host(vparam, host_buf, server_name_len);
             if (ok != 1) {
                 bq_set_ossl_err(err_buf, err_cap, err_len, "failed to configure peer host verification");

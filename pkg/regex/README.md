@@ -102,6 +102,8 @@ estimated nodes. Runtime parsing allows 1,048,576 bytes, 16,384 captures, 16,384
 and 2,097,152 estimated nodes; the runtime Pike program also has a 2,097,152 instruction cap.
 The parser bounds group and class depth (32 frames) and repeat depth (250 per path).
 Determinization has independent work and table budgets; a compact run still obeys parse limits.
+A pattern that parses can still be refused by those `Matcher` DFA limits under the default
+`ConstBounded` budget; pass `CompileOptions { budget: .Runtime }` to fall back to PikeVM.
 
 Builtin pinned **UCD 16.0.0** tables live in `ucd/ucd.blood` and `ucd/scripts.blood` (used by `Matcher.compile`,
 `*_unicode`, and `analyze`). Scripts, binary properties and `\p{Age=}`/`\p{scx=}` live only

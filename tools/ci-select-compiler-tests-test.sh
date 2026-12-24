@@ -899,8 +899,8 @@ put_file r27 compiler/syntax/parse/token/kinds.blood 'pub enum Keyword {}'
 put_file r27 editors/README.md 'hi'
 put_file r27 editors/tree-sitter/grammar.js 'module.exports = {}'
 put_file r27 editors_other/note.txt 'nope'
-put_file r27 site/src/highlight.ts 'export const x = 1'
-put_file r27 site/src/other.ts 'export const y = 2'
+put_file r27 site/vendor/landing-base/src/highlight.ts 'export const x = 1'
+put_file r27 site/vendor/landing-base/src/other.ts 'export const y = 2'
 mkdir -p "$tmp/r27/tools"
 cp "$tmp/r27.edrow" "$tmp/r27/tools/ci-host-test-inputs.tsv"
 commit_all r27 base
@@ -914,9 +914,9 @@ commit_all r27 edit-editor-readme
 check_select r27 "host manifest: editors/README.md edit selects editor_drift_tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/syntax/editor_drift_tests.blood
 EOF
-put_file r27 site/src/highlight.ts 'export const x = 2'
+put_file r27 site/vendor/landing-base/src/highlight.ts 'export const x = 2'
 commit_all r27 edit-highlight
-check_select r27 "host manifest: site/src/highlight.ts edit selects editor_drift_tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r27 "host manifest: site/vendor/landing-base/src/highlight.ts edit selects editor_drift_tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/syntax/editor_drift_tests.blood
 EOF
 put_file r27 compiler/syntax/parse/token/kinds.blood 'pub enum Keyword { Fn }'
@@ -925,9 +925,9 @@ check_select r27 "host manifest: parse/token/kinds.blood edit selects editor_dri
 compiler/syntax/editor_drift_tests.blood
 EOF
 put_file r27 editors_other/note.txt 'nope2'
-put_file r27 site/src/other.ts 'export const y = 3'
+put_file r27 site/vendor/landing-base/src/other.ts 'export const y = 3'
 commit_all r27 edit-unrelated
-check_select r27 "host manifest: unrelated editors_other and site/src/other ignored" HEAD~1 HEAD 0 <<'EOF'
+check_select r27 "host manifest: unrelated editors_other and site/vendor/landing-base/src/other ignored" HEAD~1 HEAD 0 <<'EOF'
 EOF
 check_select_os r27 "host manifest: editor_drift_tests runs on --os linux" linux HEAD~5 HEAD~4 0 <<'EOF'
 compiler/syntax/editor_drift_tests.blood
@@ -963,10 +963,24 @@ put_file r28 pkg/ui/sub/inner/bar.blood 'fn bar() -> u32 { 1 }'
 put_file r28 pkg/ui/sub_bar_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/sub_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/bar_tests.blood 'test "t" {}'
-put_file r28 pkg/ui/ws/workspace.blood 'name "ws"'
+put_file r28 pkg/ui/ws/workspace.blood 'Workspace { members: [] }'
 put_file r28 pkg/ui/ws/item.blood 'fn item() -> u32 { 1 }'
 put_file r28 pkg/ui/ws/item_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/ws_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/modws/workspace.blood 'namespace ui.modws; fn ws() -> u32 { 1 }'
+put_file r28 pkg/ui/modws/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/modws/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/modws_tests.blood 'test "t" {}'
+mkdir -p "$tmp/r28/pkg/ui/wsdot"
+printf '\357\273\277#!/usr/bin/env blood\r// note\r\013\014. \013Workspace\014{ members: [] }\r' > "$tmp/r28/pkg/ui/wsdot/workspace.blood"
+put_file r28 pkg/ui/wsdot/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/wsdot/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/wsdot_tests.blood 'test "t" {}'
+mkdir -p "$tmp/r28/pkg/ui/symws"
+ln -s 'Workspace { members: [] }' "$tmp/r28/pkg/ui/symws/workspace.blood"
+put_file r28 pkg/ui/symws/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/symws/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/symws_tests.blood 'test "t" {}'
 commit_all r28 base
 put_file r28 compiler/emit/native/dev.blood 'fn dev() -> u32 { 2 }'
 commit_all r28 edit-emit-dev
@@ -1040,6 +1054,91 @@ commit_all r28 edit-pkg-ui-ws-item
 check_select r28 "folded source: workspace boundary stops ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
 pkg/ui/ws/item_tests.blood
 EOF
+put_file r28 pkg/ui/modws/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-modws-item
+check_select r28 "folded source: Blood source workspace.blood does not stop ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/modws/item_tests.blood
+pkg/ui/modws_tests.blood
+EOF
+put_file r28 pkg/ui/wsdot/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-wsdot-item
+check_select r28 "folded source: BOM + #! + VT/FF + .Workspace manifest stops ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/wsdot/item_tests.blood
+EOF
+put_file r28 pkg/ui/symws/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-symws-item
+check_select r28 "folded source: git symlink 120000 workspace.blood does not stop ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/symws/item_tests.blood
+pkg/ui/symws_tests.blood
+EOF
+
+# Direct unit checks for tools/workspace-manifest.sh: bounds (16 MiB exact accept vs +1 reject),
+# NUL bytes, strict RFC 3629 UTF-8 (including valid multibyte at EOF and invalid bytes after head),
+# streaming performance on 1 MiB single-line and 50k-line inputs, and has_symlink_parent_under.
+wm_rc=0
+(
+  . "$repo/tools/workspace-manifest.sh"
+  # 1. Exact 16_777_216 bytes accepted; 16_777_217 bytes rejected.
+  hdr='Workspace { members: [] }
+'
+  hdr_len=${#hdr}
+  exact_pad=$((16777216 - hdr_len))
+  if ! { printf '%s' "$hdr"; dd if=/dev/zero bs=65536 count=256 2>/dev/null | tr '\000' ' ' | head -c "$exact_pad"; } | is_workspace_manifest_stream; then
+    exit 10
+  fi
+  if { printf '%s' "$hdr"; dd if=/dev/zero bs=65536 count=257 2>/dev/null | tr '\000' ' ' | head -c "$((exact_pad + 1))"; } | is_workspace_manifest_stream; then
+    exit 11
+  fi
+  # 2. NUL bytes rejected (both mid-head and after head).
+  if printf 'Workspace\000junk\n{\n' | is_workspace_manifest_stream; then
+    exit 12
+  fi
+  if printf 'Workspace {\000' | is_workspace_manifest_stream; then
+    exit 13
+  fi
+  # 3. Valid multibyte UTF-8 at EOF accepted; invalid UTF-8 rejected.
+  if ! printf 'Workspace { members: [] }\n// \364\217\277\277\355\237\277' | is_workspace_manifest_stream; then
+    exit 14
+  fi
+  if printf '\377Workspace { members: [] }\n' | is_workspace_manifest_stream; then
+    exit 15
+  fi
+  if printf 'Workspace { members: [] }\n\364\220\200\200' | is_workspace_manifest_stream; then
+    exit 16
+  fi
+  if printf 'Workspace { members: [] }\n\370\210\200\200\200' | is_workspace_manifest_stream; then
+    exit 17
+  fi
+  if printf 'Workspace { members: [] }\n\355\240\200' | is_workspace_manifest_stream; then
+    exit 18
+  fi
+  # 4. Streaming linear-time checks: 1 MiB single line (Workspace & source) and 50k lines.
+  if ! { printf 'Workspace { members: ["'; dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\000' 'a'; printf '"] }\n'; } | is_workspace_manifest_stream; then
+    exit 19
+  fi
+  if { printf 'namespace repro; // '; dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\000' 'a'; printf '\n'; } | is_workspace_manifest_stream; then
+    exit 20
+  fi
+  if ! awk 'BEGIN { print "Workspace { members: ["; for (i = 0; i < 50000; i++) print "  \"pkg/m" i "\","; print "] }" }' | is_workspace_manifest_stream; then
+    exit 21
+  fi
+  # 5. has_symlink_parent_under fails closed on leading `/` and `..` segments as well as symlinks.
+  hsp_dir="$tmp/hsp_check"
+  mkdir -p "$hsp_dir/real/sub"
+  ln -s "$hsp_dir/real" "$hsp_dir/link"
+  if ! has_symlink_parent_under "$hsp_dir" "/abs/workspace.blood"; then exit 22; fi
+  if ! has_symlink_parent_under "$hsp_dir" "../outside/workspace.blood"; then exit 23; fi
+  if ! has_symlink_parent_under "$hsp_dir" "real/../outside/workspace.blood"; then exit 24; fi
+  if ! has_symlink_parent_under "$hsp_dir" "link/workspace.blood"; then exit 25; fi
+  if has_symlink_parent_under "$hsp_dir" "real/sub/workspace.blood"; then exit 26; fi
+) || wm_rc=$?
+if [ "$wm_rc" -eq 0 ]; then
+  pass=$((pass + 1))
+  printf 'ok   workspace-manifest.sh streaming bounds, NUL, strict UTF-8, and confinement guards\n'
+else
+  fail=$((fail + 1))
+  printf 'FAIL workspace-manifest.sh streaming/confinement guard (rc=%s)\n' "$wm_rc" >&2
+fi
 
 # 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.
 init_repo r29
@@ -1071,6 +1170,23 @@ compiler/drive/qv2/staged_tests.blood
 compiler/drive/run_tests.blood
 EOF
 
+# 30b. Prove entry authorization and query edits select the shared regression suite.
+init_repo r30b
+put_file r30b compiler/query/stage/entry_needs.blood 'fn entry() -> u32 { 1 }'
+put_file r30b compiler/drive/profile/query_prove.blood 'fn prove() -> u32 { 1 }'
+put_file r30b compiler/drive/session/prepare_readonly_tests.blood 'test "p" {}'
+commit_all r30b base
+put_file r30b compiler/query/stage/entry_needs.blood 'fn entry() -> u32 { 2 }'
+commit_all r30b edit-entry
+check_select r30b "entry_needs selects prepare_readonly_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/session/prepare_readonly_tests.blood
+EOF
+put_file r30b compiler/drive/profile/query_prove.blood 'fn prove() -> u32 { 2 }'
+commit_all r30b edit-prove
+check_select r30b "query_prove selects prepare_readonly_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/session/prepare_readonly_tests.blood
+EOF
+
 # 31. Editing only compiler/lint/rules/<rule>.blood still selects lint_tests.blood.
 init_repo r31
 put_file r31 compiler/lint/rules/arena_view.blood 'fn arena_view() -> u32 { 1 }'
@@ -1095,6 +1211,70 @@ put_file r32 compiler/drive/test_plan_k2.blood 'fn plan() -> u32 { 2 }'
 commit_all r32 edit
 check_select r32 "test_plan_k2.blood selects test_run/plan_tests.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/test_run/plan_tests.blood
+EOF
+
+# 32b. Editing only compiler/drive/test_run/exec/entry.blood selects concurrent_tests.blood and plan_tests.blood.
+init_repo r32b
+put_file r32b compiler/drive/test_run/exec/entry.blood 'fn entry() -> u32 { 1 }'
+put_file r32b compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32b compiler/drive/test_run/plan_tests.blood 'test "p" {}'
+commit_all r32b base
+put_file r32b compiler/drive/test_run/exec/entry.blood 'fn entry() -> u32 { 2 }'
+commit_all r32b edit
+check_select r32b "test_run/exec/entry.blood selects concurrent_tests.blood and plan_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+compiler/drive/test_run/plan_tests.blood
+EOF
+
+# 32c. Editing only compiler/drive/test_run/replay.blood selects qv2/staged_tests.blood and concurrent_tests.blood.
+init_repo r32c
+put_file r32c compiler/drive/test_run/replay.blood 'fn replay() -> u32 { 1 }'
+put_file r32c compiler/drive/qv2/staged_tests.blood 'test "s" {}'
+put_file r32c compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+commit_all r32c base
+put_file r32c compiler/drive/test_run/replay.blood 'fn replay() -> u32 { 2 }'
+commit_all r32c edit
+check_select r32c "test_run/replay.blood selects qv2/staged_tests.blood and concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/qv2/staged_tests.blood
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+
+# 32d. Editing only compiler/drive/test_run/exec/lock.blood selects concurrent_tests.blood and plan_tests.blood.
+init_repo r32d
+put_file r32d compiler/drive/test_run/exec/lock.blood 'fn lock() -> u32 { 1 }'
+put_file r32d compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32d compiler/drive/test_run/plan_tests.blood 'test "p" {}'
+commit_all r32d base
+put_file r32d compiler/drive/test_run/exec/lock.blood 'fn lock() -> u32 { 2 }'
+commit_all r32d edit
+check_select r32d "test_run/exec/lock.blood selects concurrent_tests.blood and plan_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+compiler/drive/test_run/plan_tests.blood
+EOF
+
+# 32e. Editing only compiler/drive/test_run/exec/{run,batch,core}.blood selects concurrent_tests.blood (and scalpel_tests.blood for core.blood).
+init_repo r32e
+put_file r32e compiler/drive/test_run/exec/run.blood 'fn run() -> u32 { 1 }'
+put_file r32e compiler/drive/test_run/exec/batch.blood 'fn batch() -> u32 { 1 }'
+put_file r32e compiler/drive/test_run/exec/core.blood 'fn core() -> u32 { 1 }'
+put_file r32e compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32e compiler/drive/scalpel_tests.blood 'test "s" {}'
+commit_all r32e base
+put_file r32e compiler/drive/test_run/exec/run.blood 'fn run() -> u32 { 2 }'
+commit_all r32e edit-run
+check_select r32e "test_run/exec/run.blood selects concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+put_file r32e compiler/drive/test_run/exec/batch.blood 'fn batch() -> u32 { 2 }'
+commit_all r32e edit-batch
+check_select r32e "test_run/exec/batch.blood selects concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+put_file r32e compiler/drive/test_run/exec/core.blood 'fn core() -> u32 { 2 }'
+commit_all r32e edit-core
+check_select r32e "test_run/exec/core.blood selects scalpel_tests.blood and concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/scalpel_tests.blood
+compiler/drive/test_run/concurrent_tests.blood
 EOF
 
 # 33. Editing only compiler/lint/rules/unused/needs.blood selects lint_tests.blood, rules_tests.blood and unused_needs_tests.blood.

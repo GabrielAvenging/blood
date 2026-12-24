@@ -32,7 +32,7 @@ pub fn pkg_manifest_hash(mut disk: Disk, root: str) -> blood.Hash needs { std.os
     let bytes: Vec<u8> = []
     bytes.push(1u8)
     let ws_path = join_root_rel(clean, "workspace.blood")
-    if pkg_has_file(mut disk, ws_path)? {
+    if pkg_has_root_manifest(mut disk, ws_path)? {
         bytes.push(1u8)
         pkg_put_text(mut disk, ws_path, mut bytes)?
     } else {
@@ -291,13 +291,68 @@ priv fn pkg_item_symbols(mut out: Vec<str>, mut exports: Vec<str>, tree: blood.S
 /// so a dependency's `.Test` batch never forces its consumer to approve test-only callbacks.
 /// Files without `pkg_has_foreign_marker` cannot declare any foreign symbol or callback and skip
 /// parsing and summary cache I/O; files carrying a marker that the parser refuses still fail closed.
-priv fn pkg_select_files(mut disk: Disk, f: PkgFound, clean: str, vouched: bool, purpose: LoadPurpose) -> Vec<ManifestFile> needs { std.os.Libc } fails { WorkspaceFault } {
+priv fn pkg_select_files(
+    mut disk: Disk,
+    f: PkgFound,
+    clean: str,
+    vouched: bool,
+    purpose: LoadPurpose,
+    walk_root: PkgWalkRoot,
+) -> Vec<ManifestFile> needs { std.os.Libc } fails { WorkspaceFault } {
     let files = try {
-        let walked = pkg_walk_in(mut disk, clean, pkg_src(f.dir, f.manifest.src), f.dir)?
+        let walked = pkg_walk_in(mut disk, clean, pkg_src(f.dir, f.manifest.src), f.dir, walk_root)?
         manifest_files([pkg_plan(f, pkg_spec_base(clean, vouched, f.dir), walked.view_of())], walked, purpose)?
     } catch { _ => fail WorkspaceFault.Malformed { path: clean.clone(), at: "ffi.symbols cannot be checked: the package's sources could not be listed" } }
     pkg_check_selected_paths(files)?
     files
+}
+
+/// Whether `pkg_symbols_gate_inner` collects `(ordinary, test)` `@export`/`@c_fn` names in
+/// the same walk as symbol validation (a package first gated for a non-native target collects
+/// exports lazily once on demand).
+@derive(Copy, Eq)
+priv enum GateExportCollect { Skip, Collect }
+
+/// Target bucket for `pkg_push_split_exports`.
+@derive(Copy, Eq)
+priv enum ExportFileKind { Ordinary, Test }
+
+/// Deduplicate `exports` in first-seen order into either `ordinary` or `tests`.
+priv fn pkg_push_split_exports(mut ordinary: Vec<str>, mut tests: Vec<str>, exports: [str], kind: ExportFileKind) {
+    for sym in exports {
+        match kind {
+            .Test => if !tests.contains(sym) { tests.push(sym.clone()) }
+            .Ordinary => if !ordinary.contains(sym) { ordinary.push(sym.clone()) }
+        }
+    }
+}
+
+/// Collect `(ordinary_exports, test_exports)` declared by `found[index]` under `purpose`,
+/// deduplicated in first-seen order using `pkg_has_foreign_marker` and `pkg_cached_symbol_split`.
+priv fn pkg_collect_exports_split(
+    mut disk: Disk,
+    found: Vec<PkgFound>,
+    clean: str,
+    index: u64,
+    vouched: bool,
+    cache: Option<(str, blood.Hash)>,
+    purpose: LoadPurpose,
+    walk_root: PkgWalkRoot,
+) -> (Vec<str>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault } {
+    let f = found[index]
+    let files = pkg_select_files(mut disk, f, clean, vouched, purpose, walk_root)?
+    let ordinary: Vec<str> = []
+    let tests: Vec<str> = []
+    for mf in files {
+        if !(pkg_home_of(found, mf.path) is .Some(home) && home == index) { continue }
+        let full = join_root_rel(clean, mf.path)
+        let text = pkg_file_text(mut disk, full)?
+        if !pkg_has_foreign_marker(text) { continue }
+        let (_, exports) = pkg_cached_symbol_split(mut disk, cache, text, mf.path)?
+        let kind: ExportFileKind = if mf.is_test { .Test } else { .Ordinary }
+        pkg_push_split_exports(mut ordinary, mut tests, exports.view_of(), kind)
+    }
+    (ordinary, tests)
 }
 
 /// Collect every `@export` and `@c_fn` callback symbol declared by `manifest` under `tree_dir`
@@ -313,50 +368,53 @@ pub fn pkg_ordinary_exports(
 ) -> Vec<str> needs { std.os.Libc } fails { WorkspaceFault } {
     let clean = pkg_clean(tree_dir)
     let rewritten = manifest.clone()
-    if subpath != "" {
-        pkg_rewrite_locked_manifest(mut rewritten, ".", subpath)
-    }
-    let f = PkgFound { dir: ".", manifest: rewritten }
-    let files = pkg_select_files(mut disk, f, clean, true, LoadPurpose.Ordinary)?
-    let found: Vec<PkgFound> = [f]
-    let out: Vec<str> = []
-    for mf in files {
-        if !(pkg_home_of(found, mf.path) is Option.Some(home) && home == 0u64) { continue }
-        let full = join_root_rel(clean, mf.path)
-        let text = pkg_file_text(mut disk, full)?
-        if !pkg_has_foreign_marker(text) { continue }
-        let (_, exports) = pkg_cached_symbol_split(mut disk, cache, text, mf.path)?
-        for sym in exports {
-            if !out.contains(sym) { out.push(sym.clone()) }
-        }
-    }
-    out
+    pkg_rewrite_locked_manifest(mut rewritten, ".", subpath)
+    let found: Vec<PkgFound> = [PkgFound { dir: ".", manifest: rewritten }]
+    let (ordinary, _) = pkg_collect_exports_split(mut disk, found, clean, 0, true, cache, .Ordinary, .ExternalTree)?
+    ordinary
 }
 
-priv fn pkg_symbols_gate(mut disk: Disk, found: Vec<PkgFound>, clean: str, index: u64, vouched: bool, trust: blood.PackageTrust, cache: Option<(str, blood.Hash)>, callbacks: Option<Vec<str>>) needs { std.os.Libc } fails { WorkspaceFault } {
-    let purpose: LoadPurpose = if pkg_external_dir(found[index].dir) { LoadPurpose.Ordinary } else { LoadPurpose.Test }
+priv fn pkg_symbols_gate(mut disk: Disk, found: Vec<PkgFound>, clean: str, index: u64, vouched: bool, trust: blood.PackageTrust, cache: Option<(str, blood.Hash)>, callbacks: Option<Vec<str>>, collect: GateExportCollect = .Skip) -> (Vec<str>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault } {
+    let purpose: LoadPurpose = if pkg_external_dir(found[index].dir) { .Ordinary } else { .Test }
     try {
-        pkg_symbols_gate_inner(mut disk, found, clean, index, vouched, trust, cache, callbacks, false, purpose)?
+        pkg_symbols_gate_inner(mut disk, found, clean, index, vouched, trust, cache, callbacks, false, purpose, .Checkout, collect)?
     } catch {
         PkgAuthFault { path, at, .. } => fail WorkspaceFault.Malformed { path, at }
         err => fail err
     }
 }
 
-priv fn pkg_symbols_gate_inner(mut disk: Disk, found: Vec<PkgFound>, clean: str, index: u64, vouched: bool, trust: blood.PackageTrust, cache: Option<(str, blood.Hash)>, callbacks: Option<Vec<str>>, test_only: bool, purpose: LoadPurpose) needs { std.os.Libc } fails { WorkspaceFault, PkgAuthFault } {
+priv fn pkg_symbols_gate_inner(
+    mut disk: Disk,
+    found: Vec<PkgFound>,
+    clean: str,
+    index: u64,
+    vouched: bool,
+    trust: blood.PackageTrust,
+    cache: Option<(str, blood.Hash)>,
+    callbacks: Option<Vec<str>>,
+    test_only: bool,
+    purpose: LoadPurpose,
+    walk_root: PkgWalkRoot,
+    collect: GateExportCollect = .Skip,
+) -> (Vec<str>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault, PkgAuthFault } {
     let f = found[index]
-    if blood.is_platform(trust) && f.manifest.ffi is Option.None { return }
-    let files = pkg_select_files(mut disk, f, clean, vouched, purpose)?
+    if blood.is_platform(trust) && f.manifest.ffi is .None { return ([], []) }
+    let want_exports = collect is .Collect && f.manifest.ffi is .Some(_)
+    let files = pkg_select_files(mut disk, f, clean, vouched, purpose, walk_root)?
+    let ordinary_exports: Vec<str> = []
+    let test_exports: Vec<str> = []
     for mf in files {
-        if !(pkg_home_of(found, mf.path) is Option.Some(home) && home == index) { continue }
+        if !(pkg_home_of(found, mf.path) is .Some(home) && home == index) { continue }
         let full = join_root_rel(clean, mf.path)
         let text = pkg_file_text(mut disk, full)?
         if !pkg_has_foreign_marker(text) { continue }
-        let (names, exports): (Vec<str>, Vec<str>) = match callbacks {
-            Option.Some { .. } => pkg_cached_symbol_split(mut disk, cache, text, mf.path)?
-            Option.None => (pkg_cached_symbols(mut disk, cache, text, mf.path)?, Vec.new<str>())
+        let (names, exports): (Vec<str>, Vec<str>) = if callbacks is .Some(_) || want_exports {
+            pkg_cached_symbol_split(mut disk, cache, text, mf.path)?
+        } else {
+            (pkg_cached_symbols(mut disk, cache, text, mf.path)?, Vec.new<str>())
         }
-        if callbacks is Option.Some(approved) {
+        if callbacks is .Some(approved) {
             let missing_raw: Vec<str> = []
             for name in exports {
                 if !approved.contains(name) { missing_raw.push(name.clone()) }
@@ -371,9 +429,9 @@ priv fn pkg_symbols_gate_inner(mut disk: Disk, found: Vec<PkgFound>, clean: str,
             }
         }
         for name in names {
-            let admitted: bool = f.manifest.ffi is Option.Some(ffi) && pkg_symbol_admitted(ffi.symbols, name)
+            let admitted: bool = f.manifest.ffi is .Some(ffi) && pkg_symbol_admitted(ffi.symbols, name)
             if !admitted {
-                let at: str = if f.manifest.ffi is Option.Some { .. } {
+                let at: str = if f.manifest.ffi is .Some(_) {
                     "ffi.symbols does not admit C symbol $name (named in ${mf.path})"
                 } else {
                     "a package that names C symbol $name (named in ${mf.path}) must declare the `ffi` it writes: `ffi: Ffi { symbols: [\"$name\"] }`"
@@ -381,7 +439,12 @@ priv fn pkg_symbols_gate_inner(mut disk: Disk, found: Vec<PkgFound>, clean: str,
                 fail WorkspaceFault.Malformed { path: pkg_manifest_name(f.dir), at }
             }
         }
+        if want_exports {
+            let kind: ExportFileKind = if mf.is_test { .Test } else { .Ordinary }
+            pkg_push_split_exports(mut ordinary_exports, mut test_exports, exports.view_of(), kind)
+        }
     }
+    (ordinary_exports, test_exports)
 }
 
 /// Memoized native-link resolver for one checkout root: loads workspace manifests, lock validation,
@@ -399,6 +462,7 @@ pub struct PkgNativeResolver {
     priv root_test_deps: Option<Vec<DepSpec>> = Option.None
     priv cache: Option<(str, blood.Hash)> = Option.None
     priv gated: Set<u64> = Set.new<u64>()
+    priv pkg_exports: Map<u64, (Vec<str>, Vec<str>)> = Map.new<u64, (Vec<str>, Vec<str>)>()
     priv by_home: Map<(u64, str, bool), LinkSpec> = Map.new<(u64, str, bool), LinkSpec>()
 }
 
@@ -453,33 +517,74 @@ pub fn PkgNativeResolver.resolve(mut r: PkgNativeResolver, mut disk: Disk, entry
         // A memoized link is reusable only while its current native paths still pass validation.
         for k in pkg_ffi_reachable_order(r.found, [home], r.grants, takes_tests) {
             let f = r.found[k]
-            if f.manifest.ffi is Option.Some(ffi) {
+            if f.manifest.ffi is .Some(ffi) {
                 pkg_link_validate_spec(mut disk, ffi.common, r.clean, f.dir)?
-                if os is compiler.TargetOsKind.Linux { pkg_link_validate_spec(mut disk, ffi.linux, r.clean, f.dir)? }
-                else if os is compiler.TargetOsKind.MacOs { pkg_link_validate_spec(mut disk, ffi.macos, r.clean, f.dir)? }
-                else if os is compiler.TargetOsKind.Windows { pkg_link_validate_spec(mut disk, ffi.windows, r.clean, f.dir)? }
+                if pkg_ffi_os_link(ffi, os) is .Some(os_link) {
+                    pkg_link_validate_spec(mut disk, os_link, r.clean, f.dir)?
+                }
             }
         }
         return cached
     }
     let out = LinkSpec {}
-    for k in pkg_ffi_reachable_order(r.found, [home], r.grants, takes_tests) {
+    let reached = pkg_ffi_reachable_order(r.found, [home], r.grants, takes_tests)
+    let has_native = pkg_reached_has_native_code(r.found, reached.view_of(), os)
+    let collect_mode: GateExportCollect = if has_native { .Collect } else { .Skip }
+    for k in reached {
         let f = r.found[k]
         if !r.gated.contains(k) {
             let trust = pkg_vouched_trust(pkg_src(f.dir, f.manifest.src), f.manifest.trust, r.vouched)
-            pkg_symbols_gate(mut disk, r.found, r.clean, k, r.vouched, trust, r.cache, Option.None)?
+            let exports = pkg_symbols_gate(mut disk, r.found, r.clean, k, r.vouched, trust, r.cache, .None, collect_mode)?
             let _ = r.gated.insert(k)
+            if has_native && f.manifest.ffi is .Some(_) {
+                r.pkg_exports.insert(k, move exports)
+            }
+        } else if has_native && f.manifest.ffi is .Some(_) && !r.pkg_exports.contains(k) {
+            let purpose: LoadPurpose = if pkg_external_dir(f.dir) { .Ordinary } else { .Test }
+            let exports = pkg_collect_exports_split(mut disk, r.found, r.clean, k, r.vouched, r.cache, purpose, .Checkout)?
+            r.pkg_exports.insert(k, move exports)
         }
-        if f.manifest.ffi is Option.Some(ffi) {
+        if f.manifest.ffi is .Some(ffi) {
             out.ffi_packages.push(f.manifest.name.clone())
             pkg_link_add(mut disk, mut out, ffi.common, r.clean, f.dir, f.manifest.name)?
-            if os is compiler.TargetOsKind.Linux { pkg_link_add(mut disk, mut out, ffi.linux, r.clean, f.dir, f.manifest.name)? }
-            else if os is compiler.TargetOsKind.MacOs { pkg_link_add(mut disk, mut out, ffi.macos, r.clean, f.dir, f.manifest.name)? }
-            else if os is compiler.TargetOsKind.Windows { pkg_link_add(mut disk, mut out, ffi.windows, r.clean, f.dir, f.manifest.name)? }
+            if pkg_ffi_os_link(ffi, os) is .Some(os_link) {
+                pkg_link_add(mut disk, mut out, os_link, r.clean, f.dir, f.manifest.name)?
+            }
         }
+    }
+    if has_native {
+        let cb_raw: Vec<str> = []
+        for k in reached {
+            let .Some(exp_pair) = r.pkg_exports.get_view(k) else { continue }
+            for sym in exp_pair.0.view_of() { cb_raw.push(sym.clone()) }
+            if takes_tests && !pkg_external_dir(r.found[k].dir) {
+                for sym in exp_pair.1.view_of() { cb_raw.push(sym.clone()) }
+            }
+        }
+        out.native_callbacks = lock_names_sorted(cb_raw)
     }
     r.by_home.insert(move key, out.clone())
     out
+}
+
+/// Target-OS `LinkSpec` section of `ffi`, or `.None` for targets using `common` alone.
+priv fn pkg_ffi_os_link(ffi: FfiSpec, os: compiler.TargetOsKind) -> Option<LinkSpec> {
+    match os {
+        .Linux => .Some(ffi.linux.clone())
+        .MacOs => .Some(ffi.macos.clone())
+        .Windows => .Some(ffi.windows.clone())
+        _ => .None
+    }
+}
+
+/// Pure in-memory check for whether any FFI-reached package links native code on `os`.
+priv fn pkg_reached_has_native_code(found: Vec<PkgFound>, reached: [u64], os: compiler.TargetOsKind) -> bool {
+    for k in reached {
+        let .Some(ffi) = found[k].manifest.ffi else { continue }
+        if ffi.common.has_native_code() { return true }
+        if pkg_ffi_os_link(ffi, os) is .Some(os_link) && os_link.has_native_code() { return true }
+    }
+    false
 }
 
 /// The native link an ordinary program (`takes_tests = false`) whose entry is bound from

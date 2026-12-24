@@ -169,6 +169,78 @@ priv fn pkg_git_export_workspace_manifests_staged(
     pkg_git_extract_manifest_blobs(mirror_abs, wt, member_entries)?
 }
 
+priv fn pkg_git_validate_export_args(mirror: str, commit: str, dest: str) fails { PkgFault } {
+    if mirror == "" { fail PkgFault { why: "Git mirror path is empty" } }
+    if dest == "" { fail PkgFault { why: "export destination path is empty" } }
+    if !pkg_git_is_commit_sha(commit) { fail PkgFault { why: "invalid Git commit SHA (expected 40 lowercase hex chars): $commit" } }
+}
+
+priv fn pkg_git_resolve_export_mirror(mirror: str) -> (str, str) needs { std.sys.Fs } fails { PkgFault } {
+    let mirror_clean = blood.drive_core.trim_trailing_seps(mirror)
+    if !pkg_git_mirror_ready(mirror_clean)? { fail PkgFault { why: "Git mirror is missing: $mirror_clean" } }
+    let mirror_abs = try { std.sys.Fs.resolve(mirror_clean)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot resolve Git mirror $path: $kind" }
+    }
+    (mirror_clean, mirror_abs)
+}
+
+/// Recheck `mirror_clean` against `mirror_abs` with the export lock held when available,
+/// and verify `commit` is present locally.
+priv fn pkg_git_verify_export_mirror(mirror_clean: str, mirror_abs: str, commit: str) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    pkg_git_export_recheck_mirror(mirror_clean, mirror_abs)?
+    if pkg_git_local_commit(mirror_abs, commit) is .None { fail PkgFault { why: "Git commit $commit is not present in mirror" } }
+}
+
+priv fn pkg_git_prepare_export_parent(dest: str) -> (str, str) needs { std.sys.Fs } fails { PkgFault } {
+    let dest_clean = blood.drive_core.trim_trailing_seps(dest)
+    let raw_parent = blood.drive_core.path_parent_dir(dest_clean)
+    let parent_dir = if raw_parent == "" { "." } else { raw_parent }
+    try { std.sys.Fs.make_dir_all(parent_dir)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create destination parent $path: $kind" }
+    }
+    (dest_clean, parent_dir)
+}
+
+priv struct PkgGitStageDir { priv raw: str, priv root: str, priv work_tree: str }
+
+/// Create a staging directory under `parent_dir`, resolve it, and create its `tree` work dir
+/// (removing the raw temp dir if a later step fails). Callers must remove the returned raw dir
+/// via `pkg_git_remove_tree`.
+priv fn pkg_git_create_staging_dir(parent_dir: str, prefix: str, label: str) -> PkgGitStageDir needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    let raw = try { std.os.temp_dir(parent_dir, prefix)? } catch {
+        std.os.Errno { code } => fail PkgFault { why: "cannot create $label staging directory: errno $code" }
+    }
+    errdefer pkg_git_remove_tree(raw)
+    let root = try { std.sys.Fs.resolve(raw)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot resolve $label staging directory $path: $kind" }
+    }
+    let work_tree = "$root/tree"
+    try { std.sys.Fs.create_dir_mode(work_tree, 448)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create $label work tree $path: $kind" }
+    }
+    PkgGitStageDir { raw, root, work_tree }
+}
+
+@derive(Copy, Eq)
+priv enum PkgGitPublishTarget { IntoExisting, AtomicRename }
+
+priv fn pkg_git_publish_staged(stage: PkgGitStageDir, dest_clean: str, target: PkgGitPublishTarget, what: str) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    try {
+        match target {
+            .IntoExisting => pkg_copy_tree(stage.work_tree, dest_clean)?
+            .AtomicRename => {
+                let pub_dir = "${stage.root}/pub"
+                std.sys.Fs.create_dir_mode(pub_dir, 493)?
+                pkg_copy_tree(stage.work_tree, pub_dir)?
+                std.sys.Fs.rename(pub_dir, dest_clean)?
+            }
+        }
+    } catch {
+        PkgFault { why } => fail PkgFault { why }
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot publish $what $path: $kind" }
+    }
+}
+
 /// Export `commit` (and optional confined `subpath`) from bare mirror `mirror` into `dest` using a
 /// throwaway `GIT_INDEX_FILE` and `read-tree` + `checkout-index` (never mutating the mirror's
 /// index, worktree, or hooks, and never requiring an external `tar` binary). Refuses symlinks,
@@ -182,11 +254,7 @@ priv fn pkg_git_export_workspace_manifests_staged(
 /// batch-fetched (using `https` for HTTPS mirrors, or `file` for local mirrors when `local` is
 /// `PkgGitLocal.Allow` or `BLOOD_PKG_ALLOW_LOCAL=1`).
 priv fn pkg_git_export_tree_with(mirror: str, commit: str, subpath: str, dest: str, offline: bool, local: PkgGitLocal) needs { std.os.Libc } fails { PkgFault } {
-    if mirror == "" { fail PkgFault { why: "Git mirror path is empty" } }
-    if dest == "" { fail PkgFault { why: "export destination path is empty" } }
-    if !pkg_git_is_commit_sha(commit) {
-        fail PkgFault { why: "invalid Git commit SHA (expected 40 lowercase hex chars): $commit" }
-    }
+    pkg_git_validate_export_args(mirror, commit, dest)?
     if !pkg_git_subpath_ok(subpath) {
         if pkg_git_has_dot_git_segment(subpath) {
             fail PkgFault { why: "refusing .git segment in Git export subpath: $subpath" }
@@ -194,19 +262,10 @@ priv fn pkg_git_export_tree_with(mirror: str, commit: str, subpath: str, dest: s
         fail PkgFault { why: "unsafe Git export subpath: $subpath" }
     }
     provide { std.sys.SystemFs } {
-        let mirror_clean = blood.drive_core.trim_trailing_seps(mirror)
-        if !pkg_git_mirror_ready(mirror_clean)? {
-            fail PkgFault { why: "Git mirror is missing: $mirror_clean" }
-        }
-        let mirror_abs = try { std.sys.Fs.resolve(mirror_clean)? } catch {
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot resolve Git mirror $path: $kind" }
-        }
+        let (mirror_clean, mirror_abs) = pkg_git_resolve_export_mirror(mirror)?
         let lock_fd = pkg_git_export_lock_acquire(mirror_abs, offline)?
         defer pkg_git_lock_release_opt(move lock_fd)
-        pkg_git_export_recheck_mirror(mirror_clean, mirror_abs)?
-        if pkg_git_local_commit(mirror_abs, commit) is .None {
-            fail PkgFault { why: "Git commit $commit is not present in mirror" }
-        }
+        pkg_git_verify_export_mirror(mirror_clean, mirror_abs, commit)?
         let tree_spec = if subpath == "" { "${commit}^{tree}" } else { "$commit:$subpath" }
         if subpath != "" {
             let kind = try {
@@ -220,12 +279,7 @@ priv fn pkg_git_export_tree_with(mirror: str, commit: str, subpath: str, dest: s
         }
         let listing = pkg_cache_git_raw(["--git-dir", mirror_abs.clone(), "ls-tree", "-r", "-z", "--full-name", "--end-of-options", tree_spec.clone()], PkgGitProto.None, .None)?
         pkg_git_validate_tree_entries(listing)?
-        let dest_clean = blood.drive_core.trim_trailing_seps(dest)
-        let raw_parent = blood.drive_core.path_parent_dir(dest_clean)
-        let parent_dir = if raw_parent == "" { "." } else { raw_parent }
-        try { std.sys.Fs.make_dir_all(parent_dir)? } catch {
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create destination parent $path: $kind" }
-        }
+        let (dest_clean, parent_dir) = pkg_git_prepare_export_parent(dest)?
         let existed = if pkg_git_lstat_opt(dest_clean, "export destination")? is .Some(dst_st) {
             pkg_git_check_dir_not_symlink(dst_st, dest_clean, "export destination")?
             let items = try { std.sys.Fs.list(dest_clean)? } catch {
@@ -238,33 +292,10 @@ priv fn pkg_git_export_tree_with(mirror: str, commit: str, subpath: str, dest: s
         } else {
             false
         }
-        let tmp_raw = try { std.os.temp_dir(parent_dir, "git-export")? } catch {
-            std.os.Errno { code } => fail PkgFault { why: "cannot create export staging directory: errno $code" }
-        }
-        defer pkg_git_remove_tree(tmp_raw)
-        let tmp = try { std.sys.Fs.resolve(tmp_raw)? } catch {
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot resolve export staging directory $path: $kind" }
-        }
-        let wt = "$tmp/tree"
-        let idx = "$tmp/index"
-        try { std.sys.Fs.create_dir_mode(wt, 448u32)? } catch {
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create export work tree $path: $kind" }
-        }
-        let proto = pkg_git_export_proto(mirror_abs, offline, local)?
-        pkg_git_checkout_into_staged(mirror_abs, tree_spec, wt, idx, proto)?
-        try {
-            if existed {
-                pkg_copy_tree(wt, dest_clean)?
-            } else {
-                let pub_dir = "$tmp/pub"
-                std.sys.Fs.create_dir_mode(pub_dir, 493u32)?
-                pkg_copy_tree(wt, pub_dir)?
-                std.sys.Fs.rename(pub_dir, dest_clean)?
-            }
-        } catch {
-            PkgFault { why } => fail PkgFault { why }
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot publish exported tree $path: $kind" }
-        }
+        let stage = pkg_git_create_staging_dir(parent_dir, "git-export", "export")?
+        defer pkg_git_remove_tree(stage.raw)
+        pkg_git_checkout_into_staged(mirror_abs, tree_spec, stage.work_tree, "${stage.root}/index", pkg_git_export_proto(mirror_abs, offline, local)?)?
+        pkg_git_publish_staged(stage, dest_clean, if existed { .IntoExisting } else { .AtomicRename }, "exported tree")?
     }
 }
 
@@ -279,25 +310,12 @@ priv fn pkg_git_export_tree(mirror: str, commit: str, subpath: str, dest: str) n
 /// blobs when the commit has no root `workspace.blood`. On blobless partial clones, prefetches
 /// root manifests first (1-2 blobs) and then all listed member manifests in one batched fetch.
 priv fn pkg_git_export_workspace_manifests(mirror: str, commit: str, dest: str, offline: bool, local: PkgGitLocal) -> bool needs { std.os.Libc } fails { PkgFault } {
-    if mirror == "" { fail PkgFault { why: "Git mirror path is empty" } }
-    if dest == "" { fail PkgFault { why: "export destination path is empty" } }
-    if !pkg_git_is_commit_sha(commit) {
-        fail PkgFault { why: "invalid Git commit SHA (expected 40 lowercase hex chars): $commit" }
-    }
+    pkg_git_validate_export_args(mirror, commit, dest)?
     provide { std.sys.SystemFs } {
-        let mirror_clean = blood.drive_core.trim_trailing_seps(mirror)
-        if !pkg_git_mirror_ready(mirror_clean)? {
-            fail PkgFault { why: "Git mirror is missing: $mirror_clean" }
-        }
-        let mirror_abs = try { std.sys.Fs.resolve(mirror_clean)? } catch {
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot resolve Git mirror $path: $kind" }
-        }
+        let (mirror_clean, mirror_abs) = pkg_git_resolve_export_mirror(mirror)?
         let lock_fd = pkg_git_export_lock_acquire(mirror_abs, offline)?
         defer pkg_git_lock_release_opt(move lock_fd)
-        pkg_git_export_recheck_mirror(mirror_clean, mirror_abs)?
-        if pkg_git_local_commit(mirror_abs, commit) is .None {
-            fail PkgFault { why: "Git commit $commit is not present in mirror" }
-        }
+        pkg_git_verify_export_mirror(mirror_clean, mirror_abs, commit)?
         let tree_spec = "${commit}^{tree}"
         let probe = pkg_cache_git_raw(["--git-dir", mirror_abs.clone(), "ls-tree", "-z", "--end-of-options", tree_spec.clone(), "--", "workspace.blood", "package.blood"], PkgGitProto.None, .None)?
         if probe == "" { return false }
@@ -305,34 +323,11 @@ priv fn pkg_git_export_workspace_manifests(mirror: str, commit: str, dest: str, 
         let seen_dirs = Set.new<str>()
         let (root_entries, has_ws) = pkg_git_collect_root_manifest_entries(probe, mut seen_files, mut seen_dirs)?
         if !has_ws { return false }
-        let dest_clean = blood.drive_core.trim_trailing_seps(dest)
-        let raw_parent = blood.drive_core.path_parent_dir(dest_clean)
-        let parent_dir = if raw_parent == "" { "." } else { raw_parent }
-        try { std.sys.Fs.make_dir_all(parent_dir)? } catch {
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create destination parent $path: $kind" }
-        }
-        let tmp_raw = try { std.os.temp_dir(parent_dir, "git-ws")? } catch {
-            std.os.Errno { code } => fail PkgFault { why: "cannot create workspace manifest staging directory: errno $code" }
-        }
-        defer pkg_git_remove_tree(tmp_raw)
-        let tmp = try { std.sys.Fs.resolve(tmp_raw)? } catch {
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot resolve workspace manifest staging directory $path: $kind" }
-        }
-        let wt = "$tmp/tree"
-        try { std.sys.Fs.create_dir_mode(wt, 448u32)? } catch {
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create workspace manifest work tree $path: $kind" }
-        }
-        let proto = pkg_git_export_proto(mirror_abs, offline, local)?
-        pkg_git_export_workspace_manifests_staged(mirror_abs, tree_spec, wt, proto, move root_entries, mut seen_files, mut seen_dirs)?
-        try {
-            let pub_dir = "$tmp/pub"
-            std.sys.Fs.create_dir_mode(pub_dir, 493u32)?
-            pkg_copy_tree(wt, pub_dir)?
-            std.sys.Fs.rename(pub_dir, dest_clean)?
-        } catch {
-            PkgFault { why } => fail PkgFault { why }
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot publish workspace manifests $path: $kind" }
-        }
+        let (dest_clean, parent_dir) = pkg_git_prepare_export_parent(dest)?
+        let stage = pkg_git_create_staging_dir(parent_dir, "git-ws", "workspace manifest")?
+        defer pkg_git_remove_tree(stage.raw)
+        pkg_git_export_workspace_manifests_staged(mirror_abs, tree_spec, stage.work_tree, pkg_git_export_proto(mirror_abs, offline, local)?, move root_entries, mut seen_files, mut seen_dirs)?
+        pkg_git_publish_staged(stage, dest_clean, .AtomicRename, "workspace manifests")?
         true
     }
 }

@@ -4,7 +4,7 @@
 namespace blood.eval;
 
 pub const FIBER_SEED: u64 = 0x9e3779b97f4a7c15u64
-/// Concurrent live fibers one run may hold (`Done` slots are recycled via `Fibers.free` with generation tags).
+/// Concurrent live fibers one run may hold (`Done` slots are recycled via the internal free min-heap with generation tags).
 pub const FIBERS_MAX: u64 = 65536
 priv const FIBER_SLOT_MASK: u64 = 0xFF_FFFFu64
 priv const FIBER_GEN_SHIFT: u64 = 24u64
@@ -43,7 +43,9 @@ pub struct VmCStrOps {
     str_reserve: Option<u32> = Option<u32>.None,
 }
 
-pub struct Fibers { ops: Vec<Option<FiberOp>> = [], all: Vec<VmFiber> = [], gens: Vec<u32> = [], free: Vec<u32> = [], cap: u64 = FIBERS_MAX, cur: u32 = 0, rng: u64 = FIBER_SEED, now_ns: u64 = 0, pick: Option<u32> = Option<u32>.None, uint_span: Option<u32> = Option<u32>.None, int_span: Option<u32> = Option<u32>.None, pick_any: Option<u32> = Option<u32>.None, reject: Option<u32> = Option<u32>.None, mark: Option<u32> = Option<u32>.None, cstr_ops: VmCStrOps = VmCStrOps {}, harness_tape: Option<CellId> = Option<CellId>.None, harness_rng: Option<CellId> = Option<CellId>.None, alloc_floor: u64 = 0, step_floor: u64 = 0, copy_floor: u64 = 0 }
+/// Fiber scheduler state. `free` is a private `std.BinaryHeap` min-heap of recycled `Done` worker
+/// slot indices `> 0`; uniqueness is enforced by `fiber_finish` rejecting already-`Done` slots.
+pub struct Fibers { ops: Vec<Option<FiberOp>> = [], all: Vec<VmFiber> = [], gens: Vec<u32> = [], priv free: std.BinaryHeap<std.Reverse<u32>> = std.BinaryHeap.new(), cap: u64 = FIBERS_MAX, cur: u32 = 0, rng: u64 = FIBER_SEED, now_ns: u64 = 0, pick: Option<u32> = Option<u32>.None, uint_span: Option<u32> = Option<u32>.None, int_span: Option<u32> = Option<u32>.None, pick_any: Option<u32> = Option<u32>.None, reject: Option<u32> = Option<u32>.None, mark: Option<u32> = Option<u32>.None, cstr_ops: VmCStrOps = VmCStrOps {}, harness_tape: Option<CellId> = Option<CellId>.None, harness_rng: Option<CellId> = Option<CellId>.None, alloc_floor: u64 = 0, step_floor: u64 = 0, copy_floor: u64 = 0 }
 
 priv fn fiber_op_name(op: FiberOp) -> str {
     match op { FiberOp.Spawn => "spawn", FiberOp.Join => "join", FiberOp.Yield => "yield", FiberOp.Sleep => "sleep", FiberOp.Now => "now", FiberOp.Seed => "seed", FiberOp.ParkTimeout => "park_timeout" }
@@ -61,7 +63,7 @@ priv const FIBER_SYMS: [compiler.SymbolHash; 7] = [fiber_sym(FiberOp.Spawn), fib
 enum TapeWire {
     Draws, Spans, At, Depth, Rejected, Rng, Mode, Bad,
     ZerosOnly, BiasEdges, Tracing,
-    State, Width,
+    State, Width, LenSlot, Start, End,
     Explore, ShrinkCandidate, StrictReplay, Absent, Present
 }
 
@@ -71,7 +73,7 @@ fn tape_wire_is(name: str, member: TapeWire) -> bool {
         .Draws => "draws", .Spans => "spans", .At => "at", .Depth => "depth",
         .Rejected => "rejected", .Rng => "rng", .Mode => "mode", .Bad => "bad",
         .ZerosOnly => "zeros_only", .BiasEdges => "bias_edges", .Tracing => "tracing",
-        .State => "state", .Width => "width",
+        .State => "state", .Width => "width", .LenSlot => "len_slot", .Start => "start", .End => "end",
         .Explore => "Explore", .ShrinkCandidate => "ShrinkCandidate", .StrictReplay => "StrictReplay",
         .Absent => "None", .Present => "Some"
     }
@@ -405,7 +407,22 @@ priv fn tape_wire_is_core_field(name: str) -> bool {
         || tape_wire_is(name, .Mode) || tape_wire_is(name, .Bad)
 }
 
-priv fn tape_wire_struct_ok(m: compiler.BirModule, ty: u32, req: Vec<TapeWire>) -> bool {
+priv fn tape_buf_elem_ty(m: compiler.BirModule, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        .Buf { elem } => .Some(elem),
+        .Struct { def } => {
+            let .Some(sk) = compiler.struct_at(m, def) else { return .None }
+            let s = m.structs[sk.to_u64()]
+            if s.linear || !(s.repr is .Default) || s.align != 0 || s.fields.len() != 1 { return .None }
+            let fty = s.fields[0].ty.to_u64()
+            if fty < m.types.len() && m.types[fty] is .Buf { elem } { .Some(elem) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn tape_wire_struct_ok(m: compiler.BirModule, ty: u32, req: Vec<TapeWire>, mut budget: TapeDefaultBudget) -> bool {
     if ty.to_u64() >= m.types.len() { return false }
     let compiler.BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return false }
     let .Some(sk) = compiler.struct_at(m, def) else { return false }
@@ -417,7 +434,7 @@ priv fn tape_wire_struct_ok(m: compiler.BirModule, ty: u32, req: Vec<TapeWire>) 
     }
     for f in s.fields {
         let is_req = for r in req { if tape_wire_is(f.name, r) { break true } } else { false }
-        if !is_req && !tape_can_default(m, f.ty, 0u64) { return false }
+        if !is_req && !tape_can_default(m, f.ty, 0, mut budget) { return false }
     }
     true
 }
@@ -426,14 +443,24 @@ priv fn tape_wire_struct_ok(m: compiler.BirModule, ty: u32, req: Vec<TapeWire>) 
 /// enum variant uniquely with expected arity, and that any extra bookkeeping field can be safely
 /// default-initialized without positional fallbacks or placeholder `Val.Unit` values.
 priv fn tape_wire_fields_ok(m: compiler.BirModule, fs: Vec<compiler.BirField>) -> bool {
-    if tape_struct_field(fs, .Draws) is .None || tape_struct_field(fs, .Spans) is .None
-        || tape_struct_field(fs, .At) is .None || tape_struct_field(fs, .Depth) is .None
-        || tape_struct_field(fs, .Rejected) is .None { return false }
+    let budget = TapeDefaultBudget {}
+    let .Some(draws_i) = tape_struct_field(fs, .Draws) else { return false }
+    let .Some(dt) = tape_buf_elem_ty(m, fs[draws_i].ty) else { return false }
+    if !tape_ty_is_u64(m, dt) { return false }
+    let .Some(spans_i) = tape_struct_field(fs, .Spans) else { return false }
+    let .Some(st) = tape_buf_elem_ty(m, fs[spans_i].ty) else { return false }
+    if !tape_wire_struct_ok(m, st, [.LenSlot, .Start, .End], mut budget) { return false }
+    let .Some(at_i) = tape_struct_field(fs, .At) else { return false }
+    if !tape_ty_is_u64(m, fs[at_i].ty) { return false }
+    let .Some(depth_i) = tape_struct_field(fs, .Depth) else { return false }
+    if !tape_ty_is_u64(m, fs[depth_i].ty) { return false }
+    let .Some(rej_i) = tape_struct_field(fs, .Rejected) else { return false }
+    if !tape_ty_is_bool(m, fs[rej_i].ty) { return false }
     let .Some(rng_i) = tape_struct_field(fs, .Rng) else { return false }
     let .Some(mode_i) = tape_struct_field(fs, .Mode) else { return false }
     let .Some(bad_i) = tape_struct_field(fs, .Bad) else { return false }
     let rng_ty = fs[rng_i].ty
-    if !(tape_ty_is_u64(m, rng_ty) || tape_wire_struct_ok(m, rng_ty, [.State])) { return false }
+    if !(tape_ty_is_u64(m, rng_ty) || tape_wire_struct_ok(m, rng_ty, [.State], mut budget)) { return false }
     let mode_ty = fs[mode_i].ty
     if tape_enum_variant(m, mode_ty, .Explore, 0) is .None
         || tape_enum_variant(m, mode_ty, .ShrinkCandidate, 0) is .None
@@ -442,7 +469,7 @@ priv fn tape_wire_fields_ok(m: compiler.BirModule, fs: Vec<compiler.BirField>) -
     if tape_enum_variant(m, bad_ty, .Absent, 0) is .None { return false }
     let .Some(some_tag) = tape_enum_variant(m, bad_ty, .Present, 1) else { return false }
     let .Some(drift_ty) = tape_enum_variant_field_ty(m, bad_ty, some_tag) else { return false }
-    if !tape_wire_struct_ok(m, drift_ty, [.At, .Width]) { return false }
+    if !tape_wire_struct_ok(m, drift_ty, [.At, .Width], mut budget) { return false }
     let seen_zeros_only: bool = false
     let seen_bias_edges: bool = false
     let seen_tracing: bool = false
@@ -456,7 +483,7 @@ priv fn tape_wire_fields_ok(m: compiler.BirModule, fs: Vec<compiler.BirField>) -
         } else if tape_wire_is(f.name, .Tracing) {
             if seen_tracing || !tape_ty_is_bool(m, f.ty) { return false }
             seen_tracing = true
-        } else if !tape_wire_is_core_field(f.name) && !tape_can_default(m, f.ty, 0u64) {
+        } else if !tape_wire_is_core_field(f.name) && !tape_can_default(m, f.ty, 0, mut budget) {
             return false
         }
     }
@@ -795,31 +822,133 @@ priv fn tape_enum_variant_field_ty(m: compiler.BirModule, ty: u32, tag: u32) -> 
     if tag.to_u64() < vs.len() && vs[tag.to_u64()].fields.len() == 1 { .Some(vs[tag.to_u64()].fields[0].ty) } else { .None }
 }
 
-priv fn tape_can_default(m: compiler.BirModule, ty: u32, depth: u64) -> bool {
-    if depth >= 8u64 || ty.to_u64() >= m.types.len() { return false }
-    match m.types[ty.to_u64()] {
-        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. }
-        | compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf { .. } => true
-        compiler.BirTypeNode.Tuple { items } => for it in items { if !tape_can_default(m, it, depth + 1) { break false } } else { true }
-        compiler.BirTypeNode.Array { elem, len } => len.to_u64() <= SEQ_MAX_ITEMS && tape_can_default(m, elem, depth + 1)
-        compiler.BirTypeNode.Struct { def } => {
-            let .Some(sk) = compiler.struct_at(m, def) else { return false }
-            let s = m.structs[sk.to_u64()]
-            if s.linear || s.repr is compiler.BirRepr.Union { return false }
-            for sf in s.fields { if !tape_can_default(m, sf.ty, depth + 1) { break false } } else { true }
+priv const TAPE_DEFAULT_MAX_DEPTH: u64 = 8
+priv const TAPE_DEFAULT_MAX_NODES: u64 = 4096
+
+@derive(Copy)
+priv enum TapeDefaultMemo { Visiting, Bad, TooDeep { min_height: u64 }, Ok { height: u64, nodes: u64 } }
+
+priv struct TapeDefaultBudget {
+    priv memo: Map<u32, TapeDefaultMemo> = Map.new(),
+    priv total: u64 = 0,
+}
+
+@derive(Copy)
+priv struct TapeCostAcc {
+    priv max_h: u64 = 0,
+    priv total: u64 = 1,
+}
+
+priv fn tape_cost_acc_start(len: u64, depth: u64) -> Option<TapeDefaultMemo> {
+    if len >= TAPE_DEFAULT_MAX_NODES { return .Some(.Bad) }
+    if len == 0 { return .Some(.Ok { height: 0, nodes: 1 }) }
+    if depth + 1 >= TAPE_DEFAULT_MAX_DEPTH { return .Some(.TooDeep { min_height: 1 }) }
+    .None
+}
+
+priv fn tape_cost_acc_add(m: compiler.BirModule, child_ty: u32, child_depth: u64, mut memo: Map<u32, TapeDefaultMemo>, mut acc: TapeCostAcc) -> Option<TapeDefaultMemo> {
+    match tape_default_cost(m, child_ty, child_depth, mut memo) {
+        .Ok { height: ch, nodes: cn } => {
+            if ch > acc.max_h { acc.max_h = ch }
+            if cn > TAPE_DEFAULT_MAX_NODES - acc.total { return .Some(.Bad) }
+            acc.total += cn
+            .None
         }
-        compiler.BirTypeNode.Enum { def } => {
-            let .Some(ek) = compiler.enum_at(m, def) else { return false }
-            let e = m.enums[ek.to_u64()]
-            if e.linear || e.variants.len() == 0 { return false }
-            for vf in e.variants[0].fields { if !tape_can_default(m, vf.ty, depth + 1) { break false } } else { true }
-        }
-        _ => false
+        .TooDeep { min_height } => .Some(.TooDeep { min_height: min_height + 1 }),
+        .Visiting | .Bad => .Some(.Bad),
     }
 }
 
-priv fn tape_default_val(m: compiler.BirModule, ty: u32, depth: u64, mut h: Heap) -> Option<Val> {
-    if depth >= 8u64 || ty.to_u64() >= m.types.len() { return .None }
+priv fn tape_cost_acc_finish(acc: TapeCostAcc) -> TapeDefaultMemo {
+    .Ok { height: acc.max_h + 1, nodes: acc.total }
+}
+
+/// Computes `ty`'s defaultability and exact `(height, nodes)` at `depth`, stopping before
+/// `TAPE_DEFAULT_MAX_DEPTH` without inserting into `memo` at the cutoff. Depth-only refusals cache
+/// a lower bound (`TooDeep { min_height }`) rather than `Bad` so a shared type stays valid when
+/// revisited at a shallower depth while recursion stays bounded and diamonds remain linear.
+priv fn tape_default_cost(m: compiler.BirModule, ty: u32, depth: u64, mut memo: Map<u32, TapeDefaultMemo>) -> TapeDefaultMemo {
+    if depth >= TAPE_DEFAULT_MAX_DEPTH { return .TooDeep { min_height: 0 } }
+    if ty.to_u64() >= m.types.len() { return .Bad }
+    let allow_h = TAPE_DEFAULT_MAX_DEPTH - 1 - depth
+    if memo.get_cloned(ty) is .Some(cached) {
+        match cached {
+            .Ok { height, nodes } => return if height > allow_h { .TooDeep { min_height: height } } else { .Ok { height, nodes } },
+            .TooDeep { min_height } => { if min_height > allow_h { return .TooDeep { min_height } } }
+            .Visiting | .Bad => return .Bad,
+        }
+    }
+    memo.insert(ty, .Visiting)
+    let res: TapeDefaultMemo = match m.types[ty.to_u64()] {
+        .Unit | .Bool | .Scalar { .. } | .Str | .Buf { .. } => .Ok { height: 0, nodes: 1 },
+        .Tuple { items } => tape_default_items_cost(m, items, depth, mut memo),
+        .Array { elem, len } => {
+            let count = len.to_u64()
+            if count >= TAPE_DEFAULT_MAX_NODES || count > SEQ_MAX_ITEMS {
+                .Bad
+            } else {
+                match tape_default_cost(m, elem, depth + 1, mut memo) {
+                    .Ok { height: eh, nodes: en } => {
+                        let h = eh + 1
+                        if count == 0 { .Ok { height: h, nodes: 1 } }
+                        else if en > (TAPE_DEFAULT_MAX_NODES - 1) / count { .Bad }
+                        else { .Ok { height: h, nodes: 1 + count * en } }
+                    }
+                    .TooDeep { min_height } => .TooDeep { min_height: min_height + 1 },
+                    .Visiting | .Bad => .Bad,
+                }
+            }
+        }
+        .Struct { def } => match compiler.struct_at(m, def) {
+            .Some(sk) => {
+                let s = m.structs[sk.to_u64()]
+                if s.linear || s.repr is .Union { .Bad }
+                else { tape_default_fields_cost(m, s.fields, depth, mut memo) }
+            }
+            .None => .Bad,
+        },
+        .Enum { def } => match compiler.enum_at(m, def) {
+            .Some(ek) => {
+                let e = m.enums[ek.to_u64()]
+                if e.linear || e.variants.len() == 0 { .Bad }
+                else { tape_default_fields_cost(m, e.variants[0].fields, depth, mut memo) }
+            }
+            .None => .Bad,
+        },
+        _ => .Bad,
+    }
+    memo.insert(ty, res)
+    res
+}
+
+priv fn tape_default_fields_cost(m: compiler.BirModule, fields: Vec<compiler.BirField>, depth: u64, mut memo: Map<u32, TapeDefaultMemo>) -> TapeDefaultMemo {
+    if tape_cost_acc_start(fields.len(), depth) is .Some(done) { return done }
+    let acc = TapeCostAcc {}
+    for f in fields {
+        if tape_cost_acc_add(m, f.ty, depth + 1, mut memo, mut acc) is .Some(stop) { return stop }
+    }
+    tape_cost_acc_finish(acc)
+}
+
+priv fn tape_default_items_cost(m: compiler.BirModule, items: Vec<u32>, depth: u64, mut memo: Map<u32, TapeDefaultMemo>) -> TapeDefaultMemo {
+    if tape_cost_acc_start(items.len(), depth) is .Some(done) { return done }
+    let acc = TapeCostAcc {}
+    for it in items {
+        if tape_cost_acc_add(m, it, depth + 1, mut memo, mut acc) is .Some(stop) { return stop }
+    }
+    tape_cost_acc_finish(acc)
+}
+
+priv fn tape_can_default(m: compiler.BirModule, ty: u32, depth: u64, mut budget: TapeDefaultBudget) -> bool {
+    let .Ok { nodes, .. } = tape_default_cost(m, ty, depth, mut budget.memo) else { return false }
+    if nodes > TAPE_DEFAULT_MAX_NODES - budget.total { return false }
+    budget.total += nodes
+    true
+}
+
+priv fn tape_default_val(m: compiler.BirModule, ty: u32, depth: u64, mut rem: u64, mut memo: Map<u32, TapeDefaultMemo>, mut h: Heap) -> Option<Val> {
+    if depth >= TAPE_DEFAULT_MAX_DEPTH || rem == 0 || ty.to_u64() >= m.types.len() { return .None }
+    rem -= 1
     match m.types[ty.to_u64()] {
         compiler.BirTypeNode.Unit => .Some(Val.Unit)
         compiler.BirTypeNode.Bool => .Some(Val.Bool { b: false })
@@ -827,18 +956,27 @@ priv fn tape_default_val(m: compiler.BirModule, ty: u32, depth: u64, mut h: Heap
         compiler.BirTypeNode.Str => .Some(Val.Str { s: "" })
         compiler.BirTypeNode.Buf { .. } => .Some(heap_own_raw(mut h, move Cell.Buf { items: [] }))
         compiler.BirTypeNode.Tuple { items } => {
-            let out: Vec<Val> = Vec.with_capacity(items.len())
+            let count = items.len()
+            if count > rem { return .None }
+            let out: Vec<Val> = Vec.with_capacity(count)
             for it in items {
-                let .Some(v) = tape_default_val(m, it, depth + 1, mut h) else { return .None }
+                let .Some(v) = tape_default_val(m, it, depth + 1, mut rem, mut memo, mut h) else { return .None }
                 out.push(v)
             }
             .Some(heap_own_raw(mut h, move Cell.Record { fields: out }))
         }
         compiler.BirTypeNode.Array { elem, len } => {
-            if len.to_u64() > SEQ_MAX_ITEMS { return .None }
-            let out: Vec<Val> = Vec.with_capacity(len.to_u64())
-            for _ in 0u64..len.to_u64() {
-                let .Some(v) = tape_default_val(m, elem, depth + 1, mut h) else { return .None }
+            let count = len.to_u64()
+            if count > rem || count > SEQ_MAX_ITEMS { return .None }
+            if count == 0 {
+                if tape_default_cost(m, elem, depth + 1, mut memo) is .Ok { .. } {
+                    return .Some(heap_own_raw(mut h, move Cell.Record { fields: [] }))
+                }
+                return .None
+            }
+            let out: Vec<Val> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let .Some(v) = tape_default_val(m, elem, depth + 1, mut rem, mut memo, mut h) else { return .None }
                 out.push(v)
             }
             .Some(heap_own_raw(mut h, move Cell.Record { fields: out }))
@@ -847,9 +985,11 @@ priv fn tape_default_val(m: compiler.BirModule, ty: u32, depth: u64, mut h: Heap
             let .Some(sk) = compiler.struct_at(m, def) else { return .None }
             let s = m.structs[sk.to_u64()]
             if s.linear || s.repr is compiler.BirRepr.Union { return .None }
-            let out: Vec<Val> = Vec.with_capacity(s.fields.len())
+            let count = s.fields.len()
+            if count > rem { return .None }
+            let out: Vec<Val> = Vec.with_capacity(count)
             for sf in s.fields {
-                let .Some(v) = tape_default_val(m, sf.ty, depth + 1, mut h) else { return .None }
+                let .Some(v) = tape_default_val(m, sf.ty, depth + 1, mut rem, mut memo, mut h) else { return .None }
                 out.push(v)
             }
             .Some(heap_own_raw(mut h, move Cell.Record { fields: out }))
@@ -858,9 +998,11 @@ priv fn tape_default_val(m: compiler.BirModule, ty: u32, depth: u64, mut h: Heap
             let .Some(ek) = compiler.enum_at(m, def) else { return .None }
             let e = m.enums[ek.to_u64()]
             if e.linear || e.variants.len() == 0 { return .None }
-            let out: Vec<Val> = Vec.with_capacity(e.variants[0].fields.len())
+            let count = e.variants[0].fields.len()
+            if count > rem { return .None }
+            let out: Vec<Val> = Vec.with_capacity(count)
             for vf in e.variants[0].fields {
-                let .Some(v) = tape_default_val(m, vf.ty, depth + 1, mut h) else { return .None }
+                let .Some(v) = tape_default_val(m, vf.ty, depth + 1, mut rem, mut memo, mut h) else { return .None }
                 out.push(v)
             }
             .Some(heap_own_raw(mut h, move Cell.Enum { variant: 0u32, fields: out }))
@@ -869,7 +1011,7 @@ priv fn tape_default_val(m: compiler.BirModule, ty: u32, depth: u64, mut h: Heap
     }
 }
 
-priv fn tape_rng_fields(m: compiler.BirModule, ty: u32, state: u64, mut h: Heap) -> Option<Vec<Val>> {
+priv fn tape_rng_fields(m: compiler.BirModule, ty: u32, state: u64, mut rem: u64, mut memo: Map<u32, TapeDefaultMemo>, mut h: Heap) -> Option<Vec<Val>> {
     if ty.to_u64() >= m.types.len() { return .None }
     let compiler.BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return .None }
     let .Some(sk) = compiler.struct_at(m, def) else { return .None }
@@ -879,14 +1021,14 @@ priv fn tape_rng_fields(m: compiler.BirModule, ty: u32, state: u64, mut h: Heap)
         if tape_wire_is(rf.name, .State) {
             out.push(Val.Bits { bits: state })
         } else {
-            let .Some(v) = tape_default_val(m, rf.ty, 0u64, mut h) else { return .None }
+            let .Some(v) = tape_default_val(m, rf.ty, 0, mut rem, mut memo, mut h) else { return .None }
             out.push(v)
         }
     }
     .Some(out)
 }
 
-priv fn tape_drift_fields(m: compiler.BirModule, ty: u32, d: std.tape.Drift, mut h: Heap) -> Option<Vec<Val>> {
+priv fn tape_drift_fields(m: compiler.BirModule, ty: u32, d: std.tape.Drift, mut rem: u64, mut memo: Map<u32, TapeDefaultMemo>, mut h: Heap) -> Option<Vec<Val>> {
     if ty.to_u64() >= m.types.len() { return .None }
     let compiler.BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return .None }
     let .Some(sk) = compiler.struct_at(m, def) else { return .None }
@@ -898,7 +1040,7 @@ priv fn tape_drift_fields(m: compiler.BirModule, ty: u32, d: std.tape.Drift, mut
         } else if tape_wire_is(df.name, .Width) {
             out.push(Val.Bits { bits: d.width })
         } else {
-            let .Some(v) = tape_default_val(m, df.ty, 0u64, mut h) else { return .None }
+            let .Some(v) = tape_default_val(m, df.ty, 0, mut rem, mut memo, mut h) else { return .None }
             out.push(v)
         }
     }
@@ -916,6 +1058,8 @@ priv fn tape_materialize(m: compiler.BirModule, sdef: u32, t: std.Tape, mut h: H
     let Option.Some(k) = compiler.struct_at(m, sdef) else { return .None }
     let fs = m.structs[k.to_u64()].fields
     let out: Vec<Val> = Vec.with_capacity(fs.len())
+    let rem = TAPE_DEFAULT_MAX_NODES
+    let memo: Map<u32, TapeDefaultMemo> = Map.new()
     let rng_id: Option<CellId> = .None
     for f in fs {
         let v: Val = if tape_wire_is(f.name, .Draws) {
@@ -931,7 +1075,7 @@ priv fn tape_materialize(m: compiler.BirModule, sdef: u32, t: std.Tape, mut h: H
             .Bool(t.rejected)
         } else if tape_wire_is(f.name, .Rng) {
             let rv: Val = if tape_ty_is_struct(m, f.ty) {
-                let .Some(rfields) = tape_rng_fields(m, f.ty, t.rng.state, mut h) else { return .None }
+                let .Some(rfields) = tape_rng_fields(m, f.ty, t.rng.state, mut rem, mut memo, mut h) else { return .None }
                 heap_own_raw(mut h, move Cell.Record { fields: rfields })
             } else {
                 .Bits(t.rng.state)
@@ -955,7 +1099,7 @@ priv fn tape_materialize(m: compiler.BirModule, sdef: u32, t: std.Tape, mut h: H
                 .Some(d) => {
                     let .Some(tag) = tape_enum_variant(m, f.ty, .Present, 1) else { return .None }
                     let .Some(dty) = tape_enum_variant_field_ty(m, f.ty, tag) else { return .None }
-                    let .Some(dfields) = tape_drift_fields(m, dty, d, mut h) else { return .None }
+                    let .Some(dfields) = tape_drift_fields(m, dty, d, mut rem, mut memo, mut h) else { return .None }
                     let dr = heap_own_raw(mut h, move Cell.Record { fields: dfields })
                     heap_own_raw(mut h, move Cell.Enum { variant: tag, fields: [dr] })
                 }
@@ -967,7 +1111,7 @@ priv fn tape_materialize(m: compiler.BirModule, sdef: u32, t: std.Tape, mut h: H
         } else if tape_wire_is(f.name, .Tracing) {
             .Bool(t.tracing)
         } else {
-            let .Some(dv) = tape_default_val(m, f.ty, 0u64, mut h) else { return .None }
+            let .Some(dv) = tape_default_val(m, f.ty, 0, mut rem, mut memo, mut h) else { return .None }
             dv
         }
         out.push(v)
@@ -1152,6 +1296,8 @@ pub fn tape_write_back(m: compiler.BirModule, func: u32, args: Vec<compiler.BirC
     }
     let out = place_replace(cur, draws_i, draws_val, mut h, mut clk, f)?
     out = place_replace(out, at_i, Val.Bits { bits: t.at }, mut h, mut clk, f)?
+    let rem = TAPE_DEFAULT_MAX_NODES
+    let memo: Map<u32, TapeDefaultMemo> = Map.new()
     let next_rng: Option<CellId> = .None
     if tape_struct_field(fs, .Rng) is .Some(rng_i) {
         let rng_ty = fs[rng_i].ty
@@ -1162,7 +1308,7 @@ pub fn tape_write_back(m: compiler.BirModule, func: u32, args: Vec<compiler.BirC
                     place_replace(Val.Cell { id: erid }, si, Val.Bits { bits: t.rng.state }, mut h, mut clk, f)?
                 }
                 _ => {
-                    let .Some(rfields) = tape_rng_fields(m, rng_ty, t.rng.state, mut h) else { return }
+                    let .Some(rfields) = tape_rng_fields(m, rng_ty, t.rng.state, mut rem, mut memo, mut h) else { return }
                     heap_own(mut h, move Cell.Record { fields: rfields }, mut clk, f)?
                 }
             }
@@ -1183,7 +1329,7 @@ pub fn tape_write_back(m: compiler.BirModule, func: u32, args: Vec<compiler.BirC
             Option.Some(d) => {
                 let .Some(tag) = tape_enum_variant(m, bad_ty, .Present, 1) else { return }
                 let .Some(dty) = tape_enum_variant_field_ty(m, bad_ty, tag) else { return }
-                let .Some(dfields) = tape_drift_fields(m, dty, d, mut h) else { return }
+                let .Some(dfields) = tape_drift_fields(m, dty, d, mut rem, mut memo, mut h) else { return }
                 let dr = heap_own(mut h, move Cell.Record { fields: dfields }, mut clk, f)?
                 heap_own(mut h, move Cell.Enum { variant: tag, fields: [dr] }, mut clk, f)?
             }
@@ -1234,43 +1380,67 @@ priv fn fiber_rebase_sleepers(mut fib: Fibers, old: u64) {
     }
 }
 
+/// Initializes fiber 0, the run's entry, before the first fiber op mutates the scheduler; the host
+/// has already validated `cap > 0`, `cur`, `gens`, and `all`.
+priv fn fiber_ensure_main(mut fib: Fibers) {
+    if fib.all.len() > 0 { return }
+    fib.all.push(VmFiber { state: .Ready, f: eval_frame_with([], [], 0, 0) })
+    fib.gens.push(0)
+}
+
+@derive(Copy)
+priv enum SpawnSlot { Reuse, Append }
+
 /// Serves a call to a fiber op: writes its answer to `dst` and says whether the running fiber gives way.
 /// Refused while any const initializer is in flight so `const_stack` and `heap_seal_from` stay strictly LIFO.
+/// Validates `dst`, `cap`, `cur`, `gens`/`all` alignment, and op arity and arguments before mutating `fib`.
+/// A stale `Join` handle is a no-op after ensuring the main fiber. `Spawn` reserves `FIBER_SPAWN_BYTES` once
+/// the callable shape is verified (not rolled back if `fiber_entry` fails afterward) while leaving `fib`,
+/// `fib.free`, and `h` untouched on failure.
 pub fn fiber_host(m: compiler.BirModule, mut fib: Fibers, op: FiberOp, dst: u32, vals: Vec<Val>, stack: Vec<EvalResume>, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> bool fails { Trap, Gap } {
     if clk.const_stack.len() > 0 { fail Gap { what: "std.tasks.fiber_${fiber_op_name(op)}: fiber ops are not allowed during const evaluation" } }
-    if fib.all.len() == 0 { fib.all.push(VmFiber { state: FiberState.Ready, f: eval_frame_with([], [], 0, 0) }); fib.gens.push(0u32) }
-    let c = fib.cur.to_u64(); let arg = if vals.len() > 0 && !(op is FiberOp.Spawn) && !(op is FiberOp.ParkTimeout) { eval_bits(vals[0])? } else { 0 }
+    let di = eval_at(f, dst)?
+    if fib.cap == 0 { fail Gap { what: "fiber cap spent (0 fibers)" } }
+    let c = fib.cur.to_u64()
+    if fib.all.len() == 0 {
+        if c != 0 { fail Gap { what: "fiber index $c out of range" } }
+    } else if c >= fib.all.len() {
+        fail Gap { what: "fiber index $c out of range" }
+    }
+    if fib.gens.len() != fib.all.len() { fail Gap { what: "corrupt fiber generation table" } }
     let (answer, gives_way): (u64, bool) = match op {
         FiberOp.Spawn => {
             if vals.len() != 1 { fail Gap { what: "fiber_spawn takes one closure" } }
-            // Always recycle the lowest free slot so slot-index order in `fib.all` stays deterministic
-            // across repeated `fiber_seed` rounds regardless of prior completion order.
-            let recycle: Option<u32> = if fib.free.len() > 0 {
-                let best: u64 = 0
-                for i in 1..fib.free.len() {
-                    if fib.free[i] < fib.free[best] { best = i }
+            // The internal free min-heap recycles the lowest free slot first, keeping slot-index order
+            // deterministic across repeated `fiber_seed` rounds regardless of prior completion order.
+            let slot: SpawnSlot = if fib.free.peek_cloned() is .Some(top) {
+                let si = top.value.to_u64()
+                if si == 0 || si == c || si >= fib.all.len() || si > FIBER_SLOT_MASK || !(fib.all[si].state is .Done) {
+                    fail Gap { what: "corrupt fiber free slot $si" }
                 }
-                let last = fib.free.len() - 1
-                let s = fib.free[best]
-                fib.free[best] = fib.free[last]
-                let _ = (try fib.free.pop()).ok()
-                Option.Some(s)
-            } else { Option.None }
-            if recycle is Option.None && fib.all.len() >= fib.cap { fail Gap { what: "fiber cap spent (${fib.cap} fibers)" } }
-            heap_reserve(mut clk, f, Spend { host_bytes: FIBER_SPAWN_BYTES, native_allocs: 0 })?
+                if fib.gens[si] >= std.u32.MAX { fail Gap { what: "fiber slot generation overflow" } }
+                .Reuse
+            } else {
+                let next_len = if fib.all.len() == 0 { 1 } else { fib.all.len() }
+                if next_len >= fib.cap { fail Gap { what: "fiber cap spent (${fib.cap} fibers)" } }
+                if next_len > FIBER_SLOT_MASK { fail Gap { what: "fiber slot table full" } }
+                .Append
+            }
             let child = fiber_entry(m, fib, vals[0], f, stack, mut h, mut clk)?
             let child_lent = child.f.lent_bytes
-            let id: u64 = match recycle {
-                Option.Some(s) => {
-                    let si = s.to_u64()
-                    let g = fib.gens[si] + 1u32
+            fiber_ensure_main(mut fib)
+            let id: u64 = match slot {
+                .Reuse => {
+                    let .Some(top) = fib.free.pop() else { fail Gap { what: "corrupt fiber free slot" } }
+                    let si = top.value.to_u64()
+                    let g = fib.gens[si] + 1
                     fib.gens[si] = g; fib.all[si] = child
                     if si < clk.rt.tls.len() { clk.rt.tls[si] = 0 }
                     (g.to_u64() << FIBER_GEN_SHIFT) | si
                 }
-                Option.None => {
+                .Append => {
                     let si = fib.all.len()
-                    fib.all.push(child); fib.gens.push(0u32)
+                    fib.all.push(child); fib.gens.push(0)
                     si
                 }
             }
@@ -1279,14 +1449,37 @@ pub fn fiber_host(m: compiler.BirModule, mut fib: Fibers, op: FiberOp, dst: u32,
             (id, true)
         }
         FiberOp.Join => {
+            if vals.len() != 1 { fail Gap { what: "fiber_join takes one handle" } }
+            let arg = eval_bits(vals[0])?
+            fiber_ensure_main(mut fib)
             let slot = arg & FIBER_SLOT_MASK; let gen = arg >> FIBER_GEN_SHIFT
             if slot == 0 || slot >= fib.all.len() || fib.gens[slot].to_u64() != gen || fib.all[slot].state is FiberState.Done || slot == c { (0, false) }
             else { fib.all[c].state = FiberState.Joining { fiber: slot.to_u32() }; (0, true) }
         }
-        FiberOp.Yield => (0, true)
-        FiberOp.Sleep => { fib.all[c].state = FiberState.Sleeping { wake_ns: fiber_deadline_after(fib.now_ns, arg) }; (0, true) }
-        FiberOp.Now => (fib.now_ns, false)
-        FiberOp.Seed => { fib.rng = fiber_rng_of(arg); let old = fib.now_ns; fib.now_ns = 0u64; fiber_rebase_sleepers(mut fib, old); (0, false) }
+        FiberOp.Yield => {
+            if vals.len() != 0 { fail Gap { what: "fiber_yield takes no arguments" } }
+            fiber_ensure_main(mut fib)
+            (0, true)
+        }
+        FiberOp.Sleep => {
+            if vals.len() != 1 { fail Gap { what: "fiber_sleep takes one duration" } }
+            let arg = eval_bits(vals[0])?
+            fiber_ensure_main(mut fib)
+            fib.all[c].state = FiberState.Sleeping { wake_ns: fiber_deadline_after(fib.now_ns, arg) }
+            (0, true)
+        }
+        FiberOp.Now => {
+            if vals.len() != 0 { fail Gap { what: "fiber_now takes no arguments" } }
+            fiber_ensure_main(mut fib)
+            (fib.now_ns, false)
+        }
+        FiberOp.Seed => {
+            if vals.len() != 1 { fail Gap { what: "fiber_seed takes one seed" } }
+            let arg = eval_bits(vals[0])?
+            fiber_ensure_main(mut fib)
+            fib.rng = fiber_rng_of(arg); let old = fib.now_ns; fib.now_ns = 0; fiber_rebase_sleepers(mut fib, old)
+            (0, false)
+        }
         FiberOp.ParkTimeout => {
             if vals.len() != 3 { fail Gap { what: "fiber_park_timeout takes three arguments" } }
             let raw = eval_bits(vals[0])?
@@ -1296,36 +1489,44 @@ pub fn fiber_host(m: compiler.BirModule, mut fib: Fibers, op: FiberOp, dst: u32,
             let (cur, _) = eval_atom_bits(heap_field(h, Val.Cell { id }, 1, 0)?, compiler.AtomWidth.U32)?
             let (exp, _) = eval_atom_bits(vals[1], compiler.AtomWidth.U32)?
             let timeout_ns = eval_bits(vals[2])?
-            if cur != exp || timeout_ns == 0u64 { (0, false) }
+            fiber_ensure_main(mut fib)
+            if cur != exp || timeout_ns == 0 { (0, false) }
             else {
-                fib.all[c].state = FiberState.Parked { cell: id.raw, wake_ns: Option.Some(fiber_deadline_after(fib.now_ns, timeout_ns)) }
+                fib.all[c].state = FiberState.Parked { cell: id.raw, wake_ns: .Some(fiber_deadline_after(fib.now_ns, timeout_ns)) }
                 clk.fiber_tid = c + 1
                 (0, true)
             }
         }
     }
-    eval_set(mut f, dst, move if op is FiberOp.Spawn || op is FiberOp.Now { Val.Bits { bits: answer } } else { Val.Unit })?
+    eval_put(mut f, di, move if op is .Spawn || op is .Now { Val.Bits { bits: answer } } else { Val.Unit })
     gives_way
 }
 
 /// A new ready fiber running `job`, a closure the running fiber `f` holds: a stack closure reads
 /// its captures from the frame that made it now and writes its `mut` ones back when the fiber ends.
 priv fn fiber_entry(m: compiler.BirModule, fib: Fibers, job: Val, f: EvalFrame, stack: Vec<EvalResume>, mut h: Heap, mut clk: EvalClock) -> VmFiber fails { Trap, Gap } {
-    let Val.Cell { id } = job else {
-        let Val.Fn { func } = job else { fail Gap { what: "fiber_spawn of a non-closure" } }
-        return fiber_ready(m, func, [], move Option<StackEnvResume>.None, mut h, mut clk)?
-    }
-    match heap_try_get(h, id)? {
-        Cell.Closure { func, captures } => fiber_ready(m, func, captures, move Option<StackEnvResume>.None, mut h, mut clk)?
-        Cell.StackClosure { func, owner_depth, frame, captures } => {
-            let se = StackEnvResume { owner_depth, frame, captures: captures.clone() }
-            let cap_lent = eval_stack_env_lents(se, f, stack, fib)?
-            let total = eval_lents_total(cap_lent)
-            if total != 0u64 { heap_check_bytes(clk, f.lent_bytes, total)? }
-            let ins = eval_stack_env_inputs(se, f, stack, fib, h)?
-            let child = fiber_ready(m, func, ins, move Option.Some(se), mut h, mut clk)?
-            if cap_lent.len() > 0u64 { eval_frame_apply_lent(m, func, cap_lent, mut child.f)? }
-            child
+    match job {
+        .Fn(func) => {
+            heap_reserve(mut clk, f, Spend { host_bytes: FIBER_SPAWN_BYTES, native_allocs: 0 })?
+            fiber_ready(m, func, [], move .None, mut h, mut clk)?
+        }
+        .Cell(id) => match h.cells[heap_check_id(h, id)?.raw.to_u64()] {
+            .Plain(.Closure { func, captures }) => {
+                heap_reserve(mut clk, f, Spend { host_bytes: FIBER_SPAWN_BYTES, native_allocs: 0 })?
+                fiber_ready(m, func, captures.clone(), move .None, mut h, mut clk)?
+            }
+            .Plain(.StackClosure { func, owner_depth, frame, captures }) => {
+                heap_reserve(mut clk, f, Spend { host_bytes: FIBER_SPAWN_BYTES, native_allocs: 0 })?
+                let se = StackEnvResume { owner_depth, frame, captures: captures.clone() }
+                let cap_lent = eval_stack_env_lents(se, f, stack, fib)?
+                let total = eval_lents_total(cap_lent)
+                if total != 0 { heap_check_bytes(clk, f.lent_bytes, total)? }
+                let ins = eval_stack_env_inputs(se, f, stack, fib, h)?
+                let child = fiber_ready(m, func, ins, move .Some(se), mut h, mut clk)?
+                if cap_lent.len() > 0 { eval_frame_apply_lent(m, func, cap_lent, mut child.f)? }
+                child
+            }
+            _ => fail Gap { what: "fiber_spawn of a non-closure" }
         }
         _ => fail Gap { what: "fiber_spawn of a non-closure" }
     }
@@ -1416,18 +1617,27 @@ pub fn fiber_act(mut fib: Fibers, act: FiberAct) -> bool {
 /// The running fiber's entry returned: its stack closure's `mut` captures go back to the frame that
 /// made it, and whoever joins it is ready.
 pub fn fiber_finish(m: compiler.BirModule, mut fib: Fibers, f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
-    let c = fib.cur.to_u64(); let base = fib.all[c].base.clone()
+    let c = fib.cur.to_u64()
+    if c >= fib.all.len() { fail Gap { what: "fiber index $c out of range" } }
+    if fib.all[c].state is .Done { fail Gap { what: "fiber $c already finished" } }
+    let base = fib.all[c].base.clone()
+    let ri = f.func.to_u64()
+    if base is .Some(_) && ri >= m.functions.len() && ri - m.functions.len() >= m.consts.len() {
+        fail Gap { what: "function ${f.func} outside module" }
+    }
     // Close the fiber's own entry budgets before writing back `mut` captures, matching ordinary returns.
     alloc_scope_end(mut clk, fib, fib.all[c].parent_alloc_len)
     step_scope_end(mut clk, fib, fib.all[c].parent_step_len)
     copy_scope_end(mut h, fib, fib.all[c].parent_copy_len)
-    if base is Option.Some(se) && f.func.to_u64() < m.functions.len() {
+    if base is .Some(se) {
         let none: Vec<EvalResume> = []; let spare = eval_frame_with([], [], 0, 0)
-        eval_stack_env_outputs(se, 0, m.functions[f.func.to_u64()].function, f, mut spare, mut none, mut fib, mut h, mut clk)?
+        spare.lent_bytes = f.lent_bytes
+        if ri < m.functions.len() { eval_stack_env_outputs(se, 0, m.functions[ri].function, f, mut spare, mut none, mut fib, mut h, mut clk)? }
+        else { eval_stack_env_outputs(se, 0, m.consts[ri - m.functions.len()].init_fn, f, mut spare, mut none, mut fib, mut h, mut clk)? }
     }
     fib.all[c].state = FiberState.Done
     fib.all[c].f = eval_frame_with([], [], 0, 0); fib.all[c].stack = []; fib.all[c].chain = []; fib.all[c].step_chain = []; fib.all[c].copy_chain = []; fib.all[c].base = Option.None; fib.all[c].trace = TraceCursor {}
-    if c > 0 { fib.free.push(c.to_u32()) }
+    if c > 0 { fib.free.push(std.Reverse.new(c.to_u32())) }
     for i in 0..fib.all.len() { if fib.all[i].state is FiberState.Joining { fiber } && fiber.to_u64() == c { fib.all[i].state = FiberState.Ready } }
 }
 
@@ -1468,7 +1678,7 @@ priv fn fiber_fn_name(m: compiler.BirModule, func: u32) -> str {
 pub fn fiber_deadlock(m: compiler.BirModule, fib: Fibers, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, clk: EvalClock, h: Heap, mut cap: TraceCapture) -> Trap {
     let detail = "deadlock:"
     let capture = clk.trace.on || cap.keep_frames
-    let show_contents = clk.trace.on
+    let strings: TraceStrings = if clk.trace.on { .Preview } else { .Redacted }
     let frames: Vec<TraceFrame> = []
     let omitted: u64 = 0
     for i in 0..fib.all.len() {
@@ -1485,9 +1695,9 @@ pub fn fiber_deadlock(m: compiler.BirModule, fib: Fibers, f: EvalFrame, pc: Eval
         if capture {
             let remaining = if frames.len() < MAX_FAIL_FRAMES { MAX_FAIL_FRAMES - frames.len() } else { 0 }
             let dropped = if mine {
-                trace_append_frames(mut frames, m, f, pc, stack, h, show_contents, remaining)
+                trace_append_frames(mut frames, m, f, pc, stack, h, strings, remaining)
             } else {
-                trace_append_frames(mut frames, m, fib.all[i].f, fib.all[i].pc, fib.all[i].stack, h, show_contents, remaining)
+                trace_append_frames(mut frames, m, fib.all[i].f, fib.all[i].pc, fib.all[i].stack, h, strings, remaining)
             }
             omitted = omitted + dropped
         }

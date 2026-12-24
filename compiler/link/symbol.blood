@@ -370,7 +370,34 @@ pub fn inst_lifted_spec_hash(parent_source: blood.Hash, ordinal: u32) -> blood.H
 priv enum InstArgNodeMemo {
     Unvisited,
     Visiting,
-    Done { hash: blood.Hash },
+    Done { hash: blood.Hash, height: u32 },
+}
+
+@derive(Copy)
+priv enum InstArgNodeHash {
+    /// Acyclic and untruncated; `height` is `.None` for out-of-range `TyId`s (which emit `0xff`
+    /// independent of depth) and `.Some(h)` for in-bounds nodes.
+    Exact { hash: blood.Hash, height: Option<u32> },
+    /// Hit `depth > CLOSE_TYPE_MAX_DEPTH` or a `Visiting` ancestor; cached only by `(at, depth)`
+    /// for the current root argument.
+    DepthBound { hash: blood.Hash },
+}
+
+@derive(Copy)
+priv enum InstArgAccum {
+    Exact { height: u32 },
+    DepthBound,
+}
+
+@derive(Eq, Hash, Copy)
+priv struct InstArgDepthKey {
+    priv at: u64,
+    priv depth: u32,
+}
+
+priv struct InstArgMemo {
+    priv nodes: Vec<InstArgNodeMemo>,
+    priv by_depth: Map<InstArgDepthKey, blood.Hash>,
 }
 
 priv fn pack_inst_arg_def(k: CanonInstKey, def_syms: [compiler.SymbolHash], slot: blood.SlotPath, mut buf: Vec<u8>) {
@@ -398,42 +425,96 @@ priv fn inst_arg_digest_tail(mut buf: Vec<u8>, start: u64) -> blood.Hash {
     blood.hash_from_bytes(h.finish())
 }
 
-/// Structural Merkle digest of `id` in `k.types`, memoized per arena slot (`O(N)` across shared
-/// type DAGs) up to `CLOSE_TYPE_MAX_DEPTH` (`256`), using `buf` as an append-and-truncate tape.
+priv fn inst_arg_hash_child(
+    k: CanonInstKey,
+    def_syms: [compiler.SymbolHash],
+    id: blood.TyId,
+    next: u32,
+    mut memo: InstArgMemo,
+    mut buf: Vec<u8>,
+    mut accum: InstArgAccum,
+) -> blood.Hash {
+    match inst_arg_node_hash(k, def_syms, id, next, mut memo, mut buf) {
+        .Exact { hash, height } => {
+            if height is .Some(ch_h) {
+                match accum {
+                    .Exact(cur) => {
+                        let span = ch_h + 1
+                        if span > cur { accum = .Exact(span) }
+                    }
+                    .DepthBound => ()
+                }
+            }
+            hash
+        }
+        .DepthBound(hash) => {
+            accum = .DepthBound
+            hash
+        }
+    }
+}
+
+/// Structural Merkle digest of `id` in `k.types` up to `D = CLOSE_TYPE_MAX_DEPTH` (`256`), using
+/// `buf` as an append-and-truncate tape. Out-of-range `TyId`s emit `0xff` independent of depth and
+/// return `.Exact` with `height: .None`. Acyclic untruncated in-bounds subtrees are memoized per
+/// arena slot in `memo.nodes` with their `u32` subtree `height` and reused only when
+/// `depth + height <= D` (matching `CloseMemoEntry`'s height bound). Direct sentinel returns when
+/// hitting `depth > D` or a `Visiting` ancestor emit `.DepthBound` without modifying `memo.nodes` or
+/// `memo.by_depth`; each expanded ancestor propagating `.DepthBound` restores its prior slot entry
+/// (`.Unvisited` or `.Done`) and caches its digest by `(at, depth)` in the lazy `memo.by_depth` map,
+/// which is cleared between root arguments in `k.args` so truncated or active cycles cannot leak
+/// across roots. For `N = k.types.nodes.len()` and `E` child `TyId` references, `memo.by_depth` bounds each
+/// depth-bound root to at most `N * (D + 1)` cached states and `O((N + E) * (D + 1))` expected time
+/// with `std.Map`. On acyclic graphs this is bit-identical to unmemoized traversal; on malformed
+/// cyclic graphs (rejected by `close_type_memo` on valid closed keys), an intra-root `(at, depth)`
+/// entry may be reused even if the active `Visiting` ancestor set differs (including when an earlier
+/// branch in the same root truncated before closing the cycle), without adding a new sentinel tag.
 priv fn inst_arg_node_hash(
     k: CanonInstKey,
     def_syms: [compiler.SymbolHash],
     id: blood.TyId,
     depth: u32,
-    mut memo: Vec<InstArgNodeMemo>,
+    mut memo: InstArgMemo,
     mut buf: Vec<u8>,
-) -> blood.Hash {
+) -> InstArgNodeHash {
     let at = blood.Ordinal.index(id)
     if at >= k.types.nodes.len() {
         let start = buf.len()
         buf.push(0xffu8)
         bind.Pack.pack(at, mut buf.items)
-        return inst_arg_digest_tail(mut buf, start)
+        return .Exact { hash: inst_arg_digest_tail(mut buf, start), height: .None }
     }
-    match memo[at] {
-        InstArgNodeMemo.Done { hash } => return hash
-        InstArgNodeMemo.Visiting => {
+    let prev = memo.nodes[at]
+    match prev {
+        .Done { hash, height } => {
+            if depth <= CLOSE_TYPE_MAX_DEPTH && height <= CLOSE_TYPE_MAX_DEPTH - depth {
+                return .Exact { hash, height: .Some(height) }
+            }
+        }
+        .Visiting => {
             let start = buf.len()
             buf.push(0xfeu8)
-            return inst_arg_digest_tail(mut buf, start)
+            return .DepthBound(inst_arg_digest_tail(mut buf, start))
         }
-        InstArgNodeMemo.Unvisited => ()
+        .Unvisited => ()
     }
     if depth > CLOSE_TYPE_MAX_DEPTH {
         let start = buf.len()
         buf.push(0xfdu8)
         bind.Pack.pack(depth, mut buf.items)
-        return inst_arg_digest_tail(mut buf, start)
+        return .DepthBound(inst_arg_digest_tail(mut buf, start))
     }
-    memo[at] = InstArgNodeMemo.Visiting
+    let key = InstArgDepthKey { at, depth }
+    if memo.by_depth.len() > 0 {
+        if memo.by_depth.get_cloned(key) is .Some(hash) {
+            return .DepthBound(hash)
+        }
+    }
+    memo.nodes[at] = .Visiting
     let n = k.types.nodes[at]
-    let next = depth + 1u32
+    let next = depth + 1
     let start = buf.len()
+    let accum: InstArgAccum = .Exact(0)
     match n {
         blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool
         | blood.TyNode.Int { .. } | blood.TyNode.Float { .. } | blood.TyNode.Str
@@ -446,7 +527,7 @@ priv fn inst_arg_node_hash(
             pack_inst_arg_def(k, def_syms, slot, mut buf)
             bind.Pack.pack(args.len(), mut buf.items)
             for c in args {
-                let ch = inst_arg_node_hash(k, def_syms, c, next, mut memo, mut buf)
+                let ch = inst_arg_hash_child(k, def_syms, c, next, mut memo, mut buf, mut accum)
                 bind.Pack.pack(ch, mut buf.items)
             }
         }
@@ -456,28 +537,28 @@ priv fn inst_arg_node_hash(
             bind.Pack.pack(variant, mut buf.items)
         }
         blood.TyNode.Slice { elem } => {
-            let ch = inst_arg_node_hash(k, def_syms, elem, next, mut memo, mut buf)
+            let ch = inst_arg_hash_child(k, def_syms, elem, next, mut memo, mut buf, mut accum)
             buf.push(3u8)
             bind.Pack.pack(ch, mut buf.items)
         }
         blood.TyNode.Array { len, elem } => {
-            let ch = inst_arg_node_hash(k, def_syms, elem, next, mut memo, mut buf)
+            let ch = inst_arg_hash_child(k, def_syms, elem, next, mut memo, mut buf, mut accum)
             buf.push(4u8)
             bind.Pack.pack(len, mut buf.items)
             bind.Pack.pack(ch, mut buf.items)
         }
         blood.TyNode.Buf { elem } => {
-            let ch = inst_arg_node_hash(k, def_syms, elem, next, mut memo, mut buf)
+            let ch = inst_arg_hash_child(k, def_syms, elem, next, mut memo, mut buf, mut accum)
             buf.push(5u8)
             bind.Pack.pack(ch, mut buf.items)
         }
         blood.TyNode.View { elem } => {
-            let ch = inst_arg_node_hash(k, def_syms, elem, next, mut memo, mut buf)
+            let ch = inst_arg_hash_child(k, def_syms, elem, next, mut memo, mut buf, mut accum)
             buf.push(6u8)
             bind.Pack.pack(ch, mut buf.items)
         }
         blood.TyNode.Mut { elem } => {
-            let ch = inst_arg_node_hash(k, def_syms, elem, next, mut memo, mut buf)
+            let ch = inst_arg_hash_child(k, def_syms, elem, next, mut memo, mut buf, mut accum)
             buf.push(7u8)
             bind.Pack.pack(ch, mut buf.items)
         }
@@ -485,12 +566,12 @@ priv fn inst_arg_node_hash(
             buf.push(8u8)
             bind.Pack.pack(items.len(), mut buf.items)
             for c in items {
-                let ch = inst_arg_node_hash(k, def_syms, c, next, mut memo, mut buf)
+                let ch = inst_arg_hash_child(k, def_syms, c, next, mut memo, mut buf, mut accum)
                 bind.Pack.pack(ch, mut buf.items)
             }
         }
         blood.TyNode.Simd { lane, width } => {
-            let ch = inst_arg_node_hash(k, def_syms, lane, next, mut memo, mut buf)
+            let ch = inst_arg_hash_child(k, def_syms, lane, next, mut memo, mut buf, mut accum)
             buf.push(9u8)
             bind.Pack.pack(width, mut buf.items)
             bind.Pack.pack(ch, mut buf.items)
@@ -500,10 +581,10 @@ priv fn inst_arg_node_hash(
             bind.Pack.pack(params.len(), mut buf.items)
             for p in params {
                 bind.Pack.pack(p.binder, mut buf.items)
-                let ph = inst_arg_node_hash(k, def_syms, p.ty, next, mut memo, mut buf)
+                let ph = inst_arg_hash_child(k, def_syms, p.ty, next, mut memo, mut buf, mut accum)
                 bind.Pack.pack(ph, mut buf.items)
             }
-            let rh = inst_arg_node_hash(k, def_syms, ret, next, mut memo, mut buf)
+            let rh = inst_arg_hash_child(k, def_syms, ret, next, mut memo, mut buf, mut accum)
             bind.Pack.pack(rh, mut buf.items)
         }
         blood.TyNode.Closure { params, ret, forwards_fails } => {
@@ -512,29 +593,52 @@ priv fn inst_arg_node_hash(
             bind.Pack.pack(params.len(), mut buf.items)
             for p in params {
                 bind.Pack.pack(p.binder, mut buf.items)
-                let ph = inst_arg_node_hash(k, def_syms, p.ty, next, mut memo, mut buf)
+                let ph = inst_arg_hash_child(k, def_syms, p.ty, next, mut memo, mut buf, mut accum)
                 bind.Pack.pack(ph, mut buf.items)
             }
-            let rh = inst_arg_node_hash(k, def_syms, ret, next, mut memo, mut buf)
+            let rh = inst_arg_hash_child(k, def_syms, ret, next, mut memo, mut buf, mut accum)
             bind.Pack.pack(rh, mut buf.items)
         }
     }
     let hash = inst_arg_digest_tail(mut buf, start)
-    memo[at] = InstArgNodeMemo.Done { hash }
-    hash
+    match accum {
+        .Exact(height) => {
+            memo.nodes[at] = .Done { hash, height }
+            .Exact { hash, height: .Some(height) }
+        }
+        .DepthBound => {
+            memo.nodes[at] = prev
+            memo.by_depth.insert(key, hash)
+            .DepthBound(hash)
+        }
+    }
 }
 
-/// Structural type-argument digest of `k.args` under `"b2.shard.inst.v1"`, memoized in `O(N)` over
-/// `k.types.nodes` and packing `def_syms[idx]` for closed `Named`/`Variant` definitions when
-/// available (falling back to `DefSubject.id` only for synthetic fixtures without `def_syms`).
+/// Structural type-argument digest of `k.args` under `"b2.shard.inst.v1"`. For `N = k.types.nodes.len()`,
+/// `E` child `TyId` references, `A = k.args.len()`, and `D = CLOSE_TYPE_MAX_DEPTH` (`256`), acyclic
+/// untruncated inputs run in `O(N + E + A)` time with zero depth-map allocation; roots that truncate
+/// or reach a malformed cyclic graph reuse `Done` only when `depth + height <= D`, have expanded
+/// ancestors propagating `.DepthBound` restore their prior slot entry (`.Unvisited` or `.Done`) and
+/// cache by `(at, depth)` (direct sentinel returns leave the memo untouched), and run in
+/// `O((N + E) * (D + 1))` expected time per root
+/// (at most `N * (D + 1)` cached states) with the depth map cleared between root arguments. Packs
+/// `def_syms[idx]` for closed `Named`/`Variant` definitions when available (falling back to
+/// `DefSubject.id` when `def_syms` is empty or lacks an entry, such as when `emit_inst_digest_with`
+/// hashes an instance without a precomputed digest or in synthetic fixtures).
 pub fn inst_args_digest_with(k: CanonInstKey, def_syms: [compiler.SymbolHash], mut buf: Vec<u8>) -> blood.Hash {
     buf.clear()
     bind.Pack.pack(k.args.len(), mut buf.items)
     if k.args.len() > 0u64 {
-        let memo = Vec.filled<InstArgNodeMemo>(k.types.nodes.len(), InstArgNodeMemo.Unvisited)
+        let memo = InstArgMemo {
+            nodes: Vec.filled(k.types.nodes.len(), .Unvisited),
+            by_depth: Map.new(),
+        }
         for a in k.args {
-            let ah = inst_arg_node_hash(k, def_syms, a, 0u32, mut memo, mut buf)
-            bind.Pack.pack(ah, mut buf.items)
+            let hash = match inst_arg_node_hash(k, def_syms, a, 0, mut memo, mut buf) {
+                .Exact { hash, .. } | .DepthBound(hash) => hash
+            }
+            bind.Pack.pack(hash, mut buf.items)
+            if memo.by_depth.len() > 0 { memo.by_depth.clear() }
         }
     }
     let h = std.hash.Blake3.derive_key_from_cv(INST_ARGS_DIGEST_CV)

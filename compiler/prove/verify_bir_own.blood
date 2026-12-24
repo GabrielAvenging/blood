@@ -383,40 +383,182 @@ priv fn own_places(f: compiler.BirFunction, caps: VbCapMap) -> OwnPlaces {
 
 // --- Type classification tables (cached once per module in `OwnMemo`) ---
 
-priv fn own_type_children(m: compiler.BirModule, memo: compiler.AbiMemo, t: u32, follow_ref: bool, mut out: Vec<u32>) -> bool {
-    if t.to_u64() >= m.types.len() { return true }
-    match m.types[t.to_u64()] {
-        compiler.BirTypeNode.Array { elem, .. } | compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.RuntimeCell { elem, .. } => { out.push(elem); false }
-        compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem } | compiler.BirTypeNode.Mut { elem } => { if follow_ref { out.push(elem) }; false }
-        compiler.BirTypeNode.Tuple { items } => { for it in items { out.push(it) }; false }
-        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(memo, def) { Option.Some { value: si } => { for fd in m.structs[si.to_u64()].fields { out.push(fd.ty) }; false }, Option.None => true }
-        compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(memo, def) { Option.Some { value: ei } => { for v in m.enums[ei.to_u64()].variants { for fd in v.fields { out.push(fd.ty) } }; false }, Option.None => true }
-        compiler.BirTypeNode.Closure | compiler.BirTypeNode.Fn => true
-        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar | compiler.BirTypeNode.Str | compiler.BirTypeNode.Simd => false
+/// Which child edges a type-closure or child-enumeration pass follows.
+@derive(Copy)
+priv enum OwnTypeEdges { ByValue, FollowRef }
+
+/// Single classification of a BIR type node under [[OwnTypeEdges]]: drives child enumeration,
+/// inheritability, and callable/unresolved root detection from one exhaustive match.
+@derive(Copy)
+priv enum OwnTypeShape {
+    Leaf,
+    Opaque,
+    Single(u32),
+    Tuple(u64),
+    Struct(u64),
+    Enum(u64),
+}
+
+@inline
+priv fn OwnTypeShape.can_inherit(shape: OwnTypeShape) -> bool {
+    !(shape is .Leaf | .Opaque)
+}
+
+@inline
+priv fn own_type_shape(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, idx: u64) -> OwnTypeShape {
+    if idx >= m.types.len() { return .Opaque }
+    match m.types[idx] {
+        .Array { elem, .. } | .Buf(elem) | .RuntimeCell { elem, .. } => .Single(elem)
+        .Slice(elem) | .View(elem) | .Mut(elem) => if edges is .FollowRef { .Single(elem) } else { .Leaf }
+        .Tuple(_) => .Tuple(idx)
+        .Struct(def) => match compiler.memo_struct_row(memo, def) { .Some(si) => .Struct(si.to_u64()), .None => .Opaque }
+        .Enum(def) => match compiler.memo_enum_row(memo, def) { .Some(ei) => .Enum(ei.to_u64()), .None => .Opaque }
+        .Closure { .. } | .Fn { .. } => .Opaque
+        .Unit | .Bool | .Scalar(_) | .Str | .Simd { .. } => .Leaf
     }
+}
+
+priv fn own_type_push_shape(m: compiler.BirModule, shape: OwnTypeShape, mut out: Vec<u32>) {
+    match shape {
+        .Leaf | .Opaque => ()
+        .Single(elem) => out.push(elem)
+        .Tuple(idx) => if m.types[idx] is .Tuple(items) { for it in items { out.push(it) } }
+        .Struct(row) => for fd in m.structs[row].fields { out.push(fd.ty) }
+        .Enum(row) => for v in m.enums[row].variants { for fd in v.fields { out.push(fd.ty) } }
+    }
+}
+
+priv fn own_type_children(m: compiler.BirModule, memo: compiler.AbiMemo, t: u32, follow_ref: bool, mut out: Vec<u32>) -> bool {
+    let edges: OwnTypeEdges = if follow_ref { .FollowRef } else { .ByValue }
+    let shape = own_type_shape(m, memo, edges, t.to_u64())
+    own_type_push_shape(m, shape, mut out)
+    shape is .Opaque
 }
 
 priv fn own_borrow_root(t: compiler.BirTypeNode) -> bool {
     t is compiler.BirTypeNode.View || t is compiler.BirTypeNode.Mut || t is compiler.BirTypeNode.Slice || t is compiler.BirTypeNode.Closure
 }
 
-priv fn own_borrow_types_close(m: compiler.BirModule, memo: compiler.AbiMemo, mut tb: Vec<bool>, include_roots: bool) {
-    let nt = m.types.len(); let kids: Vec<u32> = []
-    for _pass: u64 in 0..nt + 1 {
-        let ch = false
-        for i: u64 in 0..nt {
-            if tb[i] { continue }
-            let hit = match m.types[i] {
-                .Array | .Buf | .RuntimeCell | .Tuple | .Struct | .Enum => {
-                    kids.clear(); let _ = own_type_children(m, memo, i.to_u32(), false, mut kids)
-                    for k in kids { if k.to_u64() < nt && tb[k.to_u64()] { break true } } else { false }
-                }
-                .Unit | .Bool | .Scalar | .Str | .Fn | .Simd => false
-                _ => include_roots
+priv struct OwnTypeRevCsr { priv off: Vec<u64>, priv rev: Vec<u32> }
+
+@inline
+priv fn own_type_has_fwd(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, kids: [u32], i: u64) -> bool {
+    let nt = m.types.len()
+    for c in kids {
+        let cu = c.to_u64()
+        if cu > i && cu < nt && own_type_shape(m, memo, edges, cu).can_inherit() { return true }
+    }
+    false
+}
+
+/// Builds a child-to-parent CSR over every inheritable type `i` with `is_open(i)`, restoring
+/// `off` in place after scattering so no cursor copy is allocated.
+priv fn own_type_build_rev_csr(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, mut kids: Vec<u32>, is_open: u64 -> bool) -> OwnTypeRevCsr {
+    let nt = m.types.len()
+    let off = Vec.filled(nt + 1, 0u64)
+    let child: Vec<u32> = []
+    let parent: Vec<u32> = []
+    for i in 0..nt {
+        if !is_open(i) { continue }
+        let shape = own_type_shape(m, memo, edges, i)
+        if !shape.can_inherit() { continue }
+        let pi = i.to_u32()
+        kids.clear()
+        own_type_push_shape(m, shape, mut kids)
+        for c in kids {
+            let cu = c.to_u64()
+            if cu < nt && c != pi && own_type_shape(m, memo, edges, cu).can_inherit() {
+                off[cu] += 1
+                child.push(c)
+                parent.push(pi)
             }
-            if hit { tb[i] = true; ch = true }
         }
-        if !ch { break }
+    }
+    let total: u64 = 0
+    for i in 0..nt {
+        let deg = off[i]
+        off[i] = total
+        total += deg
+    }
+    off[nt] = total
+    let rev = Vec.filled(total, 0u32)
+    for ei in 0..child.len() {
+        let cu = child[ei].to_u64()
+        let pos = off[cu]
+        off[cu] = pos + 1
+        rev[pos] = parent[ei]
+    }
+    for back in 1..=nt {
+        off[nt + 1 - back] = off[nt - back]
+    }
+    off[0] = 0
+    OwnTypeRevCsr { off, rev }
+}
+
+/// Reads an owned bitwise copy of a `Copy` item, ending the generic `Vec<T>` index borrow.
+@inline
+priv fn own_type_copy<T: Copy>(x: T) -> T { x }
+
+/// Closes `vals` upward over `edges` up to saturation value `max_val` in `O(nt + V + k * E)` time
+/// (assuming `O(1)` nominal row lookup), where `V` counts scanned enum variants (including
+/// fieldless ones) and `k` is the maximum number of strictly ascending steps to `max_val` (`k = 1`
+/// for `bool`, `k = 2` for `0..=2` linear tags, so `O(nt + V + E)` at every caller). Finishes in
+/// the single forward pass without allocating a worklist or reverse graph whenever no open earlier
+/// entry referenced a higher-indexed inheritable child before a later entry rose.
+priv fn own_type_close<T: Copy + Storable + Ord>(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, max_val: T, mut vals: Vec<T>) {
+    let nt = m.types.len()
+    let kids: Vec<u32> = []
+    let work: Vec<u32> = []
+    let had_fwd = false
+    for i in 0..nt {
+        let cur = own_type_copy(vals[i])
+        if !(cur < max_val) { continue }
+        let shape = own_type_shape(m, memo, edges, i)
+        let top = cur
+        let child_fwd = false
+        match shape {
+            .Leaf | .Opaque => continue
+            .Single(c) => {
+                let cu = c.to_u64()
+                if cu < nt && top < vals[cu] { top = own_type_copy(vals[cu]) }
+                if top < max_val && !had_fwd && cu > i && cu < nt {
+                    child_fwd = own_type_shape(m, memo, edges, cu).can_inherit()
+                }
+            }
+            .Tuple(_) | .Struct(_) | .Enum(_) => {
+                kids.clear()
+                own_type_push_shape(m, shape, mut kids)
+                for c in kids {
+                    let cu = c.to_u64()
+                    if cu < nt && top < vals[cu] {
+                        top = own_type_copy(vals[cu])
+                        if !(top < max_val) { break }
+                    }
+                }
+                if top < max_val && !had_fwd {
+                    child_fwd = own_type_has_fwd(m, memo, edges, kids.view_of(), i)
+                }
+            }
+        }
+        if cur < top {
+            vals[i] = top
+            if had_fwd { work.push(i.to_u32()) }
+        }
+        if child_fwd { had_fwd = true }
+    }
+    if work.is_empty() { return }
+    let csr = own_type_build_rev_csr(m, memo, edges, mut kids) { i => vals[i] < max_val }
+    while work.try_pop() is .Some(cur) {
+        let cu = cur.to_u64()
+        let v = own_type_copy(vals[cu])
+        for ei in csr.off[cu]..csr.off[cu + 1] {
+            let p = csr.rev[ei]
+            let pu = p.to_u64()
+            if own_type_copy(vals[pu]) < v {
+                vals[pu] = v
+                work.push(p)
+            }
+        }
     }
 }
 
@@ -425,7 +567,7 @@ pub fn own_borrow_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<bo
     let has_any = for i: u64 in 0..nt { if own_borrow_root(m.types[i]) { break true } } else { false }
     if !has_any { return [] }
     let tb = [own_borrow_root(m.types[i]) for i: u64 in 0..nt]
-    own_borrow_types_close(m, memo, mut tb, true)
+    own_type_close(m, memo, .ByValue, true, mut tb)
     tb
 }
 
@@ -471,7 +613,10 @@ pub fn own_borrow_types_extend(m: compiler.BirModule, memo: compiler.AbiMemo, ba
     if nt == 0 || roots.len() == 0 { return base.clone() }
     let tb = if base.len() == nt { base.clone() } else { Vec.filled(nt, false) }
     if !own_seed_rt_handles(m, memo, base, roots, mut tb) { return base.clone() }
-    own_borrow_types_close(m, memo, mut tb, true)
+    for i in 0..nt {
+        if !tb[i] && own_borrow_root(m.types[i]) { tb[i] = true }
+    }
+    own_type_close(m, memo, .ByValue, true, mut tb)
     tb
 }
 
@@ -484,7 +629,7 @@ pub fn own_rt_handle_types(m: compiler.BirModule, memo: compiler.AbiMemo, base: 
     if nt == 0 || roots.len() == 0 { return [] }
     let hh = Vec.filled(nt, false)
     if !own_seed_rt_handles(m, memo, base, roots, mut hh) { return [] }
-    own_borrow_types_close(m, memo, mut hh, false)
+    own_type_close(m, memo, .ByValue, true, mut hh)
     hh
 }
 
@@ -563,18 +708,7 @@ pub fn own_linear_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<u8
         if k != 0u8 { if !any { lin = Vec.filled(nt, 0u8); any = true }; lin[i] = k }
     }
     if !any { return [] }
-    let kids: Vec<u32> = []
-    for _pass: u64 in 0..nt + 1 {
-        let ch = false
-        for i: u64 in 0..nt {
-            if lin[i] == 2u8 { continue }
-            kids.clear(); let _ = own_type_children(m, memo, i.to_u32(), false, mut kids)
-            let top = lin[i]
-            for c in kids { if c.to_u64() < nt && lin[c.to_u64()] > top { top = lin[c.to_u64()] } }
-            if top != lin[i] { lin[i] = top; ch = true }
-        }
-        if !ch { break }
-    }
+    own_type_close(m, memo, .ByValue, 2u8, mut lin)
     lin
 }
 
@@ -634,18 +768,13 @@ priv fn own_linear_shell(m: compiler.BirModule, mut memo: compiler.AbiMemo, lin:
 }
 
 pub fn own_callable_carrier_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<bool> {
-    let nt = m.types.len(); let k: Vec<u32> = []
-    let hold = [{ k.clear(); own_type_children(m, memo, i.to_u32(), true, mut k) } for i: u64 in 0..nt]
-    for _pass: u64 in 0..nt + 1 {
-        let ch = false
-        for i: u64 in 0..nt {
-            if !hold[i] {
-                k.clear(); let _ = own_type_children(m, memo, i.to_u32(), true, mut k)
-                if (for x in k { if x.to_u64() < nt && hold[x.to_u64()] { break true } } else { false }) { hold[i] = true; ch = true }
-            }
-        }
-        if !ch { break }
+    let nt = m.types.len()
+    let hold = Vec.filled(nt, false)
+    let any = false
+    for i in 0..nt {
+        if own_type_shape(m, memo, .FollowRef, i) is .Opaque { hold[i] = true; any = true }
     }
+    if any { own_type_close(m, memo, .FollowRef, true, mut hold) }
     hold
 }
 

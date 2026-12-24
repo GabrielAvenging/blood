@@ -39,8 +39,17 @@ priv fn dev_gaps(plan: DevUnits) -> str {
     std.text.join(rows, ";")
 }
 
-/// Package-provided object files and framework dependencies belong to the
-/// provider link. Their *bytes* enter its key, not just a mutable filename.
+/// Package-provided object files, libraries, frameworks, and linker flags belong
+/// to the provider link. Their *bytes* and canonical `prove_native_inputs`
+/// autolink/link-input checks enter its key, not just mutable filenames or `-l`
+/// spellings; unprovable objects or link-side inputs return `proved: false` so
+/// the arm64 dev backend declines instead of caching a stale provider.
+///
+/// Intentionally keeps no cross-invocation `ProbeStat` sidecar memo for objects:
+/// warm provider hits pay one canonical `prove_native_inputs` read, inspect, and
+/// hash pass (with in-call path deduplication), and cold misses pay a second pass
+/// after linking via `dev_native_pin_holds` before publishing. Packages without
+/// native inputs return early with no disk reads.
 pub fn dev_package(mut disk: blood.drive_core.Disk, opts: ConductBuildOptions, purpose: blood.drive_core.EmitPurpose) -> DevPackage needs { std.os.Libc } fails { EmitFault } {
     if !dev_has_native(opts) || dev_backend_for(opts) is .X64 { return DevPackage {} }
     dev_native_inputs(mut disk, opts, purpose, dev_provider_cc(opts.cc_path, opts.target)?)?
@@ -50,188 +59,18 @@ priv fn dev_has_native(opts: ConductBuildOptions) -> bool {
     opts.link.c_sources.len() != 0 || opts.link.inputs.native_objs.len() != 0 || blood.drive_core.link_plan_args(opts.link.inputs).len() != 0
 }
 
-priv const DEV_NATIVE_DOMAIN: str = "b2.dev.native.v1"
-priv const DEV_NATIVE_MEMO_DOMAIN: str = "b2.dev.native.memo.v1"
-priv const DEV_NATIVE_READ_CHUNK: u64 = 262_144
-priv const DEV_NATIVE_MEMO_MAX_BYTES: u64 = 4_194_304
+priv const DEV_NATIVE_LINK_DOMAIN: str = "blood.dev.native.link.v1"
 
-@derive(Copy, Eq, std.Hash)
-priv struct DevNativeFileKey {
-    priv dev: u64
-    priv ino: u64
-}
-
-@derive(Copy, Eq, bind.Pack)
-priv struct DevNativeMemo {
-    priv stat: blood.drive_core.ProbeStat
-    priv content: blood.Hash
-}
-
-@derive(bind.Pack)
-priv struct DevNativeMemoFile {
-    priv tag: blood.Hash
-    priv payload: Vec<u8>
-}
-
-priv fn dev_probe_stat(st: std.sys.CStat) -> Option<blood.drive_core.ProbeStat> {
-    let meta = std.sys.stat_meta(st)
-    if !(meta.kind is std.sys.FileKind.File) { return .None }
-    let size = std.sys.stat_size(st)
-    if size < 0 { return .None }
-    let mt = std.sys.stat_mtime(st)
-    let ct = std.sys.stat_ctime(st)
-    .Some(blood.drive_core.ProbeStat {
-        dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), mode: std.sys.stat_mode(st), size: size.to_u64()
-        mtime_sec: mt.sec, mtime_nsec: mt.nsec, ctime_sec: ct.sec, ctime_nsec: ct.nsec
-    })
-}
-
-priv fn dev_probe_reusable(st: blood.drive_core.ProbeStat, cutoff: (i64, i64)) -> bool {
-    !std.os.windows() && st.ino != 0 && st.ctime_sec > 0i64 && blood.drive_core.probe_stat_safe(st, cutoff)
-}
-
-priv fn dev_native_memo_path(objs_dir: str, paths: Vec<str>) -> str {
-    let packed = blood.codec.pack(paths)
-    let list_key = blood.digest(DEV_NATIVE_MEMO_DOMAIN, packed.view_of())
-    "$objs_dir/derived/dev-native-${list_key.hex()}.blake3"
-}
-
-priv fn dev_native_memo_encode(entries: Vec<DevNativeMemo>) -> Vec<u8> {
-    let payload = blood.codec.pack(entries)
-    let tag = blood.digest(DEV_NATIVE_MEMO_DOMAIN, payload.view_of())
-    blood.codec.pack(DevNativeMemoFile { tag, payload })
-}
-
-priv fn dev_read_memo_bounded(path: str) -> Option<Vec<u8>> needs { std.os.Libc } {
-    let bytes = try {
-        provide { std.sys.SystemFs } { std.sys.Fs.read_regular_bounded_nofollow(path, DEV_NATIVE_MEMO_MAX_BYTES)? }
-    } catch {
-        std.sys.IoError { .. } => return .None
-    }
-    .Some(std.bytes.Bytes.into_vec(move bytes))
-}
-
-priv fn dev_native_memo_load(path: str) -> Map<DevNativeFileKey, DevNativeMemo> needs { std.os.Libc } {
-    let out = Map.new<DevNativeFileKey, DevNativeMemo>()
-    let .Some(raw) = dev_read_memo_bounded(path) else { return out }
-    let file = try { blood.codec.unpack<DevNativeMemoFile>(raw)? } catch {
-        blood.drive_core.Corrupt { .. } => return out
-    }
-    if !file.tag.eq(blood.digest(DEV_NATIVE_MEMO_DOMAIN, file.payload.view_of())) { return out }
-    let entries = try { blood.codec.unpack<Vec<DevNativeMemo>>(file.payload)? } catch {
-        blood.drive_core.Corrupt { .. } => return out
-    }
-    for entry in entries {
-        out.insert(DevNativeFileKey { dev: entry.stat.dev, ino: entry.stat.ino }, entry)
-    }
-    out
-}
-
-priv fn dev_native_obj_hash(path: str, use_memo: bool, cutoff: (i64, i64), mut cached: Map<DevNativeFileKey, DevNativeMemo>, mut next_seen: Set<DevNativeFileKey>, mut next_entries: Vec<DevNativeMemo>, mut dirty: bool, mut chunk: std.bytes.Bytes, mut hasher: std.hash.Blake3) -> blood.Hash needs { std.os.Libc } fails { EmitFault } {
-    let fd: std.os.Fd = try { std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)? } catch {
-        std.os.Errno { .. } => fail EmitFault.BodyGap { item: path.clone(), reason: "could not read native object" }
-    }
-    defer { std.os.close_quiet(move fd) }
-    let raw_st: std.sys.CStat = try { fd.fstat()? } catch {
-        std.os.Errno { .. } => fail EmitFault.BodyGap { item: path.clone(), reason: "could not read native object" }
-    }
-    let meta = std.sys.stat_meta(raw_st)
-    if !(meta.kind is std.sys.FileKind.File) || meta.len > std.sys.MAX_FILE_LEN {
-        fail EmitFault.BodyGap { item: path.clone(), reason: "could not read native object" }
-    }
-    let before = if !std.os.windows() { dev_probe_stat(raw_st) } else { Option<blood.drive_core.ProbeStat>.None }
-    let safe = if use_memo && before is .Some(st) { dev_probe_reusable(st, cutoff) } else { false }
-    if safe && before is .Some(st) {
-        let key = DevNativeFileKey { dev: st.dev, ino: st.ino }
-        if cached.get_cloned(key) is .Some(hit) && hit.stat == st {
-            if !next_seen.contains(key) {
-                let _ = next_seen.insert(key)
-                next_entries.push(hit)
-            }
-            return hit.content
-        }
-    }
-    if chunk.cap() == 0 {
-        chunk = std.bytes.Bytes.with_capacity(DEV_NATIVE_READ_CHUNK)
-    }
-    hasher.reset()
-    let off: u64 = 0
-    while off < meta.len {
-        chunk.clear()
-        let rem = meta.len - off
-        let want = if rem < DEV_NATIVE_READ_CHUNK { rem } else { DEV_NATIVE_READ_CHUNK }
-        let got: u64 = try { chunk.read_at(fd.raw, off, want)? } catch {
-            std.os.Errno { .. } => fail EmitFault.BodyGap { item: path.clone(), reason: "could not read native object" }
-        }
-        if got == 0 || got > rem {
-            fail EmitFault.BodyGap { item: path.clone(), reason: "could not read native object" }
-        }
-        hasher.update(chunk.view_of())
-        off += got
-    }
-    chunk.clear()
-    let extra: u64 = try { chunk.read_at(fd.raw, meta.len, 1)? } catch {
-        std.os.Errno { .. } => fail EmitFault.BodyGap { item: path.clone(), reason: "could not read native object" }
-    }
-    if extra != 0 {
-        fail EmitFault.BodyGap { item: path.clone(), reason: "could not read native object" }
-    }
-    let after: std.sys.CStat = try { fd.fstat()? } catch {
-        std.os.Errno { .. } => fail EmitFault.BodyGap { item: path.clone(), reason: "could not read native object" }
-    }
-    let unchanged = match before {
-        .Some(st) => dev_probe_stat(after) == .Some(st)
-        .None => {
-            let am = std.sys.stat_meta(after)
-            am.kind is std.sys.FileKind.File && am.len == meta.len && am.modified.ns == meta.modified.ns && am.file_id() == meta.file_id()
-        }
-    }
-    if !unchanged {
-        fail EmitFault.BodyGap { item: path.clone(), reason: "could not read native object" }
-    }
-    let digest = blood.hash_from_bytes(hasher.finish())
-    if safe && before is .Some(st) {
-        let key = DevNativeFileKey { dev: st.dev, ino: st.ino }
-        let entry = DevNativeMemo { stat: st, content: digest }
-        cached.insert(key, entry)
-        if !next_seen.contains(key) {
-            let _ = next_seen.insert(key)
-            next_entries.push(entry)
-        }
-        dirty = true
-    }
-    digest
-}
-
-/// Packs `DEV_NATIVE_DOMAIN` digests and link paths for `paths`, always opening and `fstat`ing
-/// each path occurrence and reusing only settled `ProbeStat`-keyed digests persisted under
-/// `objs_dir/derived` (bounded to `DEV_NATIVE_MEMO_MAX_BYTES`). Persistent digest reuse is
-/// bypassed when `VerifyMode` is not `.Remember`, `BLOOD_RT_NOCACHE=1`, `BLOOD_DEV_FRESH=1`, on
-/// non-system disks, with empty `objs_dir`, or on Windows.
-priv fn dev_pack_native_objs(disk: blood.drive_core.Disk, objs_dir: str, paths: Vec<str>, mut pkg: DevPackage) needs { std.os.Libc } fails { EmitFault } {
-    let use_memo = disk.is_system() && objs_dir != "" && !std.os.windows()
-        && (blood.drive_core.VerifyMode.from_env() is .Remember)
-        && !blood.drive_core.env_is_one("BLOOD_RT_NOCACHE")
-        && !blood.drive_core.env_is_one("BLOOD_DEV_FRESH")
-    let cutoff = if use_memo { blood.drive_core.probe_cutoff() } else { (0i64, 0i64) }
-    let memo_path = if use_memo { dev_native_memo_path(objs_dir, paths) } else { "" }
-    let cached = if use_memo { dev_native_memo_load(memo_path) } else { Map.new<DevNativeFileKey, DevNativeMemo>() }
-    let loaded_count = cached.len()
-    let next_seen = Set.new<DevNativeFileKey>()
-    let next_entries: Vec<DevNativeMemo> = []
-    let dirty = false
-    let chunk = std.bytes.Bytes.new()
-    let hasher = std.hash.Blake3.derive_key(DEV_NATIVE_DOMAIN)
-    for path in paths {
-        let digest = dev_native_obj_hash(path, use_memo, cutoff, mut cached, mut next_seen, mut next_entries, mut dirty, mut chunk, mut hasher)?
-        bind.Pack.pack(digest, mut pkg.dependencies.items)
-        pkg.args.push(path.clone())
-    }
-    if use_memo && next_entries.len() > 0 && (dirty || next_entries.len() != loaded_count) {
-        let encoded = dev_native_memo_encode(next_entries)
-        if encoded.len() <= DEV_NATIVE_MEMO_MAX_BYTES {
-            tool_save(objs_dir, memo_path, encoded)
-        }
+/// Re-run the canonical `prove_native_inputs` proof for `pin` against the live
+/// system disk and confirm its digest still matches `pin.digest`. Fails closed
+/// (`false`) for pins captured on a non-system disk, if proof now fails, or if
+/// any fingerprinted object, library, framework, flag, or toolchain input moved.
+pub fn dev_native_pin_holds(pin: DevNativePin) -> bool needs { std.os.Libc } {
+    if !pin.disk_is_system { return false }
+    let disk = blood.drive_core.system_disk()
+    match prove_native_inputs(pin.spec, .Dev, .Executable, pin.target, pin.objs_dir, pin.cc_path, pin.cc, mut disk) {
+        .Some(proof) => proof.input_digest.eq(pin.digest)
+        .None => false
     }
 }
 
@@ -244,18 +83,35 @@ priv fn dev_native_inputs(mut disk: blood.drive_core.Disk, opts: ConductBuildOpt
         NotFound {} => fail EmitFault.BodyGap { item: "provider", reason: "missing package input" }
         blood.drive_core.IoFailed { path, code } => fail EmitFault.StoreIo { path, code }
     }
-    if inputs.native_objs.len() > 0 {
-        dev_pack_native_objs(disk, opts.objs_dir, inputs.native_objs, mut pkg)?
+    let plan_args = blood.drive_core.link_plan_args(inputs)
+    if inputs.native_objs.len() > 0 || plan_args.len() > 0 {
+        let link_spec = NativeLinkSpec { inputs: inputs.clone() }
+        let .Some(proof) = prove_native_inputs(link_spec, .Dev, .Executable, opts.target, opts.objs_dir, opts.cc_path, cc, mut disk) else {
+            return DevPackage { proved: false }
+        }
+        bind.Pack.pack(DEV_NATIVE_LINK_DOMAIN, mut pkg.dependencies.items)
+        bind.Pack.pack(proof.input_digest, mut pkg.dependencies.items)
+        for path in inputs.native_objs { pkg.args.push(path.clone()) }
+        for arg in plan_args { pkg.args.push(arg.clone()) }
+        pkg.native_pin = .Some(DevNativePin {
+            spec: move link_spec,
+            target: opts.target.clone(),
+            objs_dir: opts.objs_dir.clone(),
+            cc_path: opts.cc_path.clone(),
+            cc: cc.clone(),
+            digest: proof.input_digest,
+            disk_is_system: disk.is_system(),
+        })
     }
-    for arg in blood.drive_core.link_plan_args(inputs) { pkg.args.push(arg.clone()) }
     pkg
 }
 
-priv fn dev_attach(mut source: blood.dev.RuntimeSource, move pkg: DevPackage) {
-    source.dependencies.append_copy(pkg.dependencies)
-    source.link_args.append_move(move pkg.args)
+priv fn dev_attach(mut request: DevCold, move pkg: DevPackage) {
+    request.source.dependencies.append_copy(pkg.dependencies)
+    request.source.link_args.append_move(move pkg.args)
+    request.native_pin = move pkg.native_pin
 }
 
-priv fn dev_unlock(move fd: Option<std.os.Fd>) needs { std.os.Libc } {
-    match fd { .Some(f) => std.os.close_quiet(move f), .None => () }
+priv fn dev_unlock(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move fd is .Some(f) { std.sys.close_quiet(move f) }
 }

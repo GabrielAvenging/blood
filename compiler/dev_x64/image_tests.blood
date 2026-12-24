@@ -1048,3 +1048,133 @@ test "verify_unit_at and units manifest enforce unit size ceilings" {
         std.sys.Fs.remove(big_unit)?
     }
 }
+
+priv fn has_no_tmp_entries(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".tmp") { return false }
+    }
+    true
+}
+
+priv fn assert_provider_lock_free(dir: std.os.DirFd) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let flags = std.os.O_RDWR | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let fd = dir.open_at_bytes(b"provider.lock", flags, 0u32)?
+    defer std.os.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+}
+
+test "lock_provider_pinned rejects replaced, symlinked, and loosened roots and releases its lock" {
+    if !std.os.linux() || !supported() { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let base = std.os.temp_dir("/tmp", "blood-pin-lock")?
+        defer { let _ = try std.os.remove_all(base) }
+        let root = "$base/root"
+        let moved = "$base/moved"
+        let other = "$base/other"
+        let _ = blood.dev.ensure_private_dir(root)?
+        let _ = blood.dev.ensure_private_dir(other)?
+        let dir = blood.dev.open_private_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+
+        let lock = lock_provider_pinned(root, dir)?
+        assert close_provider_lock(move lock)
+        assert (std.sys.stat_mode(std.os.lstat("$root/provider.lock")?).to_u32() & 0xfffu32) == PRIVATE_FILE_MODE
+
+        // Swapping root to a distinct 0700 directory fails, locks via dir rather than the replacement, and drops the lock.
+        std.sys.Fs.rename(root, moved)?
+        std.sys.Fs.remove("$moved/provider.lock")?
+        std.sys.Fs.rename(other, root)?
+        match (try lock_provider_pinned(root, dir)) {
+            .Err(e) => assert e.reason == "provider directory changed",
+            .Ok(fd) => { let _ = close_provider_lock(move fd); assert false },
+        }
+        assert std.sys.Fs.exists("$moved/provider.lock")?
+        assert !std.sys.Fs.exists("$root/provider.lock")?
+        assert_provider_lock_free(dir)?
+
+        // Replacing root with a symlink back to the original directory fails and drops the lock.
+        std.sys.Fs.rename(root, other)?
+        std.os.symlink(moved, root)?
+        match (try lock_provider_pinned(root, dir)) {
+            .Err(e) => assert e.reason == "open private 0700 provider directory",
+            .Ok(fd) => { let _ = close_provider_lock(move fd); assert false },
+        }
+        assert_provider_lock_free(dir)?
+
+        // Loosening the original directory in place fails and drops the lock; restoring 0700 recovers.
+        std.sys.Fs.remove(root)?
+        std.sys.Fs.rename(moved, root)?
+        std.os.fchmod(dir.raw_fd(), 488u32)? // 0750
+        match (try lock_provider_pinned(root, dir)) {
+            .Err(e) => assert e.reason == "expected private 0700 provider directory",
+            .Ok(fd) => { let _ = close_provider_lock(move fd); assert false },
+        }
+        assert_provider_lock_free(dir)?
+        std.os.fchmod(dir.raw_fd(), blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        let ok_lock = lock_provider_pinned(root, dir)?
+        assert close_provider_lock(move ok_lock)
+    }
+}
+
+test "write_atomic_at, stage, and stage_units_manifest stay pinned to DirFd, write 0600, and clean temp files" {
+    if !std.os.linux() || !supported() { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let base = std.os.temp_dir("/tmp", "blood-atomic-at")?
+        defer { let _ = try std.os.remove_all(base) }
+        let root = "$base/root"
+        let moved = "$base/moved"
+        let other = "$base/other"
+        let _ = blood.dev.ensure_private_dir(root)?
+        let _ = blood.dev.ensure_private_dir(other)?
+        let dir = blood.dev.open_private_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+
+        // Writes remain anchored to the opened DirFd after root is renamed and replaced.
+        std.sys.Fs.rename(root, moved)?
+        std.sys.Fs.rename(other, root)?
+        write_atomic_at(dir, "pinned.bin", b"hello-pin", "write pinned")?
+        assert std.sys.Fs.read("$moved/pinned.bin")? == std.bytes.of_str("hello-pin")
+        let pin_st = std.os.lstat("$moved/pinned.bin")?
+        assert (std.sys.stat_mode(pin_st).to_u32() & 0xfffu32) == PRIVATE_FILE_MODE
+        assert !std.sys.Fs.exists("$root/pinned.bin")?
+        assert has_no_tmp_entries(moved)?
+
+        // Invalid leaf names and a colliding subdirectory target fail without leaving temp files.
+        std.os.mkdir("$moved/sub", blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        for bad in ["", ".", "..", "sub/escape", "a\0b", "sub"] {
+            let res = try write_atomic_at(dir, bad, b"x", "write bad")
+            assert res is .Err(e) && e.reason == "write bad"
+        }
+        assert has_no_tmp_entries(moved)?
+        assert !std.sys.Fs.exists("$moved/sub/escape")?
+
+        // stage and stage_units_manifest publish 0600 regular files, replace a manifest symlink
+        // without following it, and leave no temp files behind.
+        let image = Image { root: root.clone(), provider: blood.zero_hash(), roots: .Program(true) }
+        let unit = test_call(0, 1)
+        let uid = blood.digest(UNIT_DOMAIN, blood.dev.encode(unit.clone()).view_of())
+        stage(mut image, [unit])?
+        let ust = std.os.lstat("$root/${uid.hex()}.unit")?
+        assert (std.sys.stat_mode(ust).to_u32() & 0xfffu32) == PRIVATE_FILE_MODE
+        let out_domain = blood.emit.dev_output_file_domain()
+        let cut_sec = std.i64.MAX - 1i64
+        let .Some((mname, out_d)) = stage_units_manifest(root, [uid], cut_sec, 0i64, out_domain) else { assert false; return }
+        let mst = std.os.lstat("$root/$mname")?
+        assert (std.sys.stat_mode(mst) & 0xf000u16) == 0x8000u16
+        assert (std.sys.stat_mode(mst).to_u32() & 0xfffu32) == PRIVATE_FILE_MODE
+        assert has_no_tmp_entries(root)?
+
+        let sentinel = "$base/sentinel"
+        std.sys.Fs.write(sentinel, std.bytes.of_str("keep-me"))?
+        std.sys.Fs.remove("$root/$mname")?
+        std.os.symlink(sentinel, "$root/$mname")?
+        let .Some((mname2, out_d2)) = stage_units_manifest(root, [uid], cut_sec, 0i64, out_domain) else { assert false; return }
+        assert mname2 == mname && out_d2 == out_d
+        let mst2 = std.os.lstat("$root/$mname")?
+        assert (std.sys.stat_mode(mst2) & 0xf000u16) == 0x8000u16
+        assert (std.sys.stat_mode(mst2).to_u32() & 0xfffu32) == PRIVATE_FILE_MODE
+        assert std.sys.Fs.read(sentinel)? == std.bytes.of_str("keep-me")
+        assert verify_units_manifest(root, mname, out_domain, out_d)
+        assert has_no_tmp_entries(root)?
+    }
+}

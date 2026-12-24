@@ -1498,17 +1498,11 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     }
 }
 
-UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, int timeout) {
-    struct pollfd pfds[2] = {
-        { .fd = xcb_get_file_descriptor(s->xcb), .events = POLLIN },
-        { .fd = s->wake_fds[0], .events = POLLIN },
-    };
-    nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
+UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, uint64_t host, int timeout) {
+    struct pollfd display = { .fd = xcb_get_file_descriptor(s->xcb), .events = POLLIN };
     // A closed X server hangs its connection up and never sends another event.
-    if (poll(pfds, nfds, timeout) > 0) {
-        if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
-        if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) shell_die(s);
-    }
+    if (ui_linux_poll_fds(s, host, &display, timeout) > 0 &&
+        (display.revents & (POLLHUP | POLLERR | POLLNVAL))) shell_die(s);
 }
 
 UI_LINUX_INTERNAL void x11_set_visible(LinuxShell *s) {

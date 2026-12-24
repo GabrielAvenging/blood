@@ -109,7 +109,7 @@ struct UiText {
     uint8_t     *atlas;
     uint32_t     shelf_x, shelf_y, shelf_h;
     uint32_t     dirty_y0, dirty_y1;
-    // Set when a glyph did not fit: the next frame starts the atlas over before it shapes.
+    // Set when a glyph did not fit: ui_text_begin_frame starts the atlas over.
     bool         atlas_full;
     hb_buffer_t *buf;
     Shaped       shaped[SHAPE_CAP];
@@ -235,8 +235,10 @@ void ui_text_set_scale(UiText *t, float scale) {
     forget_shapes(t);
 }
 
-void ui_text_begin_frame(UiText *t) {
-    if (t && t->atlas_full) forget_glyphs(t);
+bool ui_text_begin_frame(UiText *t) {
+    if (!t || !t->atlas_full) return false;
+    forget_glyphs(t);
+    return true;
 }
 
 bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
@@ -350,7 +352,7 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
         if (!t->glyphs[i].used) { ix = i; break; }
         if (t->glyphs[i].key == key) return &t->glyphs[i];
     }
-    // 64 occupied probes is a saturated map, not a missing glyph: start over on the next frame.
+    // 64 occupied probes is a saturated map, not a missing glyph: start over.
     if (ix == GLYPH_CAP) { t->atlas_full = true; return NULL; }
     GlyphEntry *e = &t->glyphs[ix];
 
@@ -374,7 +376,7 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
         t->shelf_h = 0u;
     }
     if (t->shelf_y + gh + 1u >= UI_ATLAS_DIM) {
-        // Never wipe mid-frame: glyphs this frame already placed name these texels.
+        // Never wipe here: glyphs this frame already placed name these texels.
         t->atlas_full = true;
         return NULL;
     }
@@ -794,8 +796,9 @@ void ui_text_set_scale(UiText *t, float scale) {
     (void)t; (void)scale;
 }
 
-void ui_text_begin_frame(UiText *t) {
+bool ui_text_begin_frame(UiText *t) {
     (void)t;
+    return false;
 }
 
 bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {

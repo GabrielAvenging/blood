@@ -675,7 +675,7 @@ priv fn eval_inst_call(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, 
 /// `native_allocs` for any `cap > 0` string that still reaches here while still billing
 /// `kept_str_bytes` host bytes on rebuilt cells. A baked fixed array copied once into a staged
 /// read-only slot stays shared (`eval_is_staged_const_array`), matching
-/// `compiler/llvm/body/places.blood:staged_consts`.
+/// `compiler/llvm/body/places.blood:plan_staged_consts`.
 priv fn eval_clone_const_cells(m: compiler.BirModule, mut bc: ByteCode, mut h: Heap, move v: Val, dst: u32, k: u64, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     if !h.has_enum_cell || !(v is Val.Cell) || !eval_fn_has_counted(m, f.func) { return v }
     let .Some(ty) = eval_reg_type_of(m, f.func, dst) else { return v }
@@ -692,13 +692,16 @@ priv fn eval_loc_clear(mut loc: compiler.LocalOperands) {
     loc.places.clear()
 }
 
-/// Whether the baked fixed-array const `k` loaded into `dst` by `func` is copied whole once into
-/// a single-fill temp/local slot and only read there through an index, a read-only `BufSlice`, or
-/// a read-only place argument. Shares `compiler.staged_const_slot_use` and
-/// `compiler.staged_const_slot_eligible` with `compiler/llvm/body/places.blood:staged_consts`, so
-/// the loaded `.rodata` array stays shared instead of being cloned. Results are cached
-/// per `(func, dst)` in `clk.staged_const_arr`, and `const_trap` / `bc`'s shared `AbiMemo` build
-/// lazily only for a candidate that passes the per-function staged-slot predicate.
+/// Whether the baked fixed-array const `k` loaded into `dst` by `func` fills only single-fill
+/// temp/local slots (including multi-fill `Acquire` + `Consume` chains and `Acquire` fills
+/// terminated by `DropValue(Consume)`) read only through an index, a read-only `BufSlice`, or a
+/// read-only place argument. Shares `compiler.staged_const_slot_use`,
+/// `compiler.staged_const_own_read`, `compiler.staged_array_slot_eligible`,
+/// `compiler.staged_array_reg_eligible`, and ownership helpers with
+/// `compiler/llvm/body/places.blood:plan_staged_consts`, so the loaded `.rodata` array stays
+/// shared instead of being cloned. Results are cached per `(func, dst)` in `clk.staged_const_arr`,
+/// and `const_trap` / `bc`'s shared `AbiMemo` build lazily only for a candidate that passes the
+/// per-function staged-slot predicate.
 priv fn eval_is_staged_const_array(m: compiler.BirModule, mut bc: ByteCode, func: u32, dst: u32, ty: u32, k: u64, mut clk: EvalClock) -> bool {
     if k >= m.consts.len() { return false }
     if !(m.consts[k].baked is Option.Some(compiler.BirConstValue.Value { .. })) { return false }
@@ -732,11 +735,14 @@ priv fn eval_is_staged_const_array(m: compiler.BirModule, mut bc: ByteCode, func
 /// Per-function staged-slot predicate for `eval_is_staged_const_array`, borrowing `fn_` so no
 /// `BirFunction` is copied by value. `cd_def` is const `k`'s `def`.
 priv fn eval_is_staged_const_array_in_fn(m: compiler.BirModule, fn_: compiler.BirFunction, dst: u32, ty: u32, cd_def: u32) -> bool {
-    if fn_.slots.len() == 0 || dst.to_u64() >= fn_.reg_types.len() { return false }
+    let nslots = fn_.slots.len()
+    if nslots == 0 || dst.to_u64() >= fn_.reg_types.len() || fn_.reg_types[dst.to_u64()] != ty { return false }
     let op_loc = compiler.LocalOperands { defs: Vec.new(), reads: Vec.new(), slots: Vec.new(), writes: Vec.new(), places: Vec.new() }
-    let dst_defs = 0u64
-    let dst_reads = 0u64
-    let target_slot = std.u32.MAX
+    let dst_defs: u64 = 0
+    let dst_reads: u64 = 0
+    let saw_acquire = false
+    let saw_consume = false
+    let targets: Vec<u32> = Vec.new()
     for bi in 0..fn_.blocks.len() {
         let b = fn_.blocks[bi]
         for ii in 0..b.insts.len() {
@@ -744,14 +750,24 @@ priv fn eval_is_staged_const_array_in_fn(m: compiler.BirModule, fn_: compiler.Bi
             eval_loc_clear(mut op_loc)
             compiler.BirIds.push_locals(inst.op, mut op_loc)
             if op_loc.defs.contains(dst) {
-                if inst.op is compiler.BirOp.LoadConstDef { dst: d, def_hash } && d == dst && def_hash == cd_def {
-                    dst_defs = dst_defs + 1u64
+                if inst.op is .LoadConstDef { dst: d, def_hash } && d == dst && def_hash == cd_def && inst.ownership is .None {
+                    dst_defs += 1
                 } else { return false }
             }
+            if inst.ownership is .Some(_) {
+                if compiler.own_def_reg(inst.ownership) is .Some(od) && od == dst { return false }
+                if compiler.own_read_reg(inst.ownership) is .Some(or) && or == dst {
+                    match compiler.staged_const_own_read(inst, dst, .Owning) {
+                        .Fill => ()
+                        .ConsumeDrop => saw_consume = true
+                        .Reject => return false
+                    }
+                }
+            }
             if op_loc.reads.contains(dst) {
-                if inst.op is compiler.BirOp.StorePlace { place, src } && src == dst && place.projections.len() == 0 {
-                    dst_reads = dst_reads + 1u64
-                    target_slot = place.root
+                if inst.op is .StorePlace { place, src } && src == dst && place.projections.len() == 0 {
+                    dst_reads += 1
+                    if !targets.contains(place.root) { targets.push(place.root) }
                 } else { return false }
             }
         }
@@ -759,33 +775,63 @@ priv fn eval_is_staged_const_array_in_fn(m: compiler.BirModule, fn_: compiler.Bi
         compiler.BirIds.push_locals(b.term, mut op_loc)
         if op_loc.defs.contains(dst) || op_loc.reads.contains(dst) { return false }
     }
-    if dst_defs != 1u64 || dst_reads != 1u64 || target_slot == std.u32.MAX { return false }
-    if target_slot.to_u64() >= fn_.slots.len() { return false }
-    let s = fn_.slots[target_slot.to_u64()]
-    if s.id != target_slot { return false }
-    if !compiler.staged_const_slot_eligible(s) { return false }
-    if fn_.reg_types[dst.to_u64()] != s.ty || s.ty != ty { return false }
-    let fills = 0u64
-    let indexed = false
+    if dst_defs != 1 || dst_reads == 0 || targets.len() != dst_reads { return false }
+    let nt = targets.len()
+    let fills: Vec<u64> = Vec.filled(nt, 0)
+    let ok: Vec<bool> = Vec.filled(nt, true)
+    let indexed: Vec<bool> = Vec.filled(nt, false)
+    let own_s: Vec<u32> = Vec.new()
     for bi in 0..fn_.blocks.len() {
         let b = fn_.blocks[bi]
         for ii in 0..b.insts.len() {
             let inst = b.insts[ii]
             eval_loc_clear(mut op_loc)
             compiler.BirIds.push_locals(inst.op, mut op_loc)
-            if !op_loc.slots.contains(target_slot) && !op_loc.writes.contains(target_slot) { continue }
-            match compiler.staged_const_slot_use(fn_, m, inst, target_slot) {
-                compiler.SlotUse.Fill { src } => if src == dst { fills = fills + 1u64 } else { return false }
-                compiler.SlotUse.Indexed => indexed = true
-                compiler.SlotUse.Drop => continue
-                compiler.SlotUse.Other => return false
+            own_s.clear()
+            if inst.ownership is .Some(_) { compiler.own_slots(inst.ownership, mut own_s) }
+            for ti in 0..nt {
+                let target_slot = targets[ti]
+                if !op_loc.slots.contains(target_slot) && !op_loc.writes.contains(target_slot) && !own_s.contains(target_slot) { continue }
+                match compiler.staged_const_slot_use(fn_, m, inst, target_slot) {
+                    .Fill { src, mode } => {
+                        if src != dst { ok[ti] = false; continue }
+                        fills[ti] += 1
+                        match mode {
+                            .Acquire => saw_acquire = true
+                            .Consume => saw_consume = true
+                        }
+                    }
+                    .Indexed => indexed[ti] = true
+                    .Drop => continue
+                    .Other => ok[ti] = false
+                }
             }
         }
         eval_loc_clear(mut op_loc)
         compiler.BirIds.push_locals(b.term, mut op_loc)
-        if op_loc.slots.contains(target_slot) || op_loc.writes.contains(target_slot) { return false }
+        for ti in 0..nt {
+            let target_slot = targets[ti]
+            if op_loc.slots.contains(target_slot) || op_loc.writes.contains(target_slot) { ok[ti] = false }
+        }
     }
-    fills == 1u64 && indexed
+    let staged_fills: u64 = 0
+    for ti in 0..nt {
+        let su = targets[ti].to_u64()
+        if su >= nslots { return false }
+        let slot_state = compiler.StagedArraySlot { slot_idx: su, fills: fills[ti], ok: ok[ti], used: indexed[ti] }
+        if compiler.staged_array_slot_eligible(fn_.slots[su], slot_state, ty) {
+            staged_fills += 1
+        }
+    }
+    let reg_state = compiler.StagedArrayReg {
+        defs: dst_defs,
+        reads: dst_reads,
+        staged_fills,
+        bad: false,
+        saw_acquire,
+        saw_consume,
+    }
+    compiler.staged_array_reg_eligible(reg_state)
 }
 
 /// The `m.consts` row whose def is ref `def`: the run's index, else the first such row.
@@ -1011,9 +1057,16 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
             } else { 0u64 }
             let v = eval_val_at(f, si)
             let acquire = match own {
-                Option.Some { value: compiler.OwnershipOp.Fill { src: compiler.BirValueUse.Acquire { .. }, .. } } => true,
-                Option.Some { value: compiler.OwnershipOp.Replace { src: compiler.BirValueUse.Acquire { .. }, .. } } => true,
-                _ => false,
+                .Some(.Fill { access, src: .Acquire { reg } }) => {
+                    let ap = compiler.access_place(access)
+                    // `staged_const_arr` is populated on `BC_CLONE_CELL` loads (`eval_clone_const_cells`);
+                    // baked `str` carries `cap == 0` (cost-free) and baked consts carry no heap bufs/tapes.
+                    let staged_fill = flat && reg == src && ap.root == place.root && ap.projections.len() == 0
+                        && clk.staged_const_arr.get_cloned((f.func.to_u64() << 32) | src.to_u64()) is .Some(true)
+                    !staged_fill
+                }
+                .Some(.Replace { src: .Acquire { .. }, .. }) => true
+                _ => false
             }
             if acquire {
                 let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
@@ -2670,9 +2723,25 @@ priv fn eval_rollback_call(mut h: Heap, mut clk: EvalClock, mut cap: TraceCaptur
 
 priv fn eval_fault_trap(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, h: Heap, ring: TraceRing, mut cap: TraceCapture, kind: compiler.BirTrapKind, func: u32, steps: u64, site: Option<u32>, detail: str) -> Trap {
     trace_keep_trap(m, f, pc, stack, h, ring, mut cap, kind)
-    if cap.frames.len() > 0 && cap.frames[0].func == func && site is Option.Some(value) { cap.frames[0].origin = value }
+    if cap.frames.len() > 0 && cap.frames[0].func == func && site is .Some(value) { cap.frames[0].origin = value }
     let (by, at) = eval_contract_blame(m, kind, func, site, f.func, stack)
     Trap { kind, func: by, steps, site: at, detail: detail.clone() }
+}
+
+/// Prepend the trapping pure-scalar `vm_leaf` callee frame when `!clk.trace.on` ran it inline
+/// inside `vm_run_fn` without pushing an `EvalFrame`.
+priv fn eval_prepend_leaf_trap_frame(m: compiler.BirModule, mut cap: TraceCapture, func: u32, site: Option<u32>) {
+    if cap.frames.len() == 0 || cap.frames[0].func == func || func.to_u64() >= m.functions.len() { return }
+    let keep = if cap.frames.len() < MAX_FAIL_FRAMES {
+        cap.frames.len()
+    } else {
+        cap.frames_omitted += 1
+        MAX_FAIL_FRAMES - 1
+    }
+    let next: Vec<TraceFrame> = Vec.with_capacity(keep + 1)
+    next.push(TraceFrame { func, origin: site ?? TRACE_NO_ORIGIN })
+    for i in 0..keep { next.push(cap.frames[i].clone()) }
+    cap.frames = next
 }
 
 priv fn eval_fault_trap_after_return(m: compiler.BirModule, caller: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, h: Heap, ring: TraceRing, mut cap: TraceCapture, kind: compiler.BirTrapKind, func: u32, steps: u64, site: Option<u32>, detail: str) -> Trap {
@@ -2785,6 +2854,7 @@ priv fn eval_run_loop<C: EvalDeadline>(m: compiler.BirModule, index: Vec<Option<
         } catch {
             Trap { kind, func, steps, site, detail } => {
                 let t = eval_fault_trap(m, f, pc, stack, h, clk.trace, mut cap, kind, func, steps, site, detail)
+                if !clk.trace.on { eval_prepend_leaf_trap_frame(m, mut cap, func, site) }
                 fail t
             }
             Gap { what } => {

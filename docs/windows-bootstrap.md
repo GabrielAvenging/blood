@@ -18,7 +18,7 @@ Blood yourself.
 - **64-bit Windows 10 or 11** on a CPU with AVX2 (Intel Haswell, AMD Zen, or newer).
 - **LLVM:** Clang 16 or newer and `lld-link.exe`, on `PATH` or in the usual LLVM, Visual Studio or
   Scoop directory. To use another `clang.exe`, set `$env:CC` for `bootstrap.ps1` and
-  `$env:BLOOD_CC` for `blood` itself. With `LLVM-C.dll` 18 or newer, Blood generates code in-process.
+  `$env:BLOOD_CC` for `blood` itself. Windows uses `clang.exe`, not in-process `LLVM-C.dll`.
 - **Visual Studio Build Tools** with the C++ desktop workload and a Windows 10 or 11 SDK. To link for
   ARM64, add `Microsoft.VisualStudio.Component.VC.Tools.ARM64`.
 - **PowerShell 7** (`pwsh`) for the packaging, installing and ABI commands below. The two install scripts
@@ -33,7 +33,8 @@ Blood yourself.
 
 The first compiler comes from a machine that already runs Blood.
 
-1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout:
+1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout. That machine needs Clang 16
+   or newer too, on `PATH` or named in `BLOOD_CC`:
 
    ```sh
    blood load .

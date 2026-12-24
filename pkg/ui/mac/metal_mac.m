@@ -955,10 +955,20 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
     if (base) {
         // Registered and made: nothing more to choose.
     } else if (face == FACE_MONO) {
-        // The system's fixed-pitch UI face (SF Mono): CTFontCreateWithName never answers NULL for
-        // a name it lacks, it substitutes a proportional face, so a name lookup is no fallback.
+        // monospacedSystemFontOfSize:weight: resolves to SF Mono (.AppleSystemUIFontMonospaced-Regular).
+        // CoreText's fixed-pitch UI font resolves to Menlo on macOS, so use it only as a fallback.
+        // CTFontCreateWithName never answers NULL for a name it lacks: it substitutes another face.
         system_face = true;
-        base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
+        @autoreleasepool {
+#if TARGET_OS_IOS
+            UIFont *mono = [UIFont monospacedSystemFontOfSize:pt weight:UIFontWeightRegular];
+            if (mono) base = (__bridge_retained CTFontRef)mono;
+#else
+            NSFont *mono = [NSFont monospacedSystemFontOfSize:pt weight:NSFontWeightRegular];
+            if (mono) base = (__bridge_retained CTFontRef)mono;
+#endif
+        }
+        if (!base) base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
         if (!base) base = CTFontCreateWithName(CFSTR("Menlo-Regular"), pt, NULL);
     } else if (face == FACE_LIGHT) {
         system_face = true;
@@ -1234,7 +1244,8 @@ static uint16_t txb_size_milli(float size_pt) {
 }
 
 // CoreText ascent, descent (positive), leading and cap height in points of slot `face` at
-// exactly `size_pt`, from the same CTFont TextRun drawing uses. No Objective-C objects.
+// exactly `size_pt`, from the same CTFont TextRun drawing uses (unbound FACE_MONO drains its own
+// autorelease pool on a cache miss).
 bool ui_metal_font_metrics(UiMetal *m, float size_pt, uint32_t face, float out[4]) {
     if (!m || !out) return false;
     uint16_t sm = txb_size_milli(size_pt);
@@ -1422,6 +1433,36 @@ static bool ui_ct_line_base_rtl(const uint8_t *text, uint64_t len, NSString *str
     return true;
 }
 
+// Populate one leading-edge caret offset per UTF-16 code unit in a single
+// CTLineEnumerateCaretOffsets pass (avoiding CoreText's per-call O(N) scan inside
+// CTLineGetOffsetForStringIndex). Callers must pass a zero-initialized `has_lead`
+// bitset of at least (utf16_len + 7) / 8 bytes. CoreText keeps the first leading edge
+// emitted for an index, and resolves mid-cluster units (low surrogates, combining marks,
+// ZWJ clusters, invisible format scalars) to the next following leading edge, or 0.0 if
+// none follows.
+static void ui_ct_fill_caret_table(CTLineRef line, CFIndex utf16_len,
+                                   float *caret, uint8_t *has_lead) {
+    if (utf16_len <= 0) return;
+    CTLineEnumerateCaretOffsets(line, ^(double offset, CFIndex charIndex,
+                                        bool leadingEdge, bool *stop) {
+        (void)stop;
+        if (!leadingEdge || charIndex < 0 || charIndex >= utf16_len) return;
+        size_t idx = (size_t)charIndex;
+        uint8_t mask = (uint8_t)(1u << (idx & 7u));
+        if ((has_lead[idx >> 3u] & mask) != 0u) return;
+        has_lead[idx >> 3u] |= mask;
+        caret[idx] = (float)offset;
+    });
+    float next_lead = 0.0f;
+    for (size_t j = (size_t)utf16_len; j-- > 0u; ) {
+        if ((has_lead[j >> 3u] & (uint8_t)(1u << (j & 7u))) != 0u) {
+            next_lead = caret[j];
+        } else {
+            caret[j] = next_lead;
+        }
+    }
+}
+
 /// One shaped line for hit testing, caret placement, selection and reveal. Each
 /// offset names a UTF-8 grapheme boundary, including the end of the line.
 /// On mixed-direction lines, line ends and run boundaries use the lower-level
@@ -1443,12 +1484,27 @@ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, f
     CTLineRef line = attr ? CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr) : NULL;
     if (!line) { CFRelease(font); return 0; }
 
+    // Queries with at most UI_CARET_DIRECT_MAX stops skip the caret table and call
+    // CoreText directly to avoid allocating and filling a per-code-unit buffer for a
+    // single caret or selection pair.
+    enum {
+        UI_CARET_STACK = 512,
+        UI_CARET_DIRECT_MAX = 4,
+    };
     UiCtRun stack_runs[32];
     size_t stack_vis[32];
+    float stack_caret[UI_CARET_STACK];
+    uint8_t stack_has[UI_CARET_STACK / 8];
+    _Static_assert(sizeof(stack_has) * 8u == UI_CARET_STACK, "stack_has must cover stack_caret");
     UiCtRun *heap_runs = NULL;
     size_t *heap_vis = NULL;
+    float *heap_caret = NULL;
+    uint8_t *heap_has = NULL;
     UiCtRun *runs = stack_runs;
     size_t *vis_log = stack_vis;
+    float *caret = stack_caret;
+    uint8_t *has_lead = stack_has;
+    bool caret_ready = false;
     size_t nruns = 0;
     double line_x0 = 0.0;
     double line_x1 = 0.0;
@@ -1531,12 +1587,18 @@ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, f
     size_t run_cur = 1;
     uint64_t pos = 0;
     CFIndex units = 0;
+    CFIndex prev_units = -1;
     for (uint64_t i = 0; i < count; ++i) {
         if (bytes[i] < pos || bytes[i] > len) goto cleanup;
         while (pos < bytes[i]) {
             uint8_t b = text[pos++];
             if ((b & 0xC0u) != 0x80u) units += b >= 0xF0u ? 2 : 1;
         }
+        if (i > 0 && units == prev_units) {
+            out[i] = out[i - 1];
+            continue;
+        }
+        prev_units = units;
         if (mixed && (units == 0 || units == utf16_len)) {
             if (!have_base) {
                 if (!ui_ct_line_base_rtl(text, len, string, font, &base_rtl)) goto cleanup;
@@ -1545,6 +1607,7 @@ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, f
             out[i] = (float)((units == 0) == base_rtl ? line_x1 : line_x0);
             continue;
         }
+        bool at_run_boundary = false;
         if (mixed) {
             while (run_cur < nruns && runs[run_cur].lo < units) run_cur++;
             if (run_cur < nruns && runs[run_cur].lo == units && runs[run_cur - 1].hi == units) {
@@ -1574,13 +1637,39 @@ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, f
                     out[i] = (float)(right_edge ? (enc->x + enc->w) : enc->x);
                     continue;
                 }
+                // Rare same-parity visually adjacent swapped run boundary: keep CoreText's
+                // exact primary caret choice.
+                at_run_boundary = true;
             }
         }
-        out[i] = (float)CTLineGetOffsetForStringIndex(line, units, NULL);
+        // End-of-line (at most once after deduplication) and tiny stop queries skip the table.
+        if (at_run_boundary || units >= utf16_len || count <= UI_CARET_DIRECT_MAX) {
+            out[i] = (float)CTLineGetOffsetForStringIndex(line, units, NULL);
+            continue;
+        }
+        if (!caret_ready) {
+            size_t utf16_n = (size_t)utf16_len;
+            size_t has_bytes = (utf16_n + 7u) / 8u;
+            if (utf16_n > UI_CARET_STACK) {
+                if (utf16_n > SIZE_MAX / sizeof(float)) goto cleanup;
+                heap_caret = malloc(utf16_n * sizeof(float));
+                heap_has = calloc(has_bytes, 1u);
+                if (!heap_caret || !heap_has) goto cleanup;
+                caret = heap_caret;
+                has_lead = heap_has;
+            } else {
+                memset(stack_has, 0, has_bytes);
+            }
+            ui_ct_fill_caret_table(line, utf16_len, caret, has_lead);
+            caret_ready = true;
+        }
+        out[i] = caret[units];
     }
     done = count;
 
 cleanup:
+    free(heap_caret);
+    free(heap_has);
     free(heap_runs);
     free(heap_vis);
     CFRelease(line);
@@ -2232,6 +2321,19 @@ bool ui_metal_test_cached_frame_probe(UiMetal *m, double *out_trunc_w) {
     return ok;
 }
 uint32_t ui_metal_test_size_milli(float size_pt) { return (uint32_t)txb_size_milli(size_pt); }
+
+bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap) {
+    if (!m || !out || out_cap == 0u) return false;
+    uint16_t sm = txb_size_milli(size_pt);
+    if (sm == 0u) return false;
+    CTFontRef font = copy_font(m, sm, FACE_MONO);
+    if (!font) return false;
+    CFStringRef name = CTFontCopyPostScriptName(font);
+    bool ok = name && CFStringGetCString(name, out, (CFIndex)out_cap, kCFStringEncodingUTF8);
+    if (name) CFRelease(name);
+    CFRelease(font);
+    return ok;
+}
 
 // Vertical bounds centres (points relative to baseline) of the shaped colon and digit zero of
 // `0:` in FACE_TABULAR_MONO at `size_pt`, for the rolling-timer alignment smoke assert.
@@ -4695,9 +4797,15 @@ static id<MTLLibrary> source_library(id<MTLDevice> dev, const char *msl_src, siz
     }
     NSError *err = nil;
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    // Older SDKs do not declare mathMode or MTLMathModeSafe, even when the deployment target
+    // and running OS support them.
+#if (TARGET_OS_IOS && defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) \
+    || (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000)
     if (@available(macOS 15.0, iOS 18.0, *)) {
         opts.mathMode = MTLMathModeSafe;
-    } else {
+    } else
+#endif
+    {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         opts.fastMathEnabled = NO;

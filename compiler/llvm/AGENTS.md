@@ -4,7 +4,7 @@
 - Render parameter, return, and sret attributes through `render_*_abi` / `render_sret_arg`.
 - `SretAccess.Writable` is for C aggregate calls/declarations; callbacks retain their existing attributes.
 - No boolean mode parameters: name the fact with an enum. `blood lint` holds the rules that can be checked; there is no fixed line or parameter cap.
-- Shared flat-block and loop queries belong to `llvm_metadata/loops.blood` (with `backedges`, `loop_attachments`, and their public types/constants in `llvm_metadata.blood`).
+- Shared flat-block and loop queries belong to `metadata/loops.blood` (with `backedges`, `loop_attachments`, and their public types/constants in `metadata.blood`).
 - Writers state what they wrote: a typed definition's loop fact (`IrFnDef.looped`, `IrGlueHead.looped`), a text definition's `align 64` in its own header (`loop_align`), and the runtime unit's linkage word (`link`). Nothing reads emitted text back to learn either; an inline loop sets `fe.looped` (or `Tramp.looped`/`TagWalk.looped`) where it writes the back edge.
 - `BirModule` uses unified `@derive(bind.Pack)` BIR wire v31 (`BirWireEnvelope`, `BirPackedFunction`, `BirFrames`); `BirModule.refs` is typed `BirRef`. Read a def's role through `EmitMemo.syms` (built once by `build_emit_syms` in `LlvmEmitMode.Unit` or `build_module_emit_syms` in `LlvmEmitMode.Module`), `ref_symbol_or_gap`, `bir_ref_layout`, or `nominal_hex`; never spell a name from another role's words or conflate `LlvmEmitMode` with symbol availability.
 - Target 32-bit WASM32 flows through the shared spine via `CAbi.Wasm32`, `WasmSimd128`, the freestanding 32-bit runtime `compiler/llvm/runtime/freestanding.blood`, and its Wasm32 page source `compiler/llvm/runtime/wasm.blood`.

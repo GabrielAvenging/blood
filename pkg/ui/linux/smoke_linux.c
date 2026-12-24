@@ -16,6 +16,7 @@
 #include <string.h>
 #include <time.h>
 #include "ui_linux.h"
+#include "../ui_clips.h"
 
 #define W_PT 480u
 #define H_PT 320u
@@ -421,11 +422,83 @@ static bool replace_unseen(uint64_t host, uint32_t image, uint64_t *grew) {
     return ok;
 }
 
+static StrokeInst dash(float x, float y) {
+    StrokeInst s = wire(0.0f, 1.0f);
+    s.ctrl = (blood_f32x4){ x, y, x + 4, y };
+    s.end_w = (blood_f32x4){ x + 8, y, 3, 8 };
+    s.arc = (blood_f16x4){ 0, 1, 0, 0 };
+    return s;
+}
+
+static TriInst corner(float x, float y) {
+    return (TriInst){ .a = { x, y }, .b = { x + 16, y }, .c = { x, y + 16 },
+                      .ink_a = { 1, 1, 1, 1 }, .ink_b = { 1, 1, 1, 1 }, .ink_c = { 1, 1, 1, 1 },
+                      .meta = { UI_NO_CLIP, 0, 0, 0 } };
+}
+
+// Whether a w x h frame of the 128x64 window is lit at a point.
+static bool lit_at(const uint8_t *px, uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
+    const uint8_t *c = px + ((size_t)(y * h / 64u) * w + x * w / 128u) * 4u;
+    return c[0] > 128 || c[1] > 128 || c[2] > 128;
+}
+
+// Frames of MANY strokes, triangles and quads, all but one of each piled up on the left and the last
+// alone on the right, so a renderer that stops early leaves the right dark. Small frames before and
+// after show that the right is dark without them.
+static bool draws_every_instance(void) {
+    enum { MANY = 6000, FEW = 2 };
+    static StrokeInst strokes[MANY], swapped[MANY];
+    static TriInst tris[MANY];
+    static QuadInst quads[MANY];
+    for (int i = 0; i < MANY; i++) {
+        bool last = i == MANY - 1;
+        strokes[i] = dash(last ? 100 : 8, 12);
+        tris[i] = corner(last ? 100 : 8, 24);
+        quads[i] = last ? quad(100, 44, 16, 16, 1, 1, 1) : quad(8, 44, 16, 16, 1, 1, 1);
+        // An overlay stroke declared first is drawn last, and takes the host's sorting path.
+        swapped[i] = dash(i == 0 ? 100 : 8, 12);
+        if (i == 0) swapped[i].meta[2] |= UI_STROKE_OVERLAY;
+    }
+    static const char title[] = "Many";
+    uint64_t host = blood_linux_open(128, 64, (const uint8_t *)title, sizeof(title) - 1);
+    if (!host) return false;
+    // Strokes grow alone, then everything grows, then the sorting path runs in the grown buffer.
+    const struct { const StrokeInst *strokes; uint64_t sn, tn, qn; } frames[] = {
+        { strokes, FEW, FEW, FEW }, { strokes, MANY, FEW, FEW }, { strokes, MANY, MANY, MANY },
+        { swapped, MANY, 0, 0 }, { strokes, FEW, FEW, FEW }, { strokes, 0, 0, 0 },
+    };
+    uint64_t dim = blood_ui_read_pixels(host, NULL, 0);
+    uint32_t w = (uint32_t)(dim >> 32), h = (uint32_t)dim;
+    size_t len = (size_t)w * h * 4u;
+    uint8_t *px = len ? malloc(len) : NULL;
+    bool ok = px != NULL;
+    for (size_t i = 0; ok && i < sizeof(frames) / sizeof(frames[0]); i++) {
+        uint64_t sn = frames[i].sn, tn = frames[i].tn, qn = frames[i].qn;
+        if (!blood_ui_present_frame(host, quads, qn, tris, tn, NULL, 0, NULL, 0, NULL, 0, frames[i].strokes, sn, NULL, 0, NULL, 0, 2u, 0)
+            || blood_ui_read_pixels(host, px, len) != len) {
+            printf("smoke_linux: frame %zu was not presented and read back\n", i);
+            ok = false;
+            break;
+        }
+        bool s = lit_at(px, w, h, 104, 12), t = lit_at(px, w, h, 104, 28), q = lit_at(px, w, h, 108, 52);
+        if (s == (sn == MANY) && t == (tn == MANY) && q == (qn == MANY)) continue;
+        printf("smoke_linux: frame %zu of %llu strokes, %llu triangles, %llu quads lit stroke=%d triangle=%d quad=%d\n", i,
+               (unsigned long long)sn, (unsigned long long)tn, (unsigned long long)qn, s, t, q);
+        ok = false;
+    }
+    free(px);
+    blood_linux_close(host);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--x11-origin")) return smoke_x11_origin();
     const char *png = NULL;
     for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--headless-render") == 0) png = argv[i + 1];
     if (!png) { fprintf(stderr, "usage: smoke_linux --headless-render out.png [--frames N]\n"); return 2; }
+    // Its window closes first: the PNG checked below is the one the main window writes.
+    bool many_ok = draws_every_instance();
+    printf("smoke_linux: many_instances=%s\n", many_ok ? "ok" : "FAILED");
     static const char title[] = "UI Smoke";
     uint64_t host = blood_linux_open(W_PT, H_PT, (const uint8_t *)title, sizeof(title) - 1);
     if (!host) { fprintf(stderr, "smoke_linux: no host\n"); return 2; }
@@ -525,7 +598,7 @@ int main(int argc, char **argv) {
     double shift_ink = loaded ? ink_centre(&p, 176, 194, 168, 24, &sx, &sy) : 0;
     bool shift_ok = rest_ink > 100 && fabs(shift_ink - rest_ink) < 0.02 * rest_ink && fabs(sx - rx - 0.5) < 0.06 && fabs(sy - ry - 48.25) < 0.06;
     printf("smoke_linux: unseen_replace=%s grew=%lluMB\n", unseen_ok ? "ok" : "FAILED", (unsigned long long)(unseen_grew >> 20));
-    bool ok = loaded && unseen_ok && lit(&p, 394, 24, 12, 12) > 200 && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
+    bool ok = loaded && many_ok && unseen_ok && lit(&p, 394, 24, 12, 12) > 200 && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
         && short_ok == 0 && full == 0 && keys == 6 && ticks > 100 && frames > 100 && loaded
         && pic > 30000 && coloured > 30000 && words > 500 && serif > 200 && lines > 500;
     free(p.px);

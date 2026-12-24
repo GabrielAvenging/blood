@@ -3,10 +3,7 @@
 ## Reference notes
 
 Moved from the README when it was rewritten for users. Keep the README's flag tables in step with
-`HELP_TEXT` and the `BgrepCli` struct. They already differ: `HELP_TEXT` omits `--no-include-zero`,
-`--no-crlf`, `--no-multiline`, `--no-multiline-dotall`, `--no-pcre2`, `--no-search-zip`,
-`--unicode`, `--pcre2-unicode`, `--no-max-columns-preview`, `--no-follow`, `--no-column`,
-`--no-byte-offset` and `--colors`. The README lists them all; `BgrepCli` is the source of truth.
+`HELP_TEXT` and the `BgrepCli` struct; `BgrepCli` is the source of truth.
 
 ### Key files and checks
 
@@ -69,14 +66,16 @@ pinned UCD 16.0.0 tables.
 - Config file (`BGREP_CONFIG_PATH` / `RIPGREP_CONFIG_PATH`): each line is trimmed of surrounding
   whitespace, a leading UTF-8 BOM is accepted, and the unreadable-file warning names the
   environment variable (`cli/parse.blood` `parse_config_bytes`).
-- Walked binary files (`walk/seq.blood`, `file.blood` `reports_walked_binary_prefix`): a NUL in
-  the first 8 KiB (`HEAD_MAX`) with no complete line before it skips the file. If complete lines
-  precede it, line modes (not `-U`, `--passthru`, `-c`, `--count-matches`,
-  `--files-without-match`) search those lines and print
-  `WARNING: stopped searching binary file after match (found "\0" byte around offset N)`. A NUL
-  between 8 KiB and 64 KiB in a buffered file skips it. Named binary files print
-  `binary file matches (found "\0" byte around offset N)` in line output; `-c`, `-l` and
-  `--json` print a count, path or records instead (`emit_explicit_binary_hit`).
+- Walked binary files (`walk/seq.blood`, `walk/par.blood`, `file.blood`
+  `reports_walked_binary_prefix`, `file/stream.blood`): for a NUL at `at < READ_BLOCK` (64 KiB)
+  in a buffered file (not `--mmap` / `MmapMode.Always`), only complete lines inside the initial
+  3-byte decoded BOM probe (`BOM_PEEK`, when `peek_len > 0 && at >= peek_len`; a stripped UTF-8
+  BOM sets `peek_len == 0`) are eligible. If complete lines exist within `peek_len`, line modes
+  (not `-U`, `--passthru`, `-c`, `--count-matches`, `--files-without-match`) search them and
+  print `WARNING: stopped searching binary file after match (found "\0" byte around offset N)`;
+  otherwise (including `at < peek_len`, `peek_len == 0`, or `--mmap`) the file is skipped.
+  Named binary files print `binary file matches (found "\0" byte around offset N)` in line output;
+  `-c`, `-l` and `--json` print a count, path or records instead (`emit_explicit_binary_hit`).
 - Flushing: `SinkMode.LineFlush` (TTY or `--line-buffered`) flushes per line only for `--json`
   and `--vimgrep`; other output flushes per rendered chunk. `SinkMode.Flush` uses 64 KiB
   (`OUT_CHUNK`) on sequential paths, while single-directory parallel walks flush progressively

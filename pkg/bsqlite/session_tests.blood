@@ -245,12 +245,11 @@ test "session read-only scripts stay read-only and writers take the lease first"
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = std.r#test.TempDir.path(tmp)
         assert ss_t_run(dir, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, name TEXT)")? == ""
-        let ignored: Option<str> = .None
-        let r = open_session("$dir/db", "SELECT 1", dir, .Read, mut ignored)?
+        let r = open_session("$dir/db", "SELECT 1", dir, .Read)?
         let reader = r.pager.lease.access is .Reader
         close_session(move r)
         assert reader
-        let w = open_session("$dir/db", "CREATE TABLE u(x)", dir, .Write, mut ignored)?
+        let w = open_session("$dir/db", "CREATE TABLE u(x)", dir, .Write)?
         let writer = w.pager.lease.access is .Exclusive
         close_session(move w)
         assert writer
@@ -967,5 +966,106 @@ test "Outcome.ran reports whether a statement executed on Database.exec and scri
         }
         std.sys.close_quiet(std.os.from_raw(raw2))
         assert ran_in.ran
+    }
+}
+
+priv fn replace_equal_bytes(mut img: Vec<u8>, pat: [u8], rep: [u8], expect_hits: u64) {
+    assert pat.len() > 0u64 && pat.len() == rep.len()
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i + pat.len() <= img.len() {
+        if img[i..i + pat.len()].eq(pat) {
+            for k in 0u64..rep.len() { img[i + k] = rep[k] }
+            hits += 1u64
+            i += pat.len()
+        } else {
+            i += 1u64
+        }
+    }
+    assert hits == expect_hits
+}
+
+priv fn rechecksum_wal(mut wal: Vec<u8>) fails { Error } {
+    let hdr: WalHeader = parse_wal_header(wal.view_of())?
+    let stride: u64 = WAL_FRAME_HEADER_LEN + hdr.page_size
+    let s1: u32 = hdr.cksum1
+    let s2: u32 = hdr.cksum2
+    let at: u64 = WAL_HEADER_LEN
+    while at + stride <= wal.len() {
+        let (a1, a2) = wal_cksum(wal.view_of()[at..(at + 8u64)], s1, s2, hdr.big_endian)
+        let (f1, f2) = wal_cksum(wal.view_of()[(at + WAL_FRAME_HEADER_LEN)..(at + stride)], a1, a2, hdr.big_endian)
+        put_be32(mut wal, at + 16u64, f1)
+        put_be32(mut wal, at + 20u64, f2)
+        s1 = f1
+        s2 = f2
+        at += stride
+    }
+}
+
+priv fn seed_writer_db(path: str, sql: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "/")?
+    defer Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn exec_and_read_wal(path: str, sql: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let db = Database.open_writer(path, "/")?
+    defer Database.close(move db)
+    let _ = db.exec(sql)?
+    (std.sys.Fs.read(path)?, std.sys.Fs.read("$path-wal")?)
+}
+
+test "execute_script_stdio_with_blocked_index returns raw name and reads pinned WAL frames" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        // 1. Public stdio companion returns the raw (unescaped) index name and clears stale state.
+        seed_writer_db("/raw.db", "PRAGMA page_size=4096; CREATE TABLE t(a TEXT); CREATE INDEX \"ix\"\"q\\123\" ON t(a       );")?
+        let raw_img: Vec<u8> = std.sys.Fs.read("/raw.db")?
+        replace_equal_bytes(mut raw_img, b"(a       )", b"(lower(a))", 1u64)
+        std.sys.Fs.write("/raw.db", raw_img)?
+
+        let blocked_index: Option<str> = .Some("stale")
+        assert (try execute_script_stdio_with_blocked_index("/raw.db", "INSERT INTO t VALUES ('x')", false, "/", mut blocked_index)) is .Err(.Unsupported)
+        assert blocked_index is .Some(raw) && raw == "ix\"q\\123"
+        assert (try execute_script_stdio_with_blocked_index("/raw.db", "", false, "/", mut blocked_index)) is .Ok(_)
+        assert blocked_index is .None
+
+        blocked_index = .Some("stale")
+        assert (try execute_script_stdio_with_blocked_index(":memory:", "CREATE TABLE t(a TEXT); CREATE INDEX ix ON t(lower(a))", false, "/", mut blocked_index)) is .Err(.Unsupported)
+        assert blocked_index is .None
+
+        // 2. Expression index added inside an uncheckpointed -wal frame (no -shm) blocks writes
+        //    and leaves both main and -wal bytes unchanged.
+        seed_writer_db("/wal_add.db", "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; CREATE TABLE books(id INTEGER PRIMARY KEY, title TEXT); INSERT INTO books VALUES (1, 'Emma');")?
+        let (add_main, add_wal) = exec_and_read_wal("/wal_add.db", "PRAGMA wal_autocheckpoint=0; CREATE INDEX books_lower ON books(title       );")?
+        replace_equal_bytes(mut add_wal, b"(title       )", b"(lower(title))", 1u64)
+        rechecksum_wal(mut add_wal)?
+        std.sys.Fs.write("/wal_add_snap.db", add_main)?
+        std.sys.Fs.write("/wal_add_snap.db-wal", add_wal)?
+        assert !std.sys.Fs.exists("/wal_add_snap.db-shm")?
+
+        blocked_index = .Some("stale")
+        assert (try execute_script_stdio_with_blocked_index("/wal_add_snap.db", "INSERT INTO books VALUES (2, 'Dune')", false, "/", mut blocked_index)) is .Err(.Unsupported)
+        assert blocked_index is .Some(n) && n == "books_lower"
+        assert std.sys.Fs.read("/wal_add_snap.db")?.view_of().eq(add_main.view_of())
+        assert std.sys.Fs.read("/wal_add_snap.db-wal")?.view_of().eq(add_wal.view_of())
+        assert !std.sys.Fs.exists("/wal_add_snap.db-shm")?
+
+        // 3. Expression index present in main but dropped in an uncheckpointed -wal frame allows
+        //    writes and still checkpoints/retires idle WAL sidecars on close (#3060).
+        seed_writer_db("/wal_drop.db", "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; CREATE TABLE books(id INTEGER PRIMARY KEY, title TEXT); INSERT INTO books VALUES (1, 'Emma'); CREATE INDEX books_lower ON books(title       );")?
+        let (drop_main, drop_wal) = exec_and_read_wal("/wal_drop.db", "PRAGMA wal_autocheckpoint=0; DROP INDEX books_lower;")?
+        replace_equal_bytes(mut drop_main, b"(title       )", b"(lower(title))", 1u64)
+        std.sys.Fs.write("/wal_drop_snap.db", drop_main)?
+        std.sys.Fs.write("/wal_drop_snap.db-wal", drop_wal)?
+        assert !std.sys.Fs.exists("/wal_drop_snap.db-shm")?
+
+        blocked_index = .Some("stale")
+        let _ = execute_script_stdio_with_blocked_index("/wal_drop_snap.db", "INSERT INTO books VALUES (2, 'Dune')", false, "/", mut blocked_index)?
+        assert blocked_index is .None
+        assert !std.sys.Fs.exists("/wal_drop_snap.db-wal")?
+        assert !std.sys.Fs.exists("/wal_drop_snap.db-shm")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let _ = execute_script_stdio("/wal_drop_snap.db", "SELECT count(*) FROM books", false, "/")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "2\n"
     }
 }

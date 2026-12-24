@@ -53,9 +53,9 @@ Format follows SQLite 3: 100-byte header (page size 1→65536, format 1–2, `us
 
 An existing expression index blocks writes to the entire database, including writes to unrelated tables and `DROP INDEX` on the index itself. Creating an expression index is also unsupported.
 
-If an expression index blocks the initial writer open, the `bsqlite` CLI names the index in its error. Live `CREATE INDEX`, mid-script refreshes, `PRAGMA integrity_check`, and direct library or C ABI calls still report `unsupported SQLite feature` or `Error.Unsupported`.
+If an expression index blocks the initial writer open, the `bsqlite` CLI names the index in its error (via `execute_script_stdio_with_blocked_index`, which returns the raw name for callers to format). Expression indexes outside `bsqlite`'s schema-expression binder, or preceded by an earlier unsupported feature, stay generic. Live `CREATE INDEX`, mid-script refreshes, `PRAGMA integrity_check`, `execute_script_stdio`, and other direct library or C ABI calls still report `unsupported SQLite feature` or `Error.Unsupported`.
 
-Reads still work. Lookups, joins and counts use a table scan or another eligible index. An explicit `INDEXED BY` on a complete expression index scans the whole index on rowid tables and is refused on `WITHOUT ROWID` tables.
+Reads still work. Lookups, joins, and counts use a table scan or another eligible index.
 
 ## File access and limits
 

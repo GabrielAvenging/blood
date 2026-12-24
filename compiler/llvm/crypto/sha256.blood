@@ -279,7 +279,14 @@ pub fn push_sha256_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs
 
 /// Hardware carry-less multiply lowering selected for a 64-bit GF(2) product.
 @derive(Copy)
-pub enum ClmulMode { Software, X86Pclmul, ArmPmull, ArmPmullLinuxProbe, ArmPmullWinProbe }
+pub enum ClmulMode {
+    Software,
+    X86Pclmul,
+    X86PclmulDirect,
+    ArmPmull,
+    ArmPmullLinuxProbe,
+    ArmPmullWinProbe,
+}
 
 pub fn clmul_u64_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> ClmulMode {
     if clmul_hw_disabled(target, attrs) { return .Software }
@@ -288,6 +295,7 @@ pub fn clmul_u64_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -
         return ClmulMode.Software
     }
     if is_x86_64_target(target) {
+        if target_has_pclmul(target, attrs) { return .X86PclmulDirect }
         // Every x86-64 tier supports CPUID; runtime dispatch matches crc32.blood and aes_gcm.blood.
         return .X86Pclmul
     }
@@ -330,11 +338,35 @@ priv fn clmul_u64_arm_dispatch_ir(probe: str) -> str {
     "define internal fastcc i64 @__blood_clmul_u64_arm(i64 %a, i64 %b) #0 {\n${probe}  %use_hw = icmp eq i8 %cur, 2\n  br i1 %use_hw, label %hw, label %use_sw\nhw:\n  %rh = tail call fastcc i64 @__blood_clmul_u64_pmull(i64 %a, i64 %b)\n  ret i64 %rh\nuse_sw:\n  %rs = tail call fastcc i64 @__blood_clmul_u64_sw(i64 %a, i64 %b)\n  ret i64 %rs\n}\n"
 }
 
+/// Marks the software fallback call `noinline` so dispatched callers do not copy the 64-round
+/// loop at every site while `ClmulMode.Software` keeps `inlinehint` on its direct call.
 priv fn clmul_u64_x86_dispatch_ir() -> str {
-    "define internal fastcc i64 @__blood_clmul_u64_x86(i64 %a, i64 %b) #0 {\nentry:\n  %hw = call fastcc i1 @__blood_has_pclmul()\n  br i1 %hw, label %use_hw, label %use_sw\nuse_hw:\n  %rh = tail call fastcc i64 @__blood_clmul_u64_pclmul(i64 %a, i64 %b)\n  ret i64 %rh\nuse_sw:\n  %rs = tail call fastcc i64 @__blood_clmul_u64_sw(i64 %a, i64 %b)\n  ret i64 %rs\n}\n"
+    let out = "define internal fastcc i64 @__blood_clmul_u64_x86(i64 %a, i64 %b) #0 {\nentry:\n"
+    out.push("  %hw = call fastcc i1 @__blood_has_pclmul()\n")
+    out.push("  br i1 %hw, label %use_hw, label %use_sw, !prof ${COLD_PROF_ELSE_WEIGHTS}\n")
+    out.push("use_hw:\n  %rh = tail call fastcc i64 @__blood_clmul_u64_pclmul(i64 %a, i64 %b)\n")
+    out.push("  ret i64 %rh\nuse_sw:\n")
+    out.push("  %rs = tail call fastcc i64 @__blood_clmul_u64_sw(i64 %a, i64 %b) noinline\n")
+    out.push("  ret i64 %rs\n}\n")
+    out
+}
+
+/// Builds `@__blood_clmul_u64_pclmul` under attribute group `#3` (`+pclmul`). Keeps one body
+/// spelling across `X86Pclmul` and `X86PclmulDirect` so shard deduplication never conflicts.
+priv fn clmul_u64_pclmul_ir() -> str {
+    let out = "define internal fastcc i64 @__blood_clmul_u64_pclmul(i64 %a, i64 %b) "
+    out.push("nofree nosync memory(none) #3 {\nentry:\n")
+    out.push("  %va = insertelement <2 x i64> zeroinitializer, i64 %a, i32 0\n")
+    out.push("  %vb = insertelement <2 x i64> zeroinitializer, i64 %b, i32 0\n")
+    out.push("  %p = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %va, <2 x i64> %vb, i8 0)\n")
+    out.push("  %r = extractelement <2 x i64> %p, i32 0\n")
+    out.push("  ret i64 %r\n}\n")
+    out
 }
 
 /// Registers the carry-less multiply helper and declarations for mode, returning the symbol.
+/// X86PclmulDirect wraps `pclmulqdq` under #3 with no CPUID probe (callers in
+/// `emit_clmul_u64` normally emit `@llvm.x86.pclmulqdq` inline without calling this helper).
 /// X86Pclmul gates `PCLMULQDQ` behind the cached `@__blood_has_pclmul` probe because the
 /// x86-64-v3 psABI does not promise it; the hardware helper keeps its `+pclmul` attribute group #3
 /// and no `inlinehint` (matching `@__blood_sha256_shani`), so LLVM never inlines it into a caller
@@ -347,14 +379,25 @@ priv fn clmul_u64_x86_dispatch_ir() -> str {
 pub fn push_clmul_u64_helper(mode: ClmulMode, attrs: TargetCpuAttrs, mut traps: TrapSiteTable) -> str {
     match mode {
         ClmulMode.X86Pclmul => {
-            traps.sites.push(c_decl("llvm.x86.pclmulqdq", "declare <2 x i64> @llvm.x86.pclmulqdq(<2 x i64>, <2 x i64>, i8 immarg) nounwind readnone"))
+            push_x86_pclmul_decl(mut traps)
             traps.sites.push(target_feature_attr_row("#3", "+pclmul", attrs))
-            traps.sites.push(global_row("@__blood_cpuid_pclmul", "@__blood_cpuid_pclmul = internal global i8 0, align 1\n", true))
-            traps.allocs.push(text_def_row("@__blood_has_pclmul", x86_has_pclmul_ir(), true))
-            traps.allocs.push(text_def_row("@__blood_clmul_u64_pclmul", "define internal fastcc i64 @__blood_clmul_u64_pclmul(i64 %a, i64 %b) nofree nosync memory(none) #3 {\nentry:\n  %va = insertelement <2 x i64> zeroinitializer, i64 %a, i32 0\n  %vb = insertelement <2 x i64> zeroinitializer, i64 %b, i32 0\n  %p = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %va, <2 x i64> %vb, i8 0)\n  %r = extractelement <2 x i64> %p, i32 0\n  ret i64 %r\n}\n", true))
+            push_x86_has_pclmul(mut traps)
+            traps.allocs.push(text_def_row(
+                "@__blood_clmul_u64_pclmul", clmul_u64_pclmul_ir(), true,
+            ))
             traps.allocs.push(text_def_row("@__blood_clmul_u64_sw", clmul_u64_sw_ir(), true))
-            traps.allocs.push(text_def_row("@__blood_clmul_u64_x86", clmul_u64_x86_dispatch_ir(), true))
+            traps.allocs.push(text_def_row(
+                "@__blood_clmul_u64_x86", clmul_u64_x86_dispatch_ir(), true,
+            ))
             "@__blood_clmul_u64_x86"
+        }
+        ClmulMode.X86PclmulDirect => {
+            push_x86_pclmul_decl(mut traps)
+            traps.sites.push(target_feature_attr_row("#3", "+pclmul", attrs))
+            traps.allocs.push(text_def_row(
+                "@__blood_clmul_u64_pclmul", clmul_u64_pclmul_ir(), true,
+            ))
+            "@__blood_clmul_u64_pclmul"
         }
         ClmulMode.ArmPmull => {
             traps.sites.push(c_decl("llvm.aarch64.neon.pmull64", "declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64) nounwind readnone"))

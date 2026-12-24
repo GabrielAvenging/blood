@@ -4,8 +4,7 @@ Pure Blood verification library (`caps: []`; `test_caps: [.Clock, .Env, .Schedul
 batch). Bind a model once with `verify.spec<M, S, A>(model)` and drive every engine as a method on
 it, or run single-closure property, differential, and simulation tests over `std.Tape`. Those
 engines share one `FailureId`, one `std.Tape`, one `bt1_` replay token codec, one `ShrinkCursor`,
-and one `Proof<A>` verdict; the stateless concurrency explorer in `conc.blood` is separate and
-uses `ConcVerdict`, `ConcFailure`, and `shrink_choices` over schedule `choices` (`Vec<u16>`).
+and one `Proof<A>` verdict.
 
 ## Core vocabulary (`model.blood`)
 
@@ -71,7 +70,6 @@ are empty.
 | `liveness.blood` | `Spec.liveness`, `Spec.try_liveness`, `Spec.liveness_of`, `Spec.try_liveness_of`, `LivenessOptions`, `Temporal<S, A, P, K>`, `Property<P>`, `Fairness<K>` | Decides temporal properties under fairness; see [Liveness semantics](#liveness-semantics) below. |
 | `conform.blood` | `Spec.conform`, `Spec.try_conform`, `Spec.refine`, `Spec.try_refine`, `Spec.refine_out`, `Spec.try_refine_out`, `ConformOptions`, `RefineOptions`, `Sut<S, A>`, `Refused`, `Snapshot<Snap>` | Exact-only conformance replay and refinement; see [Conformance and refinement](#conformance-and-refinement) below. |
 | `linear.blood` | `Spec.linearizable`, `Spec.try_linearizable`, `LinearOptions`, `Call<A>` (`Call.completed`, `Call.indeterminate`) | Wing–Gong search with Lowe's memo over coupled key components, enforcing real-time and per-client program order (including tied timestamps). Indeterminate calls have `return_t: .None` (`:info`). Malformed calls (`return_t < invoke_t`) yield `Violated` (`HistoryMalformed`). Set `LinearOptions.replay` to strictly replay a saved `bt1_` witness. |
-| `conc.blood` | `explore_dfs`, `explore_dpor`, `ConcConfig`, `ConcEvent`, `ConcAccess`, `ConcRunEnd`, `ConcRunResult`, `ConcFailure`, `ConcVerdict`, `count_preemptions`, `shrink_choices`, `format_conc_failure`, `RelayDetector`, `RelayStatus`, `WeakMem`, `SC_OBJ` | Stateless pure-Blood concurrency exploration (exhaustive DFS and DPOR with sleep sets) over deterministic `Vec<u16>` schedule `choices`, plus non-progress wake detection (`RelayDetector`) and an explicit view-based memory model (`WeakMem`). Uses `ConcVerdict`, `ConcFailure`, and `shrink_choices` rather than `Proof<A>`, `std.Tape`, `FailureId`, `bt1_`, or `ShrinkCursor`. |
 | `pbt.blood` | `verify.property`, `verify.check`, `TrialOptions` | Single-closure tape property testing (`(mut std.Tape) -> bool`) with ShortLex shrinking, `replay:`, and `regress:`. Zero total accepted trials return `Unknown` (`AllRejected` or `NoTrials`). |
 | `compare.blood` | `verify.compare`, `verify.check_compare` | Differential testing of `fast` vs `full` oracle sharing `TrialOptions`, shrinking, `replay:`, and `regress:`. |
 | `run.blood` | `Spec.campaign`, `Spec.try_campaign`, `Spec.sweep`, `Spec.walk`, `campaign`, `sweep`, `simulate`, `simulate_with`, `replay_simulate`, `SweepMode`, `Harvest`, `Check` (takes `CampaignOptions` and `WalkOptions` from `model.blood`) | Randomized tape-backed campaigns and bug-harvesting sweeps over `Spec`, custom `Judge` impls (using `Trial` and returning `Check`), or closure-based simulations paired with `ReachTracker`. `Spec.walk` runs one `std.Gen` tape walk with `WalkOptions` (`max_steps = 64`, `deadlock = false`, `name = ""`), defaulting the suite name to `"walk"`. |
@@ -176,6 +174,3 @@ are printed separately.
 - Cacheable (`needs {}`, fiber-free) tests are remembered in the store's verdict cache keyed by the compiler
   image, target, `BLOOD_*` settings, and transitive cone digest (`BLOOD_NO_VERDICT_CACHE=1` forces
   re-execution).
-- `pkg/verify/segstore_spec_tests.blood` exercises all four model-checking engines (safety,
-  liveness, byte-framed SUT refinement, linearizability + seeded sweeps, and mutation gates) on a
-  standalone `SegStore` protocol model.

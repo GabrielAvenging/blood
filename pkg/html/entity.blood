@@ -1,0 +1,239 @@
+/// WHATWG HTML character reference decoding (§13.2.5.72-§13.2.5.80).
+/// Pure Blood, zero heap allocation on named lookups via a compile-time-packed
+/// open-addressing table in `entity/table.blood`.
+namespace html
+
+/// Length in bytes of the longest WHATWG named character reference
+/// (`CounterClockwiseContourIntegral`), excluding `&` and `;`.
+pub const MAX_ENTITY_NAME_LEN: u64 = 31
+
+/// Maximum UTF-8 byte length produced by any single WHATWG named character reference
+/// (for dual-codepoint entries such as `NotSubset` and `nGt`).
+pub const MAX_ENTITY_UTF8_LEN: u64 = 6
+
+/// Context in which HTML character references are decoded (WHATWG HTML §13.2.5.73).
+/// In `Attribute`, a semicolon-less named reference immediately followed by `=` or an
+/// ASCII alphanumeric character is left literal.
+@derive(Copy, Eq, Show)
+pub enum DecodeContext {
+    Data,
+    Attribute,
+}
+
+@inline(always)
+priv fn is_no_semi_entity(idx: u64) -> bool {
+    let word = idx >> 6
+    word < NO_SEMI_BITS.len() && ((NO_SEMI_BITS[word] >> (idx & 63)) & 1) != 0
+}
+
+/// Looks up `bs[from..to]` with precomputed FNV-1a hash `h` in `ENTITY_HASH`.
+/// Indexes `ENTITY_HASH` and `ENTITY_BYTES` directly so codegen reads from `.rodata`
+/// without copying the tables onto the stack.
+priv fn find_entity(bs: [u8], from: u64, to: u64, h: u32) -> Option<u64> {
+    if from >= to || to > bs.len() { return .None }
+    let n = to - from
+    let slot = entity_hash_slot(h)
+    let pool_len = ENTITY_BYTES.len()
+    loop {
+        let entry = ENTITY_HASH[slot].to_u64()
+        if entry == 0 { return .None }
+        let idx = entry - 1
+        if idx < ENTITY_COUNT {
+            let (ns, ne) = entity_span(idx * 2)
+            if ne - ns == n && ne <= pool_len {
+                let j: u64 = 0
+                while j < n && bs[from + j] == ENTITY_BYTES[ns + j] { j += 1 }
+                if j == n { return .Some(idx) }
+            }
+        }
+        slot = entity_hash_next(slot)
+    }
+}
+
+/// Copies the UTF-8 value of entity `idx` into `out` and returns its byte length,
+/// or `0` if `out` is too small (leaving `out` untouched).
+@inline
+priv fn copy_entity_value_into(idx: u64, mut out: [u8]) -> u64 {
+    let (vs, ve) = entity_span(idx * 2 + 1)
+    let len = ve - vs
+    if len > out.len() || ve > ENTITY_BYTES.len() { return 0 }
+    for i in 0..len { out[i] = ENTITY_BYTES[vs + i] }
+    len
+}
+
+/// Appends the UTF-8 value of entity `idx` to `out` via a stack buffer matching
+/// `MAX_ENTITY_UTF8_LEN` (Blood requires a literal array length) so named values
+/// never slice `ENTITY_BYTES` directly.
+@inline
+priv fn push_entity_value(mut out: std.bytes.Bytes, idx: u64) {
+    let tmp: [u8; 6] = [0; 6]
+    assert tmp.len() == MAX_ENTITY_UTF8_LEN
+    let len = copy_entity_value_into(idx, mut tmp)
+    assert len > 0
+    out.push_bytes(tmp[0..len])
+}
+
+/// Looks up an exact semicolon-terminated WHATWG name (without `&` or `;`), writes `1..=6`
+/// UTF-8 bytes into `out`, and returns the count written, or returns `0` (leaving `out`
+/// untouched) when unknown or when `out` is shorter than the decoded value.
+/// Performs zero heap allocations.
+pub fn named_entity_into(name: [u8], mut out: [u8]) -> u64 {
+    let n = name.len()
+    if n == 0 || n > MAX_ENTITY_NAME_LEN { return 0 }
+    let h = ENTITY_HASH_INIT
+    for i in 0..n {
+        let b = name[i]
+        if !std.text.is_ascii_alnum(b) { return 0 }
+        h = entity_hash_step(h, b)
+    }
+    match find_entity(name, 0, n, h) {
+        .Some(idx) => copy_entity_value_into(idx, mut out),
+        .None => 0,
+    }
+}
+
+/// Decodes a numeric character reference starting at `src[amp] == '&'`, `src[amp + 1] == '#'`.
+/// Returns `(next_scan, scalar)`. On `.None`, `next_scan` resumes immediately after `&#`
+/// (or `&#x`/`&#X`) without consuming the next byte (which may itself be `&`).
+priv fn decode_numeric_at(src: [u8], amp: u64, n: u64) -> (u64, Option<u32>) {
+    if n - amp <= 2 { return (n, .None) }
+    let k = amp + 2
+    let is_hex = src[k] == 'x' || src[k] == 'X'
+    if is_hex { k += 1 }
+    let digits_start = k
+    let radix: u64 = if is_hex { 16 } else { 10 }
+    let val: u64 = 0
+    while k < n {
+        let d = std.enc.HEX_VALUES[src[k].to_u64()].to_u64()
+        if d >= radix { break }
+        if val < 0x11_0000 {
+            val = val * radix + d
+            if val > 0x11_0000 { val = 0x11_0000 }
+        }
+        k += 1
+    }
+    if k == digits_start { return (k, .None) }
+    if k < n && src[k] == ';' { k += 1 }
+    let cp: u32 = if val == 0 || val > 0x10_FFFF || (val >= 0xD800 && val <= 0xDFFF) {
+        0xFFFD
+    } else if val >= 0x80 && val <= 0x9F {
+        std.text.windows_1252_char(val.to_u8())
+    } else {
+        val.to_u32()
+    }
+    (k, .Some(cp))
+}
+
+/// Decodes a named character reference starting at `src[amp] == '&'` where `src[amp + 1]`
+/// is ASCII alphanumeric. Returns `(next_scan, entity_idx)`.
+priv fn decode_named_at(
+    src: [u8],
+    amp: u64,
+    n: u64,
+    context: DecodeContext,
+) -> (u64, Option<u64>) {
+    let from = amp + 1
+    let lim = if n - from < MAX_ENTITY_NAME_LEN { n } else { from + MAX_ENTITY_NAME_LEN }
+    let k = from
+    let h = ENTITY_HASH_INIT
+    let no_semi: Option<(u64, u64)> = .None
+    while k < lim {
+        let cb = src[k]
+        if !std.text.is_ascii_alnum(cb) { break }
+        h = entity_hash_step(h, cb)
+        k += 1
+        // Check a trailing `;` before the semicolon-less probe so 2..=6-byte terminated
+        // names are looked up once; every semicolon-less name is also in the exact table,
+        // so a miss here falls through to any shorter remembered prefix.
+        if k < n && src[k] == ';' {
+            if find_entity(src, from, k, h) is .Some(idx) {
+                return (k + 1, .Some(idx))
+            }
+            break
+        }
+        let len = k - from
+        if len >= 2 && len <= NO_SEMI_MAX_LEN {
+            if find_entity(src, from, k, h) is .Some(idx) && is_no_semi_entity(idx) {
+                no_semi = .Some((k, idx))
+            }
+        }
+    }
+    if no_semi is .Some((end, idx)) {
+        if context is .Attribute && end < n {
+            let next_b = src[end]
+            if next_b == '=' || std.text.is_ascii_alnum(next_b) {
+                return (k, .None)
+            }
+        }
+        return (end, .Some(idx))
+    }
+    (k, .None)
+}
+
+priv fn decode_entities_from(
+    src: [u8],
+    first: u64,
+    context: DecodeContext,
+    mut out: std.bytes.Bytes,
+) {
+    let n = src.len()
+    let plain_start: u64 = 0
+    let scan = first
+    loop {
+        if scan >= n { break }
+        let amp = if src[scan] == '&' { scan } else { std.bytes.find_byte(src, scan, n, '&') }
+        if amp + 1 >= n { break }
+        let b1 = src[amp + 1]
+        if b1 == '#' {
+            let (next_at, scalar) = decode_numeric_at(src, amp, n)
+            if scalar is .Some(cp) {
+                if plain_start < amp { out.push_bytes(src[plain_start..amp]) }
+                let _ = out.push_scalar(cp)
+                plain_start = next_at
+            }
+            scan = next_at
+        } else if std.text.is_ascii_alnum(b1) {
+            let (next_at, matched) = decode_named_at(src, amp, n, context)
+            if matched is .Some(idx) {
+                if plain_start < amp { out.push_bytes(src[plain_start..amp]) }
+                push_entity_value(mut out, idx)
+                plain_start = next_at
+            }
+            scan = next_at
+        } else {
+            scan = amp + 1
+        }
+    }
+    if plain_start < n { out.push_bytes(src[plain_start..n]) }
+}
+
+/// Appends `src` to `out` with WHATWG HTML character references decoded under `context`.
+/// Surrounding raw bytes (including ill-formed UTF-8) are preserved verbatim.
+pub fn decode_entities_into(src: [u8], context: DecodeContext, mut out: std.bytes.Bytes) {
+    let n = src.len()
+    if n == 0 { return }
+    let first = std.bytes.find_byte(src, 0, n, '&')
+    if first == n {
+        out.push_bytes(src)
+        return
+    }
+    out.reserve(n)
+    decode_entities_from(src, first, context, mut out)
+}
+
+/// Decodes WHATWG HTML character references in `s` under `context`.
+pub fn decode_entities_in(s: str, context: DecodeContext) -> str {
+    let sb: [u8] = s
+    let n = sb.len()
+    if n == 0 { return "" }
+    let first = std.bytes.find_byte(sb, 0, n, '&')
+    if first == n { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    decode_entities_from(sb, first, context, mut out)
+    out.into_str_lossy()
+}
+
+/// Decodes WHATWG HTML character references in `s` in `DecodeContext.Data`.
+pub fn decode_entities(s: str) -> str {
+    decode_entities_in(s, .Data)
+}
